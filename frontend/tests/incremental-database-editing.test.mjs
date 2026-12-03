@@ -8,7 +8,7 @@ import { parse } from '@vue/compiler-sfc'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/IncrementalMigrationPanel.vue', import.meta.url), 'utf8'))
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
-  export { form, schemas, ready, checking, starting, preflightResult, missingTableModalVisible,
+  export { form, schemas, loadSchemas, schemaLoad, ready, checking, starting, preflightResult, missingTableModalVisible,
     selectedMissingTables, targetConnections, isDamengTarget, preflight, start, retryAfterRepair, excludeMissingAndRetry };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
@@ -29,7 +29,7 @@ function panel(overrides = {}) {
   ] })
   const blocked = Vue.reactive(new Set())
   const locks = new Map()
-  const checks = [], starts = [], errors = [], successes = [], lifecycle = {}
+  const checks = [], starts = [], errors = [], warnings = [], successes = [], lifecycle = {}
   const store = {
     isBlocked: id => blocked.has(id),
     acquireLock: ids => {
@@ -57,7 +57,11 @@ function panel(overrides = {}) {
         },
       }
       if (id === '@arco-design/web-vue') return {
-        Message: { error: value => errors.push(value), success: value => successes.push(value) },
+        Message: {
+          error: value => errors.push(value),
+          warning: value => warnings.push(value),
+          success: value => successes.push(value),
+        },
         Modal: { error: value => errors.push(value.content) },
       }
       throw new Error(`Unexpected import ${id}`)
@@ -66,7 +70,7 @@ function panel(overrides = {}) {
   vm.runInNewContext(source, context)
   const p = context.exports
   Object.assign(p.form, { src_conn_id: 1, dst_conn_id: 2, target_schema: 'public' })
-  return { p, props, blocked, locks, checks, starts, errors, successes, lifecycle }
+  return { p, props, blocked, locks, checks, starts, errors, warnings, successes, lifecycle }
 }
 
 async function withPanel(run, overrides) {
@@ -205,6 +209,75 @@ test('a late schema response cannot replace the list from a newly selected targe
     requests[2].resolve({ data: ['saved_schema'] })
     await flushPromises()
     assert.deepEqual(Array.from(p.schemas.value), ['saved_schema'])
+  }, { schemas: () => { const request = deferred(); requests.push(request); return request.promise } })
+})
+
+test('refreshing incremental target schemas adds new options and preserves a valid preflight and exclusions', async () => {
+  const requests = []
+  await withPanel(async ({ p, checks, starts }) => {
+    requests[0].resolve({ data: ['public'] })
+    await flushPromises()
+    p.form.excluded_tables = ['Audit']
+    await p.preflight()
+    const result = p.preflightResult.value
+    const refresh = p.loadSchemas('refresh')
+    assert.equal(p.ready.value, false)
+    await p.loadSchemas('refresh')
+    await p.preflight()
+    await p.start()
+    assert.equal(requests.length, 2)
+    assert.equal(checks.length, 1)
+    assert.equal(starts.length, 0)
+    requests[1].resolve({ data: ['public', 'NewSchema'] })
+    await refresh
+    assert.deepEqual(Array.from(p.schemas.value), ['public', 'NewSchema'])
+    assert.equal(p.form.target_schema, 'public')
+    assert.deepEqual(Array.from(p.form.excluded_tables), ['Audit'])
+    assert.equal(p.preflightResult.value, result)
+    assert.equal(p.ready.value, true)
+  }, { schemas: () => { const request = deferred(); requests.push(request); return request.promise } })
+})
+
+test('a failed manual refresh preserves the selected schema until a successful refresh shows it is gone', async () => {
+  const requests = []
+  await withPanel(async ({ p, errors, warnings }) => {
+    requests[0].resolve({ data: ['public'] })
+    await flushPromises()
+    p.form.excluded_tables = ['Audit']
+    await p.preflight()
+    let refresh = p.loadSchemas('refresh')
+    requests[1].reject({ response: { data: { error: '网络错误' } } })
+    await refresh
+    assert.deepEqual(errors, ['网络错误'])
+    assert.deepEqual(Array.from(p.schemas.value), ['public'])
+    assert.equal(p.form.target_schema, 'public')
+    assert.equal(p.preflightResult.value.ok, true)
+    refresh = p.loadSchemas('refresh')
+    requests[2].resolve({ data: ['NewSchema'] })
+    await refresh
+    assert.deepEqual(Array.from(p.schemas.value), ['NewSchema'])
+    assert.equal(p.form.target_schema, '')
+    assert.equal(p.form.excluded_tables.length, 0)
+    assert.equal(p.preflightResult.value, null)
+    assert.match(warnings[0], /public/)
+  }, { schemas: () => { const request = deferred(); requests.push(request); return request.promise } })
+})
+
+test('a stale refresh cannot clear the selection or loading state of the next connection', async () => {
+  const requests = []
+  await withPanel(async ({ p, errors }) => {
+    requests[0].resolve({ data: ['public'] })
+    await flushPromises()
+    const refresh = p.loadSchemas('refresh')
+    p.form.dst_conn_id = 3
+    requests[1].reject({ response: { data: { error: '旧连接已关闭' } } })
+    await refresh
+    assert.equal(p.schemaLoad.value, 'connection')
+    assert.deepEqual(errors, [])
+    requests[2].resolve({ data: ['OtherSchema'] })
+    await flushPromises()
+    assert.deepEqual(Array.from(p.schemas.value), ['OtherSchema'])
+    assert.equal(p.schemaLoad.value, undefined)
   }, { schemas: () => { const request = deferred(); requests.push(request); return request.promise } })
 })
 

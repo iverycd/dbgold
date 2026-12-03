@@ -68,17 +68,24 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ selectedSrc.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="selectedSrc" :disabled="migrationContextLocked('data')" />
-                <a-select
-                  v-if="sourceUsesSchema(selectedSrc)"
-                  v-model="dataMigrate.srcDatabase"
-                  :disabled="migrationContextLocked('data')"
-                  placeholder="选择要迁移的 Schema"
-                  style="width: 100%; margin-top: 10px"
-                  allow-search
-                >
-                  <template #prefix><span class="migration-select-label">源 Schema</span></template>
-                  <a-option v-for="db in dataMigrate.srcDatabases" :key="db" :value="db" :label="db" />
-                </a-select>
+                <div v-if="sourceUsesSchema(selectedSrc)" class="migration-schema-field migration-schema-control">
+                  <a-select
+                    v-model="dataMigrate.srcDatabase"
+                    :disabled="migrationContextLocked('data')"
+                    placeholder="选择要迁移的 Schema"
+                    class="migration-schema-select"
+                    allow-search
+                  >
+                    <template #prefix><span class="migration-select-label">源 Schema</span></template>
+                    <a-option v-for="db in dataMigrate.srcDatabases" :key="db" :value="db" :label="db" />
+                  </a-select>
+                  <SchemaRefreshButton
+                    side="source"
+                    :loading="schemaListLoading('data', 'source')"
+                    :disabled="migrationContextLocked('data') || databaseSelectionBlocked('data')"
+                    @refresh="refreshSchemas('data', 'source')"
+                  />
+                </div>
               </a-card>
             </div>
             <div class="migration-connection-arrow">
@@ -132,6 +139,12 @@
                       <template #prefix><span class="migration-select-label">目标 Schema</span></template>
                       <a-option v-for="s in dataMigrate.dstSchemas" :key="s" :value="s" :label="s" />
                     </a-select>
+                    <SchemaRefreshButton
+                      side="target"
+                      :loading="schemaListLoading('data', 'target')"
+                      :disabled="migrationContextLocked('data') || databaseSelectionBlocked('data')"
+                      @refresh="refreshSchemas('data', 'target')"
+                    />
                     <a-tooltip :trigger="['hover', 'focus']">
                       <template #content>
                         <span v-if="selectedDst?.db_type === 'oracle'">Schema 为已有 Oracle 用户，留空使用当前登录用户；连接中的数据库为 Service Name。请确保该用户具备创建对象的权限。</span>
@@ -459,18 +472,25 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ vmSelectedSrc.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="vmSelectedSrc" :disabled="migrationContextLocked('views')" />
-                <a-select
-                  v-if="sourceUsesSchema(vmSelectedSrc)"
-                  v-model="viewMigrate.srcDatabase"
-                  :disabled="migrationContextLocked('views')"
-                  placeholder="选择 Schema"
-                  style="width: 100%; margin-top: 10px"
-                  allow-search
-                  @change="vmLoadViews"
-                >
-                  <template #prefix><span class="migration-select-label">源 Schema</span></template>
-                  <a-option v-for="db in viewMigrate.srcDatabases" :key="db" :value="db" :label="db" />
-                </a-select>
+                <div v-if="sourceUsesSchema(vmSelectedSrc)" class="migration-schema-field migration-schema-control">
+                  <a-select
+                    v-model="viewMigrate.srcDatabase"
+                    :disabled="migrationContextLocked('views')"
+                    placeholder="选择 Schema"
+                    class="migration-schema-select"
+                    allow-search
+                    @change="vmLoadViews"
+                  >
+                    <template #prefix><span class="migration-select-label">源 Schema</span></template>
+                    <a-option v-for="db in viewMigrate.srcDatabases" :key="db" :value="db" :label="db" />
+                  </a-select>
+                  <SchemaRefreshButton
+                    side="source"
+                    :loading="schemaListLoading('views', 'source')"
+                    :disabled="migrationContextLocked('views') || databaseSelectionBlocked('views')"
+                    @refresh="refreshSchemas('views', 'source')"
+                  />
+                </div>
               </a-card>
             </div>
             <div class="migration-connection-arrow">
@@ -524,6 +544,12 @@
                       <template #prefix><span class="migration-select-label">目标 Schema</span></template>
                       <a-option v-for="s in viewMigrate.dstSchemas" :key="s" :value="s" :label="s" />
                     </a-select>
+                    <SchemaRefreshButton
+                      side="target"
+                      :loading="schemaListLoading('views', 'target')"
+                      :disabled="migrationContextLocked('views') || databaseSelectionBlocked('views')"
+                      @refresh="refreshSchemas('views', 'target')"
+                    />
                     <a-tooltip :trigger="['hover', 'focus']">
                       <template #content>
                         <span v-if="vmSelectedDst?.db_type === 'oracle'">Schema 为已有 Oracle 用户，留空使用当前登录用户；连接中的数据库为 Service Name。请确保该用户具备创建对象的权限。</span>
@@ -716,18 +742,25 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ omSelectedSrc.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="omSelectedSrc" :disabled="migrationContextLocked('objects')" />
-                <a-select
-                  v-if="sourceUsesSchema(omSelectedSrc)"
-                  v-model="objMigrate.srcDatabase"
-                  :disabled="migrationContextLocked('objects')"
-                  placeholder="选择 Schema"
-                  style="width: 100%; margin-top: 10px"
-                  allow-search
-                  @change="omLoadTables"
-                >
-                  <template #prefix><span class="migration-select-label">源 Schema</span></template>
-                  <a-option v-for="db in objMigrate.srcDatabases" :key="db" :value="db" :label="db" />
-                </a-select>
+                <div v-if="sourceUsesSchema(omSelectedSrc)" class="migration-schema-field migration-schema-control">
+                  <a-select
+                    v-model="objMigrate.srcDatabase"
+                    :disabled="migrationContextLocked('objects')"
+                    placeholder="选择 Schema"
+                    class="migration-schema-select"
+                    allow-search
+                    @change="omLoadTables"
+                  >
+                    <template #prefix><span class="migration-select-label">源 Schema</span></template>
+                    <a-option v-for="db in objMigrate.srcDatabases" :key="db" :value="db" :label="db" />
+                  </a-select>
+                  <SchemaRefreshButton
+                    side="source"
+                    :loading="schemaListLoading('objects', 'source')"
+                    :disabled="migrationContextLocked('objects') || databaseSelectionBlocked('objects')"
+                    @refresh="refreshSchemas('objects', 'source')"
+                  />
+                </div>
               </a-card>
             </div>
             <div class="migration-connection-arrow">
@@ -781,6 +814,12 @@
                       <template #prefix><span class="migration-select-label">目标 Schema</span></template>
                       <a-option v-for="s in objMigrate.dstSchemas" :key="s" :value="s" :label="s" />
                     </a-select>
+                    <SchemaRefreshButton
+                      side="target"
+                      :loading="schemaListLoading('objects', 'target')"
+                      :disabled="migrationContextLocked('objects') || databaseSelectionBlocked('objects')"
+                      @refresh="refreshSchemas('objects', 'target')"
+                    />
                     <a-tooltip :trigger="['hover', 'focus']">
                       <template #content>
                         目标 Schema 需具备创建对象的权限。对象迁移仅向已存在的表补建对象，请先迁移目标表及引用表。
@@ -1001,6 +1040,7 @@ import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
 import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import IncrementalMigrationPanel from './IncrementalMigrationPanel.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
+import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { createConnectionDatabaseEditors, CONNECTION_DATABASE_EDITORS_KEY } from '@/composables/connectionDatabaseEditors'
 import { isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
 import { listConnections, listConnectionDatabases, listConnectionSchemas, listConnectionViews, type Connection } from '@/api/connections'
@@ -1246,11 +1286,11 @@ function checkPairSupport() {
 }
 
 async function loadSrcDatabases(connId: number) {
-  await loadSourceSchemas('data', connId)
+  await loadSchemas('data', 'source', connId)
 }
 
 async function loadDstSchemas(connId: number) {
-  await loadTargetSchemas('data', connId)
+  await loadSchemas('data', 'target', connId)
 }
 
 function getLogClass(line: string): string {
@@ -1559,11 +1599,11 @@ function vmCheckPairSupport() {
 }
 
 async function vmLoadSrcDatabases(connId: number) {
-  if (await loadSourceSchemas('views', connId) && viewMigrate.srcDatabase) await vmLoadViews()
+  if (await loadSchemas('views', 'source', connId) && viewMigrate.srcDatabase) await vmLoadViews()
 }
 
 async function vmLoadDstSchemas(connId: number) {
-  await loadTargetSchemas('views', connId)
+  await loadSchemas('views', 'target', connId)
 }
 
 let vmLoadViewsRequest = 0
@@ -1743,11 +1783,11 @@ function omCheckPairSupport() {
 }
 
 async function omLoadSrcDatabases(connId: number) {
-  if (await loadSourceSchemas('objects', connId) && objMigrate.srcDatabase) await omLoadTables()
+  if (await loadSchemas('objects', 'source', connId) && objMigrate.srcDatabase) await omLoadTables()
 }
 
 async function omLoadDstSchemas(connId: number) {
-  await loadTargetSchemas('objects', connId)
+  await loadSchemas('objects', 'target', connId)
 }
 
 let omLoadTablesRequest = 0
@@ -1939,7 +1979,18 @@ function sourceObjectsContextKey(kind: PGCheckKind): string {
   const dst = connections.value.find(c => c.id === state.dstConnId)
   return JSON.stringify([state.srcConnId, src?.database, state.srcDatabase, src?.db_type === 'sqlserver' ? dst?.db_type : undefined])
 }
-const metadataRequests = new Map<string, number>()
+type SchemaSide = 'source' | 'target'
+const metadataRequests = reactive(new Map<string, { id: symbol; refresh: boolean }>())
+onUnmounted(() => metadataRequests.clear())
+function schemaListLoading(kind: PGCheckKind, side: SchemaSide): boolean {
+  return metadataRequests.has(`${kind}:${side}`)
+}
+async function refreshSchemas(kind: PGCheckKind, side: SchemaSide) {
+  if (migrationContextLocked(kind) || databaseSelectionBlocked(kind) || schemaListLoading(kind, side)) return
+  const state = migrationState(kind)
+  const connId = side === 'source' ? state.srcConnId : state.dstConnId
+  if (connId) await loadSchemas(kind, side, connId, true)
+}
 function resetSourceObjects(kind: PGCheckKind) {
   if (kind === 'views') {
     ++vmLoadViewsRequest
@@ -1963,55 +2014,51 @@ function resetSourceObjects(kind: PGCheckKind) {
   }
   clearPGCheck(kind, true)
 }
-async function loadSourceSchemas(kind: PGCheckKind, connId: number): Promise<boolean> {
+async function loadSchemas(kind: PGCheckKind, side: SchemaSide, connId: number, refresh = false): Promise<boolean> {
   const state = migrationState(kind)
-  const key = `${kind}:source`
-  const request = (metadataRequests.get(key) ?? 0) + 1
-  metadataRequests.set(key, request)
-  state.srcDatabase = ''
-  state.srcDatabases = []
-  resetSourceObjects(kind)
+  const isSource = side === 'source'
+  const key = `${kind}:${side}`
+  const selection = isSource ? 'srcDatabase' : 'dstSchema'
+  const options = isSource ? 'srcDatabases' : 'dstSchemas'
+  metadataRequests.delete(key)
   const conn = connections.value.find(c => c.id === connId)
+  if (!refresh) {
+    state[selection] = ''
+    state[options] = []
+    if (isSource) resetSourceObjects(kind)
+    else clearPGCheck(kind, true)
+  }
   if (!conn) return false
-  if (!sourceUsesSchema(conn)) {
-    state.srcDatabase = conn.database
+  if (isSource ? !sourceUsesSchema(conn) : conn.db_type === 'mysql') {
+    if (!refresh) state[selection] = conn.database
     return true
   }
-  const current = () => metadataRequests.get(key) === request && state.srcConnId === connId &&
-    connections.value.find(c => c.id === connId)?.database === conn.database
+  const database = conn.database
+  const request = Symbol()
+  metadataRequests.set(key, { id: request, refresh })
+  const current = () => metadataRequests.get(key)?.id === request &&
+    (isSource ? state.srcConnId : state.dstConnId) === connId &&
+    connections.value.find(c => c.id === connId)?.database === database
+  const label = isSource ? '源 Schema' : '目标 Schema'
   try {
-    const res = await listConnectionDatabases(connId)
+    const res = await (isSource ? listConnectionDatabases(connId) : listConnectionSchemas(connId))
     if (!current()) return false
-    state.srcDatabases = res.data ?? []
+    const schemas = res.data ?? []
+    state[options] = schemas
+    const selected = state[selection]
+    if (refresh && selected && !schemas.includes(selected)) {
+      state[selection] = ''
+      if (isSource) resetSourceObjects(kind)
+      Message.warning(`${label}“${selected}”已不在列表中，请重新选择`)
+    } else if (!refresh && !isSource && conn.db_type === 'sqlserver' && schemas.includes('dbo')) {
+      state.dstSchema = 'dbo'
+    }
     return true
   } catch (e: any) {
-    if (current()) Message.error(`获取源 Schema 失败: ${e?.response?.data?.error ?? e?.message ?? '连接失败，请检查连接配置'}`)
+    if (current()) Message.error(`获取${label} 失败: ${e?.response?.data?.error ?? e?.message ?? '连接失败，请检查连接配置'}`)
     return false
-  }
-}
-async function loadTargetSchemas(kind: PGCheckKind, connId: number) {
-  const state = migrationState(kind)
-  const key = `${kind}:target`
-  const request = (metadataRequests.get(key) ?? 0) + 1
-  metadataRequests.set(key, request)
-  state.dstSchema = ''
-  state.dstSchemas = []
-  clearPGCheck(kind, true)
-  const conn = connections.value.find(c => c.id === connId)
-  if (!conn) return
-  if (conn.db_type === 'mysql') {
-    state.dstSchema = conn.database
-    return
-  }
-  const current = () => metadataRequests.get(key) === request && state.dstConnId === connId &&
-    connections.value.find(c => c.id === connId)?.database === conn.database
-  try {
-    const res = await listConnectionSchemas(connId)
-    if (!current()) return
-    state.dstSchemas = res.data ?? []
-    if (conn.db_type === 'sqlserver' && state.dstSchemas.includes('dbo')) state.dstSchema = 'dbo'
-  } catch (e: any) {
-    if (current()) Message.error(`获取目标 Schema 失败: ${e?.response?.data?.error ?? e?.message ?? '连接失败，请检查连接配置'}`)
+  } finally {
+    if (metadataRequests.get(key)?.id === request) metadataRequests.delete(key)
   }
 }
 function onConnectionDatabaseSaved(connection: Connection) {
@@ -2024,7 +2071,7 @@ function onConnectionDatabaseSaved(connection: Connection) {
       else if (kind === 'views') void vmLoadSrcDatabases(connection.id)
       else void omLoadSrcDatabases(connection.id)
     }
-    if (state.dstConnId === connection.id) void loadTargetSchemas(kind, connection.id)
+    if (state.dstConnId === connection.id) void loadSchemas(kind, 'target', connection.id)
     // A destination-only change also invalidates source object selections.
     if (state.srcConnId !== connection.id) {
       if (kind === 'views') void vmLoadViews()
@@ -2298,6 +2345,14 @@ function restorePGObject(kind: PGCheckKind, object: MigrationObjectRef) {
   pgExclusions[kind] = pgExclusions[kind].filter(o => objectKey(o) !== objectKey(object)); pgChecks[kind] = null
 }
 for (const kind of ['data', 'views', 'objects'] as PGCheckKind[]) {
+  watch(() => migrationContextLocked(kind) || databaseSelectionBlocked(kind), blocked => {
+    if (!blocked) return
+    // A late refresh must not change a running migration or invalidate its completed report.
+    for (const side of ['source', 'target']) {
+      const key = `${kind}:${side}`
+      if (metadataRequests.get(key)?.refresh) metadataRequests.delete(key)
+    }
+  }, { flush: 'sync' })
   watch(() => databaseContextKey(kind), () => {
     // Running workflows keep their result state; their context controls are locked.
     if (!migrationState(kind).running && !(kind === 'data' && dataMigrationStarting.value)) {

@@ -64,9 +64,18 @@
         </a-form-item>
         <DatabaseNameEditor :connection="selectedDst" />
         <a-form-item label="目标 Schema">
-          <a-select v-model="form.target_schema" allow-search>
-            <a-option v-for="s in schemas" :key="s" :value="s">{{ s }}</a-option>
-          </a-select>
+          <div class="migration-schema-control" style="width: 100%">
+            <a-select v-model="form.target_schema" class="migration-schema-select" allow-search>
+              <a-option v-for="s in schemas" :key="s" :value="s">{{ s }}</a-option>
+            </a-select>
+            <SchemaRefreshButton
+              v-if="selectedDst"
+              side="target"
+              :loading="!!schemaLoad"
+              :disabled="schemaRefreshDisabled"
+              @refresh="loadSchemas('refresh')"
+            />
+          </div>
         </a-form-item>
       </a-card></div>
     </div>
@@ -186,6 +195,7 @@
 <script setup lang="ts">
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
+import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { useConnectionDatabaseEditors } from '@/composables/connectionDatabaseEditors'
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { Message, Modal } from '@arco-design/web-vue'
@@ -206,6 +216,7 @@ const props = defineProps<{ connections: Connection[] }>()
 const connections = computed(() => props.connections)
 const databaseEditors = useConnectionDatabaseEditors()
 const schemas = ref<string[]>([])
+const schemaLoad = ref<'connection' | 'refresh'>()
 const srcEnvFilter = ref<string | undefined>(undefined)
 const dstEnvFilter = ref<string | undefined>(undefined)
 const checking = ref(false)
@@ -245,7 +256,9 @@ const selectedSrc = computed(() => connections.value.find(c => c.id === form.src
 const selectedDst = computed(() => connections.value.find(c => c.id === form.dst_conn_id))
 const isDamengTarget = computed(() => selectedDst.value?.db_type === 'dameng')
 const databaseBlocked = computed(() => databaseEditors.isBlocked(form.src_conn_id) || databaseEditors.isBlocked(form.dst_conn_id))
-const ready = computed(() => !databaseBlocked.value && !!(form.src_conn_id && form.dst_conn_id && form.src_database && form.target_schema))
+const schemaRefreshDisabled = computed(() => !!schemaLoad.value || checking.value || starting.value || databaseEditors.isBlocked(form.dst_conn_id))
+const ready = computed(() => !databaseBlocked.value && schemaLoad.value !== 'refresh' &&
+  !!(form.src_conn_id && form.dst_conn_id && form.src_database && form.target_schema))
 const retentionText = computed(() => {
   const seconds = preflightResult.value?.binlog_retention_seconds
   if (seconds == null) return '未知'
@@ -317,19 +330,29 @@ watch(selectedDst, () => {
   void loadSchemas()
 }, { immediate: true, deep: true, flush: 'sync' })
 
-async function loadSchemas() {
+async function loadSchemas(mode: 'connection' | 'refresh' = 'connection') {
+  if (mode === 'refresh' && schemaRefreshDisabled.value) return
   const version = ++schemaVersion
   const connection = selectedDst.value
-  form.target_schema = ''
-  schemas.value = []
+  if (mode === 'connection') {
+    form.target_schema = ''
+    schemas.value = []
+  }
+  schemaLoad.value = connection ? mode : undefined
   if (!connection) return
   try {
     const response = await listConnectionSchemas(connection.id)
     if (disposed || version !== schemaVersion) return
     schemas.value = response.data || []
+    if (mode === 'refresh' && form.target_schema && !schemas.value.includes(form.target_schema)) {
+      Message.warning(`当前目标 Schema「${form.target_schema}」已不在列表中，请重新选择`)
+      form.target_schema = ''
+    }
   } catch (e: any) {
     if (disposed || version !== schemaVersion) return
     Message.error(e?.response?.data?.error || '加载目标 Schema 失败')
+  } finally {
+    if (!disposed && version === schemaVersion) schemaLoad.value = undefined
   }
 }
 function buildRequest(): IncrementalRequest | null {

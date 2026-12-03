@@ -13,6 +13,7 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vu
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
 export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, canStartMigration,
   loadSrcDatabases, loadDstSchemas, vmLoadSrcDatabases, vmLoadDstSchemas, omLoadSrcDatabases,
+  refreshSchemas, schemaListLoading,
   vmLoadViews, omLoadTables, pgChecks, pgExclusions, runPGCheck, startDataMigration,
   handleMigrateViews, startObjectMigration, handleExportRoutines, dataExecutionRoute,
   clearMigrationResults, resetDataMigration, resetObjectMigration, migrationContextLocked,
@@ -23,7 +24,7 @@ export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, can
 }).outputText
 
 function page(overrides = {}) {
-  const calls = { starts: [], exports: [], schemas: [], units: [], errors: [], streams: [] }
+  const calls = { starts: [], exports: [], schemas: [], units: [], errors: [], warnings: [], streams: [] }
   let p
   const editors = loadConnectionDatabaseEditors({
     updateConnectionDatabase: async (id, database) => ({ data: { ...p.connections.value.find(c => c.id === id), database } }),
@@ -41,7 +42,9 @@ function page(overrides = {}) {
       switch (id) {
         case 'vue': return { ...Vue, provide() {}, onMounted() {}, onUnmounted() {} }
         case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
-        case '@arco-design/web-vue': return { Message: { error: msg => calls.errors.push(msg), success() {}, warning() {} } }
+        case '@arco-design/web-vue': return { Message: {
+          error: msg => calls.errors.push(msg), warning: msg => calls.warnings.push(msg), success() {},
+        } }
         case '@/utils/connectionDatabase': return connectionDatabaseUtils
         case '@/composables/connectionDatabaseEditors': return editors
         case '@/utils/migrationReport': return migrationReportUtils
@@ -273,6 +276,181 @@ test('changing only the destination schema does not discard a valid source objec
   } finally { scope.stop() }
 })
 
+test('schema refreshes preserve migration choices and preflight until the selected source disappears', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let sourceSchemas = ['SourceDb', 'NewSource']
+    const { p, calls } = scope.run(() => page({ connections: {
+      listConnectionDatabases: async () => ({ data: sourceSchemas }),
+      listConnectionSchemas: async () => ({ data: ['public', 'NewTarget'] }),
+    } }))
+    p.connections.value[0].db_type = 'postgres'
+    Object.assign(p.dataMigrate, { mode: 'include', filter: 'Orders' })
+    Object.assign(p.viewMigrate, { views: ['LatestOrders'], selected: ['LatestOrders'] })
+    Object.assign(p.objMigrate, { tables: ['Orders'], selected: ['Orders'], manualTables: 'OtherTable' })
+    const kinds = ['data', 'views', 'objects']
+    await flush()
+    for (const kind of kinds) p.pgExclusions[kind] = [{ kind: 'table', name: 'Excluded' }]
+    await flush()
+    for (const kind of kinds) {
+      const state = workflowState(p, kind)
+      p.pgChecks[kind] = { ready: true }
+      await p.refreshSchemas(kind, 'source')
+      await p.refreshSchemas(kind, 'target')
+      await flush()
+      assert.deepEqual(Array.from(state.srcDatabases), ['SourceDb', 'NewSource'])
+      assert.deepEqual(Array.from(state.dstSchemas), ['public', 'NewTarget'])
+      assert.equal(state.srcDatabase, 'SourceDb')
+      assert.equal(state.dstSchema, 'public')
+      assert.equal(p.pgChecks[kind]?.ready, true)
+      assert.equal(p.pgExclusions[kind][0].name, 'Excluded')
+    }
+    assert.equal(p.dataMigrate.mode, 'include')
+    assert.equal(p.dataMigrate.filter, 'Orders')
+    assert.deepEqual(Array.from(p.viewMigrate.selected), ['LatestOrders'])
+    assert.deepEqual(Array.from(p.objMigrate.selected), ['Orders'])
+    assert.equal(p.objMigrate.manualTables, 'OtherTable')
+    assert.equal(calls.warnings.length, 0)
+
+    sourceSchemas = ['NewSource']
+    for (const kind of kinds) {
+      const state = workflowState(p, kind)
+      await p.refreshSchemas(kind, 'source')
+      await flush()
+      assert.equal(state.srcDatabase, '')
+      assert.equal(state.dstSchema, 'public')
+      assert.equal(p.pgChecks[kind], null)
+      assert.equal(p.pgExclusions[kind].length, 0)
+    }
+    assert.equal(calls.warnings.length, kinds.length)
+    assert.equal(p.dataMigrate.mode, 'all')
+    assert.equal(p.dataMigrate.filter, '')
+    assert.equal(p.viewMigrate.views.length, 0)
+    assert.equal(p.viewMigrate.selected.length, 0)
+    assert.equal(p.objMigrate.tables.length, 0)
+    assert.equal(p.objMigrate.selected.length, 0)
+    assert.equal(p.objMigrate.manualTables, '')
+  } finally { scope.stop() }
+})
+
+test('manual target refresh respects explicit SQL Server schemas and the Oracle empty selection', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let schemas = ['dbo', 'Custom']
+    const { p, calls } = scope.run(() => page({ connections: {
+      listConnectionSchemas: async () => ({ data: schemas }),
+    } }))
+    p.connections.value[1].db_type = 'sqlserver'
+    await p.loadDstSchemas(2)
+    assert.equal(p.dataMigrate.dstSchema, 'dbo')
+    const refreshing = p.refreshSchemas('data', 'target')
+    p.dataMigrate.dstSchema = 'Custom'
+    await refreshing
+    assert.equal(p.dataMigrate.dstSchema, 'Custom')
+
+    schemas = ['dbo']
+    p.pgChecks.data = { ready: true }
+    await p.refreshSchemas('data', 'target')
+    assert.equal(p.dataMigrate.dstSchema, '')
+    assert.equal(p.pgChecks.data, null)
+    assert.equal(calls.warnings.length, 1)
+    p.connections.value[1].db_type = 'oracle'
+    schemas = ['LOGIN_USER', 'Custom']
+    await p.loadDstSchemas(2)
+    await p.refreshSchemas('data', 'target')
+    assert.equal(p.dataMigrate.dstSchema, '')
+    assert.deepEqual(Array.from(p.dataMigrate.dstSchemas), schemas)
+    assert.equal(calls.warnings.length, 1)
+  } finally { scope.stop() }
+})
+
+for (const [side, fetchList, list, selected, schema] of [
+  ['source', 'listConnectionDatabases', 'srcDatabases', 'srcDatabase', 'SourceDb'],
+  ['target', 'listConnectionSchemas', 'dstSchemas', 'dstSchema', 'public'],
+]) {
+  test(`a failed ${side} refresh keeps previous options and can be retried without duplicate requests`, async () => {
+    const scope = Vue.effectScope()
+    try {
+      let attempts = 0, rejectFirst
+      const { p, calls } = scope.run(() => page({ connections: {
+        [fetchList]: () => {
+          if (++attempts === 1) return new Promise((_, reject) => { rejectFirst = reject })
+          return Promise.resolve({ data: [schema, 'New'] })
+        },
+      } }))
+      p.connections.value[0].db_type = 'postgres'
+      const state = p.viewMigrate
+      state[list] = [schema]
+      state.selected = ['SomeView']
+      await flush()
+      p.pgChecks.views = { ready: true }
+      const first = p.refreshSchemas('views', side)
+      const repeated = p.refreshSchemas('views', side)
+      assert.equal(attempts, 1)
+      assert.equal(p.schemaListLoading('views', side), true)
+      rejectFirst(new Error('database unavailable'))
+      await Promise.all([first, repeated])
+      assert.equal(p.schemaListLoading('views', side), false)
+      assert.match(calls.errors[0], /database unavailable/)
+      assert.equal(state[selected], schema)
+      assert.deepEqual(Array.from(state[list]), [schema])
+      assert.deepEqual(Array.from(state.selected), ['SomeView'])
+      assert.equal(p.pgChecks.views.ready, true)
+      await p.refreshSchemas('views', side)
+      assert.equal(attempts, 2)
+      assert.deepEqual(Array.from(state[list]), [schema, 'New'])
+    } finally { scope.stop() }
+  })
+}
+
+test('switching connections during a refresh ignores a late error without stopping the replacement load', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let rejectOld, finishNew
+    const { p, calls } = scope.run(() => page({ connections: {
+      listConnectionSchemas: id => id === 2
+        ? new Promise((_, reject) => { rejectOld = reject })
+        : new Promise(resolve => { finishNew = resolve }),
+    } }))
+    await flush()
+    const original = p.refreshSchemas('data', 'target')
+    p.connections.value.push({ id: 3, db_type: 'postgres', database: 'OtherDatabase' })
+    p.dataMigrate.dstConnId = 3
+    const replacement = p.loadDstSchemas(3)
+    rejectOld(new Error('wrong database'))
+    await original
+    assert.equal(calls.errors.length, 0)
+    assert.equal(p.schemaListLoading('data', 'target'), true)
+    finishNew({ data: ['NewDatabaseSchema'] })
+    await replacement
+    assert.equal(p.schemaListLoading('data', 'target'), false)
+    assert.deepEqual(Array.from(p.dataMigrate.dstSchemas), ['NewDatabaseSchema'])
+  } finally { scope.stop() }
+})
+
+test('a preflight that starts and finishes during refresh protects its chosen schema and result', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let finishRefresh
+    const { p, calls } = scope.run(() => page({ connections: {
+      listConnectionSchemas: () => new Promise(resolve => { finishRefresh = resolve }),
+    } }))
+    await flush()
+    p.objMigrate.dstSchemas = ['public']
+    const request = p.refreshSchemas('objects', 'target')
+    await p.runPGCheck('objects')
+    const preflight = p.pgChecks.objects
+    assert.ok(preflight)
+    finishRefresh({ data: ['NewTarget'] })
+    await request
+    assert.equal(p.objMigrate.dstSchema, 'public')
+    assert.deepEqual(Array.from(p.objMigrate.dstSchemas), ['public'])
+    assert.equal(p.pgChecks.objects, preflight)
+    assert.equal(calls.warnings.length, 0)
+    assert.equal(p.schemaListLoading('objects', 'target'), false)
+  } finally { scope.stop() }
+})
+
 test('schema responses from before a database save are ignored', async () => {
   const scope = Vue.effectScope()
   try {
@@ -283,7 +461,7 @@ test('schema responses from before a database save are ignored', async () => {
       connections: { listConnectionSchemas: () => ++schemas === 1 ? oldSchemas : Promise.resolve({ data: ['NewSchema'] }) },
     }))
     await flush()
-    const oldRequest = p.loadDstSchemas(2)
+    const oldRequest = p.refreshSchemas('data', 'target')
     const editor = p.databaseEditors.editorFor(p.connections.value[1])
     editor.setDraft('NewTarget')
     await editor.save()
