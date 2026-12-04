@@ -38,6 +38,7 @@
           <span>{{ repairSummary.attention ? `当前待处理 ${repairSummary.attention} 个对象` : '当前无待处理对象' }}</span>
         </template>
       </div>
+      <a-alert v-if="report.xugu_trim_trailing_spaces" type="warning" style="margin-bottom: 12px">{{ xuguTrailingSpaceNotice }}</a-alert>
       <a-alert v-if="dataValidationNeedsAttention(report.dataValidation)" type="warning" style="margin-bottom: 12px">数据内容校验未全部通过，请在“数据内容校验”中核查差异与失败原因。</a-alert>
       <a-alert v-if="nativeSchemaNeedsAttention(report)" type="error" style="margin-bottom:12px">达梦 Schema 预检或对象完整性核对未通过，请查看下方全对象清单和问题明细。</a-alert>
       <div v-if="report.auto_repairs?.length" class="auto-repair-summary" aria-label="自动修复汇总">
@@ -244,7 +245,7 @@ import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrement
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
-import { reportCategories, migrationOverviewRows, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight } from '@/utils/migrationReport'
+import { reportCategories, migrationOverviewRows, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -409,6 +410,7 @@ async function exportReport() {
     for (const line of formatMigrationTiming(timingJob.value, timingUnavailable.value)) lines.push(line)
     lines.push(`导出时间: ${new Date().toLocaleString('zh-CN')}`)
     lines.push('')
+    if (r.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
 
     for (const line of formatAutoRepairs(r.auto_repairs)) lines.push(line)
     const preflight = migrationPGPreflight(r)

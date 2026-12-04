@@ -53,6 +53,8 @@ type Object struct {
 	SourceName         string               `json:"source_name,omitempty"`
 	SourceTable        string               `json:"source_table,omitempty"`
 	TargetName         string               `json:"target_name"`
+	TargetOwner        string               `json:"target_owner,omitempty"`
+	TargetOwnerID      int64                `json:"target_owner_id,omitempty"`
 	Schema             string               `json:"schema"`
 	DDL                string               `json:"ddl"`
 	SourceDDL          string               `json:"source_ddl,omitempty"` // Reference only; never an execution candidate.

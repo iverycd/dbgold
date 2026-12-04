@@ -38,6 +38,10 @@ type Partition struct {
 	HashRemainder  int                `json:"hash_remainder,omitempty"`
 	Subpartition   *PartitionSpec     `json:"subpartition,omitempty"`
 	IsInterval     bool               `json:"is_interval,omitempty"`
+
+	// Xugu uses one subpartition template for all parents. For a proved one-bucket
+	// template, Name identifies the parent slice and this field identifies its sole child.
+	XuguTemplateName string `json:"xugu_template_name,omitempty"`
 }
 
 // PartitionInterval is a proved native constant, not executable source SQL.

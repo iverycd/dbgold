@@ -15,12 +15,12 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vu
 const modalTemplate = descriptor.template.content.match(/<a-modal[\s\S]*?<\/a-modal>/)[0]
 const renderModal = new Function('Vue', compile(modalTemplate, { mode: 'function' }).code)(Vue)
 
-function page({ start, preflight, objectStart, clock = performance, copyText } = {}) {
+function page({ start, preflight, objectStart, clock = performance, copyText, createEventSource } = {}) {
   const starts = [], checks = [], errors = []
   const compiled = ts.transpileModule(`${descriptor.scriptSetup.content}
     export { connections, dataMigrate, canStartMigration, requestDataMigration, confirmDataMigration,
-      dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationContentLabel,
-      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative,
+      dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
+      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu,
       canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
@@ -40,7 +40,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText } =
           startDataMigration: async request => { starts.push(request); return start ? start(request) : { data: { job_id: 'new-job' } } },
           startObjectMigration: async request => objectStart ? objectStart(request) : { data: { job_id: 'object-job' } },
           preflightDataMigration: async request => { checks.push(request); return preflight ? preflight(request) : partitionPreflightResponse() },
-          createDataMigrateEventSource: () => ({ addEventListener() {}, close() {} }),
+          createDataMigrateEventSource: createEventSource ?? (() => ({ addEventListener() {}, close() {} })),
         }
         default: return {}
       }
@@ -287,7 +287,7 @@ test('confirmation submits once and blocks repeated clicks while the request or 
     let resolveStart, notifyStart, copied
     let now = 1000
     const reachedStart = new Promise(resolve => { notifyStart = resolve })
-    const { p, starts } = scope.run(() => page({
+    const { p, starts, checks } = scope.run(() => page({
       clock: { now: () => now },
       preflight: async () => { now += 127.6; return partitionPreflightResponse() },
       start: () => { notifyStart(); return new Promise(resolve => { resolveStart = resolve }) },
@@ -315,7 +315,81 @@ test('confirmation submits once and blocks repeated clicks while the request or 
     p.requestDataMigration()
     await p.confirmDataMigration()
     assert.equal(starts.length, 1)
+    assert.equal(checks.length, 1)
     assert.equal(p.canStartMigration.value, false)
+  } finally { scope.stop() }
+})
+
+test('MySQL to Xugu confirmation submits directly and shows task preflight in the job log stream', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let resolveStart, receiveLog
+    let streamClosed = false
+    const streamJobs = []
+    const { p, starts, checks } = scope.run(() => page({
+      start: () => new Promise(resolve => { resolveStart = resolve }),
+      preflight: async () => assert.fail('Xugu preflight belongs to the submitted job'),
+      createEventSource: jobID => {
+        streamJobs.push(jobID)
+        return {
+          addEventListener(event, listener) {
+            assert.equal(event, 'message')
+            receiveLog = data => listener({ data })
+          },
+          close() { streamClosed = true },
+        }
+      },
+    }))
+    p.connections.value[1].db_type = 'xugu'
+    p.requestDataMigration()
+    assert.equal(p.dataMigrationConfirmVisible.value, true)
+    assert.equal(starts.length, 0)
+    assert.match((await renderConfirmation(p)).html, /虚谷可能移除 CHAR \/ VARCHAR 字符值及列默认值末尾的半角空格/)
+    const pending = p.confirmDataMigration()
+    assert.equal(starts.length, 1)
+    assert.equal('xugu_trim_trailing_spaces' in starts[0], false)
+    assert.equal(checks.length, 0)
+    assert.equal(p.dataMigrationChecking.value, false)
+    assert.deepEqual([...p.dataMigrate.logs], ['[INFO] 正在提交迁移任务…'])
+    assert.equal(p.dataMigrate.currentJobId, '')
+    p.requestDataMigration()
+    await p.confirmDataMigration()
+    assert.equal(starts.length, 1)
+    resolveStart({ data: { job_id: 'xugu-job' } })
+    await pending
+    assert.deepEqual(streamJobs, ['xugu-job'])
+    assert.equal(p.dataMigrate.running, true)
+    assert.match(p.dataMigrate.logs.at(-1), /迁移任务已创建/)
+    const progress = '[INFO] 正在检查虚谷分区兼容性'
+    receiveLog(progress)
+    assert.equal(p.dataMigrate.logs.at(-1), progress)
+    receiveLog('[STREAM_END]')
+    assert.equal(p.dataMigrate.running, false)
+    assert.equal(p.dataMigrate.finished, true)
+    assert.equal(p.dataMigrate.currentJobId, 'xugu-job')
+    assert.equal(streamClosed, true)
+    assert.equal(checks.length, 0)
+  } finally { scope.stop() }
+})
+
+test('only MySQL to Xugu shows the trailing-space notice for the selected content', async () => {
+  assert.doesNotMatch(descriptor.template.content, /允许去除尾部空格/)
+  const scope = Vue.effectScope()
+  try {
+    const { p } = scope.run(() => page())
+    p.connections.value[1].db_type = 'xugu'
+    for (const [content, values] of [
+      ['both', '字符值及列默认值'],
+      ['schema_only', '列默认值'],
+      ['data_only', '字符值'],
+    ]) {
+      p.dataMigrate.content = content
+      const { html } = await renderConfirmation(p)
+      assert.ok(html.includes(`虚谷可能移除 CHAR / VARCHAR ${values}末尾的半角空格`), content)
+      assert.equal('xugu_trim_trailing_spaces' in p.dataMigrationRequest(), false, content)
+    }
+    p.connections.value[1].db_type = 'postgres'
+    assert.doesNotMatch((await renderConfirmation(p)).html, /半角空格/)
   } finally { scope.stop() }
 })
 

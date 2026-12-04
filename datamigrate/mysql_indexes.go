@@ -36,6 +36,14 @@ func (m *Migrator) readMySQLPGIndexes(ctx context.Context) ([]source.IndexInfo, 
 }
 
 func (m *Migrator) targetPostIndex(ctx context.Context, idx source.IndexInfo) source.IndexInfo {
+	if m.isMySQLXugu() && idx.Unsupported == "" {
+		for _, prefix := range idx.MySQLPrefixLengths {
+			if prefix > 0 {
+				idx.Unsupported = "虚谷尚未支持 MySQL 前缀索引的等价迁移"
+				break
+			}
+		}
+	}
 	idx = m.planMySQLPGSpatialIndex(ctx, idx)
 	idx = m.planMySQLPGUniqueConstraint(ctx, idx)
 	if m.cfg.MigrationPurpose != "cdc" && m.reader.DBType() == "mysql" && source.IsPGFamily(m.writer.DBType()) &&
@@ -91,7 +99,7 @@ func (m *Migrator) nameMySQLPGIndexes(indexes []source.IndexInfo) []source.Index
 // Record only when processing the actual object, never while preparing its
 // repair manifest or checking partition constraints.
 func (m *Migrator) recordMySQLPrefixWarning(report *MigrationReport, idx source.IndexInfo) {
-	if m.writer.DBType() == "mysql" || idx.Unsupported != "" || len(idx.MySQLPrefixLengths) == 0 {
+	if m.writer.DBType() == "mysql" || m.writer.DBType() == "xugu" || idx.Unsupported != "" || len(idx.MySQLPrefixLengths) == 0 {
 		return
 	}
 	var parts []string

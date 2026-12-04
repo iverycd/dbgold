@@ -100,6 +100,7 @@
         </div>
       </section>
 
+      <a-alert v-if="report?.xugu_trim_trailing_spaces" type="warning">{{ xuguTrailingSpaceNotice }}</a-alert>
       <MigrationRepairPanel id="object-repair" ref="repairPanel" :jobID="jobID" :report="report" @show-row-difference="showRowDifference" />
 
       <section class="detail-tabs-surface">
@@ -268,7 +269,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { reportCategories, migrationOverviewRows, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, preflightStatusLabel } from '@/utils/migrationReport'
+import { reportCategories, migrationOverviewRows, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
@@ -432,6 +433,7 @@ async function exportReport() {
   if (!report.value || !job.value) return
   const current = job.value
   const lines = ['单次迁移报告', `Job ID: ${current.job_id}`, ...formatMigrationTiming(current), `导出时间: ${new Date().toLocaleString('zh-CN')}`, '']
+  if (report.value.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
   for (const line of formatAutoRepairs(report.value.auto_repairs)) lines.push(line)
   if (savedPGPreflight.value) lines.push('=== 兼容预检与计划 ===', JSON.stringify(savedPGPreflight.value, null, 2), '')
   for (const line of formatReportWarnings(report.value.warnings)) lines.push(line)

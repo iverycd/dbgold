@@ -80,7 +80,11 @@ func (r *MySQLReader) StreamMySQLTable(ctx context.Context, table string, span *
 	if batchSize <= 0 || consume == nil {
 		return fmt.Errorf("MySQL 流式读取需要正数批次大小和回调")
 	}
-	query := "SELECT * FROM " + mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
+	plan, err := r.mysqlCopyReadPlan(ctx, table)
+	if err != nil {
+		return err
+	}
+	query := "SELECT " + plan.projection + " FROM " + mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
 	if span != nil {
 		low, okLow := new(big.Int).SetString(span.Lower, 10)
 		high, okHigh := new(big.Int).SetString(span.Upper, 10)
@@ -93,8 +97,7 @@ func (r *MySQLReader) StreamMySQLTable(ctx context.Context, table string, span *
 	}
 	normalize := normalizeMySQLValues
 	var rows *sql.Rows
-	var err error
-	if r.oracleTarget {
+	if r.rawMySQLValues() {
 		// readOraclePage uses a parameterized SELECT. Preserve its binary
 		// protocol representations of unsigned integers and temporal values.
 		prepare := r.db.PrepareContext
@@ -115,6 +118,6 @@ func (r *MySQLReader) StreamMySQLTable(ctx context.Context, table string, span *
 		return err
 	}
 	defer rows.Close()
-	format := streamRowFormat{preserveTypeCase: r.oracleTarget, emptyNilBytes: r.oracleTarget}
-	return streamSQLBatches(ctx, rows, batchSize, nil, format, normalize, consume)
+	format := streamRowFormat{preserveTypeCase: r.rawMySQLValues(), emptyNilBytes: r.rawMySQLValues()}
+	return streamSQLBatches(ctx, rows, batchSize, nil, format, normalize, plan.decodeStream(consume))
 }

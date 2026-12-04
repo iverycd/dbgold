@@ -183,7 +183,7 @@ func (c *compiler) mysqlKeyAsPGList(dst, src *source.PartitionSpec, depth int, m
 // mapping (numeric rounds on cast, while smallint narrows the domain). Validate
 // the exact generated column type and NULL domain before any DDL is executed.
 func (c *compiler) validatePartitionKeyDDL(base string) error {
-	if len(c.keyColumns) == 0 {
+	if len(c.keyColumns) == 0 || c.opt.TargetType == "xugu" {
 		return nil
 	}
 	tokens, err := sqlsyntax.Lex(base)

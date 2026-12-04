@@ -14,6 +14,7 @@ func (m *Migrator) resetViewMigrationState() {
 	m.sqlServerSource = nil
 	m.compatibilityFunctions = nil
 	m.partitionState = nil
+	m.xuguPrepared, m.xuguAppendCounts = nil, nil
 	m.dmPlans, m.dmUsable, m.dmBlocked = nil, nil, nil
 	m.resetOscarMySQLViews()
 	m.resetSourceTableDDLCache()

@@ -201,7 +201,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	var prewarmed map[string]sourceTableDDLResult
 	// Oracle -> MySQL has already frozen all candidate metadata and target DDL
 	// before computing the executable FK scope. Never replace that snapshot here.
-	if m.oracleMySQL == nil {
+	if m.oracleMySQL == nil && !m.isMySQLXugu() {
 		prewarmed, err = m.prewarmSourceTableDDL(ctx, participating, progress)
 	}
 	if err != nil {
@@ -391,6 +391,10 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		if !selected[v.TableName] {
 			return
 		}
+		// The table's CREATE statement is the execution unit for IDENTITY keys.
+		if m.mySQLXuguTableCoversIndex(ctx, v) {
+			return
+		}
 		src, originalName := v.TableName, v.IndexName
 		v = m.targetPostIndex(ctx, v)
 		if ctx.Err() != nil {
@@ -499,7 +503,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			}
 			add(repair.Object{Kind: "sequence", Name: name, Table: v.TableName, TargetName: name, Sequence: &v, Error: v.Unsupported, Dependencies: dependencies}, statements)
 		}
-	} else if want("sequences") {
+	} else if want("sequences") && !m.isMySQLXugu() {
 		finishStage = startRepairPreparationStage(m.log, "收集序列")
 		if values, e := m.reader.GetSequences(ctx); e == nil {
 			scoped := m.selectedSequences(values, selected)

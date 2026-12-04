@@ -39,8 +39,14 @@ func Compile(info *source.TableDDLInfo, base []dialect.Statement, profile Profil
 	}
 	p.Target = source.ClonePartitionSpec(info.Partition)
 	c := compiler{info: info, profile: profile, opt: opt, names: map[string]bool{}, leafKeys: map[string]bool{}}
-	if err := c.prepare(p.Target, info.Partition, 0, &p.Mapping); err != nil {
-		return nil, fmt.Errorf("表 %s 的分区迁移: %w", info.TableName, err)
+	var prepErr error
+	if profile.Features["inline_xugu"] {
+		prepErr = c.prepareXugu(p.Target, info.Partition, &p.Mapping)
+	} else {
+		prepErr = c.prepare(p.Target, info.Partition, 0, &p.Mapping)
+	}
+	if prepErr != nil {
+		return nil, fmt.Errorf("表 %s 的分区迁移: %w", info.TableName, prepErr)
 	}
 	if opt.SourceType == "oscar" && opt.TargetType == "mysql" {
 		if err := c.prepareOscarMySQLDomains(p.Target); err != nil {
@@ -79,6 +85,11 @@ func Compile(info *source.TableDDLInfo, base []dialect.Statement, profile Profil
 	}
 	var err error
 	switch {
+	case profile.Features["inline_xugu"]:
+		var clause string
+		clause, err = c.xuguClause(p.Target, false)
+		p.Statements[create].SQL = strings.TrimSuffix(strings.TrimSpace(p.Statements[create].SQL), ";") + " " + clause
+		p.Rule = "mysql-xugu-native-partitions"
 	case profile.Features["postgres_declarative"]:
 		p.Statements[create].SQL, err = c.pgRoot(p.Statements[create].SQL, p.Target)
 		if err == nil {

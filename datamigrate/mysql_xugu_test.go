@@ -1,0 +1,458 @@
+package datamigrate
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/partition"
+	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
+	"github.com/stretchr/testify/require"
+)
+
+// Use the real Xugu mapping and DDL while recording every target mutation.
+type xuguRecordingWriter struct {
+	*partialMigrationWriter
+	prepare target.XuguWriter
+	counts  map[string]int64
+}
+
+func (w *xuguRecordingWriter) PrepareMySQLXugu(ctx context.Context, info *source.TableDDLInfo, name dialect.NameFunc, _ bool) error {
+	return w.prepare.PrepareMySQLXugu(ctx, info, name, false)
+}
+func (w *xuguRecordingWriter) Dialect() dialect.Dialect { return dialect.NewXugu() }
+func (w *xuguRecordingWriter) CopyData(ctx context.Context, t string, cols, types []string, rows [][]any) error {
+	if w.failStage == "data" && t == "broken" {
+		return w.failure
+	}
+	w.counts[t] += int64(len(rows))
+	return w.partialMigrationWriter.CopyData(ctx, t, cols, types, rows)
+}
+func (w *xuguRecordingWriter) CountRows(ctx context.Context, t string) (int64, error) {
+	return w.counts[t], nil
+}
+
+func TestMySQLXuguContinuesAfterTableFailure(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		for _, stage := range []string{"metadata", "type", "drop", "create"} {
+			r, partial, m := partialMigrationFixture("mysql", "xugu", stage, first)
+			w := &xuguRecordingWriter{partialMigrationWriter: partial, counts: map[string]int64{}}
+			m.writer = w
+			if stage == "type" {
+				r.ddl["Broken"].Columns[0].DataType = "geometry"
+			}
+			r.views = []source.ViewInfo{
+				{ViewName: "ZChild", Definition: "SELECT Id FROM BrokenView"},
+				{ViewName: "GoodView", Definition: "SELECT Id FROM Z"},
+				{ViewName: "BrokenView", Definition: "SELECT Id FROM Broken"},
+			}
+			m.cfg.CaptureRepair = true
+			report := m.Run(t.Context())
+			require.Equal(t, 1, report.Tables.Failed, "%v %+v", stage, report.Tables)
+			require.Equal(t, 2, report.Tables.Success)
+			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+			require.Equal(t, 2, report.Data.Success)
+			require.Equal(t, 1, report.Views.Success, "%+v", report.Views)
+			require.Equal(t, 2, report.Views.Failed)
+			require.Equal(t, 1, report.Constraints.Success)
+			require.Equal(t, 1, report.Constraints.Failed)
+			require.Empty(t, w.sequences)
+			if stage == "type" || stage == "metadata" {
+				for _, s := range w.attempts {
+					require.NotContains(t, s, `"broken"`)
+				}
+			}
+		}
+	}
+}
+
+func TestMySQLXuguViewConversion(t *testing.T) {
+	r, w, m := partialMigrationFixture("mysql", "xugu", "", false)
+	m.writer = &xuguRecordingWriter{partialMigrationWriter: w}
+	r.ddl["A"].Columns[0].DataType = "tinyint"
+	m.dmSourceSchema = "MixedDB"
+	m.cfg.TargetSchema = "Dst"
+	sql := "SELECT a.Id AS MixedID, SUM(IF(a.Id>0,IFNULL(b.Id,0),0)) AS Total FROM MixedDB.A AS a LEFT JOIN MixedDB.Z AS b ON a.Id=b.Id GROUP BY a.Id UNION ALL SELECT a.Id, 0 FROM MixedDB.A AS a"
+	v, err := m.prepareView(t.Context(), source.ViewInfo{ViewName: "OrderView", Definition: sql})
+	require.NoError(t, err)
+	for _, fragment := range []string{`"Dst"."a"`, `"Dst"."z"`, `AS "mixedid"`, "CASE WHEN", "COALESCE", "LEFT JOIN", "GROUP BY", "UNION ALL"} {
+		require.Contains(t, v.Definition, fragment)
+	}
+	for _, s := range []string{"SELECT IF(Id,1,0) FROM A", "SELECT IF(1,2,3) FROM A", "SELECT Id FROM A WHERE Id IN (SELECT Id FROM Z)"} {
+		_, err = m.prepareView(t.Context(), source.ViewInfo{Definition: s})
+		require.NoError(t, err)
+	}
+	literal, err := m.prepareView(t.Context(), source.ViewInfo{Definition: "SELECT 'a\\\\b' AS path"})
+	require.NoError(t, err)
+	require.Contains(t, literal.Definition, "q'[a\\b]'")
+	for _, s := range []string{"SELECT UnknownFn(Id) FROM A", "SELECT Id FROM OtherDB.A", "SELECT GROUP_CONCAT(Id) FROM A"} {
+		_, err = m.prepareView(t.Context(), source.ViewInfo{Definition: s})
+		require.Error(t, err)
+	}
+	r.views = []source.ViewInfo{{ViewName: "B", Definition: "SELECT * FROM Bad"}, {ViewName: "Bad", Definition: "SELECT UnknownFn(Id) FROM A"}, {ViewName: "Ok", Definition: "SELECT 'Keep '' Text' AS Txt FROM A"}}
+	m.cfg.CaptureRepair = true
+	m.cfg.ViewNames = []string{"B", "Bad", "Ok"}
+	report, _ := m.RunSelectedViews(t.Context())
+	require.Equal(t, 1, report.Views.Success)
+	require.Equal(t, 2, report.Views.Failed)
+	for _, item := range report.Views.Items {
+		if strings.EqualFold(item.SourceName, "bad") {
+			require.Equal(t, r.views[1].Definition, item.SourceDDL)
+		}
+	}
+}
+
+type xuguCountFixture struct{ *partialMigrationReader }
+
+type xuguPartitionPreflightReader struct {
+	*partialMigrationReader
+	rootCalls     int
+	batchCalls    int
+	valueScans    int
+	pageReads     int
+	pkReads       int
+	indexReads    int
+	fkReads       int
+	prepared      []string
+	specs         map[string]*source.PartitionSpec
+	onPrepare     func()
+	identityCheck func(*source.TableDDLInfo) error
+}
+
+func (r *xuguPartitionPreflightReader) PartitionRoots(context.Context) (map[string]string, error) {
+	r.rootCalls++
+	return nil, nil
+}
+
+func (r *xuguPartitionPreflightReader) PartitionMetadata(_ context.Context, table string) (*source.PartitionSpec, error) {
+	return source.ClonePartitionSpec(r.specs[table]), nil
+}
+
+func (*xuguPartitionPreflightReader) StreamPartitionRows(context.Context, string, int, func([]string, []string, [][]interface{}) error) error {
+	return fmt.Errorf("预检不应读取分区数据")
+}
+
+func (r *xuguPartitionPreflightReader) NonPartitionedTables(_ context.Context, tables []string) (map[string]bool, error) {
+	r.batchCalls++
+	ordinary := make(map[string]bool, len(tables))
+	for _, name := range tables {
+		ordinary[name] = r.specs[name] == nil
+	}
+	return ordinary, nil
+}
+
+func (r *xuguPartitionPreflightReader) GetPrimaryKeys(ctx context.Context) ([]source.IndexInfo, error) {
+	r.pkReads++
+	return r.partialMigrationReader.GetPrimaryKeys(ctx)
+}
+
+func (r *xuguPartitionPreflightReader) GetIndexes(ctx context.Context) ([]source.IndexInfo, error) {
+	r.indexReads++
+	return r.partialMigrationReader.GetIndexes(ctx)
+}
+
+func (r *xuguPartitionPreflightReader) GetForeignKeys(ctx context.Context) ([]source.FKInfo, error) {
+	r.fkReads++
+	return r.partialMigrationReader.GetForeignKeys(ctx)
+}
+
+func (r *xuguPartitionPreflightReader) ReadPage(ctx context.Context, table string, keys []string, offset, limit int64) ([]string, []string, [][]any, error) {
+	r.pageReads++
+	return r.partialMigrationReader.ReadPage(ctx, table, keys, offset, limit)
+}
+
+// The old optional interface is deliberately implemented only in this fixture.
+func (r *xuguPartitionPreflightReader) CheckXuguValues(context.Context, *source.TableDDLInfo) error {
+	r.valueScans++
+	return fmt.Errorf("预检不应扫描源表数据")
+}
+
+func (r *xuguPartitionPreflightReader) PrepareMySQLXuguRead(info *source.TableDDLInfo) {
+	r.prepared = append(r.prepared, info.TableName)
+	if r.onPrepare != nil {
+		r.onPrepare()
+	}
+}
+
+func (r *xuguPartitionPreflightReader) ValidateMySQLXuguIdentityData(_ context.Context, info *source.TableDDLInfo) error {
+	if r.identityCheck != nil {
+		return r.identityCheck(info)
+	}
+	return nil
+}
+
+func newXuguPartitionPreflightFixture(blockedTables ...string) (*xuguPartitionPreflightReader, *xuguRecordingWriter, *Migrator) {
+	r, partial, m := partialMigrationFixture("mysql", "xugu", "", false)
+	reader := &xuguPartitionPreflightReader{partialMigrationReader: r}
+	for _, table := range blockedTables {
+		r.ddl[table].Columns[0].DataType = "geometry"
+	}
+	writer := &xuguRecordingWriter{partialMigrationWriter: partial, counts: map[string]int64{}}
+	m.reader, m.writer = reader, writer
+	return reader, writer, m
+}
+
+func requireNoXuguTargetWrites(t *testing.T, w *xuguRecordingWriter) {
+	t.Helper()
+	require.Empty(t, w.attempts)
+	require.Empty(t, w.copied)
+	require.Empty(t, w.indexes)
+	require.Empty(t, w.fks)
+	require.Empty(t, w.views)
+	require.Empty(t, w.comments)
+	require.Empty(t, w.sequences)
+}
+
+func TestMySQLXuguRunReportsPreflightProgressAndSkipsBlockedTable(t *testing.T) {
+	r, w, m := newXuguPartitionPreflightFixture("Broken")
+	report := m.Run(t.Context())
+	require.Equal(t, 1, r.rootCalls)
+	require.Equal(t, 1, r.batchCalls)
+	require.Zero(t, r.valueScans)
+	require.Equal(t, 3, report.Tables.Total)
+	require.Equal(t, 2, report.Tables.Success)
+	require.Equal(t, 1, report.Tables.Failed)
+	require.Len(t, report.Tables.Items, 1)
+	require.Equal(t, "Broken", report.Tables.Items[0].Name)
+	require.Equal(t, "preflight", report.Tables.Items[0].Stage)
+	require.Contains(t, report.Tables.Items[0].Error, "geometry")
+	require.Len(t, w.created, 2)
+	require.NotContains(t, strings.Join(w.attempts, "\n"), `"broken"`)
+	require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+	logs := strings.Join(drainLogs(m.job), "\n")
+	checking := strings.Index(logs, "正在检查迁移条件")
+	structureCheck := strings.Index(logs, "检查表结构与写入映射")
+	preparationDone := strings.Index(logs, "准备阶段完成，总耗时")
+	execution := strings.Index(logs, "Phase 1: 创建表结构")
+	require.GreaterOrEqual(t, checking, 0, logs)
+	require.Greater(t, structureCheck, checking, logs)
+	require.Greater(t, preparationDone, structureCheck, logs)
+	require.ElementsMatch(t, []string{"A", "Z"}, r.prepared)
+	require.Positive(t, r.pageReads)
+	require.Greater(t, execution, preparationDone, logs)
+}
+
+func TestMySQLXuguIdentityPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, seed, failure string
+		checkBrokenData              bool
+	}{
+		{name: "duplicate rows", content: "both", seed: "901", failure: "自增列包含重复值", checkBrokenData: true},
+		{name: "seed out of range", content: "both", seed: "9223372036854775808", failure: "超出虚谷自增范围"},
+		{name: "schema only", content: "schema_only", seed: "901"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, m := newXuguPartitionPreflightFixture()
+			m.cfg.Content = tc.content
+			r.views = nil
+			r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "900"}
+			r.ddl["Broken"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: tc.seed}
+			var checks []string
+			r.identityCheck = func(info *source.TableDDLInfo) error {
+				checks = append(checks, info.TableName)
+				if info.TableName == "Broken" {
+					return fmt.Errorf("自增列包含重复值")
+				}
+				return nil
+			}
+			report := m.Run(t.Context())
+			statements := strings.Join(w.attempts, "\n")
+			require.Contains(t, statements, `"id" BIGINT IDENTITY(900,1)`)
+			require.Contains(t, statements, "\"z\" (\n  \"id\" INT NOT NULL\n)")
+			if tc.content == "schema_only" {
+				require.False(t, report.HasFailures())
+				require.Empty(t, checks)
+				require.Empty(t, w.copied)
+				require.Contains(t, statements, `"id" BIGINT IDENTITY(901,1)`)
+				return
+			}
+			if tc.checkBrokenData {
+				require.ElementsMatch(t, []string{"A", "Broken", "Z"}, checks)
+			} else {
+				require.ElementsMatch(t, []string{"A", "Z"}, checks)
+			}
+			require.True(t, report.HasFailures())
+			require.Equal(t, 3, report.Tables.Total)
+			require.Equal(t, 2, report.Tables.Success)
+			require.Equal(t, 1, report.Tables.Failed)
+			require.Len(t, report.Tables.Items, 1)
+			require.Equal(t, "Broken", report.Tables.Items[0].Name)
+			require.Equal(t, "preflight", report.Tables.Items[0].Stage)
+			require.Contains(t, report.Tables.Items[0].Error, tc.failure)
+			require.NotContains(t, statements, `"broken"`)
+			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+		})
+	}
+}
+
+func TestMySQLXuguRunDoesNotWriteWithoutReadyTables(t *testing.T) {
+	t.Run("all blocked", func(t *testing.T) {
+		r, w, m := newXuguPartitionPreflightFixture("A", "Broken", "Z")
+		report := m.Run(t.Context())
+		require.Zero(t, r.valueScans)
+		requireNoXuguTargetWrites(t, w)
+		require.True(t, report.HasFailures())
+		require.Equal(t, 3, report.Tables.Total)
+		require.Equal(t, 3, report.Tables.Failed)
+		require.Len(t, report.Tables.Items, 3)
+		var names []string
+		for _, item := range report.Tables.Items {
+			names = append(names, item.Name)
+			require.Equal(t, "preflight", item.Stage)
+			require.Contains(t, item.Error, "geometry")
+		}
+		require.ElementsMatch(t, []string{"A", "Broken", "Z"}, names)
+	})
+	t.Run("no matching table", func(t *testing.T) {
+		r, w, m := newXuguPartitionPreflightFixture()
+		m.cfg.Mode, m.cfg.Filter = "include", "Missing"
+		report := m.Run(t.Context())
+		require.Empty(t, r.prepared)
+		require.Zero(t, r.valueScans)
+		requireNoXuguTargetWrites(t, w)
+		require.True(t, report.HasFailures())
+		require.NotEmpty(t, report.Tables.Items)
+	})
+	t.Run("canceled during table preparation", func(t *testing.T) {
+		r, w, m := newXuguPartitionPreflightFixture()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r.onPrepare = cancel
+		report := m.Run(ctx)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Equal(t, []string{"A"}, r.prepared)
+		require.Zero(t, r.valueScans)
+		requireNoXuguTargetWrites(t, w)
+		require.Zero(t, report.Tables.Success)
+	})
+}
+
+type xuguPartitionPreflightWriter struct {
+	*xuguRecordingWriter
+	target.PartitionInspector
+	profiles      int
+	baselineReads int
+	actual        func() *source.PartitionSpec
+}
+
+func (w *xuguPartitionPreflightWriter) InspectPartitionProfile(context.Context) (partition.Profile, error) {
+	w.profiles++
+	return partition.Profile{Product: "xugu", Schema: "Dst", Version: "XuguDB 12.0.0", Features: map[string]bool{"inline_xugu": true}}, nil
+}
+
+func (w *xuguPartitionPreflightWriter) InspectPartitionTable(context.Context, string) (*source.PartitionSpec, error) {
+	return source.ClonePartitionSpec(w.actual()), nil
+}
+
+func (w *xuguPartitionPreflightWriter) VerifyPartitionKeyColumns(context.Context, string, *partition.Plan) error {
+	return nil
+}
+
+func (w *xuguPartitionPreflightWriter) CountPartitionRows(context.Context, string, *source.PartitionSpec) (map[string]int64, error) {
+	w.baselineReads++
+	return nil, fmt.Errorf("仅迁移对象不需要分区行数基线")
+}
+
+func TestMySQLXuguPartitionPreflightSkipsUnneededQueries(t *testing.T) {
+	t.Run("no eligible partition", func(t *testing.T) {
+		r, writer, m := newXuguPartitionPreflightFixture()
+		r.specs = map[string]*source.PartitionSpec{"Broken": {Unsupported: "unsupported partition"}}
+		w := &xuguPartitionPreflightWriter{xuguRecordingWriter: writer}
+		m.writer = w
+
+		p := m.PreflightPartitions(t.Context())
+		require.True(t, p.CanStart)
+		require.Len(t, p.Issues, 1)
+		require.Zero(t, w.profiles)
+		require.Zero(t, r.pkReads)
+		require.Zero(t, r.indexReads)
+		require.Zero(t, r.fkReads)
+		requireZeroXuguPreflightData(t, r, writer)
+	})
+
+	t.Run("eligible source but unsupported target plan", func(t *testing.T) {
+		r, writer, m := newXuguPartitionPreflightFixture()
+		spec := partitionFlowSpec()
+		spec.Method = "HASH"
+		r.specs = map[string]*source.PartitionSpec{"Broken": spec}
+		w := &xuguPartitionPreflightWriter{xuguRecordingWriter: writer}
+		m.writer = w
+
+		p := m.PreflightPartitions(t.Context())
+		require.True(t, p.CanStart)
+		require.Len(t, p.Issues, 1)
+		require.Equal(t, 1, w.profiles)
+		require.Zero(t, r.pkReads)
+		require.Zero(t, r.indexReads)
+		require.Zero(t, r.fkReads)
+		requireZeroXuguPreflightData(t, r, writer)
+	})
+
+	t.Run("objects only still verify the target partition plan", func(t *testing.T) {
+		r, writer, m := newXuguPartitionPreflightFixture()
+		r.specs = map[string]*source.PartitionSpec{"A": partitionFlowSpec()}
+		m.cfg.Objects, m.cfg.TableNames = []string{"indexes"}, []string{"A"}
+		w := &xuguPartitionPreflightWriter{xuguRecordingWriter: writer, actual: func() *source.PartitionSpec {
+			return m.partitionState.tables["A"].Plan.Target
+		}}
+		m.writer = w
+
+		p := m.PreflightPartitions(t.Context())
+		require.True(t, p.Ready, "%+v", p.Issues)
+		require.NotNil(t, p.Tables[0].Plan)
+		require.Equal(t, 1, w.profiles)
+		require.Zero(t, w.baselineReads)
+		require.Equal(t, 1, r.pkReads)
+		require.Equal(t, 1, r.indexReads)
+		require.Zero(t, r.fkReads)
+		requireZeroXuguPreflightData(t, r, writer)
+	})
+}
+
+func requireZeroXuguPreflightData(t *testing.T, r *xuguPartitionPreflightReader, w *xuguRecordingWriter) {
+	t.Helper()
+	require.Zero(t, r.pageReads)
+	require.Zero(t, r.valueScans)
+	requireNoXuguTargetWrites(t, w)
+}
+
+func TestMySQLXuguCopyFailureRecordsStatement(t *testing.T) {
+	_, partial, m := partialMigrationFixture("mysql", "xugu", "data", false)
+	partial.failure = fmt.Errorf("表 broken 列 id 第 1 行: 值超出 BIGINT 范围")
+	w := &xuguRecordingWriter{partialMigrationWriter: partial, counts: map[string]int64{}}
+	m.writer, m.cfg.TargetSchema = w, "Dst"
+	report := m.Run(t.Context())
+	require.Equal(t, 1, report.Data.Failed)
+	require.Equal(t, 2, report.Data.Success)
+	require.Len(t, report.Data.Items, 1)
+	failure := report.Data.Items[0]
+	require.Equal(t, "data", failure.Stage)
+	require.Contains(t, failure.Error, "表 Broken 第 1 页写入失败")
+	require.Contains(t, failure.Error, "列 id")
+	require.Contains(t, failure.Error, "超出 BIGINT 范围")
+	require.Equal(t, `INSERT INTO "Dst"."broken" ("id") VALUES (?)`, failure.DDL)
+	require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+	require.Equal(t, 1, report.Constraints.Failed)
+}
+
+func (r xuguCountFixture) CountRows(_ context.Context, table string) (int64, error) {
+	return int64(len(r.rows[table])), nil
+}
+
+func TestMySQLXuguAppendReportsOnlyNewRows(t *testing.T) {
+	r, w, m := partialMigrationFixture("mysql", "xugu", "", false)
+	r.tables = []string{"A"}
+	m.reader = xuguCountFixture{r}
+	m.cfg.Content = "data_only"
+	recorded := &xuguRecordingWriter{partialMigrationWriter: w, counts: map[string]int64{"a": 9}}
+	m.writer = recorded
+	report := m.Run(t.Context())
+	require.False(t, report.HasFailures(), "%+v", report)
+	require.Empty(t, recorded.attempts)
+	require.EqualValues(t, 10, recorded.counts["a"])
+	require.Len(t, report.RowCounts, 1)
+	require.Equal(t, TableRowCount{Table: "a", Src: 1, Dst: 1, Match: true}, report.RowCounts[0])
+}

@@ -29,6 +29,8 @@ var dbTypeAlias = map[string]string{
 	"postgresql": "postgres",
 	"pg":         "postgres",
 	"oscar":      "oscar",
+	"xugu":       "xugu",
+	"虚谷":         "xugu",
 	"shentong":   "oscar",
 	"oracle":     "oracle",
 	"sqlserver":  "sqlserver",
@@ -160,6 +162,11 @@ func parseBatchExcel(f *excelize.File) ([]batchRow, error) {
 			DstPassword:  cell(row, "target_password"),
 			TargetSchema: cell(row, "target_schema"),
 		}
+		if br.DstDBType == "xugu" {
+			if i, ok := colIdx["target_password"]; ok && i < len(row) {
+				br.DstPassword = row[i]
+			}
+		}
 		validateBatchRow(&br, cell(row, "source_port"), cell(row, "target_port"))
 		result = append(result, br)
 	}
@@ -221,6 +228,10 @@ func validateBatchRow(br *batchRow, srcPortStr, dstPortStr string) {
 		return
 	}
 
+	if err := validateXuguConnection(&store.Connection{DBType: br.DstDBType, Host: br.DstHost, Port: br.DstPort, Database: br.DstDatabase, Username: br.DstUsername, Password: br.DstPassword}); err != nil {
+		br.Supported, br.Reason = false, err.Error()
+		return
+	}
 	if !isSupportedPair(br.SrcDBType, br.DstDBType) {
 		br.Supported = false
 		br.Reason = fmt.Sprintf("不支持 %s → %s 的数据迁移", br.SrcDBType, br.DstDBType)
@@ -413,6 +424,10 @@ func StartBatch(c *gin.Context) {
 		return
 	}
 	for _, row := range valid {
+		if err := validateXuguContentScan(row.DstDBType, opts.ValidateData); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
+			return
+		}
 		if isDamengNativePair(row.SrcDBType, row.DstDBType) {
 			nativeRequest := startDataMigrationRequest{MigrateMode: "all", MigrateContent: opts.MigrateContent, ExcludedObjects: excludedObjects[row.RowNum]}
 			if err := normalizeDamengNativeRequest(&nativeRequest); err != nil {
@@ -445,6 +460,9 @@ func StartBatch(c *gin.Context) {
 func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) {
 	for _, r := range rows {
 		rowOpts := opts
+		if r.DstDBType == "xugu" {
+			rowOpts.CharInLength, rowOpts.UseNvarchar2 = false, false
+		}
 		rowOpts.DamengWriteStrategy = resolveDamengWriteStrategy(opts.DamengWriteStrategy, r.SrcDBType, r.DstDBType, opts.MigrateContent)
 		if isDamengNativePair(r.SrcDBType, r.DstDBType) {
 			rowOpts.LowerCaseNames, rowOpts.CharInLength, rowOpts.UseNvarchar2, rowOpts.Distributed = false, false, false, false

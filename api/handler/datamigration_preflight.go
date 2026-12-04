@@ -51,7 +51,7 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的源库与目标库迁移组合"})
 		return
 	}
-	if err := validateCheckConstraintMigration(src.DBType, dst.DBType, req.MigrateObjects); err != nil {
+	if err := validateObjectMigrationOptions(src.DBType, dst.DBType, req.MigrateObjects); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -65,6 +65,10 @@ func PreflightDataMigration(c *gin.Context) {
 	}
 	if err := req.resolveCopyStrategies(src.DBType, dst.DBType, content); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if dst.DBType == "xugu" && req.MigrateTriggers != nil && *req.MigrateTriggers {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "MySQL → 虚谷暂不支持触发器迁移"})
 		return
 	}
 	if native {
@@ -98,7 +102,30 @@ func PreflightDataMigration(c *gin.Context) {
 		return
 	}
 	defer writer.Close()
-	cfg := datamigrate.Config{DamengWriteStrategy: req.DamengWriteStrategy, MySQLReadStrategy: req.MySQLReadStrategy, MigrateTriggers: resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers), OverwriteExisting: req.OverwriteExisting, Mode: req.MigrateMode, Filter: req.TableFilter, Content: req.MigrateContent, TargetSchema: req.TargetSchema, TargetDBType: dst.DBType, LowerCaseNames: req.LowerCaseNames, CharInLength: req.CharInLength, UseNvarchar2: req.UseNvarchar2, ChangeOwner: resolveChangeOwner(dst.DBType, req.ChangeOwner), Distributed: req.Distributed, PageSize: req.PageSize, MaxParallel: req.MaxParallel, IntraTableParallel: req.IntraTableParallel, ValidateData: req.ValidateData, ExcludedObjects: req.ExcludedObjects, Objects: req.MigrateObjects, TableNames: req.TableNames, ViewNames: req.ViewNames}
+	cfg := datamigrate.Config{
+		DamengWriteStrategy: req.DamengWriteStrategy,
+		MySQLReadStrategy:   req.MySQLReadStrategy,
+		MigrateTriggers:     resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
+		OverwriteExisting:   req.OverwriteExisting,
+		Mode:                req.MigrateMode,
+		Filter:              req.TableFilter,
+		Content:             req.MigrateContent,
+		TargetSchema:        req.TargetSchema,
+		TargetDBType:        dst.DBType,
+		LowerCaseNames:      req.LowerCaseNames,
+		CharInLength:        req.CharInLength,
+		UseNvarchar2:        req.UseNvarchar2,
+		ChangeOwner:         resolveChangeOwner(dst.DBType, req.ChangeOwner),
+		Distributed:         req.Distributed,
+		PageSize:            req.PageSize,
+		MaxParallel:         req.MaxParallel,
+		IntraTableParallel:  req.IntraTableParallel,
+		ValidateData:        req.ValidateData,
+		ExcludedObjects:     req.ExcludedObjects,
+		Objects:             req.MigrateObjects,
+		TableNames:          req.TableNames,
+		ViewNames:           req.ViewNames,
+	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
 	m := datamigrate.NewMigrator(reader, writer, &datamigrate.Job{LogCh: make(chan string, 16)}, cfg)
 	if (src.DBType == "dameng" && (dst.DBType == "oracle" || dst.DBType == "sqlserver")) || src.DBType == "sqlserver" && dst.DBType == "oracle" {

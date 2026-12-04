@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"dbgold/datamigrate/source"
 	"dbgold/driver"
+	"dbgold/driver/xugu"
 	"dbgold/internal/pgschema"
 	"dbgold/middleware"
 	"dbgold/store"
@@ -25,7 +26,7 @@ import (
 
 type connectionRequest struct {
 	Name     string `json:"name" binding:"required"`
-	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar"`
+	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu"`
 	Host     string `json:"host" binding:"required"`
 	Port     int    `json:"port" binding:"required,min=1,max=65535"`
 	Database string `json:"database"`
@@ -36,7 +37,7 @@ type connectionRequest struct {
 
 type updateConnectionRequest struct {
 	Name     string `json:"name" binding:"required"`
-	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar"`
+	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu"`
 	Host     string `json:"host" binding:"required"`
 	Port     int    `json:"port" binding:"required,min=1,max=65535"`
 	Database string `json:"database"`
@@ -79,6 +80,9 @@ func buildDSN(c *store.Connection) string {
 	case "dameng":
 		return fmt.Sprintf("dm://%s:%s@%s:%d",
 			c.Username, c.Password, c.Host, c.Port)
+	case "xugu":
+		dsn, _ := xugu.BuildDSN(c.Host, c.Port, c.Database, c.Username, c.Password)
+		return dsn
 	case "oscar":
 		// Credentials travel in the private bridge frame, never in the URL or argv.
 		// Oscar's JDBC parser does not URL-decode DBNAME. Preserve Unicode and
@@ -167,6 +171,10 @@ func CreateConnection(c *gin.Context) {
 		Database: body.Database, Username: body.Username, Password: body.Password,
 		Env: body.Env,
 	}
+	if err := validateXuguConnection(conn); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := store.CreateConnection(conn); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -180,13 +188,24 @@ func UpdateConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	if _, ok := getOwnedConnection(c, uint(id)); !ok {
+	existing, ok := getOwnedConnection(c, uint(id))
+	if !ok {
 		return
 	}
 	var body updateConnectionRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	if body.DBType == "xugu" {
+		password := body.Password
+		if password == "" {
+			password = existing.Password
+		}
+		if _, err := xugu.BuildDSN(body.Host, body.Port, body.Database, body.Username, password); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	updates := map[string]any{
 		"name": body.Name, "db_type": body.DBType,
@@ -326,6 +345,10 @@ func ListConnectionSchemas(c *gin.Context) {
 		listOracleSchemas(c, conn)
 		return
 	}
+	if conn.DBType == "xugu" {
+		listXuguSchemas(c, conn)
+		return
+	}
 	// 达梦的 schema 即数据库用户,单独走 ALL_USERS 查询
 	if conn.DBType == "dameng" {
 		listDaMengSchemas(c, conn)
@@ -391,6 +414,34 @@ func ListConnectionSchemas(c *gin.Context) {
 			continue
 		}
 		schemas = append(schemas, s)
+	}
+	c.JSON(http.StatusOK, schemas)
+}
+
+func validateXuguConnection(conn *store.Connection) error {
+	if conn.DBType != "xugu" {
+		return nil
+	}
+	_, err := xugu.BuildDSN(conn.Host, conn.Port, conn.Database, conn.Username, conn.Password)
+	return err
+}
+
+func listXuguSchemas(c *gin.Context, conn *store.Connection) {
+	dsn, err := xugu.BuildDSN(conn.Host, conn.Port, conn.Database, conn.Username, conn.Password)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	db, err := sql.Open("xugu", dsn)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	defer db.Close()
+	schemas, err := readConnectionCatalogs(c.Request.Context(), db, "SELECT schema_name FROM all_schemas WHERE db_id=CURRENT_DB_ID AND (is_sys=FALSE OR schema_name=CURRENT_SCHEMA()) ORDER BY schema_name")
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
 	}
 	c.JSON(http.StatusOK, schemas)
 }

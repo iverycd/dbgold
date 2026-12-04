@@ -26,8 +26,11 @@ func (m *Migrator) prepareMySQLView(ctx context.Context, view source.ViewInfo) (
 	default:
 		return view, fmt.Errorf("MySQL 视图 %s 缺少 SELECT", view.ViewName)
 	}
-	r := mysqlViewRewriter{ctx: ctx, m: m, dm: m.writer.DBType() == "dameng"}
+	r := mysqlViewRewriter{ctx: ctx, m: m, dm: m.writer.DBType() == "dameng", xugu: m.isMySQLXugu()}
 	r.flags = format.DefaultRestoreFlags | format.RestoreStringWithoutDefaultCharset | format.RestoreStringEscapeBackslash
+	if r.xugu {
+		r.flags = format.RestoreStringSingleQuotes | format.RestoreStringWithoutCharset | format.RestoreKeyWordUppercase | format.RestoreNameDoubleQuotes
+	}
 	if r.dm {
 		r.flags = format.RestoreStringSingleQuotes | format.RestoreStringWithoutCharset | format.RestoreKeyWordUppercase | format.RestoreNameDoubleQuotes | format.RestoreNameUppercase
 	}
@@ -35,7 +38,7 @@ func (m *Migrator) prepareMySQLView(ctx context.Context, view source.ViewInfo) (
 	if _, ok := stmt.Accept(&r); !ok {
 		return view, r.err
 	}
-	if r.dm || r.changed {
+	if r.dm || r.changed || r.xugu {
 		view.Definition, err = r.sql(stmt)
 	}
 	return view, err
@@ -52,13 +55,13 @@ type mysqlViewScope struct {
 }
 
 type mysqlViewRewriter struct {
-	ctx         context.Context
-	m           *Migrator
-	dm, changed bool
-	flags       format.RestoreFlags
-	scopes      []mysqlViewScope
-	nativeUUID  *bool
-	err         error
+	ctx               context.Context
+	m                 *Migrator
+	dm, changed, xugu bool
+	flags             format.RestoreFlags
+	scopes            []mysqlViewScope
+	nativeUUID        *bool
+	err               error
 }
 
 func (r *mysqlViewRewriter) sql(n ast.Node) (string, error) {
@@ -155,10 +158,19 @@ func (r *mysqlViewRewriter) Enter(node ast.Node) (ast.Node, bool) {
 	case *ast.SetOprStmt:
 		r.pushScope(nil)
 	case *ast.CommonTableExpression:
+		if r.xugu {
+			for i := range n.ColNameList {
+				r.set(&n.ColNameList[i], r.m.objName(n.ColNameList[i].O))
+			}
+		}
 		if n.IsRecursive {
 			r.scopes[len(r.scopes)-1].ctes[n.Name.L] = true
 		}
 	case *ast.TableName:
+		if r.xugu && !r.local(n.Schema) {
+			r.err = fmt.Errorf("虚谷视图引用未映射的源库 %s.%s", n.Schema.O, n.Name.O)
+			return node, true
+		}
 		if r.local(n.Schema) && (n.Schema.O != "" || !r.isCTE(n.Name)) {
 			r.set(&n.Name, r.m.objName(n.Name.O))
 			if !r.dm && n.Schema.O == "" {
@@ -168,8 +180,14 @@ func (r *mysqlViewRewriter) Enter(node ast.Node) (ast.Node, bool) {
 			}
 		}
 	case *ast.ColumnName:
+		if r.xugu {
+			r.set(&n.Name, r.m.objName(n.Name.O))
+		}
 		r.mapQualifier(&n.Schema, &n.Table)
 	case *ast.SelectField:
+		if r.xugu {
+			r.set(&n.AsName, r.m.objName(n.AsName.O))
+		}
 		// SelectField.Accept does not visit WildCard.
 		if n.WildCard != nil {
 			r.mapQualifier(&n.WildCard.Schema, &n.WildCard.Table)
@@ -177,7 +195,7 @@ func (r *mysqlViewRewriter) Enter(node ast.Node) (ast.Node, bool) {
 	case *ast.FuncCallExpr:
 		r.relocate(&n.Schema)
 	case *ast.Join:
-		if r.dm && n.Right != nil && n.Tp == ast.CrossJoin && n.On == nil && len(n.Using) == 0 && !n.NaturalJoin {
+		if (r.dm || r.xugu) && n.Right != nil && n.Tp == ast.CrossJoin && n.On == nil && len(n.Using) == 0 && !n.NaturalJoin {
 			// TiDB restores a cartesian product as JOIN without ON. DM requires a condition.
 			one := ast.NewValueExpr(int64(1), "", "")
 			n.On = &ast.OnCondition{Expr: &ast.BinaryOperationExpr{L: one, Op: opcode.EQ, R: one}}
@@ -206,6 +224,9 @@ func (r *mysqlViewRewriter) Leave(node ast.Node) (ast.Node, bool) {
 		r.scopes[len(r.scopes)-1].ctes[n.Name.L] = true
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		r.scopes = r.scopes[:len(r.scopes)-1]
+	}
+	if r.xugu {
+		return r.xuguNode(node)
 	}
 	if r.dm {
 		if expr, ok := node.(ast.ExprNode); ok {

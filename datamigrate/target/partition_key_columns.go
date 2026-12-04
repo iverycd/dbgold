@@ -21,7 +21,7 @@ func VerifyPartitionKeyColumns(ctx context.Context, w Writer, table string, plan
 		return nil
 	}
 	if len(plan.KeyColumns) == 0 {
-		if strings.Contains(plan.Rule, "oscar-mysql-exact-key-domain") || strings.Contains(plan.Rule, "mysql-innodb-key-bytes-to-native-list") || partitionConvertedKeyNeedsColumns(plan.Source, plan.Target) {
+		if strings.HasPrefix(plan.Rule, "mysql-xugu-native-partitions") || strings.Contains(plan.Rule, "oscar-mysql-exact-key-domain") || strings.Contains(plan.Rule, "mysql-innodb-key-bytes-to-native-list") || partitionConvertedKeyNeedsColumns(plan.Source, plan.Target) {
 			return fmt.Errorf("跨库 KEY 冻结计划缺少完整目标列域快照，请重新创建迁移任务")
 		}
 		return nil

@@ -262,6 +262,7 @@ export interface DataValidationReport {
 export interface MigrationReport {
   data_issues?: MigrationDataIssue[]
   partition_migration?: PartitionPreflight
+  xugu_trim_trailing_spaces?: boolean
   native_schema?: { preflight?: DamengNativePreflight; categories: (CategoryReport & { kind: string; label: string })[]; verification: DamengNativeIssue[]; inventory: DamengNativeObject[] }
   dataValidation?: DataValidationReport
   trigger_migration_enabled?: boolean

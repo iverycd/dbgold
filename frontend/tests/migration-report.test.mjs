@@ -52,6 +52,48 @@ function report(indexes) {
   return result
 }
 
+test('fully failed categories are red in the overview and keep their counts and failure stages in exports', () => {
+  const r = report(empty())
+  const counts = { tables: 621, primaryKeys: 441, views: 20, indexes: 113, constraints: 6, comments: 2522 }
+  for (const [key, total] of Object.entries(counts)) r[key] = { total, success: 0, failed: total, items: [] }
+  r.tables.items = [failure({ name: 'orders', stage: 'execute', error: 'target rejected DDL' })]
+  r.views.items = [failure({ name: 'orders_view', stage: 'dependency', error: 'orders failed' })]
+
+  const rows = reportCategories(r)
+  const exported = formatReportCategories(r).join('\n')
+  assert.match(exported, /原始报告记录失败 3723 项/)
+  for (const [key, total] of Object.entries(counts)) {
+    const row = rows.find(row => row.key === key)
+    assert.equal(row.statusLabel, '全部失败')
+    assert.equal(row.statusColor, 'red')
+    assert.equal(row.total, total)
+    assert.equal(row.success, 0)
+    assert.equal(row.failed, total)
+    assert.match(exported, new RegExp(`${row.label}\\s+总计 ${total}\\s+成功 0\\s+失败 ${total}\\s+状态：全部失败`))
+  }
+  assert.equal(rows.find(row => row.key === 'data').statusLabel, '无对象')
+  assert.match(exported, /失败阶段：DDL 执行失败/)
+  assert.match(exported, /失败阶段：依赖对象失败，已跳过/)
+})
+
+test('partial, unknown and pending results keep their category statuses', () => {
+  const r = report({ total: 3, success: 0, failed: 2, items: [] })
+  r.tables = { total: 2, total_unknown: true, success: 0, failed: 2, items: [] }
+  r.triggers = { total: 3, success: 0, failed: 2, items: [] }
+  r.trigger_migration_enabled = true
+
+  const rows = reportCategories(r)
+  for (const [key, label] of [['indexes', '部分失败'], ['tables', '对象总数未知'], ['triggers', '部分失败，待执行1个']]) {
+    const row = rows.find(row => row.key === key)
+    assert.equal(row.statusLabel, label)
+    assert.equal(row.statusColor, 'orange')
+  }
+  r.triggers.failed = 3
+  const triggers = reportCategories(r).find(row => row.key === 'triggers')
+  assert.equal(triggers.statusLabel, '全部失败')
+  assert.equal(triggers.statusColor, 'red')
+})
+
 test('view-only reports retain successful executions in the totals and show only failed views in failure details', () => {
   const r = report(empty())
   const success = { name: 'view_created', ddl: 'CREATE VIEW view_created AS SELECT 1', error: '' }
@@ -256,7 +298,10 @@ test('data failures retain column diagnostics and use their category for legacy 
   const error = 'pq: numeric field overflow\nSQLSTATE: 22003\nDetail: A field with precision 8, scale 2 must round to an absolute value less than 10^6.\nWhere: COPY cg_purchasebudgetandou, line 42, column Amount: "1000000"'
   const r = report(empty())
   r.data = { total: 1, success: 0, failed: 1, items: [failure({ name: 'cg_purchasebudgetandou', error })] }
-  const item = reportCategories(r).find(row => row.key === 'data').items[0]
+  const row = reportCategories(r).find(row => row.key === 'data')
+  assert.equal(row.statusLabel, '数据待核对')
+  assert.equal(row.statusColor, 'orange')
+  const item = row.items[0]
   assert.equal(item.stageLabel, '数据待核对')
   assert.equal(item.showTargetDDL, false)
   assert.equal(item.error, error)

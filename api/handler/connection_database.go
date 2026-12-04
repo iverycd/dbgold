@@ -29,6 +29,9 @@ func supportsConnectionDatabase(dbType string) bool {
 func testDatabaseConnection(ctx context.Context, conn *store.Connection) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if err := validateXuguConnection(conn); err != nil {
+		return err
+	}
 	d, err := driver.NewDriver(conn.DBType)
 	if err != nil {
 		return err

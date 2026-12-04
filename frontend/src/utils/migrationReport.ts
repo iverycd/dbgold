@@ -104,12 +104,13 @@ export function categoryPresentation(category: CategoryReport) {
       && !item.source_name && !item.target_name && !item.table && !item.target_table,
   ) ?? false)
   const totalUnknown = category.total_unknown === true || legacyMetadataFailure
+  const allFailed = !totalUnknown && category.total > 0 && category.success === 0 && category.failed === category.total
   return {
     totalLabel: totalUnknown ? '未知' : String(category.total),
     failedLabel: totalUnknown ? '未知' : String(category.failed),
     statusLabel: totalUnknown ? (metadataFailed ? '元数据读取失败' : '对象总数未知')
-      : category.failed > 0 ? '部分失败' : category.total === 0 ? '无对象' : '全部成功',
-    statusColor: metadataFailed || category.failed > 0 ? 'orange'
+      : allFailed ? '全部失败' : category.failed > 0 ? '部分失败' : category.total === 0 ? '无对象' : '全部成功',
+    statusColor: allFailed ? 'red' : metadataFailed || category.failed > 0 ? 'orange'
       : totalUnknown || category.total === 0 ? 'gray' : 'green',
   }
 }
@@ -214,7 +215,7 @@ export function reportCategories(report: MigrationReport) {
       const reasons = new Set((category.items || []).map(item => describeFailure(item, key, dataIssues).stageLabel))
       if (reasons.size) {
         presentation.statusLabel = [...reasons].join('、')
-        if (reasons.has(issueLabels.copy_error)) presentation.statusColor = 'red'
+        presentation.statusColor = reasons.has(issueLabels.copy_error) ? 'red' : 'orange'
       }
     }
     if (key === 'data' && category.total > 0 && category.total === category.success && !category.failed && !report.data?.total_unknown &&
@@ -296,6 +297,8 @@ function appendReportDDL(lines: string[], label: string, ddl: string) {
   lines.push(label)
   for (const line of ddl.split('\n')) lines.push(`      ${line}`)
 }
+
+export const xuguTrailingSpaceNotice = '本次迁移允许移除适用字符值末尾的半角空格。目标字符值可能与源值不同。'
 
 export function formatReportWarnings(warnings: MigrationReport['warnings']): string[] {
   if (!warnings?.length) return []

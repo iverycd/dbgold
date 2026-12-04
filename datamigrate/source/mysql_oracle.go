@@ -13,17 +13,20 @@ import (
 // NewMySQLForOracle is deliberately separate: parseTime normalizes partial
 // zero dates, and the legacy reader removes NUL bytes for PostgreSQL targets.
 func NewMySQLForOracle(dsn, database string, pool ConnPoolConfig) (*MySQLReader, error) {
+	r, err := newMySQLRawReader(dsn, database, pool)
+	if err == nil {
+		r.oracleTarget = true
+	}
+	return r, err
+}
+
+func newMySQLRawReader(dsn, database string, pool ConnPoolConfig) (*MySQLReader, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
 	cfg.ParseTime = false
-	r, err := NewMySQL(cfg.FormatDSN(), database, pool)
-	if err != nil {
-		return nil, err
-	}
-	r.oracleTarget = true
-	return r, nil
+	return NewMySQL(cfg.FormatDSN(), database, pool)
 }
 
 func (r *MySQLReader) SourceSchema() string { return r.dbName }
@@ -61,11 +64,21 @@ func (r *MySQLReader) oracleTableInfo(ctx context.Context, table string) (*Table
 func mysqlOracleIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
 func (r *MySQLReader) readOraclePage(ctx context.Context, table string, pks []string, offset, limit int64) ([]string, []string, [][]interface{}, error) {
-	q := "SELECT * FROM " + mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
+	plan, err := r.mysqlCopyReadPlan(ctx, table)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	qualified := mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
+	q := "SELECT " + plan.projection + " FROM " + qualified
 	if len(pks) > 0 {
 		keys := make([]string, len(pks))
 		for i, k := range pks {
 			keys[i] = mysqlOracleIdent(k)
+			if len(plan.enumIndexes) > 0 {
+				// Preserve ordering on the source column even when the projection
+				// gives an ENUM expression the same name as the column.
+				keys[i] = qualified + "." + keys[i]
+			}
 		}
 		q += " ORDER BY " + strings.Join(keys, ", ")
 	}
@@ -103,7 +116,14 @@ func (r *MySQLReader) readOraclePage(ctx context.Context, table string, pks []st
 		}
 		out = append(out, vals)
 	}
-	return cols, types, out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return cols, types, out, err
+	}
+	if err := plan.decodeEnums(cols, out); err != nil {
+		return nil, nil, nil, err
+	}
+	plan.setEnumTypes(types)
+	return cols, types, out, nil
 }
 
 func (r *MySQLReader) oracleSequences(ctx context.Context) ([]SequenceInfo, error) {
@@ -177,7 +197,7 @@ func (r *MySQLReader) oracleForeignKeys(ctx context.Context) ([]FKInfo, error) {
 			i = len(out)
 			indexes[key] = i
 			if f.RefSchema != r.dbName {
-				f.Unsupported = "Oracle 暂不支持跨 MySQL database 外键"
+				f.Unsupported = "暂不支持跨 MySQL database 外键"
 			}
 			out = append(out, f)
 		}
@@ -192,7 +212,11 @@ func (r *MySQLReader) GetViewsForTarget(ctx context.Context, target string) ([]V
 		return r.getPGViews(ctx)
 	}
 	rawView := target != "oracle" && target != "oscar"
-	rows, err := r.queryContext(ctx, `SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`, r.dbName)
+	fields := "TABLE_NAME, VIEW_DEFINITION"
+	if target == "xugu" {
+		fields += ", CHECK_OPTION"
+	}
+	rows, err := r.queryContext(ctx, "SELECT "+fields+" FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME", r.dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +225,12 @@ func (r *MySQLReader) GetViewsForTarget(ctx context.Context, target string) ([]V
 	for rows.Next() {
 		var v ViewInfo
 		var def sql.NullString
-		if err = rows.Scan(&v.ViewName, &def); err != nil {
+		var check string
+		dest := []any{&v.ViewName, &def}
+		if target == "xugu" {
+			dest = append(dest, &check)
+		}
+		if err = rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		if rawView && (!def.Valid || strings.TrimSpace(def.String) == "") {
@@ -213,6 +242,10 @@ func (r *MySQLReader) GetViewsForTarget(ctx context.Context, target string) ([]V
 			return nil, fmt.Errorf("视图 %s 定义不可读，请检查 SHOW VIEW 权限", v.ViewName)
 		}
 		v.Definition = def.String
+		if target == "xugu" && !strings.EqualFold(check, "NONE") {
+			v.Unsupported = fmt.Sprintf("虚谷视图尚未验证 WITH %s CHECK OPTION 的写入约束", check)
+			v.Definition += " WITH " + check + " CHECK OPTION"
+		}
 		if target == "oscar" {
 			v.Definition = transformMySQLViewForOscar(v.ViewName, v.Definition)
 		}

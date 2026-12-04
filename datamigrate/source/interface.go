@@ -11,6 +11,12 @@ type IdentityInfo struct {
 }
 
 type ColumnInfo struct {
+	// Exact next MySQL AUTO_INCREMENT value for the target IDENTITY seed.
+	XuguIdentityNext string `json:",omitempty"`
+	// A single-column key makes an AUTO_INCREMENT duplicate probe unnecessary.
+	XuguIdentityUnique bool `json:"-"`
+	// Xugu creates a single-column AUTO_INCREMENT primary key with the column.
+	XuguIdentityPrimaryKey bool `json:",omitempty"`
 	// Target-specific annotation; the original Oracle type/default remain intact.
 	OracleMySQLAutoType string `json:",omitempty"`
 	// PGMySQLLongText is a private migration-plan override. Readers leave it false;

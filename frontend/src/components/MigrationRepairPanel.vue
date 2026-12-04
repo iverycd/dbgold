@@ -3,13 +3,14 @@
     <div class="repair-heading">
       <div><h3>对象修复</h3><p>修复对象后，可按需接续数据与关联对象迁移。原始报告保持不变。</p></div>
       <a-space wrap>
-        <a-button size="small" :disabled="busy" @click="openBinding">连接与配置</a-button>
+        <a-button v-if="!readOnlyLedger" size="small" :disabled="busy" @click="openBinding">连接与配置</a-button>
         <a-button size="small" @click="openHistory()">执行历史</a-button>
         <a-button size="small" :loading="loading" @click="refresh">刷新</a-button>
       </a-space>
     </div>
     <a-alert v-if="error" type="error">{{ error }}</a-alert>
-    <a-alert v-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
+    <a-alert v-if="readOnlyLedger" type="info">虚谷迁移台账供查看，可在原始错误中查看可用的 DDL。自动修复和接续迁移暂未开放。</a-alert>
+    <a-alert v-else-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
     <a-alert v-else-if="binding && !binding.configured" type="warning">此历史或批量任务需要先绑定匹配的已保存连接，并确认原迁移配置。</a-alert>
     <div v-if="records.length" class="repair-stats" role="group" aria-label="按修复状态筛选对象">
       <button v-for="category in repairCategories" :key="category.key" type="button" class="repair-stat" :class="{ 'repair-stat-active': filter === category.key }" :aria-pressed="filter === category.key" @click="selectRepairFilter(category.key)">
@@ -30,7 +31,7 @@
         </a-select>
         <a-input-search v-model="keyword" class="repair-search" placeholder="搜索对象、模式或错误" aria-label="搜索模式名、对象、所属表或错误" allow-clear size="small" />
       </div>
-      <div class="batch-toolbar">
+      <div v-if="!readOnlyLedger" class="batch-toolbar">
         <a-tooltip content="仅使用已保存的 SQL，按依赖顺序逐项执行" :trigger="['hover', 'focus']">
           <a-button type="primary" size="small" :loading="batchPreparing" :disabled="busy || loading || saving || !binding?.configured || !selectedObjectIDs.length" @click="prepareBatch">批量执行（{{ selectedObjectIDs.length }}）</a-button>
         </a-tooltip>
@@ -54,7 +55,7 @@
         </div>
       </div>
     </section>
-    <a-table v-if="records.length" class="repair-table" v-model:selected-keys="selectedObjectIDs" :row-selection="{ type: 'checkbox', onlyCurrent: false, showCheckedAll: true }" :data="visibleRecords" row-key="key" :pagination="{ pageSize: 10, current: page }" :scroll="{ x: 1280 }" size="small" :row-class="record => record.object.id === highlightedObjectID ? 'repair-row-highlighted' : ''" @page-change="page = $event">
+    <a-table v-if="records.length" class="repair-table" v-model:selected-keys="selectedObjectIDs" :row-selection="readOnlyLedger ? undefined : { type: 'checkbox', onlyCurrent: false, showCheckedAll: true }" :data="visibleRecords" row-key="key" :pagination="{ pageSize: 10, current: page }" :scroll="{ x: 1280 }" size="small" :row-class="record => record.object.id === highlightedObjectID ? 'repair-row-highlighted' : ''" @page-change="page = $event">
       <template #empty>
         <div class="repair-empty">
           <a-empty :description="emptyDescription" />
@@ -116,11 +117,12 @@
         </a-table-column>
         <a-table-column title="操作" :width="290"><template #cell="{ record }"><div class="repair-row-actions">
           <a-button v-if="record.difference" type="text" size="mini" @click="emit('show-row-difference', record.difference.table)">查看行数差异</a-button>
-          <a-button v-if="canEditRepairDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
+          <a-button v-if="readOnlyLedger" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
+          <a-button v-else-if="canEditRepairDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
           <a-button v-else-if="record.object.manual_sql" type="text" size="mini" @click="openEditor(primaryRecord(record))">查看 SQL</a-button>
           <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
           <a-button v-else type="text" size="mini" @click="openEditor(primaryRecord(record))">查看诊断</a-button>
-          <a-button v-if="isTableRepair(record.object) && !record.object.diagnostic_only" type="text" size="mini" :disabled="busy || !binding?.configured" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
+          <a-button v-if="!readOnlyLedger && isTableRepair(record.object) && !record.object.diagnostic_only" type="text" size="mini" :disabled="busy || !binding?.configured" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
           <a-button type="text" size="mini" @click="openHistory(record.object.id)">历史</a-button>
         </div></template></a-table-column>
       </template>
@@ -136,6 +138,12 @@
         <p class="repair-error-object">{{ qualified(errorDetailRecord.object) }}</p>
         <p class="muted">以下是原始迁移时的记录。当前结果见修复状态。</p>
         <div class="repair-error-details">
+          <article v-if="readOnlyLedger && errorDetailRecord.object.ddl" class="repair-error-detail">
+            <h4>目标 DDL</h4><pre>{{ errorDetailRecord.object.ddl }}</pre>
+          </article>
+          <article v-if="readOnlyLedger && errorDetailRecord.object.source_ddl" class="repair-error-detail">
+            <h4>源 DDL</h4><pre>{{ errorDetailRecord.object.source_ddl }}</pre>
+          </article>
           <article v-for="(detail, index) in repairDisplayErrors(errorDetailRecord)" :key="`${detail.label}:${detail.text}`" class="repair-error-detail">
             <h4>{{ index + 1 }}. {{ detail.label || '原始错误' }}</h4>
             <pre>{{ detail.text }}</pre>
@@ -377,6 +385,7 @@ let pollSerial = 0
 let disposed = false
 let pendingExecution: { jobID: string; objectID: string; version: number; signature: string; key: string; retryOriginal: boolean } | null = null
 
+const readOnlyLedger = computed(() => job.value?.dst_db_type === 'xugu')
 const busy = computed(() => job.value?.status === 'running' || !!activeAttempt.value && attemptRunning(activeAttempt.value.status) || submitting.value || batchRunning.value || batchPreparing.value || refreshingSequencePlan.value || refreshingTriggerPlan.value || refreshingIndexPlan.value)
 const pgTriggerJob = computed(() => job.value?.src_db_type === 'mysql' && ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase'].includes(job.value.dst_db_type))
 const pgTriggerEditor = computed(() => !!editing.value && canEditPGTrigger(editing.value.object))

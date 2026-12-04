@@ -1,0 +1,169 @@
+package datamigrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/source"
+)
+
+func (m *Migrator) isMySQLXugu() bool {
+	return m.cfg.TargetDBType == "xugu" && m.reader.DBType() == "mysql"
+}
+
+func (m *Migrator) mySQLXuguTableCoversIndex(ctx context.Context, index source.IndexInfo) bool {
+	if !m.isMySQLXugu() || m.cfg.objectMode() || m.cfg.Content == "data_only" || len(index.Columns) != 1 {
+		return false
+	}
+	if !index.IsPrimary {
+		hasPrefix := func(length int) bool { return length > 0 }
+		if index.Unsupported != "" || index.MySQLExpression != "" ||
+			(index.Method != "" && !strings.EqualFold(index.Method, "BTREE")) ||
+			slices.Contains(index.Descending, true) || slices.ContainsFunc(index.MySQLPrefixLengths, hasPrefix) ||
+			slices.ContainsFunc(index.PrefixLengths, hasPrefix) {
+			return false
+		}
+	}
+	info, err := m.sourceTableDDLInfo(ctx, index.TableName)
+	if err != nil || info == nil {
+		return false
+	}
+	for _, column := range info.Columns {
+		if column.Name == index.Columns[0] && column.XuguIdentityNext != "" {
+			return !index.IsPrimary || column.XuguIdentityPrimaryKey
+		}
+	}
+	return false
+}
+
+func (m *Migrator) checkMySQLXuguMigration(ctx context.Context) bool {
+	started := time.Now()
+	m.log.Info("正在检查迁移条件…")
+	p := m.preparePartitionsWithProgress(ctx, func(progress PartitionCheckProgress) {
+		switch progress.Stage {
+		case "listing":
+			m.log.Info("正在读取源表清单…")
+		case "source":
+			m.log.Infof("检查源表分区：%d/%d 张表", progress.Checked, progress.Total)
+		case "target":
+			m.log.Info("正在校验虚谷目标分区兼容性和约束…")
+		case "xugu_target":
+			m.log.Infof("检查目标分区：%d/%d 张表", progress.Checked, progress.Total)
+		case "xugu_prepare":
+			m.log.Infof("检查表结构与写入映射：%d/%d 张表", progress.Checked, progress.Total)
+		}
+	})
+	elapsed := time.Since(started).Round(time.Millisecond)
+	if cause := context.Cause(ctx); errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		m.log.Warnf("迁移条件检查已取消，耗时 %s", elapsed)
+		return false
+	}
+	if p.FatalError == "" && !p.CanStart && len(p.Tables) == 0 {
+		p.Ready = false
+		p.FatalError = "所选范围没有可迁移的源表"
+	}
+	for _, issue := range p.Issues {
+		m.log.Warnf("源表 %s 未通过预检：%s", issue.Object.Name, issue.Reason)
+	}
+	if p.FatalError != "" {
+		m.log.Errorf("迁移条件检查失败，耗时 %s：%s", elapsed, p.FatalError)
+		return false
+	}
+	if !p.CanStart {
+		m.log.Errorf("全部 %d 张表未通过预检，耗时 %s", len(p.Tables), elapsed)
+		return false
+	}
+	m.log.Infof("迁移条件检查完成，耗时 %s，%d 张表可迁移，%d 张表被跳过", elapsed, len(p.Tables)-len(p.Issues), len(p.Issues))
+	return true
+}
+
+// The reader may fail before an INSERT reaches the server. Report the prepared
+// target shape without persisting any bound row data in the job history.
+func (m *Migrator) xuguCopyFailure(ctx context.Context, table string, err error) ObjectResult {
+	targetName := m.objName(table)
+	result := ObjectResult{Name: table, SourceName: table, TargetName: targetName, TargetSchema: m.cfg.TargetSchema, Stage: "data", Error: err.Error()}
+	info, metadataErr := m.sourceTableDDLInfo(ctx, table)
+	if metadataErr != nil || info == nil || len(info.Columns) == 0 {
+		return result
+	}
+	d := m.writer.Dialect()
+	columns := make([]string, len(info.Columns))
+	params := make([]string, len(info.Columns))
+	for i, col := range info.Columns {
+		columns[i] = d.QuoteIdent(m.targetColumn(table, col.Name))
+		params[i] = "?"
+	}
+	result.DDL = "INSERT INTO " + d.QualifyTable(m.cfg.TargetSchema, targetName) + " (" + strings.Join(columns, ", ") + ") VALUES (" + strings.Join(params, ", ") + ")"
+	result.Suggestion = "SQL 为参数化单行写入模板。重试前请核对目标表已提交的数据。"
+	return result
+}
+
+type mysqlXuguTablePreparer interface {
+	PrepareMySQLXugu(context.Context, *source.TableDDLInfo, dialect.NameFunc, bool) error
+}
+
+// Register the same source columns for regular and partitioned batch writes.
+// Preparation runs serially, before workers start writing.
+func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) error {
+	if m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
+		return nil
+	}
+	if cached, ok := m.xuguPrepared[table]; ok {
+		return cached
+	}
+	w, ok := m.writer.(mysqlXuguTablePreparer)
+	if !ok {
+		return fmt.Errorf("虚谷 Writer 缺少表结构与列值映射能力")
+	}
+	info, err := m.sourceTableDDLInfo(ctx, table)
+	if err == nil && (info == nil || len(info.Columns) == 0) {
+		err = fmt.Errorf("表 %s 缺少列元数据", table)
+	}
+	if err == nil {
+		err = w.PrepareMySQLXugu(ctx, info, m.objName, m.cfg.Content == "data_only")
+	}
+	if err == nil && m.cfg.Content != "schema_only" {
+		if validator, ok := m.reader.(interface {
+			ValidateMySQLXuguIdentityData(context.Context, *source.TableDDLInfo) error
+		}); ok {
+			err = validator.ValidateMySQLXuguIdentityData(ctx, info)
+		}
+	}
+	if err == nil && m.cfg.Content != "schema_only" {
+		if reader, ok := m.reader.(interface{ PrepareMySQLXuguRead(*source.TableDDLInfo) }); ok {
+			reader.PrepareMySQLXuguRead(info)
+		}
+	}
+	if m.xuguPrepared == nil {
+		m.xuguPrepared = make(map[string]error)
+	}
+	m.xuguPrepared[table] = err
+	return err
+}
+
+func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string) {
+	m.xuguAppendCounts = make(map[string]int64)
+	for _, table := range tables {
+		if m.migrationTableBlocked(table) {
+			continue
+		}
+		err := m.prepareMySQLXuguTable(ctx, table)
+		if err == nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) && !m.cfg.objectMode() {
+			m.xuguAppendCounts[table], err = m.writer.CountRows(ctx, m.objName(table))
+			if err != nil {
+				err = fmt.Errorf("读取目标表追加前行数: %w", err)
+			}
+		}
+		if err != nil {
+			if m.stopMigrationTask(ctx, err) {
+				return
+			}
+			m.blockMigrationTable(table, "preflight", err)
+		}
+	}
+}

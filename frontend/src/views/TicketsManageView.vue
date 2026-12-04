@@ -155,7 +155,7 @@
             <template v-else>
               <a-form-item label="类型">
                 <a-select v-model="editForm.src_db_type">
-                  <a-option v-for="opt in dbTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
+                  <a-option v-for="opt in sourceDbTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-option>
                 </a-select>
               </a-form-item>
               <a-form-item label="主机">
@@ -263,6 +263,7 @@ const dbTypeOptions = [
   { value: 'vastbase', label: 'Vastbase（海量数据库）' },
   { value: 'gbase', label: 'GBase（PG兼容）' },
   { value: 'kingbase', label: 'Kingbase（人大金仓）' },
+  { value: 'xugu', label: 'Xugu（虚谷数据库）' },
   { value: 'oscar', label: 'Oscar（神通数据库）' },
 ]
 
@@ -279,6 +280,8 @@ const showDstPwd = ref(false)
 const editing = ref(false)
 const saving = ref(false)
 const migrating = ref(false)
+const sourceDbTypeOptions = dbTypeOptions.filter(option => option.value !== 'xugu')
+
 const editForm = reactive<TicketInfoForm>({
   applicant: '',
   remark: '',

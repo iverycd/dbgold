@@ -17,14 +17,16 @@ function execute(source, require, globals = {}) {
 }
 const { applyTargetMigrationDefaults } = execute(readFileSync(new URL('../src/utils/migrationOptions.ts', import.meta.url), 'utf8'), () => {})
 
-for (const sourceType of ['mysql', 'oracle', 'postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']) {
-test(`${sourceType} → SQL Server is selectable in all three forms`, async () => {
+const sqlServerSources = ['mysql', 'oracle', 'postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']
+const migrationPairs = [...sqlServerSources.map(source => [source, 'sqlserver']), ['mysql', 'xugu']]
+for (const [sourceType, targetType] of migrationPairs) {
+test(`${sourceType} → ${targetType} is selectable in all three forms`, async () => {
   const scope = Vue.effectScope()
   const payloads = [], schemaRequests = []
   const submit = async payload => { payloads.push(payload); return { data: { job_id: 'sqlserver-test', results: [] } } }
   const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
   const page = scope.run(() => execute(`${descriptor.scriptSetup.content}
-    export { connections, supportedPairs, pgConnections, dataMigrate, viewMigrate, objMigrate,
+    export { connections, supportedPairs, pgConnections, srcConnections, objectTypeOptions, dataMigrate, viewMigrate, objMigrate,
       loadDstSchemas, vmLoadDstSchemas, omLoadDstSchemas, startDataMigration, handleMigrateViews, startObjectMigration,
       checkPairSupport, vmCheckPairSupport, omCheckPairSupport };`, name => {
     switch (name) {
@@ -41,8 +43,8 @@ test(`${sourceType} → SQL Server is selectable in all three forms`, async () =
     }
   }))
   try {
-    page.connections.value = [{ id: 1, db_type: sourceType }, { id: 2, db_type: 'sqlserver' }]
-    page.supportedPairs.value = [{ source: sourceType, target: 'sqlserver' }]
+    page.connections.value = [{ id: 1, db_type: sourceType }, { id: 2, db_type: targetType }]
+    page.supportedPairs.value = [{ source: sourceType, target: targetType }]
     assert.equal(page.pgConnections.value.some(c => c.id === 2), true)
     for (const [state, load, start, check] of [
       [page.dataMigrate, page.loadDstSchemas, page.startDataMigration, page.checkPairSupport],
@@ -52,6 +54,7 @@ test(`${sourceType} → SQL Server is selectable in all three forms`, async () =
       state.srcConnId = 1
       state.dstConnId = 2
       state.lowerCaseNames = state.changeOwner = true
+      if ('validateData' in state && targetType === 'xugu') state.validateData = true
       if ('distributed' in state) state.distributed = true
       await Vue.nextTick()
       assert.equal(state.lowerCaseNames, true)
@@ -59,11 +62,17 @@ test(`${sourceType} → SQL Server is selectable in all three forms`, async () =
       if ('distributed' in state) assert.equal(state.distributed, false)
       await load(2)
       assert.deepEqual([...state.dstSchemas], ['dbo', 'APP'])
-      assert.equal(state.dstSchema, 'dbo')
+      assert.equal(state.dstSchema, targetType === 'sqlserver' ? 'dbo' : '')
       state.srcDatabase = 'SourceDB'
       state.dstSchema = 'APP'
       if ('selected' in state) state.selected = ['Orders']
-      if ('objects' in state) state.objects = ['primary_keys']
+      if ('objects' in state) {
+        state.objects = ['primary_keys']
+        if (targetType === 'xugu') {
+          assert.equal(page.srcConnections.value.some(conn => conn.id === 2), false)
+          assert.equal(page.objectTypeOptions.value.some(item => ['sequences', 'triggers', 'check_constraints'].includes(item.value)), false)
+        }
+      }
       check()
       assert.equal(state.unsupportedMsg, '')
       const before = payloads.length
@@ -79,6 +88,7 @@ test(`${sourceType} → SQL Server is selectable in all three forms`, async () =
     }
     assert.equal(schemaRequests.length, 3)
     assert.equal(payloads[0].char_in_length, false)
+    if (targetType === 'xugu') assert.equal(payloads[0].validate_data, false)
   } finally { scope.stop() }
 })
 }

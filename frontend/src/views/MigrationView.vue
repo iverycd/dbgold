@@ -261,18 +261,19 @@
                     <a-col v-if="!isDamengNative && !dataOmitsOwnerAndDistribution" :span="12">
                       <a-checkbox v-model="dataMigrate.changeOwner" :disabled="selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">更改对象 owner 为 Schema 同名角色</a-checkbox>
                     </a-col>
-                    <a-col v-if="!isDamengNative && !isOscarDameng" :span="12">
+                    <a-col v-if="!isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
                       <a-checkbox v-model="dataMigrate.charInLength" :disabled="selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">char 长度单位（CHAR）</a-checkbox>
                     </a-col>
-                    <a-col v-if="!isDamengNative && !isOscarDameng" :span="12">
+                    <a-col v-if="!isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
                       <a-checkbox :disabled="selectedDst?.db_type === 'sqlserver'" v-model="dataMigrate.useNvarchar2" class="adv-check">{{ selectedSrc?.db_type === 'oracle' && selectedDst?.db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 nvarchar2' }}</a-checkbox>
                     </a-col>
                     <a-col v-if="!isDamengNative && !dataOmitsOwnerAndDistribution" :span="12">
                       <a-checkbox v-model="dataMigrate.distributed" :disabled="selectedDst?.db_type === 'oscar' || selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">分布式模式（GaussDB 建表时设置 HASH 分布键，唯一键按需使用 GSI）</a-checkbox>
                     </a-col>
                     <a-col :span="24">
-                      <a-checkbox v-model="dataMigrate.validateData" :disabled="dataMigrate.content === 'schema_only'" class="adv-check">迁移后校验数据内容</a-checkbox>
-                      <div v-if="dataMigrate.validateData" class="adv-hint">全量读取源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</div>
+                      <a-checkbox v-model="dataMigrate.validateData" :disabled="dataMigrate.content === 'schema_only' || selectedDst?.db_type === 'xugu'" class="adv-check">迁移后校验数据内容</a-checkbox>
+                      <div v-if="selectedDst?.db_type === 'xugu'" class="adv-hint">虚谷目标在数据复制后核对行数，暂不支持逐行内容校验。</div>
+                      <div v-else-if="dataMigrate.validateData" class="adv-hint">全量读取源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</div>
                     </a-col>
                     <a-col v-if="dataSupportsTriggers && !isDamengNative" :span="24">
                       <a-checkbox v-model="dataMigrate.migrateTriggers" :disabled="dataMigrate.content === 'data_only'" class="adv-check">迁移所选表的触发器</a-checkbox>
@@ -408,7 +409,7 @@
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
-          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '开始迁移后将自动检查分区兼容性。'" :busy="dataMigrate.running">
+          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : isMySQLXugu ? '任务启动后可在执行日志中查看预检进度。' : '开始迁移后将自动检查分区兼容性。'" :busy="dataMigrate.running">
             <a-button
               type="primary"
               :disabled="!canStartMigration"
@@ -625,7 +626,7 @@
                 <a-col v-if="vmSelectedDst?.db_type === 'oscar' || vmSelectedDst?.db_type === 'oracle'" :span="12">
                   <span class="adv-check">{{ vmSelectedDst?.db_type === 'oracle' ? 'Oracle' : 'Oscar' }} 对象名统一转大写</span>
                 </a-col>
-                <a-col v-if="!viewIsOscarMySQL" :span="12">
+                <a-col v-if="!viewOmitsOwner" :span="12">
                   <a-checkbox v-model="viewMigrate.changeOwner" :disabled="vmSelectedDst?.db_type === 'oracle' || vmSelectedDst?.db_type === 'sqlserver'" class="adv-check">更改对象 owner 为 Schema 同名角色</a-checkbox>
                 </a-col>
               </a-row>
@@ -1019,6 +1020,9 @@
         <template v-else>
           本次迁移范围内的目标同名表将<strong>被删除重建</strong>，<strong>现有数据会丢失</strong>，请确认已完成备份。
         </template>
+        <div v-if="isMySQLXugu">
+          虚谷可能移除 CHAR / VARCHAR {{ dataMigrate.content === 'data_only' ? '字符值' : dataMigrate.content === 'schema_only' ? '列默认值' : '字符值及列默认值' }}末尾的半角空格。
+        </div>
       </a-alert>
     </a-modal>
   </div>
@@ -1175,7 +1179,7 @@ const srcConnections = computed(() =>
 const pgConnections = computed(() =>
   connections.value.filter(
     (c) =>
-      (c.db_type === 'postgres' || c.db_type === 'gaussdb' || c.db_type === 'seabox' || c.db_type === 'dameng' || c.db_type === 'highgo' || c.db_type === 'vastbase' || c.db_type === 'gbase' || c.db_type === 'kingbase' || c.db_type === 'mysql' || c.db_type === 'oscar' || c.db_type === 'oracle' || c.db_type === 'sqlserver') &&
+      (c.db_type === 'postgres' || c.db_type === 'gaussdb' || c.db_type === 'seabox' || c.db_type === 'dameng' || c.db_type === 'highgo' || c.db_type === 'vastbase' || c.db_type === 'gbase' || c.db_type === 'kingbase' || c.db_type === 'mysql' || c.db_type === 'oscar' || c.db_type === 'oracle' || c.db_type === 'sqlserver' || c.db_type === 'xugu') &&
       (!dstEnvFilter.value || c.env === dstEnvFilter.value)
   )
 )
@@ -1214,10 +1218,10 @@ const selectedDst = computed(() =>
 function isOscarMySQL(source?: Connection, destination?: Connection): boolean {
   return source?.db_type === 'oscar' && destination?.db_type === 'mysql'
 }
-function oscarOmitsOwnerAndDistribution(source?: Connection, destination?: Connection): boolean {
-  return source?.db_type === 'oscar' && (destination?.db_type === 'mysql' || destination?.db_type === 'dameng')
+function omitsOwnerAndDistribution(source?: Connection, destination?: Connection): boolean {
+  return destination?.db_type === 'xugu' || source?.db_type === 'oscar' && (destination?.db_type === 'mysql' || destination?.db_type === 'dameng')
 }
-const dataOmitsOwnerAndDistribution = computed(() => oscarOmitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
+const dataOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
 const canSelectMySQLReadStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'gaussdb' && dataMigrate.content !== 'schema_only')
 const canSelectDamengWriteStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'dameng' && dataMigrate.content !== 'schema_only')
 watch([canSelectDamengWriteStrategy, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId], () => {
@@ -1234,6 +1238,7 @@ function sourceUsesSchema(connection?: Connection): boolean {
 
 const isDamengNative = computed(() => selectedSrc.value?.db_type === 'dameng' && selectedDst.value?.db_type === 'dameng')
 const isOscarDameng = computed(() => selectedSrc.value?.db_type === 'oscar' && selectedDst.value?.db_type === 'dameng')
+const isMySQLXugu = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'xugu')
 watch(isDamengNative, enabled => {
   if (!enabled) return
   Object.assign(dataMigrate, { mode: 'all', filter: '', content: 'both', migrateTriggers: true, lowerCaseNames: false, charInLength: false, useNvarchar2: false, distributed: false, changeOwner: false, stripViewSchemas: '' })
@@ -1255,6 +1260,7 @@ function triggerMigrationHint(targetType?: string): string {
 watch(() => dataMigrate.dstConnId, (newId) => {
   const dst = connections.value.find((c) => c.id === newId)
   applyTargetMigrationDefaults(dataMigrate, dst?.db_type)
+  if (dst?.db_type === 'xugu') dataMigrate.validateData = false
   dataMigrate.charInLength = dst?.db_type === 'dameng' || dst?.db_type === 'oracle'
 })
 
@@ -1332,43 +1338,50 @@ async function startDataMigration() {
     Message.error('请选择目标 Schema')
     return
   }
+  const checkBeforeSubmit = !isMySQLXugu.value
   dataMigrate.running = true
   dataMigrate.finished = false
-  dataMigrationChecking.value = true
-  dataMigrate.logs = ['[INFO] 正在检查迁移条件…']
+  dataMigrationChecking.value = checkBeforeSubmit
+  dataMigrate.logs = checkBeforeSubmit ? ['[INFO] 正在检查迁移条件…'] : []
   dataMigrate.currentJobId = ''
   dataMigrateResultTab.value = 'logs'
   pgSubmissions.data = null
-  let phaseStartedAt: number | undefined = performance.now()
+  let phaseStartedAt: number | undefined
   try {
-    if (isPGPreflightSelection('data')) {
-      dataMigrate.logs.push('[INFO] 正在执行迁移预检…')
-      if (!preflightCanStart(await ensurePGCheck('data'))) {
-        dataMigrate.logs.push(`[WARN] 迁移预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
+    if (checkBeforeSubmit) {
+      phaseStartedAt = performance.now()
+      const usesPGCheck = isPGPreflightSelection('data')
+      if (usesPGCheck) {
+        dataMigrate.logs.push('[INFO] 正在执行迁移预检…')
+        if (!preflightCanStart(await ensurePGCheck('data'))) {
+          dataMigrate.logs.push(`[WARN] 迁移预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
+          dataMigrate.running = false
+          return
+        }
+      }
+      if (!isDamengNative.value && !usesPGCheck) {
+        if (!preflightCanStart(await ensurePartitionCheck())) {
+          const reason = partitionCheckError.value ? `[ERROR] ${partitionCheckError.value}` : '[WARN] 分区兼容性检查未通过'
+          dataMigrate.logs.push(`${reason}，尚未启动任务。处理后再次点击开始迁移。此次检查${elapsedLogTime(phaseStartedAt)}`)
+          dataMigrate.running = false
+          return
+        }
+      }
+      if (isDamengNative.value && !preflightCanStart(await runNativeCheck())) {
+        dataMigrate.logs.push(`[WARN] 达梦全对象预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
         dataMigrate.running = false
         return
       }
-    }
-    if (!isDamengNative.value && !isPGPreflightSelection('data')) {
-      if (!preflightCanStart(await ensurePartitionCheck())) {
-        const reason = partitionCheckError.value ? `[ERROR] ${partitionCheckError.value}` : '[WARN] 分区兼容性检查未通过'
-        dataMigrate.logs.push(`${reason}，尚未启动任务。处理后再次点击开始迁移。此次检查${elapsedLogTime(phaseStartedAt)}`)
-        dataMigrate.running = false
-        return
+      dataMigrate.logs.push(`[INFO] 迁移条件检查完成，${elapsedLogTime(phaseStartedAt)}`)
+      phaseStartedAt = undefined
+      const blockedTables = dataPartitionCheck.value?.tables.filter(table => table.status === 'blocked') ?? []
+      if (blockedTables.length) {
+        dataMigrate.logs.push(`[WARN] 分区兼容性检查阻止 ${blockedTables.length} 张表：${blockedTables.map(table => table.source_table).join('、')}；将跳过这些表及其依赖对象，其余表继续迁移。`)
       }
+      dataMigrationChecking.value = false
+    } else {
+      clearPartitionCheck()
     }
-    if (isDamengNative.value && !preflightCanStart(await runNativeCheck())) {
-      dataMigrate.logs.push(`[WARN] 达梦全对象预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
-      dataMigrate.running = false
-      return
-    }
-    dataMigrate.logs.push(`[INFO] 迁移条件检查完成，${elapsedLogTime(phaseStartedAt)}`)
-    phaseStartedAt = undefined
-    const blockedTables = dataPartitionCheck.value?.tables.filter(table => table.status === 'blocked') ?? []
-    if (blockedTables.length) {
-      dataMigrate.logs.push(`[WARN] 分区兼容性检查阻止 ${blockedTables.length} 张表：${blockedTables.map(table => table.source_table).join('、')}；将跳过这些表及其依赖对象，其余表继续迁移。`)
-    }
-    dataMigrationChecking.value = false
     const submitted = preparePGSubmission('data')
     if (selectedSrc.value && selectedDst.value) {
       dataExecutionRoute.value = {
@@ -1548,7 +1561,7 @@ const viewMigrate = reactive({
 })
 
 const vmSelectedSrc = computed(() => connections.value.find((c) => c.id === viewMigrate.srcConnId))
-const viewIsOscarMySQL = computed(() => isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
+const viewOmitsOwner = computed(() => vmSelectedDst.value?.db_type === 'xugu' || isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
 const vmSelectedDst = computed(() => connections.value.find((c) => c.id === viewMigrate.dstConnId))
 
 const vmFilteredRows = computed(() => {
@@ -1668,7 +1681,7 @@ async function handleMigrateViews() {
       src_database: viewMigrate.srcDatabase || undefined,
       target_schema: viewMigrate.dstSchema || undefined,
       lower_case_names: viewMigrate.lowerCaseNames,
-      change_owner: !viewIsOscarMySQL.value && viewMigrate.changeOwner,
+      change_owner: !viewOmitsOwner.value && viewMigrate.changeOwner,
       strip_view_schemas: viewMigrate.stripViewSchemas || undefined,
     })
     viewMigrate.jobId = res.data.job_id ?? ''
@@ -1727,14 +1740,18 @@ const objLogContainer = ref<HTMLElement | null>(null)
 
 const omSelectedSrc = computed(() => connections.value.find((c) => c.id === objMigrate.srcConnId))
 const omSelectedDst = computed(() => connections.value.find((c) => c.id === objMigrate.dstConnId))
-const objectOmitsOwnerAndDistribution = computed(() => oscarOmitsOwnerAndDistribution(omSelectedSrc.value, omSelectedDst.value))
+const objectOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(omSelectedSrc.value, omSelectedDst.value))
 
 const objectSupportsTriggers = computed(() => supportedPairs.value.some(pair => pair.source === omSelectedSrc.value?.db_type && pair.target === omSelectedDst.value?.db_type && pair.supports_triggers))
 const objectSupportsChecks = computed(() => supportedPairs.value.some(pair => pair.source === omSelectedSrc.value?.db_type && pair.target === omSelectedDst.value?.db_type && pair.supports_check_constraints))
 const objectTypeOptions = computed(() => OBJECT_TYPE_OPTIONS.filter(option =>
+  (option.value !== 'sequences' || omSelectedDst.value?.db_type !== 'xugu') &&
   (option.value !== 'triggers' || objectSupportsTriggers.value) &&
   (option.value !== 'check_constraints' || objectSupportsChecks.value)
 ).map(option => option.value === 'sequences' && omSelectedDst.value?.db_type === 'oracle' ? { ...option, label: '序列与自动编号' } : option))
+watch(() => omSelectedDst.value?.db_type, target => {
+  if (target === 'xugu') objMigrate.objects = objMigrate.objects.filter(kind => kind !== 'sequences')
+})
 watch(objectSupportsChecks, supported => { if (!supported) objMigrate.objects = objMigrate.objects.filter(kind => kind !== 'check_constraints') })
 watch(objectSupportsTriggers, supported => { if (!supported) objMigrate.objects = objMigrate.objects.filter(kind => kind !== 'triggers') })
 

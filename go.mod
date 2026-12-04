@@ -3,6 +3,7 @@ module dbgold
 go 1.25.5
 
 require (
+	gitee.com/XuguDB/go-xugu-driver v1.0.16
 	gitee.com/chunanyong/dm v1.8.23
 	gitee.com/opengauss/openGauss-connector-go-pq v1.0.7
 	github.com/gin-gonic/gin v1.10.0
@@ -85,5 +86,7 @@ require (
 	modernc.org/memory v1.5.0 // indirect
 	modernc.org/sqlite v1.23.1 // indirect
 )
+
+replace gitee.com/XuguDB/go-xugu-driver => ./third_party/go-xugu-driver
 
 replace gitee.com/chunanyong/dm => ./third_party/dm

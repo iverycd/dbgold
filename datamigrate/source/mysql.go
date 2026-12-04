@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -43,12 +44,14 @@ func (c ConnPoolConfig) applyTo(db *sql.DB) {
 // MySQLReader 实现 Reader 接口，连接到 MySQL 数据库
 type MySQLReader struct {
 	oracleTarget    bool
+	xuguTarget      bool
 	damengTarget    bool
 	db              *sql.DB
 	dbName          string
 	snapshotTx      *sql.Tx
 	snapshotTables  []string
 	snapshotCursors map[string]*snapshotCursor
+	xuguReadPlans   sync.Map // table name -> mysqlXuguReadPlan
 }
 
 type snapshotCursor struct {
@@ -297,6 +300,9 @@ func (r *MySQLReader) ListTables(ctx context.Context) ([]string, error) {
 }
 
 func (r *MySQLReader) GetTableDDLInfo(ctx context.Context, table string) (*TableDDLInfo, error) {
+	if r.xuguTarget {
+		return r.xuguTableInfo(ctx, table)
+	}
 	if r.oracleTarget {
 		return r.oracleTableInfo(ctx, table)
 	}
@@ -407,7 +413,7 @@ func (r *MySQLReader) GetPrimaryKeys(ctx context.Context) ([]IndexInfo, error) {
 }
 
 func (r *MySQLReader) ReadPage(ctx context.Context, table string, pkCols []string, offset, limit int64) ([]string, []string, [][]interface{}, error) {
-	if r.oracleTarget {
+	if r.rawMySQLValues() {
 		return r.readOraclePage(ctx, table, pkCols, offset, limit)
 	}
 	if r.snapshotTx != nil && len(pkCols) == 0 {
@@ -554,7 +560,7 @@ func (r *MySQLReader) closeSnapshotCursors() {
 }
 
 func (r *MySQLReader) GetSequences(ctx context.Context) ([]SequenceInfo, error) {
-	if r.oracleTarget {
+	if r.rawMySQLValues() {
 		return r.oracleSequences(ctx)
 	}
 	// 大库（数千表/数万列）场景下，TABLES JOIN COLUMNS 的单条查询会极慢（最慢达 1 小时），
@@ -751,7 +757,7 @@ func (r *MySQLReader) GetTableSourceDDL(ctx context.Context, table string) (stri
 }
 
 func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
-	if r.oracleTarget {
+	if r.rawMySQLValues() {
 		return r.oracleForeignKeys(ctx)
 	}
 	// 大库场景下 KEY_COLUMN_USAGE JOIN REFERENTIAL_CONSTRAINTS 的单条查询很慢，
@@ -1118,7 +1124,7 @@ func (r *MySQLReader) GetTriggerCount(ctx context.Context) (int, error) {
 // CountRows 返回指定表的行数
 func (r *MySQLReader) CountRows(ctx context.Context, table string) (int64, error) {
 	quotedTable := mysqlOracleIdent(table)
-	if r.oracleTarget {
+	if r.rawMySQLValues() {
 		quotedTable = mysqlOracleIdent(r.dbName) + "." + quotedTable
 	}
 	var count int64

@@ -147,25 +147,26 @@
                 </a-row>
                 <a-space wrap>
                   <a-checkbox v-if="nativeDamengRows.length" v-model="options.overwrite_existing">达梦同库：覆盖目标同名对象（删除重建，默认关闭）</a-checkbox>
-                  <a-checkbox v-model="options.validate_data" :disabled="options.migrate_content === 'schema_only'">迁移后校验数据内容</a-checkbox>
-                  <a-select v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
+                  <a-checkbox v-model="options.validate_data" :disabled="options.migrate_content === 'schema_only' || hasXuguRows">迁移后校验数据内容</a-checkbox>
+                  <a-select v-if="!onlyXuguRows" v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
                     <a-option value="default">MySQL 触发器：支持的目标默认开启</a-option>
                     <a-option value="on">MySQL 触发器：支持的目标全部开启</a-option>
                     <a-option value="off">MySQL 触发器：全部关闭</a-option>
                   </a-select>
                   <a-checkbox v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写）</a-checkbox>
-                  <a-checkbox v-if="!onlyOscarRowsWithoutOwnerOrDistribution" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle）</a-checkbox>
+                  <a-checkbox v-if="!omitBatchOwnerAndDistribution" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle、虚谷）</a-checkbox>
                   <a-checkbox v-if="validateResult.rows.some(row => row.supported && row.dst_db_type === 'oscar')" v-model="options.oscar_change_owner">Oscar：更改对象 owner 为 Schema 同名角色</a-checkbox>
-                  <a-checkbox v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
-                  <a-checkbox v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
-                  <a-checkbox v-if="!onlyOscarRowsWithoutOwnerOrDistribution" v-model="options.distributed">分布式模式（Oracle 不适用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
+                  <a-checkbox v-if="!omitBatchOwnerAndDistribution" v-model="options.distributed">分布式模式（Oracle、虚谷不适用）</a-checkbox>
                 </a-space>
+                <a-alert v-if="hasXuguRows" type="info" style="margin-top: 12px">虚谷目标自动核对行数。逐行内容校验仅能在所有目标均支持时启用。</a-alert>
                 <a-alert v-if="options.validate_data" type="info" style="margin-top: 12px">全量读取各迁移对的源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</a-alert>
               </a-form>
             </a-collapse-item>
           </a-collapse>
 
-          <a-alert v-if="options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
+          <a-alert v-if="!onlyXuguRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
           <a-alert v-if="nativeDamengRows.length" type="info">达梦同库行执行整个 Schema 的全部对象与数据迁移，自动保留原生定义与大小写。共享转换选项对这些行不生效；每行执行前重新预检，阻止项会记录到任务报告。源库需停写，目标 Schema 需提前创建。</a-alert>
           <a-card v-if="pgMySQLRows.length" title="PG → MySQL 对象排除（按 Excel 行生效）" size="small">
             <a-alert type="info">上面的校验只检查迁移组合。每行启动时都会执行完整兼容预检，阻止项会保存在任务报告中。可根据报告明确排除独立对象或整表后重新提交；排除后仍会重新检查依赖。源 schema 可使用 Excel 可选列 source_schema 指定，未填时为 public。</a-alert>
@@ -336,9 +337,13 @@ const exclusionKinds = [
   { value: 'view', label: '视图' }, { value: 'routine', label: '函数/过程' }, { value: 'trigger', label: '触发器' }, { value: 'sequence', label: '独立序列' },
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
-const onlyOscarRowsWithoutOwnerOrDistribution = computed(() => {
-  const rows = validateResult.value?.rows.filter(row => row.supported) ?? []
-  return rows.length > 0 && rows.every(row => row.src_db_type === 'oscar' && (row.dst_db_type === 'mysql' || row.dst_db_type === 'dameng'))
+const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const hasXuguRows = computed(() => supportedRows.value.some(row => row.dst_db_type === 'xugu'))
+const onlyXuguRows = computed(() => supportedRows.value.length > 0 && supportedRows.value.every(row => row.dst_db_type === 'xugu'))
+watch(hasXuguRows, present => { if (present) options.validate_data = false })
+const omitBatchOwnerAndDistribution = computed(() => {
+  const rows = supportedRows.value
+  return rows.length > 0 && rows.every(row => row.dst_db_type === 'xugu' || row.src_db_type === 'oscar' && (row.dst_db_type === 'mysql' || row.dst_db_type === 'dameng'))
 })
 const canSelectDamengWriteStrategy = computed(() =>
   options.migrate_content !== 'schema_only' &&

@@ -55,7 +55,7 @@
         </a-form-item>
         <a-form-item label="数据库类型" field="src_db_type" :rules="[{ required: true, message: '请选择数据库类型' }]">
           <a-select v-model="form.src_db_type" placeholder="选择数据库类型">
-            <a-option v-for="o in DB_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</a-option>
+            <a-option v-for="o in SOURCE_DB_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</a-option>
           </a-select>
         </a-form-item>
 
@@ -250,8 +250,11 @@ const DB_OPTIONS = [
   { value: 'vastbase', label: 'Vastbase（海量数据库）' },
   { value: 'gbase', label: 'GBase（PG兼容）' },
   { value: 'kingbase', label: 'Kingbase（人大金仓）' },
+  { value: 'xugu', label: 'Xugu（虚谷数据库）' },
   { value: 'oscar', label: 'Oscar（神通数据库）' },
 ]
+
+const SOURCE_DB_OPTIONS = DB_OPTIONS.filter(option => option.value !== 'xugu')
 
 const defaultPortMap: Record<string, number> = {
   mysql: 3306,
@@ -266,6 +269,7 @@ const defaultPortMap: Record<string, number> = {
   gbase: 15400,
   kingbase: 54321,
   oscar: 2003,
+  xugu: 5138,
 }
 
 const defaultForm = (): TicketForm => ({

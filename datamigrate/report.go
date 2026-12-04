@@ -91,6 +91,8 @@ func recordMetadataFailure(category *CategoryReport, err error) {
 
 // MigrationReport 完整迁移报告
 type MigrationReport struct {
+	// Preserved when reading reports from the earlier Xugu opt-in trim mode.
+	XuguTrimTrailingSpaces  bool                                 `json:"xugu_trim_trailing_spaces,omitempty"`
 	SpatialCapabilities     *target.PGSpatialCapabilities        `json:"spatial_capabilities,omitempty"`
 	TargetDependencies      []OracleMySQLDependencyResult        `json:"target_dependencies,omitempty"`
 	PartitionMigration      *PartitionPreflight                  `json:"partition_migration,omitempty"`

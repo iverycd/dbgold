@@ -9,6 +9,7 @@ import (
 	"dbgold/driver/oscar"
 	"dbgold/driver/postgres"
 	"dbgold/driver/sqlserver"
+	"dbgold/driver/xugu"
 	"fmt"
 )
 
@@ -36,6 +37,8 @@ func NewDriver(dbType string) (Driver, error) {
 		return postgres.New(), nil
 	case "kingbase":
 		return postgres.New(), nil
+	case "xugu":
+		return xugu.New(), nil
 	case "oscar":
 		return oscar.New(), nil
 	default:

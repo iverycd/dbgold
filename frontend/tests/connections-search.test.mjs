@@ -97,6 +97,20 @@ test('SQL Server instance mode follows the host and preserves the saved port', a
   assert.equal(view.isSQLServerInstance(connection(1, { host: 'db\\Sql2012' })), false)
 })
 
+test('a new Xugu connection saves the selected database and its default port', async t => {
+  assert.match(descriptor.template.content, /<a-option value="xugu">/)
+  const { view } = setup(t)
+  view.openCreate()
+  Object.assign(view.form, { db_type: 'xugu', name: 'Warehouse', host: 'xg', database: 'WarehouseDB', username: 'APP' })
+  await Vue.nextTick()
+  assert.equal(view.form.port, 5138)
+  await view.handleSubmit(closed => assert.equal(closed, true))
+  const saved = view.connections.value[0]
+  assert.equal(saved.db_type, 'xugu')
+  assert.equal(saved.database, 'WarehouseDB')
+  assert.equal(saved.port, 5138)
+})
+
 test('entering instance mode after clearing the port supplies a valid API port', async t => {
   const { view } = setup(t)
   view.openEdit(connection(42, { db_type: 'sqlserver', host: 'db', port: 51433 }))

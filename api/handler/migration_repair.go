@@ -40,6 +40,10 @@ func ownedRepairJob(c *gin.Context, write bool) (*store.DataMigrationJob, bool) 
 		c.JSON(404, gin.H{"error": "任务不存在"})
 		return nil, false
 	}
+	if write && j.DstDBType == "xugu" {
+		repairError(c, fmt.Errorf("虚谷迁移台账供查看，暂不支持自动修复或接续迁移"))
+		return nil, false
+	}
 	if write && j.Status == "running" {
 		repairError(c, fmt.Errorf("原迁移仍在运行，暂不能修复"))
 		return nil, false
@@ -51,13 +55,19 @@ func connectionFingerprint(c *store.Connection) string {
 }
 func migrationScope(c *store.Connection, schema string) string {
 	family := c.DBType
+	database := c.Database
 	if source.IsPGFamily(family) {
 		family = "postgres"
+	}
+	if family == "xugu" {
+		// With a case-insensitive catalog, callers can spell the same
+		// namespace differently. Serialize those jobs on one lock.
+		database, schema = strings.ToLower(database), strings.ToLower(schema)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	addresses, _ := net.DefaultResolver.LookupIPAddr(ctx, c.Host)
-	return repair.Hash([]any{family, canonicalMigrationHost(c.Host, addresses), c.Port, c.Database, schema})
+	return repair.Hash([]any{family, canonicalMigrationHost(c.Host, addresses), c.Port, database, schema})
 }
 func canonicalMigrationHost(host string, addresses []net.IPAddr) string {
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {

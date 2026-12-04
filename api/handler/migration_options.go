@@ -6,6 +6,13 @@ import (
 	"strings"
 )
 
+func validateObjectMigrationOptions(src, dst string, objects []string) error {
+	if dst == "xugu" && slices.Contains(objects, "sequences") {
+		return fmt.Errorf("虚谷自增列随建表迁移，暂不支持单独迁移序列")
+	}
+	return validateCheckConstraintMigration(src, dst, objects)
+}
+
 func validateCheckConstraintMigration(src, dst string, objects []string) error {
 	if !slices.Contains(objects, "check_constraints") {
 		return nil
@@ -21,7 +28,7 @@ func validateCheckConstraintMigration(src, dst string, objects []string) error {
 // resolveChangeOwner preserves explicit choices, including false. Only PostgreSQL
 // compatible targets default to changing the owner to the schema's namesake role.
 func resolveChangeOwner(targetType string, requested *bool) bool {
-	if targetType == "oracle" {
+	if targetType == "oracle" || targetType == "xugu" {
 		return false
 	}
 	if requested != nil {
@@ -36,10 +43,17 @@ func resolveChangeOwner(targetType string, requested *bool) bool {
 }
 
 func resolveOwnerAndDistribution(src, dst string, changeOwner, distributed bool) (bool, bool) {
-	if src == "oscar" && (dst == "mysql" || dst == "dameng") {
+	if dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
 		return false, false
 	}
 	return changeOwner, distributed
+}
+
+func validateXuguContentScan(target string, enabled bool) error {
+	if target == "xugu" && enabled {
+		return fmt.Errorf("虚谷目标支持行数核对，暂不支持逐行内容校验")
+	}
+	return nil
 }
 
 func validateViewMigration(src, dst string) error {
@@ -97,6 +111,12 @@ func resolveDamengWriteStrategy(requested, src, dst, content string) string {
 // JSON binding checks the enum. Preflight and start share the same resolution;
 // a mixed Excel batch instead ignores its common option on ineligible rows.
 func (req *startDataMigrationRequest) resolveCopyStrategies(src, dst, content string) error {
+	if err := validateXuguContentScan(dst, req.ValidateData); err != nil {
+		return err
+	}
+	if dst == "xugu" {
+		req.CharInLength, req.UseNvarchar2, req.Distributed = false, false, false
+	}
 	write := resolveDamengWriteStrategy(req.DamengWriteStrategy, src, dst, content)
 	if write == "" && req.DamengWriteStrategy != "" {
 		if src != "mysql" || dst != "dameng" {

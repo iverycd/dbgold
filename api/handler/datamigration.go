@@ -107,6 +107,7 @@ var supportedPairs = []SupportedPair{
 	{Source: "gbase", Target: "dameng"},
 	{Source: "seabox", Target: "dameng"},
 	{Source: "kingbase", Target: "dameng"},
+	{Source: "mysql", Target: "xugu"},
 	{Source: "mysql", Target: "oscar"},
 	{Source: "sqlserver", Target: "oscar"},
 	{Source: "oracle", Target: "oscar"},
@@ -593,7 +594,7 @@ func StartObjectMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := validateCheckConstraintMigration(srcConn.DBType, dstConn.DBType, req.MigrateObjects); err != nil {
+	if err := validateObjectMigrationOptions(srcConn.DBType, dstConn.DBType, req.MigrateObjects); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -815,6 +816,9 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 			dsn = buildDSN(&selected)
 		}
 	}
+	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "xugu" {
+		return source.NewMySQLForXugu(dsn, db, pool)
+	}
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "sqlserver" {
 		return source.NewMySQLForSQLServer(dsn, db, pool)
 	}
@@ -887,6 +891,8 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 	case "gaussdb":
 		// GaussDB 需 opengauss 驱动，其余逻辑与 PG 一致
 		return source.NewPostgresProduct(conn.DBType, "opengauss", dsn, srcDatabase, pool)
+	case "xugu":
+		return nil, fmt.Errorf("虚谷暂不支持作为迁移源库")
 	default: // mysql
 		return source.NewMySQL(dsn, db, pool)
 	}
@@ -935,6 +941,11 @@ func buildDstWriter(dstConn *store.Connection, targetSchema string, pool target.
 		return target.NewPostgresCompatible(dstDSN, targetSchema, "seabox", pool)
 	case "mysql":
 		return target.NewMySQL(dstDSN, targetSchema, pool)
+	case "xugu":
+		if err := validateXuguConnection(dstConn); err != nil {
+			return nil, err
+		}
+		return target.NewXuguWriter(dstDSN, targetSchema, pool)
 	case "oscar":
 		return target.NewOscar(dstDSN, dstConn.Username, dstConn.Password, targetSchema, pool)
 	default: // postgres

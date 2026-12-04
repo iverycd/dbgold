@@ -111,10 +111,15 @@ func (r *MySQLReader) StreamPartitionRows(ctx context.Context, table string, bat
 			}
 		}
 	}
-	if r.oracleTarget {
-		normalize = nil // Oracle/SQL Server preserve raw decimals, dates and NUL.
+	if r.rawMySQLValues() {
+		normalize = nil // Raw readers preserve decimals, dates and NUL.
 	}
-	return streamPartitionQuery(ctx, r, "SELECT * FROM "+mysqlOracleIdent(r.dbName)+"."+mysqlOracleIdent(table), batchSize, nil, normalize, consume)
+	plan, err := r.mysqlCopyReadPlan(ctx, table)
+	if err != nil {
+		return err
+	}
+	query := "SELECT " + plan.projection + " FROM " + mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
+	return streamPartitionQuery(ctx, r, query, batchSize, nil, normalize, plan.decodeStream(consume))
 }
 
 // QueryContext deliberately uses the captured MySQL transaction when present.

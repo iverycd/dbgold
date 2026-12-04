@@ -82,7 +82,13 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool
 		}
 		write := func() {
 			if err := m.copyTableBatch(ctx, dstTable, mapped, types, rows); err != nil {
-				fail(err, fmt.Sprintf("表 %s 第 %d 批写入失败: %s", table, batch, formatDataWriteError(err)))
+				diagnostic := fmt.Sprintf("表 %s 第 %d 批写入失败: %s", table, batch, formatDataWriteError(err))
+				if m.isMySQLXugu() {
+					// The task-level cause must keep this page number and the
+					// underlying connection error used for classification.
+					err = fmt.Errorf("表 %s 第 %d 批写入失败: %w", table, batch, err)
+				}
+				fail(err, diagnostic)
 			} else {
 				m.log.Dataf("迁移 %s: 第 %d 批 (%d 行) ... OK", table, batch, len(rows))
 			}
@@ -98,7 +104,7 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool
 		return context.Cause(ctx)
 	}
 	scan := func(span *source.MySQLScanRange) {
-		if err := reader.StreamMySQLTable(ctx, table, span, m.cfg.PageSize, consume); err != nil {
+		if err := reader.StreamMySQLTable(ctx, table, span, m.copyPageSize(), consume); err != nil {
 			fail(err, fmt.Sprintf("读取数据失败 [%s]: %v", table, err))
 		}
 	}

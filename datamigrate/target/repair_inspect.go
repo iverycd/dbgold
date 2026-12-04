@@ -26,6 +26,16 @@ func inspectColumns(ctx context.Context, w Writer, table string) ([]source.Colum
 	var query string
 	args := []any{schema, table}
 	switch a.family {
+	case "xugu":
+		physical, err := readXuguColumns(ctx, a.db, schema, table)
+		if err != nil {
+			return nil, err
+		}
+		cols := make([]source.ColumnInfo, len(physical))
+		for i, c := range physical {
+			cols[i] = c.ColumnInfo
+		}
+		return cols, nil
 	case "postgres":
 		query = `SELECT column_name,CASE WHEN data_type='USER-DEFINED' AND udt_name='geometry' THEN 'geometry' ELSE data_type END,COALESCE(character_maximum_length,0),COALESCE(numeric_precision,0),COALESCE(numeric_scale,0),is_nullable,column_default,CASE WHEN column_default LIKE 'nextval(%' OR COALESCE(row_to_json(c)->>'is_identity','NO')='YES' THEN 'auto_increment' ELSE '' END,ordinal_position,COALESCE(datetime_precision,0),CASE WHEN COALESCE(row_to_json(c)->>'is_generated','NEVER')='ALWAYS' THEN COALESCE(row_to_json(c)->>'generation_expression','generated') ELSE '' END FROM information_schema.columns c WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`
 	case "mysql":
@@ -346,6 +356,8 @@ func InspectRepair(ctx context.Context, w Writer, obj repair.Object) (repair.Ver
 func inspectOrdinaryTable(ctx context.Context, a repairTarget, schema, table string) (bool, error) {
 	q := ""
 	switch a.family {
+	case "xugu":
+		q = xuguTableExists
 	case "postgres":
 		q = `SELECT COUNT(*) FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relname=$2 AND t.relkind IN ('r','p')`
 	case "mysql":

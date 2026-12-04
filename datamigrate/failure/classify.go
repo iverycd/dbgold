@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	xugu "gitee.com/XuguDB/go-xugu-driver"
 	"gitee.com/chunanyong/dm"
 	mysql "github.com/go-sql-driver/mysql"
 	oranetwork "github.com/sijms/go-ora/v2/network"
@@ -50,6 +51,11 @@ func IsTaskError(err error) bool {
 		if strings.HasPrefix(code, "08") || strings.HasPrefix(code, "28") || code == "57P01" || code == "57P02" || code == "57P03" {
 			return true
 		}
+	}
+	// The native Xugu driver exposes a SQLState field, not an accessor.
+	var xuguError *xugu.ServerError
+	if errors.As(err, &xuguError) && xuguError != nil && strings.HasPrefix(xuguError.SQLState, "08") {
+		return true
 	}
 	var op *net.OpError
 	var dns *net.DNSError

@@ -11,6 +11,8 @@ import (
 // It neither opens/closes db nor executes DDL or evaluates source expressions.
 func ReadPartitionMetadata(ctx context.Context, db *sql.DB, product, schema, table string, versions ...string) (*PartitionSpec, error) {
 	switch product {
+	case "xugu":
+		return readXuguPartitionMetadata(ctx, db, schema, table)
 	case "mysql":
 		return (&MySQLReader{db: db, dbName: schema}).PartitionMetadata(ctx, table)
 	case "oracle":
@@ -100,6 +102,9 @@ func countPartitionRows(ctx context.Context, db partitionQueryer, product, schem
 		}
 		for _, part := range current.Partitions {
 			if part.Subpartition != nil {
+				if product == "xugu" && (nested || part.Subpartition.Method != "HASH" || len(part.Subpartition.Partitions) != 1 || part.Subpartition.Partitions[0].XuguTemplateName == "" || part.Subpartition.Partitions[0].Name != part.Name) {
+					return fmt.Errorf("虚谷二级物理计数需要单桶模板与所属父分区")
+				}
 				if err := visit(part.Subpartition, true); err != nil {
 					return err
 				}
@@ -120,6 +125,9 @@ func countPartitionRows(ctx context.Context, db partitionQueryer, product, schem
 			switch product {
 			case "mysql":
 				query = "SELECT COUNT(*) FROM " + mysqlOracleIdent(schema) + "." + mysqlOracleIdent(table) + " PARTITION (" + mysqlOracleIdent(part.Name) + ")"
+			case "xugu":
+				// For a one-bucket template, its parent slice is exactly one physical leaf.
+				query = "SELECT COUNT(*) FROM " + qualified(schema, table) + " PARTITION (" + QuotePGIdent(part.Name) + ")"
 			case "oracle", "dameng":
 				kind := "PARTITION"
 				if nested {

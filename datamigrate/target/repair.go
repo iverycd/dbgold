@@ -26,6 +26,8 @@ type repairTarget struct {
 
 func repairAccess(w Writer) (repairTarget, error) {
 	switch v := w.(type) {
+	case *XuguWriter:
+		return repairTarget{v.db, v.schema, "xugu"}, nil
 	case *PostgresWriter:
 		return repairTarget{v.db, v.schema, "postgres"}, nil
 	case *GBaseWriter:
@@ -65,6 +67,8 @@ func ResolveRepairSchema(ctx context.Context, w Writer) (string, error) {
 	}
 	q := "SELECT current_schema()"
 	switch a.family {
+	case "xugu":
+		q = "SHOW CURRENT SCHEMA"
 	case "mysql":
 		q = "SELECT DATABASE()"
 	case "sqlserver":
@@ -89,6 +93,8 @@ func ResolveRepairSchema(ctx context.Context, w Writer) (string, error) {
 
 func setRepairSchema(w Writer, schema string) {
 	switch v := w.(type) {
+	case *XuguWriter:
+		v.schema = schema
 	case *PostgresWriter:
 		v.schema = schema
 	case *GBaseWriter:
