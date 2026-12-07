@@ -105,6 +105,69 @@ func TestMySQLXuguViewConversion(t *testing.T) {
 	}
 }
 
+func TestMySQLXuguSelectedViewsStripConvertUsingUTF8MB4(t *testing.T) {
+	r, w, m := partialMigrationFixture("mysql", "xugu", "", false)
+	m.writer = &xuguRecordingWriter{partialMigrationWriter: w}
+	m.dmSourceSchema = "MixedDB"
+	m.cfg.TargetSchema = "Dst"
+	m.cfg.CaptureRepair = true
+	const definition = `SELECT CONVERT((convert(IFNULL(LeftAccount.KeyGuid, 'none') USING UTF8MB4)) USING utf8mb4) AS LinkGuid,
+		'leave CONVERT(v USING utf8mb4)' AS Marker
+		FROM MixedDB.A AS LeftAccount
+		LEFT JOIN MixedDB.Z ON CONVERT(LeftAccount.KeyGuid USING utf8mb4) = CONVERT(MixedDB.Z.KeyGuid USING utf8mb4)
+		WHERE CONVERT(LeftAccount.KeyGuid USING utf8mb4) = CONVERT('保''留' USING UTF8MB4)`
+	r.views = []source.ViewInfo{
+		{ViewName: "Dependent", Definition: `SELECT LinkGuid FROM DepositRefund`},
+		{ViewName: "DepositRefund", Definition: definition},
+		{ViewName: "Unsupported", Definition: `SELECT CONVERT(KeyGuid USING latin1) AS LinkGuid FROM A`},
+	}
+	m.cfg.ViewNames = []string{"Dependent", "DepositRefund", "Unsupported"}
+	report, results := m.RunSelectedViews(t.Context())
+	require.Equal(t, 2, report.Views.Success, "%+v", results)
+	require.Equal(t, 1, report.Views.Failed)
+	require.Len(t, report.Views.Items, 1)
+	require.Equal(t, "unsupported", report.Views.Items[0].Stage)
+	require.Equal(t, r.views[2].Definition, report.Views.Items[0].SourceDDL)
+	require.Empty(t, report.Views.Items[0].DDL)
+	require.Len(t, w.views, 2)
+	require.Equal(t, "depositrefund", w.views[0].ViewName)
+	require.Equal(t, "dependent", w.views[1].ViewName)
+	require.Contains(t, w.views[1].Definition, `FROM "Dst"."depositrefund"`)
+	for _, result := range results {
+		if result.SourceName != "DepositRefund" {
+			continue
+		}
+		for _, fragment := range []string{
+			`CREATE OR REPLACE VIEW "Dst"."depositrefund"`, `(((COALESCE("LeftAccount"."keyguid", 'none')))) AS "linkguid"`,
+			`FROM "Dst"."a" AS "LeftAccount"`, `LEFT JOIN "Dst"."z"`,
+			`"LeftAccount"."keyguid"`, `"Dst"."z"."keyguid"`, `WHERE`, `'保''留'`,
+			`'leave CONVERT(v USING utf8mb4)'`,
+		} {
+			require.Contains(t, result.DDL, fragment)
+		}
+		require.Equal(t, 1, strings.Count(strings.ToUpper(result.DDL), "USING UTF8MB4"))
+		return
+	}
+	t.Fatal("missing target DDL for DepositRefund")
+}
+
+func TestMySQLXuguViewRejectsOtherConvertForms(t *testing.T) {
+	_, w, m := partialMigrationFixture("mysql", "xugu", "", false)
+	m.writer = &xuguRecordingWriter{partialMigrationWriter: w}
+	for _, tc := range []struct {
+		name, expression string
+	}{
+		{"other charset", `CONVERT('plain' USING latin1)`},
+		{"type cast", `CONVERT('42', SIGNED)`},
+		{"generic function", "`convert`('plain', 'utf8mb4')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := m.prepareView(t.Context(), source.ViewInfo{Definition: "SELECT " + tc.expression + " AS V FROM A"})
+			require.Error(t, err)
+		})
+	}
+}
+
 type xuguCountFixture struct{ *partialMigrationReader }
 
 type xuguPartitionPreflightReader struct {

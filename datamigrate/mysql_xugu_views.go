@@ -25,6 +25,8 @@ func (r *mysqlViewRewriter) xuguNode(node ast.Node) (ast.Node, bool) {
 		switch {
 		case n.Schema.O != "":
 			r.err = fmt.Errorf("虚谷视图不支持源函数 %s.%s", n.Schema.O, n.FnName.O)
+		case isMySQLConvertUsingUTF8MB4(n):
+			return &ast.ParenthesesExpr{Expr: n.Args[0]}, true
 		case n.FnName.L == "ifnull" && len(n.Args) == 2:
 			n.FnName = ast.NewCIStr("COALESCE")
 		case n.FnName.L == "coalesce":
@@ -58,6 +60,19 @@ func (r *mysqlViewRewriter) xuguNode(node ast.Node) (ast.Node, bool) {
 		}
 	}
 	return node, r.err == nil
+}
+
+func isMySQLConvertUsingUTF8MB4(n *ast.FuncCallExpr) bool {
+	if n.FnName.L != "convert" || len(n.Args) != 2 {
+		return false
+	}
+	arg, ok := n.Args[1].(ast.ValueExpr)
+	// The parser synthesizes the USING charset token with an empty charset.
+	if !ok || arg.GetType().GetCharset() != "" {
+		return false
+	}
+	charset, ok := arg.GetValue().(string)
+	return ok && strings.EqualFold(charset, "utf8mb4")
 }
 
 func xuguViewPredicate(e ast.ExprNode) bool {
