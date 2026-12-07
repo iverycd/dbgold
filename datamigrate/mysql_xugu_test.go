@@ -121,6 +121,7 @@ type xuguPartitionPreflightReader struct {
 	onPrepare       func()
 	readForeignKeys func(context.Context) ([]source.FKInfo, error)
 	identityCheck   func(*source.TableDDLInfo) error
+	numericCheck    func(string, []source.MySQLXuguNumericLimit) error
 }
 
 func (r *xuguPartitionPreflightReader) PartitionRoots(context.Context) (map[string]string, error) {
@@ -184,6 +185,13 @@ func (r *xuguPartitionPreflightReader) PrepareMySQLXuguRead(info *source.TableDD
 func (r *xuguPartitionPreflightReader) ValidateMySQLXuguIdentityData(_ context.Context, info *source.TableDDLInfo) error {
 	if r.identityCheck != nil {
 		return r.identityCheck(info)
+	}
+	return nil
+}
+
+func (r *xuguPartitionPreflightReader) ValidateMySQLXuguNumericData(_ context.Context, table string, limits []source.MySQLXuguNumericLimit) error {
+	if r.numericCheck != nil {
+		return r.numericCheck(table, limits)
 	}
 	return nil
 }
@@ -399,6 +407,62 @@ func TestMySQLXuguIdentityPreflight(t *testing.T) {
 			require.Contains(t, report.Tables.Items[0].Error, tc.failure)
 			require.NotContains(t, statements, `"broken"`)
 			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+		})
+	}
+}
+
+func TestMySQLXuguNumericPreflight(t *testing.T) {
+	for _, content := range []string{"both", "schema_only", "data_only"} {
+		t.Run(content, func(t *testing.T) {
+			r, w, m := newXuguPartitionPreflightFixture()
+			m.cfg.Content = content
+			r.views, r.foreign = nil, nil
+			r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "decimal", FormattedType: "decimal(65,30)", Precision: 65, Scale: 30}
+			r.ddl["Broken"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", FormattedType: "bigint unsigned"}
+			if content == "data_only" {
+				m.writer = &xuguPartitionPreflightWriter{xuguRecordingWriter: w, actual: func() *source.PartitionSpec { return nil }}
+			}
+			var checked []string
+			r.numericCheck = func(table string, limits []source.MySQLXuguNumericLimit) error {
+				requireNoXuguTargetWrites(t, w)
+				checked = append(checked, table)
+				require.Len(t, limits, 1)
+				limit := limits[0]
+				require.Equal(t, "Id", limit.Column)
+				if table == "A" {
+					require.EqualValues(t, 8, limit.IntegerDigits)
+					require.Equal(t, "NUMERIC(38,30)", limit.TargetType)
+					return nil
+				}
+				require.Equal(t, "Broken", table)
+				require.True(t, limit.UnsignedBigInt)
+				require.Equal(t, "BIGINT", limit.TargetType)
+				return fmt.Errorf("列 Id 超出 BIGINT 范围")
+			}
+			report := m.Run(t.Context())
+			statements := strings.Join(w.attempts, "\n")
+			if content == "schema_only" {
+				require.False(t, report.HasFailures(), "%+v", report)
+				require.Empty(t, checked)
+				require.Empty(t, w.copied)
+				require.Contains(t, statements, `"id" NUMERIC(38,30)`)
+				require.Contains(t, statements, `"id" BIGINT`)
+				return
+			}
+			require.ElementsMatch(t, []string{"A", "Broken"}, checked)
+			require.Len(t, report.Tables.Items, 1)
+			require.Equal(t, "Broken", report.Tables.Items[0].Name)
+			require.Equal(t, "preflight", report.Tables.Items[0].Stage)
+			require.Contains(t, report.Tables.Items[0].Error, "超出 BIGINT 范围")
+			require.Equal(t, 2, report.Data.Success)
+			require.Zero(t, report.Data.Failed)
+			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+			if content == "data_only" {
+				require.Empty(t, statements)
+			} else {
+				require.Contains(t, statements, `"id" NUMERIC(38,30)`)
+				require.NotContains(t, statements, `"broken"`)
+			}
 		})
 	}
 }

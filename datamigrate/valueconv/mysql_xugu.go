@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/typemap"
 	"github.com/shopspring/decimal"
 )
 
@@ -79,20 +80,53 @@ func MySQLXuguValue(c source.ColumnInfo, mapped string, value any) (any, error) 
 		}
 		return v, nil
 	case "NUMERIC":
-		s := OracleText(value)
-		n, err := decimal.NewFromString(s)
-		if err != nil || !n.Truncate(int32(c.Scale)).Equal(n) || n.Abs().GreaterThanOrEqual(decimal.New(1, int32(c.Precision-c.Scale))) {
+		precision, scale, ok := typemap.XuguNumericPrecision(mapped)
+		if !ok {
+			return nil, fmt.Errorf("无效的虚谷定点类型 %s", mapped)
+		}
+		switch value.(type) {
+		case float32, float64:
+			return nil, fmt.Errorf("%s 需要精确的十进制源值", mapped)
+		}
+		n, err := decimal.NewFromString(OracleText(value))
+		if err != nil || !n.Truncate(int32(scale)).Equal(n) || n.Abs().GreaterThanOrEqual(decimal.New(1, int32(precision-scale))) {
 			return nil, fmt.Errorf("数值超出 %s 的精度或标度", mapped)
 		}
-		return n.StringFixed(int32(c.Scale)), nil
+		return n.StringFixed(int32(scale)), nil
 	case "FLOAT", "DOUBLE":
 		bits := 64
 		if typ == "FLOAT" {
 			bits = 32
 		}
-		n, err := strconv.ParseFloat(OracleText(value), bits)
-		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		var n float64
+		switch raw := value.(type) {
+		case float32:
+			n = float64(raw)
+		case float64:
+			n = raw
+		default:
+			text := OracleText(raw)
+			var err error
+			n, err = strconv.ParseFloat(text, bits)
+			if err != nil {
+				return nil, fmt.Errorf("数值超出 %s 范围", typ)
+			}
+			if n == 0 {
+				exact, err := decimal.NewFromString(text)
+				if err != nil || !exact.IsZero() {
+					return nil, fmt.Errorf("数值超出 %s 范围", typ)
+				}
+			}
+		}
+		if math.IsNaN(n) || math.IsInf(n, 0) {
 			return nil, fmt.Errorf("数值超出 %s 范围", typ)
+		}
+		if bits == 32 {
+			native := float32(n)
+			if float64(native) != n {
+				return nil, fmt.Errorf("数值超出 %s 范围或精度", typ)
+			}
+			return native, nil
 		}
 		return n, nil
 	case "DATE", "TIME", "DATETIME", "TIMESTAMP":

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/typemap"
 )
 
 const xuguTableCatalog = ` FROM ALL_TABLES t JOIN ALL_SCHEMAS s ON s.DB_ID=t.DB_ID AND s.SCHEMA_ID=t.SCHEMA_ID `
@@ -147,7 +148,8 @@ func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn) error {
 		case "TIME", "TIMESTAMP", "DATETIME":
 			valid = dst.DateTimePrecision >= src.source.DateTimePrecision
 		case "NUMERIC":
-			valid = dst.Scale >= src.source.Scale && dst.Precision-dst.Scale >= src.source.Precision-src.source.Scale
+			precision, scale, ok := typemap.XuguNumericPrecision(src.mapped)
+			valid = ok && dst.Scale >= scale && dst.Precision-dst.Scale >= precision-scale
 		case "INTERVAL YEAR":
 			valid = dst.Precision >= 4
 		}

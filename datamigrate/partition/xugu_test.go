@@ -100,3 +100,22 @@ func TestXuguStrictRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestXuguPartitionKeysUseMappedNumericRanges(t *testing.T) {
+	col := source.ColumnInfo{Name: "Id", DataType: "bigint", FormattedType: "bigint unsigned"}
+	spec := xuguTestRange(source.PartitionKey{Column: "Id"}, source.PartitionValue{Kind: "number", Text: "9223372036854775807"})
+	plan, err := compileXuguTest(spec, col)
+	require.NoError(t, err)
+	require.Equal(t, []KeyColumnDomain{{Column: "Id", DataType: "BIGINT"}}, plan.KeyColumns)
+	spec.Partitions[0].Upper[0].Text = "9223372036854775808"
+	spec.Partitions[1].Lower[0].Text = "9223372036854775808"
+	_, err = compileXuguTest(spec, col)
+	require.ErrorContains(t, err, "超出虚谷 64 位有符号整数范围")
+
+	decimalKey := source.ColumnInfo{Name: "Id", DataType: "decimal", Precision: 65, Scale: 30}
+	spec = &source.PartitionSpec{Method: "KEY", Algorithm: "mysql-key-innodb-2:8.0.36", Keys: []source.PartitionKey{{Column: "Id"}},
+		Partitions: []source.Partition{{Schema: "Src", Name: "Only", Ordinal: 1, HashModulus: 1}}}
+	plan, err = compileXuguTest(spec, decimalKey)
+	require.NoError(t, err)
+	require.Equal(t, []KeyColumnDomain{{Column: "Id", DataType: "NUMERIC(38,30)"}}, plan.KeyColumns)
+}

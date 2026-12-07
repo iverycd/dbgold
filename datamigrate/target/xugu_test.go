@@ -337,6 +337,42 @@ func TestXuguWriterDataOnlyChecksPhysicalDescriptors(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestXuguWriterUsesCappedNumericForDefaultsAndAppend(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	defer db.Close()
+	w := &XuguWriter{db: db, schema: "S"}
+	ctx := t.Context()
+	maxValue := "99999999." + strings.Repeat("9", 30)
+	info := &source.TableDDLInfo{TableName: "T", Columns: []source.ColumnInfo{
+		{Name: "AMT", DataType: "decimal", FormattedType: "decimal(65,30)", Precision: 65, Scale: 30, Default: &maxValue},
+	}}
+	statements, err := w.Dialect().CreateTableStatements("S", info, "mysql", dialect.TypeOpt{}, nil)
+	require.NoError(t, err)
+	require.Len(t, statements, 2)
+	require.Contains(t, statements[1].SQL, "NUMERIC(38,30) NOT NULL DEFAULT "+maxValue)
+
+	catalog := func(precision, scale int) *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"name", "type", "scale", "varying", "not_null", "identity", "generated", "timestamp", "default", "ordinal", "on_null", "next", "step", "cycle"}).
+			AddRow("AMT", "NUMERIC", precision*65536+scale, false, true, false, false, "n", nil, 0, 0, nil, nil, nil)
+	}
+	mock.ExpectQuery(xuguColumnCatalog).WithArgs("S", "T").WillReturnRows(catalog(38, 30))
+	require.NoError(t, w.PrepareMySQLXugu(ctx, info, nil, true))
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO "S"."T" ("AMT") VALUES (?)`).WithArgs("-" + maxValue).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	require.NoError(t, w.CopyData(ctx, "T", []string{"AMT"}, nil, [][]any{{[]byte("-" + maxValue)}}))
+
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+	require.ErrorContains(t, w.CopyData(ctx, "T", []string{"AMT"}, nil, [][]any{{[]byte("100000000")}}), "NUMERIC(38,30)")
+	for _, target := range []*sqlmock.Rows{catalog(37, 30), catalog(38, 29)} {
+		mock.ExpectQuery(xuguColumnCatalog).WithArgs("S", "T").WillReturnRows(target)
+		require.ErrorContains(t, w.PrepareMySQLXugu(ctx, info, nil, true), "需要 NUMERIC(38,30)")
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestXuguVerifiesSubmillisecondResolutionBeforeDDL(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)

@@ -13,19 +13,22 @@ import (
 // NewMySQLForOracle is deliberately separate: parseTime normalizes partial
 // zero dates, and the legacy reader removes NUL bytes for PostgreSQL targets.
 func NewMySQLForOracle(dsn, database string, pool ConnPoolConfig) (*MySQLReader, error) {
-	r, err := newMySQLRawReader(dsn, database, pool)
+	r, err := newMySQLRawReader(dsn, database, pool, false)
 	if err == nil {
 		r.oracleTarget = true
 	}
 	return r, err
 }
 
-func newMySQLRawReader(dsn, database string, pool ConnPoolConfig) (*MySQLReader, error) {
+func newMySQLRawReader(dsn, database string, pool ConnPoolConfig, forceBinary bool) (*MySQLReader, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
 	cfg.ParseTime = false
+	if forceBinary {
+		cfg.InterpolateParams = false
+	}
 	return NewMySQL(cfg.FormatDSN(), database, pool)
 }
 

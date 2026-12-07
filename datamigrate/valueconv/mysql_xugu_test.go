@@ -1,11 +1,76 @@
 package valueconv
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	"dbgold/datamigrate/source"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMySQLXuguNumericUsesMappedPrecision(t *testing.T) {
+	col := source.ColumnInfo{DataType: "decimal", Precision: 65, Scale: 30, IsNullable: true}
+	const mapped = "NUMERIC(38,30)"
+	largest := "99999999." + strings.Repeat("9", 30)
+	for _, raw := range []string{largest, "-" + largest, "0." + strings.Repeat("0", 29) + "1"} {
+		got, err := MySQLXuguValue(col, mapped, []byte(raw))
+		require.NoError(t, err, raw)
+		require.Equal(t, raw, got)
+	}
+	got, err := MySQLXuguValue(col, mapped, nil)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	for _, raw := range []string{"100000000", "-100000000", "0." + strings.Repeat("0", 30) + "1"} {
+		_, err := MySQLXuguValue(col, mapped, raw)
+		require.ErrorContains(t, err, mapped, raw)
+	}
+}
+
+func TestMySQLXuguFloatingPointPreservesNativeValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, mapped string
+		raw, want    any
+	}{
+		{"float32 next value", "FLOAT", math.Nextafter32(1, 2), math.Nextafter32(1, 2)},
+		{"float32 maximum", "FLOAT", float32(math.MaxFloat32), float32(math.MaxFloat32)},
+		{"float32 subnormal", "FLOAT", float32(math.SmallestNonzeroFloat32), float32(math.SmallestNonzeroFloat32)},
+		{"float64 next value", "DOUBLE", math.Nextafter(1, 2), math.Nextafter(1, 2)},
+		{"float64 maximum", "DOUBLE", math.MaxFloat64, math.MaxFloat64},
+		{"float64 subnormal", "DOUBLE", math.SmallestNonzeroFloat64, math.SmallestNonzeroFloat64},
+		{"single precision literal", "FLOAT", "0.1", float32(0.1)},
+		{"double precision literal", "DOUBLE", []byte("1.0000000000000002"), math.Nextafter(1, 2)},
+		{"zero literal", "FLOAT", "0.00e-100", float32(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MySQLXuguValue(source.ColumnInfo{}, tc.mapped, tc.raw)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMySQLXuguFloatingPointRejectsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, mapped string
+		raw          any
+	}{
+		{"single precision literal overflow", "FLOAT", "3.5e38"},
+		{"single precision literal underflow", "FLOAT", "-1e-46"},
+		{"double precision literal overflow", "DOUBLE", "1.8e308"},
+		{"double precision literal underflow", "DOUBLE", "-1e-325"},
+		{"native single precision overflow", "FLOAT", math.MaxFloat64},
+		{"native single precision underflow", "FLOAT", math.SmallestNonzeroFloat64},
+		{"native single precision loss", "FLOAT", math.Nextafter(1, 2)},
+		{"native infinity", "DOUBLE", math.Inf(1)},
+		{"native NaN", "FLOAT", float32(math.NaN())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := MySQLXuguValue(source.ColumnInfo{}, tc.mapped, tc.raw)
+			require.ErrorContains(t, err, tc.mapped)
+		})
+	}
+}
 
 func TestMySQLXuguExactTemporalText(t *testing.T) {
 	datetime := source.ColumnInfo{DataType: "datetime", DateTimePrecision: 6}

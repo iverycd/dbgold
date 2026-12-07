@@ -80,20 +80,18 @@ func TestXuguSourceRejectsIncompatibleIdentityAllocators(t *testing.T) {
 func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 	const table = "`Inv``entory`.`Or``ders`"
 	const column = "`Id``Value`"
-	const overflowQuery = "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE " + column + " > CAST(? AS UNSIGNED))"
 	const duplicateQuery = "SELECT EXISTS(SELECT 1 FROM " + table + " GROUP BY " + column + " HAVING COUNT(*) > 1)"
 	for _, tc := range []struct {
 		name, formatted, reason string
 		unique                  bool
-		overflow, duplicate     bool
+		duplicate               bool
 		readErr                 error
 	}{
 		{name: "single-column key skips duplicate probe", formatted: "bigint", unique: true},
 		{name: "ordinary index without duplicates", formatted: "bigint"},
 		{name: "duplicates", formatted: "bigint", duplicate: true, reason: "自增列存在重复历史值"},
 		{name: "duplicate probe error", formatted: "bigint", readErr: errors.New("source read failed"), reason: "历史重复值"},
-		{name: "unsigned key without overflow", formatted: "bigint(20) unsigned", unique: true},
-		{name: "overflow despite safe seed", formatted: "bigint unsigned", unique: true, overflow: true, reason: "超出虚谷 BIGINT 范围"},
+		{name: "unsigned single-column key skips duplicate probe", formatted: "bigint(20) unsigned", unique: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock := partitionCatalogMock(t)
@@ -102,11 +100,7 @@ func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 				{Name: "ordinary", DataType: "bigint", FormattedType: "bigint unsigned"},
 				{Name: "Id`Value", DataType: "bigint", FormattedType: tc.formatted, Extra: "auto_increment", XuguIdentityNext: "7", XuguIdentityUnique: tc.unique},
 			}}
-			if tc.formatted != "bigint" {
-				mock.ExpectQuery(regexp.QuoteMeta(overflowQuery)).WithArgs(int64(math.MaxInt64)).
-					WillReturnRows(sqlmock.NewRows([]string{"overflow"}).AddRow(tc.overflow))
-			}
-			if !tc.unique && !tc.overflow {
+			if !tc.unique {
 				query := mock.ExpectQuery(regexp.QuoteMeta(duplicateQuery))
 				if tc.readErr != nil {
 					query.WillReturnError(tc.readErr)
@@ -126,6 +120,28 @@ func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestMySQLXuguNumericDataChecksAllNarrowedColumnsTogether(t *testing.T) {
+	db, mock := partitionCatalogMock(t)
+	r := &MySQLReader{db: db, dbName: "Inv`entory", xuguTarget: true}
+	limits := []MySQLXuguNumericLimit{
+		{Column: "Row`ID", SourceType: "decimal(65,30)", TargetType: "NUMERIC(38,30)", IntegerDigits: 8},
+		{Column: "Unsigned", SourceType: "bigint unsigned", TargetType: "BIGINT", UnsignedBigInt: true},
+		{Column: "Whole", SourceType: "decimal(65,0)", TargetType: "NUMERIC(38,0)", IntegerDigits: 38},
+	}
+	const q = "SELECT COALESCE(MAX(`Row``ID` <= -100000000 OR `Row``ID` >= 100000000),0), " +
+		"COALESCE(MAX(`Unsigned` > CAST(? AS UNSIGNED)),0), " +
+		"COALESCE(MAX(`Whole` <= -100000000000000000000000000000000000000 OR `Whole` >= 100000000000000000000000000000000000000),0) " +
+		"FROM `Inv``entory`.`Or``ders`"
+	mock.ExpectQuery(regexp.QuoteMeta(q)).WithArgs(int64(math.MaxInt64)).
+		WillReturnRows(sqlmock.NewRows([]string{"decimal", "uint", "whole"}).AddRow(true, true, false))
+	err := r.ValidateMySQLXuguNumericData(t.Context(), "Or`ders", limits)
+	require.ErrorContains(t, err, "表 Or`ders")
+	require.ErrorContains(t, err, "列 Row`ID（decimal(65,30) → NUMERIC(38,30)，整数部分最多 8 位）")
+	require.ErrorContains(t, err, "列 Unsigned（bigint unsigned → BIGINT，最大值 9223372036854775807）")
+	require.NotContains(t, err.Error(), "Whole")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestMySQLXuguCopyReadsEnumOrdinalsInTheSameQuery(t *testing.T) {
@@ -172,6 +188,6 @@ func TestMySQLXuguCopyReadsEnumOrdinalsInTheSameQuery(t *testing.T) {
 		WillBeClosed().ExpectQuery().WillReturnRows(result())
 	require.NoError(t, r.StreamMySQLTable(ctx, "MiX", span, 3, consume))
 
-	mock.ExpectQuery(regexp.QuoteMeta(projection)).WillReturnRows(result()).RowsWillBeClosed()
+	mock.ExpectPrepare(regexp.QuoteMeta(projection)).WillBeClosed().ExpectQuery().WillReturnRows(result()).RowsWillBeClosed()
 	require.NoError(t, r.StreamPartitionRows(ctx, "MiX", 3, consume))
 }

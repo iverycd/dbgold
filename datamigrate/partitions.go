@@ -89,8 +89,8 @@ type PartitionCheckProgress struct {
 	Total   int    `json:"total"`
 }
 
-// PreflightPartitions performs metadata and target catalog reads only. Run
-// builds its own plan; no client-supplied SQL or readiness is trusted.
+// PreflightPartitions is read-only and may check source values when the target
+// domain is narrower. Run builds a new plan from current database state.
 func (m *Migrator) PreflightPartitions(ctx context.Context) *PartitionPreflight {
 	return m.PreflightPartitionsWithProgress(ctx, nil)
 }

@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"database/sql"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -53,8 +54,9 @@ func TestMySQLXuguSourceIntegration(t *testing.T) {
 			}
 		})
 	}
-	// Start with parseTime enabled to exercise the Xugu-specific raw reader.
+	// Exercise conversion from caller-supplied text protocol options.
 	cfg.ParseTime = true
+	cfg.InterpolateParams = true
 	r, err := NewMySQLForXugu(cfg.FormatDSN(), cfg.DBName, ConnPoolConfig{})
 	require.NoError(t, err)
 	t.Cleanup(func() { r.Close() })
@@ -145,5 +147,24 @@ func TestMySQLXuguSourceIntegration(t *testing.T) {
 			return nil
 		}))
 		require.ElementsMatch(t, []any{MySQLXuguEnumOrdinal(1), MySQLXuguEnumOrdinal(0), nil, MySQLXuguEnumOrdinal(2)}, choices)
+	})
+	t.Run("floating point values across read paths", func(t *testing.T) {
+		name := prefix + "_floats"
+		create(t, name, `(Bucket INT PRIMARY KEY, SingleVal FLOAT, DoubleVal DOUBLE)
+			ENGINE=InnoDB PARTITION BY RANGE COLUMNS(Bucket)
+			(PARTITION p_low VALUES LESS THAN (10), PARTITION p_tail VALUES LESS THAN (MAXVALUE))`)
+		_, err := conn.ExecContext(ctx, "INSERT INTO "+mysqlOracleIdent(name)+" VALUES (1,1.00000011920928955078125,1.0000000000000002)")
+		require.NoError(t, err)
+		check := func(columns, types []string, rows [][]any) error {
+			require.Equal(t, []string{"Bucket", "SingleVal", "DoubleVal"}, columns)
+			require.Equal(t, []string{"INT", "FLOAT", "DOUBLE"}, types)
+			require.Equal(t, [][]any{{int64(1), math.Nextafter32(1, 2), math.Nextafter(1, 2)}}, rows)
+			return nil
+		}
+		columns, types, rows, err := r.ReadPage(ctx, name, []string{"Bucket"}, 0, 2)
+		require.NoError(t, err)
+		require.NoError(t, check(columns, types, rows))
+		require.NoError(t, r.StreamMySQLTable(ctx, name, nil, 2, check))
+		require.NoError(t, r.StreamPartitionRows(ctx, name, 2, check))
 	})
 }

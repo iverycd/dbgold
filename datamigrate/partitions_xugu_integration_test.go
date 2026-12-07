@@ -3,6 +3,7 @@ package datamigrate
 import (
 	"context"
 	"database/sql"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -59,8 +60,16 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = targetDB.ExecContext(ctx, `INSERT INTO `+retained+` ("sentinel") VALUES (?)`, "keep-existing-target")
 	require.NoError(t, err)
-	create(good, "(id INT NOT NULL, event_day DATE NOT NULL) ENGINE=InnoDB PARTITION BY RANGE (YEAR(event_day)) SUBPARTITION BY HASH(id) SUBPARTITIONS 1 (PARTITION past VALUES LESS THAN (2024), PARTITION future VALUES LESS THAN MAXVALUE)")
-	_, err = db.ExecContext(ctx, "INSERT INTO "+good+" VALUES (1,'2023-12-31'),(2,'2024-01-01'),(3,'2024-02-29')")
+	create(good, `(id INT NOT NULL, event_day DATE NOT NULL, amount DECIMAL(65,30), whole DECIMAL(65,0),
+		single_value FLOAT, double_value DOUBLE, flags BIT(64)) ENGINE=InnoDB
+		PARTITION BY RANGE (YEAR(event_day)) SUBPARTITION BY HASH(id) SUBPARTITIONS 1
+		(PARTITION past VALUES LESS THAN (2024), PARTITION future VALUES LESS THAN MAXVALUE)`)
+	const amount = "-99999999.123456789012345678901234567890"
+	const whole = "99999999999999999999999999999999999999"
+	bits := "B'" + strings.Repeat("10", 32) + "'"
+	single, double := math.Nextafter32(1, 2), math.Nextafter(1, 2)
+	_, err = db.ExecContext(ctx, "INSERT INTO "+good+" VALUES (1,'2023-12-31',?,?,?, ?,"+bits+"),"+
+		"(2,'2024-01-01',NULL,NULL,NULL,NULL,NULL),(3,'2024-02-29',0,0,0,0,NULL)", amount, whole, single, double)
 	require.NoError(t, err)
 	cfg := Config{TargetDBType: "xugu", TargetSchema: schema, Mode: "include", Filter: bad + "," + good, Content: "both", PageSize: 1, MaxParallel: 1, IntraTableParallel: 1}
 	run := func(cfg Config) MigrationReport {
@@ -71,6 +80,12 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	var marker string
 	require.NoError(t, targetDB.QueryRowContext(ctx, `SELECT "sentinel" FROM `+retained).Scan(&marker))
 	require.Equal(t, "keep-existing-target", marker)
+	var gotSingle, gotDouble float64
+	qualified := w.Dialect().QualifyTable(schema, good)
+	match := ` WHERE "amount"=CAST(? AS NUMERIC(38,30)) AND "whole"=CAST(? AS NUMERIC(38,0)) AND "flags"=` + bits
+	require.NoError(t, targetDB.QueryRowContext(ctx, `SELECT "single_value","double_value" FROM `+qualified+match, amount, whole).Scan(&gotSingle, &gotDouble))
+	require.Equal(t, float64(single), gotSingle)
+	require.Equal(t, double, gotDouble)
 	require.NotNil(t, report.PartitionMigration)
 	require.NotEmpty(t, report.PartitionMigration.Issues)
 	require.Contains(t, report.PartitionMigration.Issues[0].Reason, "逐行归属")
@@ -105,4 +120,7 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	result := report.PartitionMigration.Tables[0]
 	require.Equal(t, map[string]int64{schema + ".past": 1, schema + ".future": 2}, result.Baseline)
 	require.Equal(t, map[string]int64{schema + ".past": 2, schema + ".future": 4}, result.TargetRows)
+	var preciseCount int
+	require.NoError(t, targetDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+qualified+match, amount, whole).Scan(&preciseCount))
+	require.Equal(t, 2, preciseCount)
 }

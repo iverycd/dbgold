@@ -102,6 +102,10 @@ func streamSQLBatches(ctx context.Context, rows *sql.Rows, batchSize int, typesO
 }
 
 func (r *MySQLReader) StreamPartitionRows(ctx context.Context, table string, batchSize int, consume func([]string, []string, [][]interface{}) error) error {
+	if r.xuguTarget {
+		// MySQL may round FLOAT values when formatting text-protocol rows.
+		return r.StreamMySQLTable(ctx, table, nil, batchSize, consume)
+	}
 	normalize := func(values []interface{}, types []string) {
 		for i, value := range values {
 			if bytes, ok := value.([]byte); ok && !strings.Contains(types[i], "BLOB") && !strings.Contains(types[i], "BINARY") && types[i] != "BIT" && types[i] != "GEOMETRY" {

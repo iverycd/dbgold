@@ -17,7 +17,7 @@ import (
 // NewMySQLForXugu retains byte values and exact temporal text, including invalid
 // MySQL dates that a target column cannot store.
 func NewMySQLForXugu(dsn, database string, pool ConnPoolConfig) (*MySQLReader, error) {
-	r, err := newMySQLRawReader(dsn, database, pool)
+	r, err := newMySQLRawReader(dsn, database, pool, true)
 	if err == nil {
 		r.xuguTarget = true
 	}
@@ -221,8 +221,64 @@ func xuguIdentityKeys(create *ast.CreateTableStmt, column string) (leading, uniq
 	return leading, unique, false
 }
 
-// ValidateMySQLXuguIdentityData checks the stricter Xugu IDENTITY constraints
-// before rebuilding the target. Schema-only migrations need no data probes.
+// MySQLXuguNumericLimit describes the mapped range to check on the original MySQL column.
+type MySQLXuguNumericLimit struct {
+	Column         string
+	SourceType     string
+	TargetType     string
+	IntegerDigits  int64
+	UnsignedBigInt bool
+}
+
+func (l MySQLXuguNumericLimit) String() string {
+	if l.UnsignedBigInt {
+		return fmt.Sprintf("%s → %s，最大值 %d", l.SourceType, l.TargetType, int64(math.MaxInt64))
+	}
+	return fmt.Sprintf("%s → %s，整数部分最多 %d 位", l.SourceType, l.TargetType, l.IntegerDigits)
+}
+
+// ValidateMySQLXuguNumericData detects overflow in one scan without reading row values into Go.
+func (r *MySQLReader) ValidateMySQLXuguNumericData(ctx context.Context, table string, limits []MySQLXuguNumericLimit) error {
+	if len(limits) == 0 {
+		return nil
+	}
+	checks := make([]string, len(limits))
+	overflow := make([]bool, len(limits))
+	results := make([]any, len(limits))
+	var args []any
+	for i, limit := range limits {
+		column := mysqlOracleIdent(limit.Column)
+		var condition string
+		if limit.UnsignedBigInt {
+			condition = column + " > CAST(? AS UNSIGNED)"
+			args = append(args, int64(math.MaxInt64))
+		} else {
+			// A non-exponent numeric literal keeps both sides of the comparison exact.
+			boundary := "1" + strings.Repeat("0", int(limit.IntegerDigits))
+			condition = column + " <= -" + boundary + " OR " + column + " >= " + boundary
+		}
+		checks[i] = "COALESCE(MAX(" + condition + "),0)"
+		results[i] = &overflow[i]
+	}
+	qualified := mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
+	query := "SELECT " + strings.Join(checks, ", ") + " FROM " + qualified
+	if err := r.queryRowContext(ctx, query, args...).Scan(results...); err != nil {
+		return fmt.Errorf("检查表 %s 的数字列范围: %w", table, err)
+	}
+	var violations []string
+	for i, limit := range limits {
+		if overflow[i] {
+			violations = append(violations, fmt.Sprintf("列 %s（%s）", limit.Column, limit))
+		}
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("表 %s 存在超出虚谷目标范围的源数据：%s", table, strings.Join(violations, "、"))
+	}
+	return nil
+}
+
+// ValidateMySQLXuguIdentityData checks uniqueness for columns that will acquire
+// an IDENTITY constraint. Numeric capacity is checked together with ordinary columns.
 func (r *MySQLReader) ValidateMySQLXuguIdentityData(ctx context.Context, info *TableDDLInfo) error {
 	table := mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(info.TableName)
 	for _, c := range info.Columns {
@@ -230,16 +286,6 @@ func (r *MySQLReader) ValidateMySQLXuguIdentityData(ctx context.Context, info *T
 			continue
 		}
 		column := mysqlOracleIdent(c.Name)
-		if strings.EqualFold(c.DataType, "bigint") && strings.Contains(strings.ToLower(c.FormattedType), "unsigned") {
-			var overflow bool
-			query := "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE " + column + " > CAST(? AS UNSIGNED))"
-			if err := r.queryRowContext(ctx, query, int64(math.MaxInt64)).Scan(&overflow); err != nil {
-				return fmt.Errorf("检查 %s.%s 自增列的历史值范围: %w", info.TableName, c.Name, err)
-			}
-			if overflow {
-				return fmt.Errorf("%s.%s 自增列存在超出虚谷 BIGINT 范围的历史值", info.TableName, c.Name)
-			}
-		}
 		if !c.XuguIdentityUnique {
 			var duplicates bool
 			query := "SELECT EXISTS(SELECT 1 FROM " + table + " GROUP BY " + column + " HAVING COUNT(*) > 1)"

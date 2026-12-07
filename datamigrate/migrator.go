@@ -564,7 +564,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 
 	tablesFailed := m.prepareDamengColumns(ctx, tables, &report)
 	if m.isMySQLXugu() {
-		m.prepareMySQLXuguRun(ctx, tables)
+		m.prepareMySQLXuguRun(ctx, tables, &report)
 		if ctx.Err() != nil {
 			return report
 		}

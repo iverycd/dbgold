@@ -59,7 +59,7 @@ func (c *compiler) xuguKeys(src *source.PartitionSpec, method string) ([]xuguPar
 			}
 			// LOB, JSON and user types are not native scalar hash keys.
 			switch kind {
-			case "char", "varchar", "binary", "varbinary", "decimal", "numeric", "bit", "time", "timestamp":
+			case "char", "varchar", "binary", "varbinary", "dec", "fixed", "decimal", "numeric", "bit", "time", "timestamp":
 			default:
 				return nil, fmt.Errorf("列 %s 的类型 %s 未验证为虚谷 HASH 键", name, col.DataType)
 			}

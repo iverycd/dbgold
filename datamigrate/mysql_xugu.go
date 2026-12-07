@@ -10,6 +10,8 @@ import (
 
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/typemap"
+	"dbgold/datamigrate/valueconv"
 )
 
 func (m *Migrator) isMySQLXugu() bool {
@@ -128,11 +130,7 @@ func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) erro
 		err = w.PrepareMySQLXugu(ctx, info, m.objName, m.cfg.Content == "data_only")
 	}
 	if err == nil && m.cfg.Content != "schema_only" {
-		if validator, ok := m.reader.(interface {
-			ValidateMySQLXuguIdentityData(context.Context, *source.TableDDLInfo) error
-		}); ok {
-			err = validator.ValidateMySQLXuguIdentityData(ctx, info)
-		}
+		err = m.validateMySQLXuguData(ctx, info)
 	}
 	if err == nil && m.cfg.Content != "schema_only" {
 		if reader, ok := m.reader.(interface{ PrepareMySQLXuguRead(*source.TableDDLInfo) }); ok {
@@ -146,14 +144,43 @@ func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) erro
 	return err
 }
 
-func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string) {
+func (m *Migrator) validateMySQLXuguData(ctx context.Context, info *source.TableDDLInfo) error {
+	var limits []source.MySQLXuguNumericLimit
+	for _, c := range info.Columns {
+		if limit, narrowed := typemap.MySQLXuguNumericLimit(c); narrowed {
+			limits = append(limits, limit)
+		}
+	}
+	if len(limits) > 0 {
+		validator, ok := m.reader.(interface {
+			ValidateMySQLXuguNumericData(context.Context, string, []source.MySQLXuguNumericLimit) error
+		})
+		if !ok {
+			return fmt.Errorf("表 %s 的 MySQL Reader 缺少虚谷数字列范围检查能力", info.TableName)
+		}
+		if err := validator.ValidateMySQLXuguNumericData(ctx, info.TableName, limits); err != nil {
+			return err
+		}
+	}
+	if validator, ok := m.reader.(interface {
+		ValidateMySQLXuguIdentityData(context.Context, *source.TableDDLInfo) error
+	}); ok {
+		return validator.ValidateMySQLXuguIdentityData(ctx, info)
+	}
+	return nil
+}
+
+func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string, report *MigrationReport) {
+	if m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
+		return
+	}
 	m.xuguAppendCounts = make(map[string]int64)
 	for _, table := range tables {
 		if m.migrationTableBlocked(table) {
 			continue
 		}
 		err := m.prepareMySQLXuguTable(ctx, table)
-		if err == nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) && !m.cfg.objectMode() {
+		if err == nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			m.xuguAppendCounts[table], err = m.writer.CountRows(ctx, m.objName(table))
 			if err != nil {
 				err = fmt.Errorf("读取目标表追加前行数: %w", err)
@@ -164,6 +191,17 @@ func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string) {
 				return
 			}
 			m.blockMigrationTable(table, "preflight", err)
+			continue
+		}
+		// Preparation has already loaded and validated the cached column metadata.
+		info, err := m.sourceTableDDLInfo(ctx, table)
+		if err != nil || info == nil {
+			continue
+		}
+		for _, c := range info.Columns {
+			for _, reason := range typemap.MySQLXuguNumericWarnings(c, m.cfg.Content != "data_only") {
+				report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: table, Column: c.Name, Reason: reason, Count: 1})
+			}
 		}
 	}
 }

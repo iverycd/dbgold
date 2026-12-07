@@ -19,6 +19,7 @@ import (
 	xugu "gitee.com/XuguDB/go-xugu-driver"
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -315,6 +316,64 @@ func TestMySQLXuguForeignViewOwnerIntegration(t *testing.T) {
 	})
 }
 
+func TestMySQLXuguNumericRangeIntegration(t *testing.T) {
+	f := newXuguLiveRebuildFixture(t)
+	f.sourceExec(`CREATE TABLE a_parent (id DECIMAL(65,30) PRIMARY KEY) ENGINE=InnoDB`)
+	f.sourceExec(`CREATE TABLE z_child (id INT PRIMARY KEY, pid DECIMAL(65,30) NOT NULL,
+		CONSTRAINT numeric_parent FOREIGN KEY (pid) REFERENCES a_parent(id)) ENGINE=InnoDB`)
+	f.dropOnCleanup("TABLE", "a_parent")
+	f.dropOnCleanup("TABLE", "z_child")
+
+	const first = "99999999.012345678901234567890123456788"
+	const second = "99999999.012345678901234567890123456789"
+	f.sourceExec(`INSERT INTO a_parent VALUES (` + first + `),(` + second + `),(-` + second + `)`)
+	f.sourceExec(`INSERT INTO z_child VALUES (1,` + first + `),(2,` + second + `),(3,-` + second + `)`)
+
+	report := f.run("all", "")
+	require.False(t, report.HasFailures(), "%+v", report)
+	require.Equal(t, 2, report.Tables.Success)
+	require.Equal(t, 2, report.Data.Success)
+	require.Equal(t, 1, report.Constraints.Success)
+	require.Len(t, report.Warnings, 2)
+	for _, warning := range report.Warnings {
+		require.Contains(t, strings.ToUpper(warning.Reason), "DECIMAL(65,30)")
+		require.Contains(t, warning.Reason, "NUMERIC(38,30)")
+	}
+	for i, want := range []string{first, second, "-" + second} {
+		var actual string
+		err := f.target.QueryRowContext(f.ctx, `SELECT p."id" FROM `+f.qualified("a_parent")+` p JOIN `+
+			f.qualified("z_child")+` c ON p."id"=c."pid" WHERE c."id"=?`, i+1).Scan(&actual)
+		require.NoError(t, err)
+		numeric, err := decimal.NewFromString(actual)
+		require.NoError(t, err)
+		require.True(t, decimal.RequireFromString(want).Equal(numeric), "wanted %s, got %s", want, actual)
+	}
+	_, err := f.target.ExecContext(f.ctx, `INSERT INTO `+f.qualified("z_child")+` VALUES (4, CAST(? AS NUMERIC(38,30)))`, "0.000000000000000000000000000001")
+	require.Error(t, err, "recreated numeric foreign key should reject an orphan")
+
+	f.sourceExec(`CREATE TABLE b_overflow (amount DECIMAL(65,30)) ENGINE=InnoDB`)
+	f.sourceExec(`INSERT INTO b_overflow VALUES (100000000.1)`)
+	f.dropOnCleanup("TABLE", "b_overflow")
+	schemaOnly := f.migrator("include", "b_overflow", f.writer)
+	schemaOnly.cfg.Content = "schema_only"
+	report = schemaOnly.Run(f.ctx)
+	require.False(t, report.HasFailures(), "%+v", report)
+	require.Equal(t, 1, report.Tables.Success)
+	require.Zero(t, report.Data.Success)
+	f.targetExec(`INSERT INTO ` + f.qualified("b_overflow") + ` VALUES (1)`)
+
+	dataOnly := f.migrator("include", "b_overflow", f.writer)
+	dataOnly.cfg.Content = "data_only"
+	report = dataOnly.Run(f.ctx)
+	require.Len(t, report.Tables.Items, 1)
+	require.Equal(t, "preflight", report.Tables.Items[0].Stage)
+	require.Contains(t, report.Tables.Items[0].Error, "NUMERIC(38,30)")
+	require.Zero(t, report.Data.Success)
+	var rows int
+	require.NoError(t, f.target.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM `+f.qualified("b_overflow")).Scan(&rows))
+	require.Equal(t, 1, rows)
+}
+
 func TestMySQLXuguTransactionLimitIntegration(t *testing.T) {
 	f := newXuguLiveRebuildFixture(t)
 	var limit int
@@ -342,8 +401,14 @@ func TestMySQLXuguTransactionLimitIntegration(t *testing.T) {
 	f.sourceExec(`CREATE TABLE rollback_rows (id BIGINT UNSIGNED PRIMARY KEY) ENGINE=InnoDB`)
 	f.dropOnCleanup("TABLE", "rollback_rows")
 	f.sourceIDs("rollback_rows", validRows)
-	f.sourceExec(`INSERT INTO rollback_rows VALUES (9223372036854775808)`)
-	failed := f.run("include", "rollback_rows")
+	m := f.migrator("include", "rollback_rows", f.writer)
+	m.observeDataCopy = func(table string, start bool) {
+		if table == "" && start {
+			f.sourceExec(`INSERT INTO rollback_rows VALUES (9223372036854775808)`)
+		}
+	}
+	failed := m.Run(f.ctx)
+	require.Equal(t, 1, failed.Tables.Success)
 	require.Equal(t, 1, failed.Data.Failed, "%+v", failed.Data)
 	require.Contains(t, failed.Data.Items[0].Error, "超出 BIGINT 范围")
 	var actual int
@@ -452,6 +517,11 @@ func (f *xuguLiveRebuildFixture) run(mode, filter string) MigrationReport {
 
 func (f *xuguLiveRebuildFixture) runWithWriter(mode, filter string, writer target.Writer) MigrationReport {
 	f.t.Helper()
+	return f.migrator(mode, filter, writer).Run(f.ctx)
+}
+
+func (f *xuguLiveRebuildFixture) migrator(mode, filter string, writer target.Writer) *Migrator {
+	f.t.Helper()
 	f.runNumber++
 	journal := filepath.Join(f.journal, fmt.Sprint(f.runNumber))
 	require.NoError(f.t, os.Mkdir(journal, 0700))
@@ -466,7 +536,7 @@ func (f *xuguLiveRebuildFixture) runWithWriter(mode, filter string, writer targe
 		PageSize: 20000, MaxParallel: 1, IntraTableParallel: 1, CaptureRepair: true,
 		RepairSink:       func(m RepairManifest) error { return write("manifest", m) },
 		RepairObjectSink: func(o repair.Object) error { return write(o.ID, o) }}
-	return NewMigrator(f.reader, writer, &Job{LogCh: make(chan string, 4096)}, cfg).Run(f.ctx)
+	return NewMigrator(f.reader, writer, &Job{LogCh: make(chan string, 4096)}, cfg)
 }
 
 func (f *xuguLiveRebuildFixture) sourceExec(statement string) {

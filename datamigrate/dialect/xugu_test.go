@@ -8,6 +8,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestXuguMappedNumericDefaultsAndIdentityAreRangeChecked(t *testing.T) {
+	value := "-99999999.999999999999999999999999999999"
+	col := source.ColumnInfo{DataType: "decimal", Precision: 65, Scale: 30, Default: &value}
+	decl, err := XuguColumnDeclaration(col, "Amount")
+	require.NoError(t, err)
+	require.Equal(t, `"Amount" NUMERIC(38,30) NOT NULL DEFAULT `+value, decl)
+	value = "-100000000"
+	_, err = XuguColumnDeclaration(col, "Amount")
+	require.ErrorContains(t, err, "默认值不能写入 NUMERIC(38,30)")
+
+	value = "9223372036854775807"
+	col = source.ColumnInfo{DataType: "bigint", FormattedType: "bigint unsigned", Default: &value}
+	decl, err = XuguColumnDeclaration(col, "Id")
+	require.NoError(t, err)
+	require.Equal(t, `"Id" BIGINT NOT NULL DEFAULT `+value, decl)
+	value = "9223372036854775808"
+	_, err = XuguColumnDeclaration(col, "Id")
+	require.ErrorContains(t, err, "默认值不能写入 BIGINT")
+	col.Default, col.Extra, col.XuguIdentityNext = nil, "auto_increment", value
+	_, err = XuguColumnDeclaration(col, "Id")
+	require.ErrorContains(t, err, "AUTO_INCREMENT 下一值")
+}
+
 func TestXuguColumnDefinitionsUseSourceCaseAndIdentitySeed(t *testing.T) {
 	e := "One"
 	bits := "b'11'"
