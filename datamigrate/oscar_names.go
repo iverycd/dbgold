@@ -197,7 +197,7 @@ func (m *Migrator) preflightOscarNames(ctx context.Context, tables, allTables []
 			}
 		}
 		constraints := make(map[string]oscarNames)
-		fks, err := m.reader.GetForeignKeys(ctx)
+		fks, err := m.readSourceForeignKeys(ctx)
 		if err != nil {
 			return fmt.Errorf("Oscar 外键命名预检无法读取源元数据: %w", err)
 		}

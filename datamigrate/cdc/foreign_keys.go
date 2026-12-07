@@ -1,10 +1,13 @@
 package cdc
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -24,60 +27,179 @@ type foreignKey struct {
 // The referenced schema is the parent schema, so children from other schemas
 // are visible to the extent allowed by the MySQL account. Such children aren't
 // migrated in a single-schema job.
-const sourceInboundForeignKeysSQL = `SELECT k.REFERENCED_TABLE_NAME,k.TABLE_SCHEMA,k.TABLE_NAME,k.CONSTRAINT_NAME,
-	k.COLUMN_NAME,k.REFERENCED_COLUMN_NAME,r.UPDATE_RULE,r.DELETE_RULE
-	FROM information_schema.KEY_COLUMN_USAGE k
-	JOIN information_schema.REFERENTIAL_CONSTRAINTS r
-	  ON BINARY r.CONSTRAINT_SCHEMA=BINARY k.CONSTRAINT_SCHEMA AND BINARY r.TABLE_NAME=BINARY k.TABLE_NAME
-	  AND BINARY r.CONSTRAINT_NAME=BINARY k.CONSTRAINT_NAME
-	WHERE BINARY k.REFERENCED_TABLE_SCHEMA=BINARY ?
-	ORDER BY BINARY k.REFERENCED_TABLE_NAME,BINARY k.TABLE_SCHEMA,BINARY k.TABLE_NAME,
-	  BINARY k.CONSTRAINT_NAME,k.ORDINAL_POSITION`
+const sourceInboundForeignKeyRulesSQL = `SELECT CONSTRAINT_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,
+	UNIQUE_CONSTRAINT_SCHEMA,REFERENCED_TABLE_NAME,UPDATE_RULE,DELETE_RULE
+	FROM information_schema.REFERENTIAL_CONSTRAINTS
+	WHERE UNIQUE_CONSTRAINT_CATALOG = 'def' AND UNIQUE_CONSTRAINT_SCHEMA = ?`
+
+const sourceInboundForeignKeyColumnsSQL = `SELECT CONSTRAINT_SCHEMA,TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,
+	REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,COLUMN_NAME,REFERENCED_COLUMN_NAME,ORDINAL_POSITION
+	FROM information_schema.KEY_COLUMN_USAGE
+	WHERE REFERENCED_TABLE_SCHEMA = ?`
+
+const maxSourceInboundForeignKeyTableFilters = 256
+
+type sourceForeignKeyIdentity struct {
+	schema string
+	table  string
+	name   string
+}
+
+type sourceForeignKeyActions struct {
+	update string
+	delete string
+}
 
 // LoadSourceInboundForeignKeys must run in the same metadata capture as the
 // source columns. Empty and unknown inventories have different meanings.
 func LoadSourceInboundForeignKeys(ctx context.Context, db SourceMetadataReader, database string, tables []TableInfo) error {
 	if len(tables) == 0 {
-		return nil
+		return ctx.Err()
 	}
-	byName := make(map[string]*TableInfo, len(tables))
+	selected := make(map[string]bool, len(tables))
 	for i := range tables {
-		byName[tables[i].Name] = &tables[i]
+		selected[tables[i].Name] = true
 		tables[i].InboundForeignKeys = nil
 		tables[i].ForeignKeysKnown = false
 	}
-	rows, err := db.QueryContext(ctx, sourceInboundForeignKeysSQL, database)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Finish and close the first result set before reading column metadata on
+	// the snapshot transaction.
+	rules, err := readSourceInboundForeignKeyRules(ctx, db, database, selected)
 	if err != nil {
-		return fmt.Errorf("读取 MySQL 入向外键失败: %w", err)
+		return err
 	}
-	defer rows.Close()
-	var previous *foreignKey
-	var previousParent string
-	for rows.Next() {
-		var parent, column, refColumn string
-		var key foreignKey
-		if err = rows.Scan(&parent, &key.Schema, &key.Table, &key.Name, &column, &refColumn, &key.OnUpdate, &key.OnDelete); err != nil {
-			return fmt.Errorf("读取 MySQL 入向外键列失败: %w", err)
-		}
-		table := byName[parent]
-		if table == nil {
-			continue
-		}
-		if previous == nil || previousParent != parent || previous.Schema != key.Schema || previous.Table != key.Table || previous.Name != key.Name {
-			table.InboundForeignKeys = append(table.InboundForeignKeys, key)
-			previous = &table.InboundForeignKeys[len(table.InboundForeignKeys)-1]
-			previousParent = parent
-		}
-		previous.Columns = append(previous.Columns, column)
-		previous.RefColumns = append(previous.RefColumns, refColumn)
+	if err = ctx.Err(); err != nil {
+		return err
 	}
-	if err = rows.Err(); err != nil {
-		return fmt.Errorf("读取 MySQL 入向外键失败: %w", err)
+	var keysByParent map[string][]foreignKey
+	if len(rules) > 0 {
+		keysByParent, err = readSourceInboundForeignKeyColumns(ctx, db, database, selected, rules)
+		if err != nil {
+			return err
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 	for i := range tables {
+		tables[i].InboundForeignKeys = keysByParent[tables[i].Name]
 		tables[i].ForeignKeysKnown = true
 	}
 	return nil
+}
+
+func readSourceInboundForeignKeyRules(ctx context.Context, db SourceMetadataReader, database string, selected map[string]bool) (map[sourceForeignKeyIdentity]sourceForeignKeyActions, error) {
+	rows, err := db.QueryContext(ctx, sourceInboundForeignKeyRulesSQL, database)
+	if err != nil {
+		return nil, fmt.Errorf("读取 MySQL 入向外键规则失败: %w", err)
+	}
+	defer rows.Close()
+	rules := make(map[sourceForeignKeyIdentity]sourceForeignKeyActions)
+	for rows.Next() {
+		var id sourceForeignKeyIdentity
+		var parentSchema, parent string
+		var actions sourceForeignKeyActions
+		if err = rows.Scan(&id.schema, &id.table, &id.name, &parentSchema, &parent, &actions.update, &actions.delete); err != nil {
+			return nil, fmt.Errorf("读取 MySQL 入向外键规则失败: %w", err)
+		}
+		// The catalog's equality can be case-insensitive. Keep raw names and
+		// match them byte for byte, as the original SQL did with BINARY.
+		if parentSchema == database && selected[parent] {
+			rules[id] = actions
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取 MySQL 入向外键规则失败: %w", err)
+	}
+	return rules, nil
+}
+
+func sourceInboundForeignKeyColumnsQuery(database string, rules map[sourceForeignKeyIdentity]sourceForeignKeyActions) (string, []any) {
+	args := []any{database}
+	childTables := make(map[string]struct{})
+	for id := range rules {
+		childTables[id.table] = struct{}{}
+		if len(childTables) > maxSourceInboundForeignKeyTableFilters {
+			return sourceInboundForeignKeyColumnsSQL, args
+		}
+	}
+	if len(childTables) == 0 {
+		return sourceInboundForeignKeyColumnsSQL, args
+	}
+	// A child table name is part of the exact match key. Restricting these
+	// names lets MySQL skip unrelated tables while still checking every schema.
+	tables := slices.Sorted(maps.Keys(childTables))
+	if len(tables) == 1 {
+		// MySQL 5.7 can turn a single-element IN into a direct equality lookup
+		// that folds the table name. An empty second candidate keeps the list form.
+		tables = append(tables, "")
+	}
+	query := sourceInboundForeignKeyColumnsSQL + " AND TABLE_NAME IN (" + strings.Repeat("?,", len(tables)-1) + "?)"
+	for _, table := range tables {
+		args = append(args, table)
+	}
+	return query, args
+}
+
+func readSourceInboundForeignKeyColumns(ctx context.Context, db SourceMetadataReader, database string, selected map[string]bool, rules map[sourceForeignKeyIdentity]sourceForeignKeyActions) (map[string][]foreignKey, error) {
+	query, args := sourceInboundForeignKeyColumnsQuery(database, rules)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("读取 MySQL 入向外键列失败: %w", err)
+	}
+	defer rows.Close()
+	type keyColumn struct {
+		id          sourceForeignKeyIdentity
+		childSchema string
+		parent      string
+		name        string
+		refName     string
+		ordinal     int
+	}
+	var columns []keyColumn
+	for rows.Next() {
+		var column keyColumn
+		var parentSchema string
+		if err = rows.Scan(&column.id.schema, &column.childSchema, &column.id.table, &column.id.name, &parentSchema,
+			&column.parent, &column.name, &column.refName, &column.ordinal); err != nil {
+			return nil, fmt.Errorf("读取 MySQL 入向外键列失败: %w", err)
+		}
+		if _, ok := rules[column.id]; ok && parentSchema == database && selected[column.parent] {
+			columns = append(columns, column)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取 MySQL 入向外键列失败: %w", err)
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Preserve the previous binary ordering for the saved snapshot digest.
+	slices.SortFunc(columns, func(a, b keyColumn) int {
+		return cmp.Or(cmp.Compare(a.parent, b.parent), cmp.Compare(a.childSchema, b.childSchema),
+			cmp.Compare(a.id.table, b.id.table), cmp.Compare(a.id.name, b.id.name), cmp.Compare(a.ordinal, b.ordinal))
+	})
+	keysByParent := make(map[string][]foreignKey)
+	var current *foreignKey
+	var currentParent string
+	for _, column := range columns {
+		if current == nil || currentParent != column.parent || current.Schema != column.childSchema ||
+			current.Table != column.id.table || current.Name != column.id.name {
+			actions := rules[column.id]
+			keys := append(keysByParent[column.parent], foreignKey{Schema: column.childSchema, Table: column.id.table, Name: column.id.name,
+				OnUpdate: actions.update, OnDelete: actions.delete})
+			keysByParent[column.parent] = keys
+			current = &keys[len(keys)-1]
+			currentParent = column.parent
+		}
+		current.Columns = append(current.Columns, column.name)
+		current.RefColumns = append(current.RefColumns, column.refName)
+	}
+	return keysByParent, nil
 }
 
 func canReferenceChangedKey(t *TableInfo, before, after []any) bool {

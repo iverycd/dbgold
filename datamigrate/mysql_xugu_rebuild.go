@@ -413,7 +413,10 @@ func (m *Migrator) xuguRebuildsForeignKey(ctx context.Context, s *mysqlXuguRebui
 
 func (m *Migrator) migrationForeignKeys(ctx context.Context) ([]source.FKInfo, error) {
 	if s := m.xuguRebuild; s != nil && s.fksRead {
-		return s.foreignKeys, s.fkErr
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return cloneMySQLForeignKeys(s.foreignKeys), s.fkErr
 	}
 	return m.sourceForeignKeys(ctx)
 }

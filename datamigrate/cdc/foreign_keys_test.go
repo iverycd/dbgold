@@ -2,28 +2,187 @@ package cdc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
 
+func inboundForeignKeyRuleRows() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"CONSTRAINT_SCHEMA", "TABLE_NAME", "CONSTRAINT_NAME", "UNIQUE_CONSTRAINT_SCHEMA",
+		"REFERENCED_TABLE_NAME", "UPDATE_RULE", "DELETE_RULE"})
+}
+
+func inboundForeignKeyColumnRows() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"CONSTRAINT_SCHEMA", "TABLE_SCHEMA", "TABLE_NAME", "CONSTRAINT_NAME",
+		"REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME", "COLUMN_NAME", "REFERENCED_COLUMN_NAME", "ORDINAL_POSITION"})
+}
+
+func TestLoadSourceInboundForeignKeysSkipsUnneededQueries(t *testing.T) {
+	t.Run("empty scope", func(t *testing.T) {
+		db, _ := newSequenceMock(t)
+		require.NoError(t, LoadSourceInboundForeignKeys(t.Context(), db, "SourceDB", nil))
+	})
+
+	for _, tc := range []struct {
+		name  string
+		rules *sqlmock.Rows
+	}{
+		{name: "no rules", rules: inboundForeignKeyRuleRows()},
+		{name: "no exact parent match", rules: inboundForeignKeyRuleRows().
+			AddRow("SourceDB", "Child", "OtherFK", "SourceDB", "Ignored", "CASCADE", "CASCADE").
+			AddRow("SourceDB", "Child", "OtherCaseFK", "SourceDB", "parent", "CASCADE", "CASCADE").
+			AddRow("SourceDB", "Child", "OtherSchemaFK", "sourcedb", "Parent", "CASCADE", "CASCADE")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newSequenceMock(t)
+			mock.ExpectQuery(sourceInboundForeignKeyRulesSQL).WithArgs("SourceDB").WillReturnRows(tc.rules).RowsWillBeClosed()
+			tables := []TableInfo{{Name: "Parent", ForeignKeysKnown: true, InboundForeignKeys: []foreignKey{{Name: "StaleFK"}}}}
+			require.NoError(t, LoadSourceInboundForeignKeys(t.Context(), db, "SourceDB", tables))
+			require.True(t, tables[0].ForeignKeysKnown)
+			require.Nil(t, tables[0].InboundForeignKeys)
+		})
+	}
+}
+
 func TestLoadSourceInboundForeignKeysPreservesCompositeColumnPairs(t *testing.T) {
+	const database = "SourceDB"
 	db, mock := newSequenceMock(t)
-	mock.ExpectQuery(sourceInboundForeignKeysSQL).WithArgs("SourceDB").WillReturnRows(
-		sqlmock.NewRows([]string{"parent", "child_schema", "child", "name", "column", "referenced_column", "update_rule", "delete_rule"}).
-			AddRow("Parent", "SourceDB", "Child", "MixedFK", "ParentB", "B", "CASCADE", "SET NULL").
-			AddRow("Parent", "SourceDB", "Child", "MixedFK", "ParentA", "A", "CASCADE", "SET NULL").
-			AddRow("Ignored", "SourceDB", "Elsewhere", "AnotherFK", "ID", "ID", "NO ACTION", "NO ACTION"))
-	tables := []TableInfo{{Name: "Parent"}, {Name: "NoChild"}}
-	require.NoError(t, LoadSourceInboundForeignKeys(context.Background(), db, "SourceDB", tables))
-	require.True(t, tables[0].ForeignKeysKnown)
-	require.True(t, tables[1].ForeignKeysKnown)
-	require.Empty(t, tables[1].InboundForeignKeys)
-	require.Equal(t, []foreignKey{{
-		Schema: "SourceDB", Table: "Child", Name: "MixedFK", Columns: []string{"ParentB", "ParentA"}, RefColumns: []string{"B", "A"},
-		OnUpdate: "CASCADE", OnDelete: "SET NULL",
-	}}, tables[0].InboundForeignKeys)
+	mock.ExpectBegin()
+	tx, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	mock.ExpectQuery(sourceInboundForeignKeyRulesSQL).WithArgs(database).WillReturnRows(inboundForeignKeyRuleRows().
+		AddRow("SourceDB", "Child", "MixedFK", database, "Mixed", "CASCADE", "SET NULL").
+		AddRow("Other.DB", "Child", "MixedFK", database, "Mixed", "NO ACTION", "CASCADE").
+		AddRow("Other", "DB.Child", "MixedFK", database, "Mixed", "RESTRICT", "RESTRICT").
+		AddRow("Other.DB", "Child", "RuleOnlyFK", database, "Mixed", "CASCADE", "CASCADE")).RowsWillBeClosed()
+	mock.ExpectQuery(sourceInboundForeignKeyColumnsSQL+" AND TABLE_NAME IN (?,?)").WithArgs(database, "Child", "DB.Child").WillReturnRows(inboundForeignKeyColumnRows().
+		AddRow("SourceDB", "SourceDB", "Child", "MixedFK", database, "Mixed", "ParentA", "A", 2).
+		AddRow("Other.DB", "Other.DB", "Child", "MixedFK", database, "Mixed", "ParentId", "Id", 1).
+		AddRow("Other", "Other", "DB.Child", "MixedFK", database, "Mixed", "ParentId", "Id", 1).
+		AddRow("SourceDB", "SourceDB", "Child", "MixedFK", database, "Mixed", "ParentB", "B", 1).
+		AddRow("Other.db", "Other.db", "Child", "MixedFK", database, "Mixed", "MissingRule", "Id", 1).
+		AddRow("Other.DB", "Other.DB", "Child", "MixedFk", database, "Mixed", "MissingRule", "Id", 1).
+		AddRow("Other.DB", "Other.DB", "Child", "MixedFK", database, "Ignored", "WrongTable", "Id", 1).
+		AddRow("Other.DB", "Other.DB", "Child", "MixedFK", "sourcedb", "Mixed", "WrongSchema", "Id", 1)).RowsWillBeClosed()
+	mock.ExpectRollback()
+	defer func() { require.NoError(t, tx.Rollback()) }()
+
+	tables := schemaTestTables()
+	noChild := tables[0]
+	noChild.Name = "NoChild"
+	tables = append(tables, noChild)
+	require.NoError(t, LoadSourceInboundForeignKeys(t.Context(), tx, database, tables))
+
+	// The legacy JOIN ordered matching rows by bytewise child identity and column ordinal.
+	expected := schemaTestTables()
+	expected = append(expected, noChild)
+	expected[0].ForeignKeysKnown = true
+	expected[1].ForeignKeysKnown = true
+	expected[0].InboundForeignKeys = []foreignKey{
+		{Schema: "Other", Table: "DB.Child", Name: "MixedFK", Columns: []string{"ParentId"}, RefColumns: []string{"Id"},
+			OnUpdate: "RESTRICT", OnDelete: "RESTRICT"},
+		{Schema: "Other.DB", Table: "Child", Name: "MixedFK", Columns: []string{"ParentId"}, RefColumns: []string{"Id"},
+			OnUpdate: "NO ACTION", OnDelete: "CASCADE"},
+		{Schema: "SourceDB", Table: "Child", Name: "MixedFK", Columns: []string{"ParentB", "ParentA"}, RefColumns: []string{"B", "A"},
+			OnUpdate: "CASCADE", OnDelete: "SET NULL"},
+	}
+	require.Equal(t, expected, tables)
+	legacySnapshot, err := NewSourceSchema(database, expected)
+	require.NoError(t, err)
+	snapshot, err := NewSourceSchema(database, tables)
+	require.NoError(t, err)
+	require.Equal(t, legacySnapshot.Hash, snapshot.Hash)
+}
+
+func TestLoadSourceInboundForeignKeysLeavesFailedInventoryUnknown(t *testing.T) {
+	catalogErr := errors.New("read foreign key catalog")
+	for _, tc := range []struct {
+		name      string
+		columns   bool
+		iteration bool
+	}{
+		{name: "rules query"},
+		{name: "rules iteration", iteration: true},
+		{name: "columns query", columns: true},
+		{name: "columns iteration", columns: true, iteration: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const database = "SourceDB"
+			db, mock := newSequenceMock(t)
+			ruleQuery := mock.ExpectQuery(sourceInboundForeignKeyRulesSQL).WithArgs(database)
+			rules := inboundForeignKeyRuleRows().AddRow("Other", "Child", "MixedFK", database, "Parent", "CASCADE", "RESTRICT")
+			switch {
+			case tc.columns:
+				ruleQuery.WillReturnRows(rules).RowsWillBeClosed()
+				columnQuery := mock.ExpectQuery(sourceInboundForeignKeyColumnsSQL+" AND TABLE_NAME IN (?,?)").WithArgs(database, "Child", "")
+				if tc.iteration {
+					columnQuery.WillReturnRows(inboundForeignKeyColumnRows().
+						AddRow("Other", "Other", "Child", "MixedFK", database, "Parent", "ParentId", "Id", 1).
+						AddRow("Other", "Other", "Child", "MixedFK", database, "Parent", "ParentName", "Name", 2).
+						RowError(1, catalogErr)).RowsWillBeClosed()
+				} else {
+					columnQuery.WillReturnError(catalogErr)
+				}
+			case tc.iteration:
+				ruleQuery.WillReturnRows(rules.RowError(0, catalogErr)).RowsWillBeClosed()
+			default:
+				ruleQuery.WillReturnError(catalogErr)
+			}
+
+			tables := []TableInfo{
+				{Name: "Parent", ForeignKeysKnown: true, InboundForeignKeys: []foreignKey{{Name: "StaleFK"}}},
+				{Name: "NoChild", ForeignKeysKnown: true},
+			}
+			require.ErrorIs(t, LoadSourceInboundForeignKeys(t.Context(), db, database, tables), catalogErr)
+			for _, table := range tables {
+				require.False(t, table.ForeignKeysKnown)
+				require.Nil(t, table.InboundForeignKeys)
+			}
+		})
+	}
+}
+
+func TestLoadSourceInboundForeignKeysCanceledBeforeQuery(t *testing.T) {
+	db, _ := newSequenceMock(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	tables := []TableInfo{{Name: "Parent", ForeignKeysKnown: true, InboundForeignKeys: []foreignKey{{Name: "StaleFK"}}}}
+	require.ErrorIs(t, LoadSourceInboundForeignKeys(ctx, db, "SourceDB", tables), context.Canceled)
+	require.False(t, tables[0].ForeignKeysKnown)
+	require.Nil(t, tables[0].InboundForeignKeys)
+}
+
+func TestSourceInboundForeignKeyColumnsQueryKeepsSingleTableAsList(t *testing.T) {
+	rules := map[sourceForeignKeyIdentity]sourceForeignKeyActions{
+		{schema: "SourceDB", table: "MixedChild", name: "Key"}: {},
+		{schema: "OtherDB", table: "MixedChild", name: "Key"}:  {},
+	}
+	query, args := sourceInboundForeignKeyColumnsQuery("SourceDB", rules)
+	require.Equal(t, sourceInboundForeignKeyColumnsSQL+" AND TABLE_NAME IN (?,?)", query)
+	require.Equal(t, []any{"SourceDB", "MixedChild", ""}, args)
+}
+
+func TestSourceInboundForeignKeyColumnsQueryBoundsTableFilters(t *testing.T) {
+	const database = "SourceDB"
+	rules := make(map[sourceForeignKeyIdentity]sourceForeignKeyActions)
+	for i := range maxSourceInboundForeignKeyTableFilters {
+		id := sourceForeignKeyIdentity{schema: "Other", table: fmt.Sprintf("Child_%03d", i), name: "FK"}
+		rules[id] = sourceForeignKeyActions{}
+	}
+	query, args := sourceInboundForeignKeyColumnsQuery(database, rules)
+	require.Contains(t, query, " AND TABLE_NAME IN (")
+	require.Len(t, args, 1+maxSourceInboundForeignKeyTableFilters)
+	require.Equal(t, database, args[0])
+	require.Equal(t, "Child_000", args[1])
+	require.Equal(t, fmt.Sprintf("Child_%03d", maxSourceInboundForeignKeyTableFilters-1), args[len(args)-1])
+
+	rules[sourceForeignKeyIdentity{schema: "Other", table: "AnotherChild", name: "FK"}] = sourceForeignKeyActions{}
+	query, args = sourceInboundForeignKeyColumnsQuery(database, rules)
+	require.Equal(t, sourceInboundForeignKeyColumnsSQL, query)
+	require.Equal(t, []any{database}, args)
 }
 
 func TestDamengIdentityReplacementRejectsInboundForeignKeyAcrossSchemas(t *testing.T) {

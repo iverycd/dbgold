@@ -173,40 +173,6 @@ func (r *MySQLReader) oracleSequences(ctx context.Context) ([]SequenceInfo, erro
 	return out, rows.Err()
 }
 
-func (r *MySQLReader) oracleForeignKeys(ctx context.Context) ([]FKInfo, error) {
-	rows, err := r.queryContext(ctx, `SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA,
- k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE
- FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r
- ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND r.TABLE_NAME=k.TABLE_NAME
- WHERE k.TABLE_SCHEMA=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.TABLE_NAME,k.CONSTRAINT_NAME,k.ORDINAL_POSITION`, r.dbName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []FKInfo
-	indexes := map[string]int{}
-	for rows.Next() {
-		var f FKInfo
-		var col, refCol string
-		if err = rows.Scan(&f.TableName, &f.ConstraintName, &col, &f.RefSchema, &f.RefTable, &refCol, &f.OnDelete, &f.OnUpdate); err != nil {
-			return nil, err
-		}
-		key := f.TableName + "\x00" + f.ConstraintName
-		i, ok := indexes[key]
-		if !ok {
-			i = len(out)
-			indexes[key] = i
-			if f.RefSchema != r.dbName {
-				f.Unsupported = "暂不支持跨 MySQL database 外键"
-			}
-			out = append(out, f)
-		}
-		out[i].Columns = append(out[i].Columns, col)
-		out[i].RefColumns = append(out[i].RefColumns, refCol)
-	}
-	return out, rows.Err()
-}
-
 func (r *MySQLReader) GetViewsForTarget(ctx context.Context, target string) ([]ViewInfo, error) {
 	if IsPGFamily(target) {
 		return r.getPGViews(ctx)

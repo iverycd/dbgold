@@ -757,14 +757,15 @@ func (r *MySQLReader) GetTableSourceDDL(ctx context.Context, table string) (stri
 }
 
 func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
-	if r.rawMySQLValues() {
-		return r.oracleForeignKeys(ctx)
-	}
-	// 大库场景下 KEY_COLUMN_USAGE JOIN REFERENTIAL_CONSTRAINTS 的单条查询很慢，
-	// 拆成两条单视图查询、在内存合并：查询 1 取约束级元数据（引用表 + 级联规则），
-	// 查询 2 取列级明细，按 表名.约束名 关联。
+	return r.getForeignKeys(ctx, r.rawMySQLValues())
+}
 
-	// 查询 1：约束级元数据。MySQL 外键约束名在 schema 内唯一，仍用 表名.约束名 作 key 兜底。
+func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bool) ([]FKInfo, error) {
+	// Split the catalog reads to avoid a slow join on large MySQL databases.
+	type constraintKey struct {
+		table string
+		name  string
+	}
 	type fkMeta struct {
 		refTable string
 		onDelete string
@@ -777,14 +778,14 @@ func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	metaMap := map[string]fkMeta{}
+	metadata := map[constraintKey]fkMeta{}
 	for metaRows.Next() {
 		var name, table, refTable, onDelete, onUpdate string
 		if err := metaRows.Scan(&name, &table, &refTable, &onDelete, &onUpdate); err != nil {
 			metaRows.Close()
 			return nil, err
 		}
-		metaMap[table+"."+name] = fkMeta{refTable: refTable, onDelete: onDelete, onUpdate: onUpdate}
+		metadata[constraintKey{table, name}] = fkMeta{refTable: refTable, onDelete: onDelete, onUpdate: onUpdate}
 	}
 	if err := metaRows.Err(); err != nil {
 		metaRows.Close()
@@ -792,9 +793,14 @@ func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 	}
 	metaRows.Close()
 
-	// 查询 2：列级明细，按 ORDINAL_POSITION 排序以保证多列外键的列顺序。
+	// The raw readers formerly used an inner join, which also returns no
+	// column details when the schema has no corresponding constraints.
+	if requireRuleMetadata && len(metadata) == 0 {
+		return nil, nil
+	}
+
 	rows, err := r.queryContext(ctx,
-		`SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME,
+		`SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA,
 		        REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
 		 FROM information_schema.KEY_COLUMN_USAGE
 		 WHERE TABLE_SCHEMA = ?
@@ -804,32 +810,42 @@ func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	fkMap := map[string]*FKInfo{}
-	var order []string
+	indexes := map[constraintKey]int{}
+	var result []FKInfo
+	if !requireRuleMetadata {
+		result = make([]FKInfo, 0, len(metadata))
+	}
 	for rows.Next() {
 		var table, name, col, refTable, refCol string
-		if err := rows.Scan(&table, &name, &col, &refTable, &refCol); err != nil {
+		var refSchema sql.NullString
+		if err := rows.Scan(&table, &name, &col, &refSchema, &refTable, &refCol); err != nil {
 			return nil, err
 		}
-		key := table + "." + name
-		if _, ok := fkMap[key]; !ok {
-			meta := metaMap[key] // 缺失时为零值，级联规则空字符串与原行为一致
-			rt := meta.refTable
-			if rt == "" {
-				rt = refTable // 回退用列级明细里的引用表名
+		key := constraintKey{table, name}
+		index, exists := indexes[key]
+		if !exists {
+			meta, hasRule := metadata[key]
+			if requireRuleMetadata && !hasRule {
+				continue
 			}
-			fkMap[key] = &FKInfo{
-				TableName: table, ConstraintName: name,
-				RefTable: rt, OnDelete: meta.onDelete, OnUpdate: meta.onUpdate,
+			fk := FKInfo{
+				TableName: table, ConstraintName: name, RefTable: refTable,
+				OnDelete: meta.onDelete, OnUpdate: meta.onUpdate,
 			}
-			order = append(order, key)
+			if requireRuleMetadata {
+				fk.RefSchema = refSchema.String
+				if fk.RefSchema != r.dbName {
+					fk.Unsupported = "暂不支持跨 MySQL database 外键"
+				}
+			} else if meta.refTable != "" {
+				fk.RefTable = meta.refTable
+			}
+			index = len(result)
+			indexes[key] = index
+			result = append(result, fk)
 		}
-		fkMap[key].Columns = append(fkMap[key].Columns, col)
-		fkMap[key].RefColumns = append(fkMap[key].RefColumns, refCol)
-	}
-	result := make([]FKInfo, 0, len(order))
-	for _, k := range order {
-		result = append(result, *fkMap[k])
+		result[index].Columns = append(result[index].Columns, col)
+		result[index].RefColumns = append(result[index].RefColumns, refCol)
 	}
 	return result, rows.Err()
 }

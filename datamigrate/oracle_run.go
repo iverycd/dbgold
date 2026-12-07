@@ -333,7 +333,7 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 		}
 	}
 	if want("foreign_keys") {
-		fks, e := m.reader.GetForeignKeys(ctx)
+		fks, e := m.readSourceForeignKeys(ctx)
 		if e != nil {
 			return nil, e
 		}

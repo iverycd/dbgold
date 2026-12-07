@@ -202,7 +202,44 @@ func (m *Migrator) sourceForeignKeys(ctx context.Context) ([]source.FKInfo, erro
 		err := m.readOracleMySQLInventory(ctx)
 		return m.oracleMySQL.foreignKeys, err
 	}
-	return m.reader.GetForeignKeys(ctx)
+	return m.readSourceForeignKeys(ctx)
+}
+
+type mysqlForeignKeyRunCache struct {
+	loaded bool
+	keys   []source.FKInfo
+}
+
+// readSourceForeignKeys reuses the first successful MySQL catalog read in a run.
+// Migration phases read serially, and callers may filter or rename their copy.
+func (m *Migrator) readSourceForeignKeys(ctx context.Context) ([]source.FKInfo, error) {
+	cache := m.mysqlForeignKeyCache
+	if cache == nil {
+		return m.reader.GetForeignKeys(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !cache.loaded {
+		keys, err := m.reader.GetForeignKeys(ctx)
+		if err != nil {
+			return keys, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cache.keys, cache.loaded = keys, true
+	}
+	return cloneMySQLForeignKeys(cache.keys), nil
+}
+
+func cloneMySQLForeignKeys(keys []source.FKInfo) []source.FKInfo {
+	cloned := slices.Clone(keys)
+	for i := range cloned {
+		cloned[i].Columns = slices.Clone(cloned[i].Columns)
+		cloned[i].RefColumns = slices.Clone(cloned[i].RefColumns)
+	}
+	return cloned
 }
 
 func (m *Migrator) oracleMySQLSourceSchema() string {

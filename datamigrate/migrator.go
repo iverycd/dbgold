@@ -100,6 +100,7 @@ type Migrator struct {
 	mysqlPGIndexCatalog    *mysqlPGIndexCatalog
 	mysqlDMTriggers        []preparedMySQLDamengTrigger
 	mysqlDMTriggerError    error
+	mysqlForeignKeyCache   *mysqlForeignKeyRunCache
 	sourceDDLCache         sourceTableDDLCache
 	oscarMySQLViews        []source.ViewInfo
 	oscarMySQLViewsRead    bool
@@ -313,6 +314,10 @@ func (m *Migrator) stripViewSchemas(def string) string {
 // Run 执行完整的三阶段迁移，返回 MigrationReport；结束时不关闭 job.LogCh（由调用方关闭）
 func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	m.resetViewMigrationState()
+	if m.reader.DBType() == "mysql" {
+		m.mysqlForeignKeyCache = &mysqlForeignKeyRunCache{}
+		defer func() { m.mysqlForeignKeyCache = nil }()
+	}
 	m.xuguRebuild, m.xuguPageSize = nil, 0
 	defer func() { m.xuguRebuild, m.xuguPageSize = nil, 0 }()
 	defer m.clearSourceTableDDLCache()

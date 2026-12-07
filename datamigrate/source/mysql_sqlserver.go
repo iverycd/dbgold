@@ -24,7 +24,7 @@ func (r *MySQLSQLServerReader) GetViewsForTarget(ctx context.Context, _ string) 
 	return r.GetViews(ctx)
 }
 func (r *MySQLSQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
-	out, err := r.oracleForeignKeys(ctx)
+	out, err := r.getForeignKeys(ctx, true)
 	for i := range out {
 		out[i].Unsupported = strings.ReplaceAll(out[i].Unsupported, "Oracle", "SQL Server 2008 R2")
 	}

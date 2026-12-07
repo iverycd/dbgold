@@ -109,17 +109,18 @@ type xuguCountFixture struct{ *partialMigrationReader }
 
 type xuguPartitionPreflightReader struct {
 	*partialMigrationReader
-	rootCalls     int
-	batchCalls    int
-	valueScans    int
-	pageReads     int
-	pkReads       int
-	indexReads    int
-	fkReads       int
-	prepared      []string
-	specs         map[string]*source.PartitionSpec
-	onPrepare     func()
-	identityCheck func(*source.TableDDLInfo) error
+	rootCalls       int
+	batchCalls      int
+	valueScans      int
+	pageReads       int
+	pkReads         int
+	indexReads      int
+	fkReads         int
+	prepared        []string
+	specs           map[string]*source.PartitionSpec
+	onPrepare       func()
+	readForeignKeys func(context.Context) ([]source.FKInfo, error)
+	identityCheck   func(*source.TableDDLInfo) error
 }
 
 func (r *xuguPartitionPreflightReader) PartitionRoots(context.Context) (map[string]string, error) {
@@ -156,6 +157,9 @@ func (r *xuguPartitionPreflightReader) GetIndexes(ctx context.Context) ([]source
 
 func (r *xuguPartitionPreflightReader) GetForeignKeys(ctx context.Context) ([]source.FKInfo, error) {
 	r.fkReads++
+	if r.readForeignKeys != nil {
+		return r.readForeignKeys(ctx)
+	}
 	return r.partialMigrationReader.GetForeignKeys(ctx)
 }
 
@@ -233,6 +237,117 @@ func TestMySQLXuguRunReportsPreflightProgressAndSkipsBlockedTable(t *testing.T) 
 	require.ElementsMatch(t, []string{"A", "Z"}, r.prepared)
 	require.Positive(t, r.pageReads)
 	require.Greater(t, execution, preparationDone, logs)
+}
+
+func TestMySQLXuguRunReusesForeignKeyMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		empty     bool
+		firstFail bool
+	}{
+		{name: "empty catalog", empty: true},
+		{name: "foreign keys"},
+		{name: "first read fails", firstFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, m := newXuguPartitionPreflightFixture()
+			m.cfg.Content, m.cfg.CaptureRepair = "schema_only", true
+			r.views = nil
+			originalForeignKeys := r.foreign
+			if tc.empty {
+				r.foreign = nil
+			}
+			if tc.firstFail {
+				r.readForeignKeys = func(ctx context.Context) ([]source.FKInfo, error) {
+					if r.fkReads == 1 {
+						return nil, fmt.Errorf("temporary source catalog error")
+					}
+					return r.partialMigrationReader.GetForeignKeys(ctx)
+				}
+			}
+
+			preparedCount := -1
+			m.cfg.RepairSink = func(manifest RepairManifest) error {
+				if preparedCount == -1 {
+					preparedCount = 0
+					for _, object := range manifest.Objects {
+						if object.Kind == "foreign_key" {
+							preparedCount++
+						}
+					}
+				}
+				return nil
+			}
+			report := m.Run(t.Context())
+			expectedReads, expectedPrepared := 1, len(r.foreign)
+			if tc.firstFail {
+				expectedReads, expectedPrepared = 2, 0
+			}
+			require.Equal(t, expectedReads, r.fkReads)
+			require.Equal(t, expectedPrepared, preparedCount)
+			require.Equal(t, len(r.foreign), report.Constraints.Success)
+			require.Zero(t, report.Constraints.Failed)
+			require.Len(t, w.fks, len(r.foreign))
+
+			// Change the source catalog and reuse the Migrator for another run.
+			r.foreign = nil
+			if tc.empty {
+				r.foreign = originalForeignKeys
+			}
+			preparedCount, w.fks = -1, nil
+			report = m.Run(t.Context())
+			require.Equal(t, expectedReads+1, r.fkReads)
+			require.Equal(t, len(r.foreign), preparedCount)
+			require.Equal(t, len(r.foreign), report.Constraints.Success)
+			require.Zero(t, report.Constraints.Failed)
+			require.Len(t, w.fks, len(r.foreign))
+			if tc.firstFail {
+				require.Contains(t, strings.Join(drainLogs(m.job), "\n"), "收集外键失败: temporary source catalog error")
+			}
+		})
+	}
+}
+
+func TestMySQLXuguForeignKeyCacheProtectsMetadataAndHonorsCancellation(t *testing.T) {
+	r, w, m := newXuguPartitionPreflightFixture()
+	m.cfg.Content, m.cfg.CaptureRepair = "schema_only", true
+	r.views = nil
+	var runCtx context.Context
+	r.readForeignKeys = func(ctx context.Context) ([]source.FKInfo, error) {
+		runCtx = ctx
+		return r.partialMigrationReader.GetForeignKeys(ctx)
+	}
+	checked := false
+	m.cfg.RepairSink = func(RepairManifest) error {
+		if checked {
+			return nil
+		}
+		checked = true
+		require.NotNil(t, runCtx)
+		ctx, cancel := context.WithCancel(runCtx)
+		cancel()
+		_, err := m.sourceForeignKeys(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+
+		fks, err := m.sourceForeignKeys(runCtx)
+		require.NoError(t, err)
+		require.NotEmpty(t, fks)
+		fks[0].Columns[0] = "changed_column"
+		fks[0].RefColumns[0] = "changed_reference"
+		fks[0].TableName = "changed_table"
+		return nil
+	}
+
+	report := m.Run(t.Context())
+	require.True(t, checked)
+	require.Equal(t, 1, r.fkReads)
+	require.Equal(t, len(r.foreign), report.Constraints.Success)
+	require.Len(t, w.fks, len(r.foreign))
+	require.Equal(t, "z", w.fks[0].TableName)
+	require.Equal(t, []string{"id"}, w.fks[0].Columns)
+	require.Equal(t, []string{"id"}, w.fks[0].RefColumns)
+	require.Equal(t, []string{"Id"}, r.foreign[0].Columns)
+	require.Equal(t, []string{"Id"}, r.foreign[0].RefColumns)
 }
 
 func TestMySQLXuguIdentityPreflight(t *testing.T) {

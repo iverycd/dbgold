@@ -628,7 +628,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 			}
 		}
 	} else {
-		fks, fe = m.reader.GetForeignKeys(ctx)
+		fks, fe = m.readSourceForeignKeys(ctx)
 	}
 	var checks []source.CheckConstraintInfo
 	var checkErr error

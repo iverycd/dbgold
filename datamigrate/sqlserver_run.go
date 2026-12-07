@@ -311,7 +311,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		var wg sync.WaitGroup
 		dataTables := tables
 		if m.cfg.Content == "data_only" {
-			fks, err := m.reader.GetForeignKeys(ctx)
+			fks, err := m.readSourceForeignKeys(ctx)
 			if err != nil {
 				return failGlobal(fmt.Errorf("读取仅数据模式外键依赖: %w", err))
 			}
@@ -549,7 +549,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		}
 	}
 	if want("foreign_keys") {
-		fks, err := m.reader.GetForeignKeys(ctx)
+		fks, err := m.readSourceForeignKeys(ctx)
 		if err != nil {
 			if m.stopMigrationTask(ctx, err) {
 				return report

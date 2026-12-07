@@ -497,6 +497,7 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 	}
 	defer r.Close()
 	var snapshot cdc.SourceSchemaSnapshot
+	var inboundForeignKeyDuration time.Duration
 	capture := func(tx *sql.Tx) error {
 		tables, err := cdc.LoadTables(ctx, tx, j.SrcDatabase, j.MigrateMode, j.TableFilter)
 		if err != nil {
@@ -509,7 +510,10 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 		if err = r.PinSnapshotTables(ctx, names); err != nil {
 			return err
 		}
-		if err = cdc.LoadSourceInboundForeignKeys(ctx, tx, j.SrcDatabase, tables); err != nil {
+		started := time.Now()
+		err = cdc.LoadSourceInboundForeignKeys(ctx, tx, j.SrcDatabase, tables)
+		inboundForeignKeyDuration = time.Since(started)
+		if err != nil {
 			return err
 		}
 		snapshot, err = cdc.NewSourceSchema(j.SrcDatabase, tables)
@@ -519,6 +523,8 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 	if e != nil {
 		return e
 	}
+	// Persist the timing after the snapshot has released MySQL's read lock.
+	appendIncrementalLifecycleLog(j.JobID, logPhase, "info", fmt.Sprintf("读取 MySQL 入向外键完成，耗时 %s", inboundForeignKeyDuration.Round(time.Millisecond)))
 	if j.PositionMode != "gtid" {
 		pos.GTID = ""
 	}
