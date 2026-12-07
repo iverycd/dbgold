@@ -115,6 +115,9 @@ func manualTriggerTable(o repair.Object) string {
 
 // Only persisted objects already exposed by the repair editor can enter manual SQL mode.
 func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
+	if j.DstDBType == "xugu" {
+		return canEditXuguManualDDL(j, o)
+	}
 	if slices.Contains([]string{"unknown", "running", "queued", "unverified", "needs_verification"}, o.Status) {
 		return false
 	}
@@ -131,6 +134,9 @@ func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
 }
 
 func repairObjectResponse(j *store.DataMigrationJob, o repair.Object) repair.Object {
+	if j.DstDBType == "xugu" {
+		o.XuguManualDDLEditable = j.Status != "running" && canEditXuguManualDDL(j, o)
+	}
 	if o.ManualSQL {
 		o.NativeViewEditable, o.ManualTriggerEditable = false, false
 		return o

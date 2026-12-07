@@ -157,6 +157,9 @@ func (w *XuguWriter) CreateIndex(ctx context.Context, i source.IndexInfo) error 
 	if len(stmts) == 0 {
 		return fmt.Errorf("索引 %s 的定义无法等价迁移到虚谷", i.IndexName)
 	}
+	if !i.IsPrimary && len(stmts) == 1 {
+		return w.createXuguIndex(ctx, stmts[0].SQL, i)
+	}
 	return w.execStatements(ctx, stmts)
 }
 func (w *XuguWriter) CreateForeignKey(ctx context.Context, f source.FKInfo) error {

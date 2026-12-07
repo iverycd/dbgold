@@ -4,20 +4,32 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // nativeSQLTokens retains identifiers and literals as indivisible tokens. It is
 // used only to bind an immutable statement's mutating head to the target schema;
 // procedural bodies remain one driver statement and are never semicolon-split.
 func nativeSQLTokens(s string) ([]string, error) {
+	return lexNativeSQL(s, false)
+}
+
+func lexNativeSQL(s string, xugu bool) ([]string, error) {
 	var tokens []string
 	for i := 0; i < len(s); {
-		if unicode.IsSpace(rune(s[i])) {
-			i++
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) {
+			i += size
 			continue
 		}
 		if i+1 < len(s) && s[i:i+2] == "--" {
-			end := strings.IndexByte(s[i+2:], '\n')
+			comment := s[i+2:]
+			end := strings.IndexByte(comment, '\n')
+			if xugu {
+				if cr := strings.IndexByte(comment, '\r'); cr >= 0 && (end < 0 || cr < end-1) {
+					return nil, fmt.Errorf("虚谷修复的行注释请使用 LF 或 CRLF 换行")
+				}
+			}
 			if end < 0 {
 				break
 			}
@@ -26,9 +38,18 @@ func nativeSQLTokens(s string) ([]string, error) {
 		}
 		if i+1 < len(s) && s[i:i+2] == "/*" {
 			i += 2
+			if xugu {
+				comment := strings.TrimLeftFunc(s[i:], unicode.IsSpace)
+				if strings.HasPrefix(comment, "!") || strings.HasPrefix(comment, "M!") || strings.HasPrefix(comment, "m!") {
+					return nil, fmt.Errorf("虚谷修复不支持可执行 SQL 注释")
+				}
+			}
 			depth := 1
 			for i < len(s) && depth > 0 {
 				if strings.HasPrefix(s[i:], "/*") {
+					if xugu {
+						return nil, fmt.Errorf("虚谷修复不支持嵌套 SQL 注释")
+					}
 					depth++
 					i += 2
 				} else if strings.HasPrefix(s[i:], "*/") {
@@ -50,6 +71,9 @@ func nativeSQLTokens(s string) ([]string, error) {
 		}
 		if (s[q] == 'q' || s[q] == 'Q') && q+2 < len(s) && s[q+1] == '\'' {
 			close := s[q+2]
+			if xugu && !strings.ContainsRune("[({<\\", rune(close)) {
+				return nil, fmt.Errorf("虚谷修复请使用标准 Q 引号分隔符")
+			}
 			switch close {
 			case '[':
 				close = ']'
@@ -73,6 +97,9 @@ func nativeSQLTokens(s string) ([]string, error) {
 			i++
 			closed := false
 			for i < len(s) {
+				if xugu && quote == '\'' && s[i] == '\\' {
+					return nil, fmt.Errorf("含反斜杠的虚谷字符串请使用 Q 引号")
+				}
 				if s[i] == quote {
 					if i+1 < len(s) && s[i+1] == quote {
 						i += 2
@@ -95,8 +122,12 @@ func nativeSQLTokens(s string) ([]string, error) {
 			i++
 			continue
 		}
-		for i < len(s) && !unicode.IsSpace(rune(s[i])) && !strings.ContainsRune(".;(),=:+-*/<>%\"'", rune(s[i])) {
-			i++
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) || strings.ContainsRune(".;(),=:+-*/<>%\"'", r) {
+				break
+			}
+			i += size
 		}
 		if start == i {
 			return nil, fmt.Errorf("无效 SQL 字符")

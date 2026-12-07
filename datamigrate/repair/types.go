@@ -27,7 +27,8 @@ type Unit struct {
 }
 
 type Object struct {
-	ManualSQL             bool                   `json:"manual_sql,omitempty"` // Selected units are user-authored SQL for the bound target connection.
+	ManualSQL             bool                   `json:"manual_sql,omitempty"`               // Selected units are user-authored SQL for the bound target connection.
+	XuguManualDDLEditable bool                   `json:"xugu_manual_ddl_editable,omitempty"` // Response capability only.
 	PGOracleSequence      *pgoracle.SequencePlan `json:"pg_oracle_sequence,omitempty"`
 	GaussDBDistribution   []string               `json:"gaussdb_distribution,omitempty"`
 	PartitionPlan         *partition.Plan        `json:"partition_plan,omitempty"`

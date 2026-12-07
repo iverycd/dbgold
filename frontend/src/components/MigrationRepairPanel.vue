@@ -1,16 +1,17 @@
 <template>
   <section ref="repairSection" class="repair-panel" aria-label="对象修复" tabindex="-1">
     <div class="repair-heading">
-      <div><h3>对象修复</h3><p>修复对象后，可按需接续数据与关联对象迁移。原始报告保持不变。</p></div>
+      <div><h3>对象修复</h3><p v-if="!xuguLedger">修复对象后，可按需接续数据与关联对象迁移。原始报告保持不变。</p></div>
       <a-space wrap>
-        <a-button v-if="!readOnlyLedger" size="small" :disabled="busy" @click="openBinding">连接与配置</a-button>
+        <a-button size="small" :disabled="busy" @click="openBinding">{{ xuguLedger ? '绑定原目标连接' : '连接与配置' }}</a-button>
         <a-button size="small" @click="openHistory()">执行历史</a-button>
         <a-button size="small" :loading="loading" @click="refresh">刷新</a-button>
       </a-space>
     </div>
     <a-alert v-if="error" type="error">{{ error }}</a-alert>
-    <a-alert v-if="readOnlyLedger" type="info">虚谷迁移台账供查看，可在原始错误中查看可用的 DDL。自动修复和接续迁移暂未开放。</a-alert>
-    <a-alert v-else-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
+    <a-alert v-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
+    <a-alert v-else-if="xuguLedger && binding && !repairBindingReady" type="warning">请绑定原目标连接后执行虚谷对象修复。</a-alert>
+    <a-alert v-else-if="xuguLedger" type="info">带有 DDL 编辑入口的对象可逐个修复。</a-alert>
     <a-alert v-else-if="binding && !binding.configured" type="warning">此历史或批量任务需要先绑定匹配的已保存连接，并确认原迁移配置。</a-alert>
     <div v-if="records.length" class="repair-stats" role="group" aria-label="按修复状态筛选对象">
       <button v-for="category in repairCategories" :key="category.key" type="button" class="repair-stat" :class="{ 'repair-stat-active': filter === category.key }" :aria-pressed="filter === category.key" @click="selectRepairFilter(category.key)">
@@ -31,7 +32,7 @@
         </a-select>
         <a-input-search v-model="keyword" class="repair-search" placeholder="搜索对象、模式或错误" aria-label="搜索模式名、对象、所属表或错误" allow-clear size="small" />
       </div>
-      <div v-if="!readOnlyLedger" class="batch-toolbar">
+      <div v-if="!xuguLedger" class="batch-toolbar">
         <a-tooltip content="仅使用已保存的 SQL，按依赖顺序逐项执行" :trigger="['hover', 'focus']">
           <a-button type="primary" size="small" :loading="batchPreparing" :disabled="busy || loading || saving || !binding?.configured || !selectedObjectIDs.length" @click="prepareBatch">批量执行（{{ selectedObjectIDs.length }}）</a-button>
         </a-tooltip>
@@ -55,7 +56,7 @@
         </div>
       </div>
     </section>
-    <a-table v-if="records.length" class="repair-table" v-model:selected-keys="selectedObjectIDs" :row-selection="readOnlyLedger ? undefined : { type: 'checkbox', onlyCurrent: false, showCheckedAll: true }" :data="visibleRecords" row-key="key" :pagination="{ pageSize: 10, current: page }" :scroll="{ x: 1280 }" size="small" :row-class="record => record.object.id === highlightedObjectID ? 'repair-row-highlighted' : ''" @page-change="page = $event">
+    <a-table v-if="records.length" class="repair-table" v-model:selected-keys="selectedObjectIDs" :row-selection="xuguLedger ? undefined : { type: 'checkbox', onlyCurrent: false, showCheckedAll: true }" :data="visibleRecords" row-key="key" :pagination="{ pageSize: 10, current: page }" :scroll="{ x: 1280 }" size="small" :row-class="record => record.object.id === highlightedObjectID ? 'repair-row-highlighted' : ''" @page-change="page = $event">
       <template #empty>
         <div class="repair-empty">
           <a-empty :description="emptyDescription" />
@@ -117,12 +118,12 @@
         </a-table-column>
         <a-table-column title="操作" :width="290"><template #cell="{ record }"><div class="repair-row-actions">
           <a-button v-if="record.difference" type="text" size="mini" @click="emit('show-row-difference', record.difference.table)">查看行数差异</a-button>
-          <a-button v-if="readOnlyLedger" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
-          <a-button v-else-if="canEditRepairDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
+          <a-button v-if="canEditTargetDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
           <a-button v-else-if="record.object.manual_sql" type="text" size="mini" @click="openEditor(primaryRecord(record))">查看 SQL</a-button>
+          <a-button v-else-if="xuguLedger" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
           <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
           <a-button v-else type="text" size="mini" @click="openEditor(primaryRecord(record))">查看诊断</a-button>
-          <a-button v-if="!readOnlyLedger && isTableRepair(record.object) && !record.object.diagnostic_only" type="text" size="mini" :disabled="busy || !binding?.configured" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
+          <a-button v-if="!xuguLedger && isTableRepair(record.object) && !record.object.diagnostic_only" type="text" size="mini" :disabled="busy || !binding?.configured" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
           <a-button type="text" size="mini" @click="openHistory(record.object.id)">历史</a-button>
         </div></template></a-table-column>
       </template>
@@ -138,10 +139,10 @@
         <p class="repair-error-object">{{ qualified(errorDetailRecord.object) }}</p>
         <p class="muted">以下是原始迁移时的记录。当前结果见修复状态。</p>
         <div class="repair-error-details">
-          <article v-if="readOnlyLedger && errorDetailRecord.object.ddl" class="repair-error-detail">
+          <article v-if="xuguLedger && errorDetailRecord.object.ddl" class="repair-error-detail">
             <h4>目标 DDL</h4><pre>{{ errorDetailRecord.object.ddl }}</pre>
           </article>
-          <article v-if="readOnlyLedger && errorDetailRecord.object.source_ddl" class="repair-error-detail">
+          <article v-if="xuguLedger && errorDetailRecord.object.source_ddl" class="repair-error-detail">
             <h4>源 DDL</h4><pre>{{ errorDetailRecord.object.source_ddl }}</pre>
           </article>
           <article v-for="(detail, index) in repairDisplayErrors(errorDetailRecord)" :key="`${detail.label}:${detail.text}`" class="repair-error-detail">
@@ -182,7 +183,11 @@
     >
       <template v-if="editing">
         <p>目标数据库：{{ getDbTypeLabel(job?.dst_db_type || '') }} · Schema：{{ editing.object.schema || '—' }} · 对象：{{ editing.object.target_name }}<span v-if="editing.object.table"> · 所属表：{{ editing.object.table }}</span></p>
-        <a-alert v-if="canEditRepairDDL(editing.object)" type="info">每个步骤填写目标数据库驱动可一次执行的 SQL。点击“保存并执行”后，系统按顺序原样提交勾选的步骤。表数据和关联对象可单独接续。</a-alert>
+        <a-alert v-if="xuguLedger && canEditTargetDDL(editing.object)" type="info">
+          <span v-if="xuguViewDeclaration">修改查询部分时，可以保留原视图声明 <code>{{ xuguViewDeclaration }}</code>。</span>
+          <span v-else>请填写一条针对当前目标对象的虚谷 DDL。</span>
+        </a-alert>
+        <a-alert v-else-if="canEditTargetDDL(editing.object)" type="info">每个步骤填写目标数据库驱动可一次执行的 SQL。点击“保存并执行”后，系统按顺序原样提交勾选的步骤。表数据和关联对象可单独接续。</a-alert>
         <a-alert v-else-if="editing.object.manual_sql" type="info">以下为已保存的手工 SQL。</a-alert>
         <a-alert v-else-if="isManualPGTrigger(editing.object) && editing.object.status !== 'unknown'" type="info">以下为已保存的触发器函数和触发器 SQL。</a-alert>
         <a-alert v-else-if="editing.object.manual_trigger && !isManualPGTrigger(editing.object)" type="info">当前已保存的触发器 SQL 为只读；执行结果未知时可核对目标状态后重试同一份 SQL。</a-alert>
@@ -193,7 +198,7 @@
         <a-alert v-if="editing.object.status === 'unknown'" type="warning">{{ unknownExecutionMessage(editing.object) }}</a-alert>
         <a-alert v-if="editing.object.original_error ?? editing.object.error" type="error">原始错误：{{ editing.object.original_error ?? editing.object.error }}</a-alert>
         <a-alert v-if="editing.object.original_error !== undefined && editing.object.error && editing.object.original_error !== editing.object.error" type="warning">当前错误：{{ editing.object.error }}</a-alert>
-        <a-alert v-if="editing.object.requires_review && !canEditRepairDDL(editing.object) && !editing.object.native && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
+        <a-alert v-if="!xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
         <a-alert v-if="indexPlanMessage" type="info">{{ indexPlanMessage }}</a-alert>
         <a-alert v-if="sequencePlanMessage" type="info">{{ sequencePlanMessage }}</a-alert>
         <p v-if="editing.object.dependencies?.length">依赖：{{ dependencyNames(editing.object).join('、') }}</p>
@@ -201,7 +206,7 @@
         <a-collapse>
           <a-collapse-item v-if="editing.object.source_ddl" key="source" header="源端定义（只读，仅供手工适配参考）"><pre class="sql-preview">{{ editing.object.source_ddl }}</pre></a-collapse-item>
           <a-collapse-item v-if="editing.object.suggested_ddl" key="suggested" :header="editing.object.kind === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（需显式采用或整理到对应执行单元）'"><pre class="sql-preview">{{ editing.object.suggested_ddl }}</pre></a-collapse-item>
-          <a-collapse-item key="original" header="原始目标 DDL（只读）"><pre class="sql-preview">{{ editing.object.ddl || (canEditRepairDDL(editing.object) ? '未生成目标 DDL，请根据源端定义手动编写。' : '该记录没有可执行的对象 DDL。') }}</pre></a-collapse-item>
+          <a-collapse-item key="original" header="原始目标 DDL（只读）"><pre class="sql-preview">{{ editing.object.ddl || (canEditTargetDDL(editing.object) ? '未生成目标 DDL，请根据源端定义手动编写。' : '该记录没有可执行的对象 DDL。') }}</pre></a-collapse-item>
         </a-collapse>
         <div v-if="triggerPlanAvailable" class="editor-toolbar">
           <a-button size="small" :loading="refreshingTriggerPlan" :disabled="!canRefreshTriggerPlan" @click="refreshTriggerPlan">重新生成触发器方案</a-button>
@@ -215,28 +220,29 @@
             <pre class="sql-preview">{{ unit.sql }}</pre>
           </div>
         </template>
-        <a-form v-if="isTableRepair(editing.object) && canEditRepairDDL(editing.object)" :model="mappingForm" layout="vertical" class="editor-mapping">
+        <a-form v-if="!xuguLedger && isTableRepair(editing.object) && canEditTargetDDL(editing.object)" :model="mappingForm" layout="vertical" class="editor-mapping">
           <a-form-item label="源列 → 目标列映射（修改建表列名时同时保存）">
             <div class="mapping-list"><div v-for="source in Object.keys(mappingForm.values)" :key="source" class="mapping-row editable-mapping"><code>{{ source }}</code><span>→</span><a-input v-model="mappingForm.values[source]" placeholder="修复 DDL 中的目标列名" /><a-button type="text" size="mini" :disabled="(editing.object.source_columns || editing.object.columns || []).some(column => column.Name === source)" @click="delete mappingForm.values[source]">移除</a-button></div><span v-if="!Object.keys(mappingForm.values).length" class="muted">旧报告没有列元数据时，可按源表与修复 DDL 显式补充映射；接续预检会核对实际列。</span></div>
           </a-form-item>
           <a-form-item label="补充列映射"><div class="mapping-row"><a-input v-model="mappingForm.source" placeholder="源列原始名称" /><span>→</span><a-input v-model="mappingForm.target" placeholder="目标列原始名称" /></div><a-button size="small" style="margin-left: 8px" :disabled="!mappingForm.source.trim() || !mappingForm.target.trim()" @click="addColumnMapping">添加</a-button></a-form-item>
           <a-alert v-if="mappingError(mappingForm.values)" type="error">{{ mappingError(mappingForm.values) }}</a-alert>
         </a-form>
-        <div v-if="canEditRepairDDL(editing.object)" class="editor-toolbar">
-          <a-space wrap><a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button><a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button><a-button v-if="draftUnits.some(unit => unit.original_sql)" size="small" :disabled="busy || saving" @click="restoreOriginal">恢复原文</a-button><a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button><a-button size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">添加执行单元</a-button></a-space>
+        <div v-if="canEditTargetDDL(editing.object)" class="editor-toolbar">
+          <a-space wrap><a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button><a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button><a-button v-if="draftUnits.some(unit => unit.original_sql && (!xuguLedger || unit.selected))" size="small" :disabled="busy || saving" @click="restoreOriginal">恢复原文</a-button><a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button><a-button v-if="!xuguLedger" size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">添加执行单元</a-button></a-space>
           <span class="muted">草稿版本 {{ editing.version }} · Ctrl / ⌘ + Enter 保存并执行</span>
         </div>
-        <div v-for="(unit, index) in !canEditRepairDDL(editing.object) && (editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
+        <div v-for="(unit, index) in !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
           <div class="unit-heading"><strong>{{ !editing.object.manual_sql && (isMySQLPGTrigger(editing.object) || isManualPGTrigger(editing.object)) ? pgTriggerUnitLabel(index) : `执行步骤 ${index + 1}` }}</strong><a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag><a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button></div>
           <p v-if="unit.error" class="error-text">{{ unit.error }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
         </div>
-        <div v-for="(unit, index) in canEditRepairDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor">
+        <div v-for="(unit, index) in canEditTargetDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor">
           <div class="unit-heading">
-            <a-checkbox v-model="unit.selected" :disabled="busy || saving || unitCommitted(unit.status) || unit.destructive">执行步骤 {{ index + 1 }}</a-checkbox>
+            <strong v-if="xuguLedger">{{ unitCommitted(unit.status) ? '已提交步骤' : '目标 DDL' }}</strong>
+            <a-checkbox v-else v-model="unit.selected" :disabled="busy || saving || unitCommitted(unit.status) || unit.destructive">执行步骤 {{ index + 1 }}</a-checkbox>
             <a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag>
             <a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button>
             <span v-if="unit.destructive" class="error-text">破坏性步骤禁止重放</span>
-            <a-button v-if="!unitCommitted(unit.status) && !unit.destructive" type="text" size="mini" :disabled="busy || saving" @click="draftUnits.splice(index, 1)">移除此单元</a-button>
+            <a-button v-if="!xuguLedger && !unitCommitted(unit.status) && !unit.destructive" type="text" size="mini" :disabled="busy || saving" @click="draftUnits.splice(index, 1)">移除此单元</a-button>
           </div>
           <p v-if="unit.error" class="error-text">{{ unit.error }}</p>
           <pre v-if="unitCommitted(unit.status) || unit.destructive" class="sql-preview">{{ unit.sql }}</pre>
@@ -251,19 +257,19 @@
             <a-button @click="editorVisible = false">关闭</a-button>
             <a-button v-if="triggerPlanCandidate" :disabled="saving" @click="clearTriggerPlan">取消预览</a-button>
             <a-button v-if="pgTriggerEditor && canRetryMySQLPGTrigger(editing.object)" :disabled="!canRetryOriginalPGTrigger" @click="prepareExecute(true)">重试原 SQL</a-button>
-            <a-button v-if="canEditRepairDDL(editing.object) && (draftUnits.length || Object.keys(mappingForm.values).length)" :loading="saving" :disabled="busy || !!triggerPlanCandidate || editing.object.status === 'unknown' || !!mappingError(mappingForm.values)" @click="saveDraft()">保存草稿</a-button>
-            <a-button v-if="canExecuteRepairDDL(editing.object) && draftUnits.length" type="primary" :loading="submitting" :disabled="!canExecute" @click="prepareExecute()">{{ canEditRepairDDL(editing.object) ? '保存并执行' : editing.object.manual_trigger && editing.object.status === 'unknown' ? '核对并重试' : '重试原 SQL' }}</a-button>
+            <a-button v-if="canEditTargetDDL(editing.object) && (draftUnits.length || Object.keys(mappingForm.values).length)" :loading="saving" :disabled="busy || !!triggerPlanCandidate || editing.object.status === 'unknown' || !!mappingError(mappingForm.values) || (xuguLedger && !xuguDraftReady)" @click="saveDraft()">保存草稿</a-button>
+            <a-button v-if="canExecuteTargetDDL(editing.object) && draftUnits.length" type="primary" :loading="submitting" :disabled="!canExecute" @click="prepareExecute()">{{ canEditTargetDDL(editing.object) ? '保存并执行' : editing.object.manual_trigger && editing.object.status === 'unknown' ? '核对并重试' : '重试原 SQL' }}</a-button>
           </div>
         </div>
       </template>
     </a-modal>
 
-    <a-modal v-model:visible="bindingVisible" :mask-closable="false" :width="720" title="修复连接与原迁移配置" :footer="false">
+    <a-modal v-model:visible="bindingVisible" :mask-closable="false" :width="720" :title="xuguLedger ? '绑定原目标连接' : '修复连接与原迁移配置'" :footer="false">
       <a-alert type="info">仅可绑定与原任务数据库及 schema 匹配的已保存连接。连接身份由后端核验。</a-alert>
       <a-form :model="bindingForm" layout="vertical">
-        <a-form-item label="源连接（接续数据需要）"><a-select v-model="bindingForm.src_conn_id" @change="selectSourceConnection" allow-search allow-clear placeholder="选择匹配的已保存源连接"><a-option v-for="conn in sourceConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
+        <a-form-item v-if="!xuguLedger" label="源连接（接续数据需要）"><a-select v-model="bindingForm.src_conn_id" @change="selectSourceConnection" allow-search allow-clear placeholder="选择匹配的已保存源连接"><a-option v-for="conn in sourceConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
         <a-form-item label="目标连接"><a-select v-model="bindingForm.dst_conn_id" allow-search placeholder="选择匹配的已保存目标连接"><a-option v-for="conn in targetConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
-        <template v-if="binding?.legacy && !binding.configured">
+        <template v-if="!xuguLedger && binding?.legacy && !binding.configured">
           <a-alert type="warning">旧任务缺少完整配置。请核对数据库与 schema，PG 数据库名不能用 schema 代替。</a-alert>
           <a-form-item label="源数据库"><a-input v-model="bindingForm.source_database" /></a-form-item>
           <a-form-item label="源 schema / owner"><a-input v-model="bindingForm.source_schema" /></a-form-item>
@@ -274,7 +280,7 @@
           <a-form-item label="名称与类型设置"><a-space wrap><a-checkbox v-model="bindingForm.config.LowerCaseNames">名称转小写</a-checkbox><a-checkbox v-model="bindingForm.config.CharInLength">字符按长度</a-checkbox><a-checkbox v-model="bindingForm.config.UseNvarchar2">NVARCHAR2</a-checkbox><a-checkbox v-model="bindingForm.config.Distributed">分布属性</a-checkbox><a-checkbox v-model="bindingForm.config.ChangeOwner">修改 Owner</a-checkbox></a-space></a-form-item>
         </template>
       </a-form>
-      <div class="modal-actions"><a-button @click="bindingVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="busy || !bindingForm.dst_conn_id || !!(binding?.legacy && !binding.configured && !bindingForm.config.Content)" @click="saveBinding">核验并保存绑定</a-button></div>
+      <div class="modal-actions"><a-button @click="bindingVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="busy || !bindingForm.dst_conn_id || !!(!xuguLedger && binding?.legacy && !binding.configured && !bindingForm.config.Content)" @click="saveBinding">核验并保存绑定</a-button></div>
     </a-modal>
 
     <TableRecoveryModal v-if="recoveryObject" :key="recoveryObject.object.id" :visible="recoveryVisible"
@@ -385,7 +391,14 @@ let pollSerial = 0
 let disposed = false
 let pendingExecution: { jobID: string; objectID: string; version: number; signature: string; key: string; retryOriginal: boolean } | null = null
 
-const readOnlyLedger = computed(() => job.value?.dst_db_type === 'xugu')
+const xuguLedger = computed(() => job.value?.dst_db_type === 'xugu')
+const xuguViewDeclaration = computed(() => {
+  const object = editing.value?.object
+  if (!xuguLedger.value || !object?.schema || !object.target_name || !['view', 'views'].includes(object.kind)) return ''
+  const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`
+  return `CREATE OR REPLACE VIEW ${quoted(object.schema)}.${quoted(object.target_name)} AS`
+})
+const repairBindingReady = computed(() => xuguLedger.value ? !!(binding.value?.dst_conn_id && binding.value.target_schema) : !!binding.value?.configured)
 const busy = computed(() => job.value?.status === 'running' || !!activeAttempt.value && attemptRunning(activeAttempt.value.status) || submitting.value || batchRunning.value || batchPreparing.value || refreshingSequencePlan.value || refreshingTriggerPlan.value || refreshingIndexPlan.value)
 const pgTriggerJob = computed(() => job.value?.src_db_type === 'mysql' && ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase'].includes(job.value.dst_db_type))
 const pgTriggerEditor = computed(() => !!editing.value && canEditPGTrigger(editing.value.object))
@@ -409,9 +422,16 @@ const canRefreshIndexPlan = computed(() => {
   return units.length === object.units.length && units.every((unit, index) => unit.id === object.units[index].id && unit.sql === object.units[index].sql)
 })
 const editorDialect = computed(() => job.value?.dst_db_type === 'mysql' ? 'mysql' as const : 'postgres' as const)
+const xuguDraftReady = computed(() => {
+  if (!repairBindingReady.value || binding.value?.target_schema !== editing.value?.object.schema) return false
+  const selected = draftUnits.value.filter(unit => unit.selected)
+  return selected.length === 1 && !!selected[0].sql.trim() && !selected[0].destructive && !unitCommitted(selected[0].status)
+})
 const canExecute = computed(() => {
   const object = editing.value?.object
-  if (!object || busy.value || saving.value || triggerPlanCandidate.value || !binding.value?.configured || !canExecuteRepairDDL(object) || mappingError(mappingForm.values)) return false
+  if (!object || busy.value || saving.value || triggerPlanCandidate.value || !repairBindingReady.value || !canExecuteTargetDDL(object)) return false
+  if (xuguLedger.value) return xuguDraftReady.value
+  if (mappingError(mappingForm.values)) return false
   if (object.status === 'unknown' && !canRetryManualTrigger(object) && !object.native && !isMySQLDamengTrigger(object)) return false
   return draftUnits.value.some(unit => unit.selected && unit.sql.trim() && !unitCommitted(unit.status) && !unit.destructive)
 })
@@ -420,7 +440,7 @@ const historyAvailable = ref(false)
 const displayRecords = computed(() => presentRepairRecords(records.value, attempts.value, props.report, historyAvailable.value))
 const errorDetailRecord = computed(() => displayRecords.value.find(record => record.object.id === errorObjectID.value))
 const visibleRecords = computed(() => displayRecords.value.filter(record => matchesRepairDisplayFilter(record, filter.value, attempts.value) && record.members.some(({ object }) => `${object.schema || ''} ${object.name} ${object.source_name || ''} ${object.target_name} ${object.table || ''} ${object.source_table || ''} ${object.original_error || ''} ${object.error || ''}`.toLowerCase().includes(keyword.value.trim().toLowerCase()))).map(record => {
-  const batchReason = batchIneligibleReason(record.object)
+  const batchReason = xuguLedger.value ? '' : batchIneligibleReason(record.object)
   return { ...record, key: record.object.id, errors: repairDisplayErrors(record), difference: repairCountDifference(record), batchReason, disabled: busy.value || loading.value || !!batchReason }
 }))
 const batchExecutableCount = computed(() => batchItems.value.filter(item => item.status === 'pending').length)
@@ -486,11 +506,11 @@ function clearBatchSelection() {
   }
 }
 function selectAllFiltered() {
-  if (busy.value || loading.value) return
+  if (xuguLedger.value || busy.value || loading.value) return
   selectedObjectIDs.value = visibleRecords.value.filter(record => !batchIneligibleReason(record.object)).map(record => record.object.id)
 }
 async function prepareBatch() {
-  if (busy.value || saving.value || loading.value || previewing.value || editorVisible.value || recoveryVisible.value || bindingVisible.value || !binding.value?.configured || !selectedObjectIDs.value.length) return
+  if (xuguLedger.value || busy.value || saving.value || loading.value || previewing.value || editorVisible.value || recoveryVisible.value || bindingVisible.value || !binding.value?.configured || !selectedObjectIDs.value.length) return
   const scope = epoch, id = props.jobID, serial = ++batchSerial, selected = [...selectedObjectIDs.value]
   batchPreparing.value = true
   batchReviewed.value = false
@@ -523,7 +543,7 @@ function stopAttemptPolling() {
   timer = undefined
 }
 async function confirmBatch() {
-  if (!batchPreviewVisible.value || !batchReviewed.value || !batchExecutableCount.value || busy.value || !binding.value?.configured) return
+  if (xuguLedger.value || !batchPreviewVisible.value || !batchReviewed.value || !batchExecutableCount.value || busy.value || !binding.value?.configured) return
   const scope = epoch, id = props.jobID, serial = ++batchSerial
   const valid = () => current(scope, id) && serial === batchSerial
   batchRunning.value = true; batchStopped.value = false; batchHasRun.value = true
@@ -655,13 +675,24 @@ function openEditor(record: RepairRecord) {
   indexPlanPending.value = false; indexPlanMessage.value = ''; refreshingIndexPlan.value = false
   clearTriggerPlan()
   draftUnits.value = editableDraftUnits(record.object)
-  if (canEditRepairDDL(record.object) && !draftUnits.value.length && !hasRepairDDL(record.object) && !unitCommitted(record.object.status) && record.object.status !== 'unknown') addUnit()
-  mappingForm.values = { ...(record.object.column_mapping || {}) }
-  for (const column of record.object.source_columns || record.object.columns || []) {
-    if (!mappingForm.values[column.Name]) mappingForm.values[column.Name] = job.value?.lower_case_names ? column.Name.toLowerCase() : column.Name
+  if (!xuguLedger.value && canEditTargetDDL(record.object) && !draftUnits.value.length && !hasRepairDDL(record.object) && !unitCommitted(record.object.status) && record.object.status !== 'unknown') addUnit()
+  mappingForm.values = {}
+  if (!xuguLedger.value) {
+    mappingForm.values = { ...(record.object.column_mapping || {}) }
+    for (const column of record.object.source_columns || record.object.columns || []) {
+      if (!mappingForm.values[column.Name]) mappingForm.values[column.Name] = job.value?.lower_case_names ? column.Name.toLowerCase() : column.Name
+    }
   }
   mappingForm.source = ''; mappingForm.target = ''
   editorVisible.value = true
+}
+function canEditTargetDDL(object: RepairObject): boolean {
+  if (!xuguLedger.value) return canEditRepairDDL(object)
+  const uncertain = (status: string) => ['unknown', 'unverified', 'needs_verification', 'running', 'queued', 'cancelling'].includes(status)
+  return object.xugu_manual_ddl_editable === true && !unitCommitted(object.status) && !uncertain(object.status) && !object.units?.some(unit => uncertain(unit.status))
+}
+function canExecuteTargetDDL(object: RepairObject): boolean {
+  return xuguLedger.value ? canEditTargetDDL(object) : canExecuteRepairDDL(object)
 }
 function canEditPGTrigger(object: RepairObject): boolean {
   return pgTriggerJob.value && !object.manual_sql && object.kind === 'trigger' && canEditRepairDDL(object)
@@ -679,6 +710,13 @@ function unknownExecutionMessage(object: RepairObject): string {
 }
 function editableDraftUnits(object: RepairObject): RepairUnit[] {
   const units = cloneRepairExecutionUnits(object)
+  if (xuguLedger.value && canEditTargetDDL(object)) {
+    const candidates = units.filter(unit => !unitCommitted(unit.status) && !unit.destructive)
+    const editable = candidates.find(unit => unit.selected) ?? candidates[0]
+    if (editable) return units.filter(unit => unit === editable || unitCommitted(unit.status)).map(unit => unit === editable ? { ...unit, selected: true } : unit)
+    const sql = units.length ? '' : object.ddl || ''
+    return [...units.filter(unit => unitCommitted(unit.status)), { id: newKey(), sql, original_sql: sql, status: 'pending', selected: true, destructive: false }]
+  }
   if (object.manual_sql || !canEditRepairDDL(object)) return units
   if (object.native_view_editable && object.native_view_draft) {
     const original = object.native_view_draft.original.units.find(unit => unit.phase === 'after_data')?.sql
@@ -710,7 +748,7 @@ function addColumnMapping() {
   mappingForm.values = { ...mappingForm.values, [source]: target }
   mappingForm.source = ''; mappingForm.target = ''
 }
-function addUnit() { if (editing.value && canEditRepairDDL(editing.value.object)) draftUnits.value.push({ id: newKey(), sql: '', original_sql: '', status: 'pending', selected: true, destructive: false }) }
+function addUnit() { if (!xuguLedger.value && editing.value && canEditTargetDDL(editing.value.object)) draftUnits.value.push({ id: newKey(), sql: '', original_sql: '', status: 'pending', selected: true, destructive: false }) }
 function restoreOriginal() {
   if (!editing.value) return
   draftUnits.value = draftUnits.value.map(unit => {
@@ -727,7 +765,8 @@ function useSuggested() {
   else draftUnits.value.push({ id: newKey(), sql, original_sql: '', status: 'pending', selected: true, destructive: false })
 }
 async function saveDraft(options: { silent?: boolean } = {}): Promise<boolean> {
-  if (batchRunning.value || batchPreparing.value || !editing.value || !canEditRepairDDL(editing.value.object) || saving.value || triggerPlanCandidate.value || mappingError(mappingForm.values)) return false
+  if (batchRunning.value || batchPreparing.value || !editing.value || !canEditTargetDDL(editing.value.object) || saving.value || triggerPlanCandidate.value) return false
+  if (xuguLedger.value ? !xuguDraftReady.value : mappingError(mappingForm.values)) return false
   const scope = epoch, id = props.jobID, objectID = editing.value.object.id, serial = editorSerial, revision = draftRevision
   saving.value = true
   try {
@@ -736,14 +775,14 @@ async function saveDraft(options: { silent?: boolean } = {}): Promise<boolean> {
     const planMatches = (sequencePlanPending.value || indexPlanPending.value) && units.length === original.length &&
       units.every((unit, index) => unit.id === original[index].id && unit.sql === original[index].sql && unit.selected === original[index].selected)
     const mode = planMatches ? (sequencePlanPending.value ? { sequence_plan: true } : { index_plan: true }) : { mode: 'manual_sql' as const }
-    const saved = (await saveRepairDraft(id, objectID, { version: editing.value.version, units, column_mapping: { ...mappingForm.values }, reviewed: true, ...mode })).data
+    const saved = (await saveRepairDraft(id, objectID, { version: editing.value.version, units, ...(xuguLedger.value ? {} : { column_mapping: { ...mappingForm.values } }), reviewed: true, ...mode })).data
     if (!current(scope, id) || serial !== editorSerial) return false
     replaceRecord(saved); editing.value = saved
     if (draftRevision !== revision) { Message.info('已保存提交时的草稿，当前新修改仍保留，请再次保存'); return false }
     draftUnits.value = editableDraftUnits(saved.object)
     sequencePlanPending.value = false; sequencePlanMessage.value = ''
     indexPlanPending.value = false; indexPlanMessage.value = ''
-    mappingForm.values = { ...(saved.object.column_mapping || {}) }
+    mappingForm.values = xuguLedger.value ? {} : { ...(saved.object.column_mapping || {}) }
     if (!options.silent) Message.success('草稿已保存')
     return true
   } catch (e) { if (current(scope, id) && serial === editorSerial) showError(e); return false }
@@ -817,7 +856,7 @@ async function prepareExecute(retryOriginal = false) {
   try {
     if (retryOriginal) {
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
-    } else if (canEditRepairDDL(editing.value.object)) {
+    } else if (canEditTargetDDL(editing.value.object)) {
       if (!samePending && !await saveDraft({ silent: true })) return
     } else if (editing.value.object.manual_trigger) {
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
@@ -841,6 +880,7 @@ async function prepareExecute(retryOriginal = false) {
 }
 async function confirmExecute() {
   if (batchRunning.value || batchPreparing.value || !editing.value || !submitting.value || !executionKey.value) return
+  if (xuguLedger.value && (!canEditTargetDDL(editing.value.object) || !xuguDraftReady.value)) return
   const scope = epoch, id = props.jobID, objectID = editing.value.object.id
   try {
     const attempt = (await executeRepair(id, objectID, { version: executeVersion.value, request_id: executionKey.value, confirmed: true })).data
@@ -873,13 +913,14 @@ function selectSourceConnection(value: unknown) {
 }
 async function saveBinding() {
   if (busy.value || saving.value || batchPreviewVisible.value) return
-  if (binding.value?.legacy && !binding.value.configured && !bindingForm.config.Content) { Message.error('请选择原任务的迁移内容'); return }
+  const needsConfig = !xuguLedger.value && binding.value?.legacy && !binding.value.configured
+  if (needsConfig && !bindingForm.config.Content) { Message.error('请选择原任务的迁移内容'); return }
   const scope = epoch, id = props.jobID
   saving.value = true
   try {
-    await bindRepairConnections(id, { src_conn_id: bindingForm.src_conn_id || 0, dst_conn_id: bindingForm.dst_conn_id || 0, ...(binding.value?.legacy && !binding.value.configured ? { source_database: bindingForm.source_database, source_schema: bindingForm.source_schema, config: bindingForm.config } : {}) })
+    await bindRepairConnections(id, { src_conn_id: xuguLedger.value ? 0 : bindingForm.src_conn_id || 0, dst_conn_id: bindingForm.dst_conn_id || 0, ...(needsConfig ? { source_database: bindingForm.source_database, source_schema: bindingForm.source_schema, config: bindingForm.config } : {}) })
     if (!current(scope, id)) return
-    bindingVisible.value = false; invalidatePreview(); await refresh(); Message.success('连接与配置已核验')
+    bindingVisible.value = false; invalidatePreview(); await refresh(); Message.success(xuguLedger.value ? '原目标连接已核验' : '连接与配置已核验')
   } catch (e) { if (current(scope, id)) showError(e) }
   finally { if (current(scope, id)) saving.value = false }
 }
@@ -898,7 +939,7 @@ function closeRecovery() {
   invalidatePreview()
 }
 function openRecovery(record: RepairRecord) {
-  if (batchRunning.value || batchPreparing.value || batchPreviewVisible.value) return
+  if (xuguLedger.value || batchRunning.value || batchPreparing.value || batchPreviewVisible.value) return
   returnToRecovery.value = false
   invalidatePreview(); recoveryObject.value = record
   recoveryForm.mapping = { ...(record.object.column_mapping || {}) }

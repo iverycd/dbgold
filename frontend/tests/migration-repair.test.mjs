@@ -28,8 +28,9 @@ const recoveryDescriptor = parse(readFileSync(new URL('../src/components/TableRe
 const recoveryContext = { exports: {}, require: id => id === 'vue' ? Vue : utils }
 vm.runInNewContext(transpile(compileScript(recoveryDescriptor, { id: 'table-recovery', inlineTemplate: true }).content), recoveryContext)
 const fields = 'records, binding, job, activeAttempt, editing, draftUnits, mappingForm, addColumnMapping, editorVisible, executionSnapshot, executionKey, recoveryVisible, recoveryObject, recoveryForm, recoveryPlan, canRecover, canExecute, stats, addUnit, restoreOriginal, attempts, openEditor, closeEditor, useSuggested, prepareExecute, confirmExecute, saveDraft, openRecovery, reviewRelated, loadPreview, invalidatePreview, confirmRecovery, refresh, refreshHistory, exportHistory, bindingForm, openBinding, saveBinding, summary, focusObject, page, highlightedObjectID, pendingFocus, showAllObjects, repairSection, errorDetailsVisible, errorObjectID, errorDetailRecord, openErrorDetails, closeErrorDetails'
-const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, objectName, openHistory, cancelAttempt, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
+const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
 const batchFields = 'selectedObjectIDs, batchPreviewVisible, batchReviewed, batchPreparing, batchRunning, batchItems, batchStopped, batchHasRun, batchError, selectAllFiltered, clearBatchSelection, prepareBatch, confirmBatch, stopBatch, batchIneligibleReason, batchExecutableCount, batchCompletedCount, batchItemStatus, leaveBatchPage, restoreBatchPage'
+const xuguFields = 'xuguLedger, repairBindingReady, xuguDraftReady, canEditTargetDDL, canExecuteTargetDDL'
 function panel(props, overrides = {}) {
   const lifecycle = {}, messages = [], scheduled = [], emitted = []
   let uuid = 0
@@ -57,7 +58,7 @@ function panel(props, overrides = {}) {
       throw new Error(`Unexpected import ${id}`)
     },
   }
-  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { ${fields}, ${renderFields}, ${batchFields} };`), context)
+  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { ${fields}, ${renderFields}, ${batchFields}, ${xuguFields} };`), context)
   return { ...context.exports, lifecycle, messages, scheduled, emitted }
 }
 const tick = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
@@ -1155,6 +1156,125 @@ test('rendered manual repair shows its entry and editor while keeping source def
     p.records.value = [] // Inspect diagnostic controls without the table's explanatory batch text.
     const diagnostic = await renderPanel(p)
     for (const label of ['添加执行单元', '保存草稿', '保存并执行']) assert.ok(!diagnostic.includes(label), label)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('Xugu view repair submits one edited DDL document and preserves history', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const original = 'CREATE VIEW "public"."Orders" AS SELECT id FROM "OrderSource"'
+    const sql = 'CREATE OR REPLACE VIEW "public"."Orders" AS\nSELECT id FROM "OrderSource" WHERE id > 0;'
+    const repairable = record({ kind: 'view', xugu_manual_ddl_editable: true, ddl: original, source_ddl: 'SOURCE VIEW DEFINITION', units: [unit('create', 'failed', { sql: original, original_sql: original })] })
+    let saved = repairable, savedRequest, executeRequest, attempt
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      getDataMigrationJob: async () => ({ data: { status: 'failed', src_db_type: 'mysql', dst_db_type: 'xugu' } }),
+      listRepairs: async () => ({ data: { objects: [saved], binding: { configured: false, dst_conn_id: 2, target_schema: 'public' } } }),
+      saveRepairDraft: async (_job, _object, request) => {
+        savedRequest = JSON.parse(JSON.stringify(request))
+        saved = { version: 2, object: { ...repairable.object, status: 'draft', manual_sql: true, units: savedRequest.units } }
+        return { data: saved }
+      },
+      executeRepair: async (_job, _object, request) => {
+        executeRequest = JSON.parse(JSON.stringify(request))
+        saved = { version: 3, object: { ...saved.object, status: 'succeeded', xugu_manual_ddl_editable: false } }
+        attempt = { id: 'xugu-attempt', kind: 'ddl', object_id: repairable.object.id, status: 'succeeded', units: savedRequest.units }
+        return { data: attempt }
+      },
+      getRepairAttempt: async () => ({ data: attempt }),
+      listRepairAttempts: async () => ({ data: { items: attempt ? [attempt] : [] } }),
+    })); await tick()
+    assert.match(await renderPanel(p), /编辑 DDL/)
+    p.openEditor(repairable)
+    const editors = []
+    const html = await renderPanel(p, undefined, props => editors.push(props))
+    assert.equal(editors.length, 1)
+    assert.equal(editors[0].modelValue, original)
+    assert.equal(editors[0].executionMode, 'document')
+    assert.match(html, /SOURCE VIEW DEFINITION/)
+    assert.match(html, /原始目标 DDL/)
+    assert.doesNotMatch(html, /添加执行单元|移除此单元|批量执行|接续迁移|补充列映射|重新生成索引计划/)
+    p.draftUnits.value.find(step => step.id === 'create').sql = sql
+    await p.prepareExecute()
+    assert.equal(savedRequest.mode, 'manual_sql')
+    assert.equal(savedRequest.reviewed, true)
+    assert.equal('column_mapping' in savedRequest, false)
+    assert.deepEqual(savedRequest.units.map(step => [step.id, step.sql, step.selected]), [['create', sql, true]])
+    assert.deepEqual(executeRequest, { version: 2, request_id: 'uuid-1', confirmed: true })
+    assert.equal(p.executionSnapshot.value.length, 1)
+    assert.equal(p.editorVisible.value, false)
+    p.showAllObjects()
+    assert.doesNotMatch(await renderPanel(p), /编辑 DDL|编写 DDL/)
+    assert.ok((await p.exportHistory()).join('\n').includes(sql))
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('Xugu table repair retains a committed DROP TABLE as an unselected step', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const dropSQL = 'DROP TABLE IF EXISTS "public"."Orders" RESTRICT'
+    const createSQL = 'CREATE TABLE "public"."Orders" (id INT)'
+    const revisedSQL = 'CREATE TABLE "public"."Orders" (id BIGINT)'
+    const drop = unit('drop', 'succeeded', { sql: dropSQL, original_sql: dropSQL, selected: false, destructive: true })
+    const create = unit('create', 'failed', { sql: createSQL, original_sql: createSQL })
+    const table = record({ xugu_manual_ddl_editable: true, ddl: `${dropSQL};\n${createSQL}`, units: [drop, create] })
+    let savedRequest
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      getDataMigrationJob: async () => ({ data: { status: 'failed', src_db_type: 'mysql', dst_db_type: 'xugu' } }),
+      listRepairs: async () => repairList([table]),
+      saveRepairDraft: async (_job, _object, request) => {
+        savedRequest = JSON.parse(JSON.stringify(request))
+        return { data: { version: 2, object: { ...table.object, status: 'draft', manual_sql: true, units: savedRequest.units } } }
+      },
+    })); await tick()
+    p.openEditor(table)
+    const editors = []
+    const html = await renderPanel(p, undefined, props => editors.push(props))
+    assert.match(html, /已提交步骤/)
+    assert.equal(editors.length, 1)
+    assert.equal(editors[0].modelValue, createSQL)
+    p.draftUnits.value.find(step => step.id === 'create').sql = revisedSQL
+    assert.equal(await p.saveDraft(), true)
+    assert.deepEqual(savedRequest.units, [drop, { ...create, sql: revisedSQL }])
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('Xugu repair gates blank, unsupported and uncertain objects and rebinds only the original target', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const blank = record({ id: 'blank', kind: 'view', ddl: '', units: [], xugu_manual_ddl_editable: true })
+    const uncertain = record({ id: 'unknown', kind: 'view', status: 'unknown', xugu_manual_ddl_editable: true })
+    const uncertainUnit = record({ id: 'unknown-unit', kind: 'view', units: [unit('uncertain', 'unknown')], xugu_manual_ddl_editable: true })
+    const unsupported = record({ id: 'diagnostic', kind: 'index', diagnostic_only: true, ddl: 'CREATE INDEX original_index ON Orders (id)' })
+    let request
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      getDataMigrationJob: async () => ({ data: { status: 'failed', src_db_type: 'mysql', dst_db_type: 'xugu' } }),
+      listRepairs: async () => ({ data: { objects: [blank, uncertain, uncertainUnit, unsupported], binding: { configured: false, legacy: true, src_conn_id: 1, dst_conn_id: request?.dst_conn_id, target_schema: 'public' } } }),
+      listConnections: async () => ({ data: [{ id: 1, db_type: 'mysql' }, { id: 9, db_type: 'xugu' }] }),
+      bindRepairConnections: async (_job, params) => { request = JSON.parse(JSON.stringify(params)); return { data: {} } },
+    })); await tick()
+    const actions = tableCells(await renderPanel(p)).filter(cell => cell.title === '操作').map(cell => cell.text)
+    assert.equal(actions.filter(action => action.includes('编写 DDL')).length, 1)
+    assert.equal(actions.filter(action => action.includes('查看诊断')).length, 3)
+    await p.openBinding()
+    const bindingHTML = await renderPanel(p)
+    assert.match(bindingHTML, /绑定原目标连接/)
+    assert.doesNotMatch(bindingHTML, /源连接（接续数据需要）|原迁移内容|源 schema/)
+    p.bindingForm.dst_conn_id = 9
+    await p.saveBinding()
+    assert.deepEqual(request, { src_conn_id: 0, dst_conn_id: 9 })
+    p.openEditor(blank)
+    assert.equal(p.draftUnits.value.length, 1)
+    assert.equal(p.draftUnits.value[0].sql, '')
+    assert.equal(p.canExecute.value, false)
+    assert.equal(await p.saveDraft(), false)
+    p.draftUnits.value[0].sql = 'CREATE VIEW "public"."Orders" AS SELECT 1 AS id'
+    assert.equal(p.canExecute.value, true)
+    p.openEditor(uncertainUnit)
+    assert.equal(p.canExecute.value, false)
+    assert.equal(await p.saveDraft(), false)
     p.lifecycle.unmount()
   } finally { scope.stop() }
 })

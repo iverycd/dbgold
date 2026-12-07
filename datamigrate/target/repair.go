@@ -190,7 +190,7 @@ func ValidatePGUniqueConstraintRepair(obj repair.Object, units []repair.Unit, db
 // Source function names, when available, are used to prepare PG-family views.
 func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []repair.Unit, onStep func([]repair.Unit) error, sourceFunctionNames ...string) ([]repair.Unit, error) {
 	if obj.ManualSQL {
-		return executeManualRepairSQL(ctx, w, units, onStep)
+		return executeManualRepairSQL(ctx, w, obj, units, onStep)
 	}
 	if ow, ok := w.(*OracleWriter); ok && obj.Sequence != nil && obj.Sequence.Native != nil && obj.Sequence.Native.OracleCross {
 		return ow.executeCrossOracleSequenceRepair(ctx, obj, units, onStep)

@@ -463,18 +463,22 @@ func xuguRebuildCreateViewSQLMatching(obj XuguRebuildObject, raw string, foldNam
 			return invalid()
 		}
 	}
-	if tokens[0] == "(" {
-		columns, rest := xuguRebuildColumnList(tokens)
-		if len(columns) == 0 {
-			return invalid()
-		}
-		tokens = rest
-	}
-	if len(tokens) < 3 || !strings.EqualFold(tokens[0], "AS") ||
-		!strings.EqualFold(tokens[1], "SELECT") && !strings.EqualFold(tokens[1], "WITH") && tokens[1] != "(" {
+	if !xuguViewQuery(tokens) {
 		return invalid()
 	}
 	return "CREATE VIEW " + dialect.NewXugu().QualifyTable(obj.Schema, obj.Name) + " " + suffix, nil
+}
+
+func xuguViewQuery(tokens []string) bool {
+	if len(tokens) > 0 && tokens[0] == "(" {
+		columns, rest := xuguRebuildColumnList(tokens)
+		if len(columns) == 0 {
+			return false
+		}
+		tokens = rest
+	}
+	return len(tokens) >= 3 && strings.EqualFold(tokens[0], "AS") &&
+		(strings.EqualFold(tokens[1], "SELECT") || strings.EqualFold(tokens[1], "WITH") || tokens[1] == "(")
 }
 
 // RebuildStatement validates the planned source CREATE before the live view

@@ -42,6 +42,7 @@ func TestMySQLXuguIntegration(t *testing.T) {
 	table, base, summary, precise := prefix+"_t", prefix+"_z", prefix+"_a", prefix+"_u"
 	overflow, healthy, edges, padded := prefix+"_b", prefix+"_g", prefix+"_e", prefix+"_s"
 	duplicate, indexed := prefix+"_d", prefix+"_i"
+	indexAliases, indexConflict := prefix+"_x", prefix+"_c"
 	xugu := dialect.NewXugu()
 	qualified := func(name string) string { return xugu.QualifyTable(schema, name) }
 	// The normal migration path can replace a target table or view. Check the
@@ -49,7 +50,7 @@ func TestMySQLXuguIntegration(t *testing.T) {
 	var existing int
 	err = dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_OBJECTS o JOIN ALL_SCHEMAS s
 		ON s.db_id=o.db_id AND s.schema_id=o.schema_id
-		WHERE s.schema_name=? AND o.obj_name IN (?,?,?,?,?,?,?,?,?,?)`, schema, table, base, summary, precise, overflow, healthy, edges, padded, duplicate, indexed).Scan(&existing)
+		WHERE s.schema_name=? AND o.obj_name IN (?,?,?,?,?,?,?,?,?,?,?,?)`, schema, table, base, summary, precise, overflow, healthy, edges, padded, duplicate, indexed, indexAliases, indexConflict).Scan(&existing)
 	require.NoError(t, err)
 	require.Zero(t, existing)
 	cleanup := func(t *testing.T, db *sql.DB, statement string) {
@@ -182,6 +183,62 @@ func TestMySQLXuguIntegration(t *testing.T) {
 		var next int64
 		require.NoError(t, dst.QueryRowContext(ctx, `SELECT "serial" FROM `+qualified(indexed)+` WHERE "pk"=3`).Scan(&next))
 		require.EqualValues(t, 1401, next)
+	})
+
+	t.Run("duplicate secondary indexes reuse primary and unique keys", func(t *testing.T) {
+		createSource(t, "TABLE", indexAliases, `(id INT PRIMARY KEY, label INT NOT NULL,
+			KEY a_ordinary (label), UNIQUE KEY y_primary_alias (id), UNIQUE KEY z_unique (label)) ENGINE=InnoDB`)
+		cleanup(t, dst, "DROP TABLE IF EXISTS "+qualified(indexAliases))
+		local := cfg
+		local.Filter = indexAliases
+		report := newMigrator(local).Run(ctx)
+		require.False(t, report.HasFailures(), "%+v", report)
+		require.Equal(t, 1, report.PrimaryKeys.Success)
+		require.Equal(t, 3, report.Indexes.Success)
+		require.NotNil(t, report.RepairManifest)
+		var repairedCount int
+		for _, object := range report.RepairManifest.Objects {
+			if object.Kind == "index" {
+				repairedCount++
+				require.Equal(t, "succeeded", object.Status, "%+v", object)
+				require.Len(t, object.Units, 1)
+				require.Equal(t, "succeeded", object.Units[0].Status)
+			}
+		}
+		require.Equal(t, 3, repairedCount)
+		var physicalCount int
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_INDEXES i
+		 JOIN ALL_TABLES t ON t.DB_ID=i.DB_ID AND t.TABLE_ID=i.TABLE_ID
+		 JOIN ALL_SCHEMAS s ON s.DB_ID=t.DB_ID AND s.SCHEMA_ID=t.SCHEMA_ID
+		 WHERE s.DB_ID=CURRENT_DB_ID AND s.SCHEMA_NAME=? AND t.TABLE_NAME=?`, schema, indexAliases).Scan(&physicalCount))
+		require.Equal(t, 2, physicalCount)
+	})
+
+	t.Run("same name index conflict leaves following index eligible", func(t *testing.T) {
+		createSource(t, "TABLE", indexConflict, `(id INT PRIMARY KEY, other INT, later INT,
+			UNIQUE KEY a_conflict (id), KEY z_follow (later)) ENGINE=InnoDB`)
+		_, err := dst.ExecContext(ctx, "CREATE TABLE "+qualified(indexConflict)+` ("id" INT PRIMARY KEY, "other" INT, "later" INT)`)
+		require.NoError(t, err)
+		cleanup(t, dst, "DROP TABLE IF EXISTS "+qualified(indexConflict))
+		_, err = dst.ExecContext(ctx, "CREATE UNIQUE INDEX "+xugu.QuoteIdent(indexConflict+"_a_conflict")+
+			" ON "+qualified(indexConflict)+` ("other")`)
+		require.NoError(t, err)
+		_, err = dst.ExecContext(ctx, "INSERT INTO "+qualified(indexConflict)+" VALUES (1,2,3)")
+		require.NoError(t, err)
+		local := cfg
+		local.Filter = indexConflict
+		local.Objects = []string{"indexes"}
+		report := newMigrator(local).Run(ctx)
+		require.Equal(t, 1, report.Indexes.Success, "%+v", report)
+		require.Equal(t, 1, report.Indexes.Failed, "%+v", report)
+		require.Len(t, report.Indexes.Items, 1)
+		require.Equal(t, "a_conflict", report.Indexes.Items[0].SourceName)
+		require.Contains(t, report.Indexes.Items[0].Error, "E12008")
+		require.Contains(t, report.Indexes.Items[0].Error, "已有同名索引")
+		var retained int
+		require.NoError(t, dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+qualified(indexConflict)+
+			` WHERE "id"=1 AND "other"=2 AND "later"=3`).Scan(&retained))
+		require.Equal(t, 1, retained)
 	})
 
 	t.Run("duplicate identity blocks only its source table", func(t *testing.T) {

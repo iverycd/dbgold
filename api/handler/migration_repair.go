@@ -35,13 +35,17 @@ func repairError(c *gin.Context, err error) {
 	c.JSON(code, gin.H{"error": err.Error()})
 }
 func ownedRepairJob(c *gin.Context, write bool) (*store.DataMigrationJob, bool) {
+	return ownedRepairJobWithXuguDDL(c, write, false)
+}
+
+func ownedRepairJobWithXuguDDL(c *gin.Context, write, allowXuguDDL bool) (*store.DataMigrationJob, bool) {
 	j, e := store.GetDataMigrationJob(c.Param("jobID"))
 	if e != nil || (!middleware.IsAdmin(c) && j.OwnerID != middleware.GetCurrentUserID(c)) {
 		c.JSON(404, gin.H{"error": "任务不存在"})
 		return nil, false
 	}
-	if write && j.DstDBType == "xugu" {
-		repairError(c, fmt.Errorf("虚谷迁移台账供查看，暂不支持自动修复或接续迁移"))
+	if write && j.DstDBType == "xugu" && !(allowXuguDDL && j.SrcDBType == "mysql") {
+		repairError(c, fmt.Errorf("虚谷目前仅支持 MySQL 迁移任务的手工对象 DDL 修复"))
 		return nil, false
 	}
 	if write && j.Status == "running" {
@@ -251,7 +255,11 @@ func enrichRepairReferences(jobID string, objects []repair.Object) {
 	}
 }
 func loadRepairObject(c *gin.Context, write bool) (*store.DataMigrationJob, *store.MigrationRepairBinding, *store.MigrationRepairObject, repair.Object, bool) {
-	j, ok := ownedRepairJob(c, write)
+	return loadRepairObjectWithXuguDDL(c, write, false)
+}
+
+func loadRepairObjectWithXuguDDL(c *gin.Context, write, allowXuguDDL bool) (*store.DataMigrationJob, *store.MigrationRepairBinding, *store.MigrationRepairObject, repair.Object, bool) {
+	j, ok := ownedRepairJobWithXuguDDL(c, write, allowXuguDDL)
 	if !ok {
 		return nil, nil, nil, repair.Object{}, false
 	}
@@ -356,7 +364,7 @@ func checkRepairConnection(j *store.DataMigrationJob, c *store.Connection, src b
 	return nil
 }
 func UpdateMigrationRepairBinding(c *gin.Context) {
-	j, ok := ownedRepairJob(c, true)
+	j, ok := ownedRepairJobWithXuguDDL(c, true, true)
 	if !ok {
 		return
 	}
@@ -384,6 +392,18 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 	dst, e := store.GetConnectionOwned(req.DstConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if e != nil {
 		c.JSON(404, gin.H{"error": "目标连接不存在"})
+		return
+	}
+	if j.DstDBType == "xugu" {
+		if req.SrcConnID != 0 || req.Config != nil || req.SourceDatabase != "" || req.SourceSchema != "" {
+			repairError(c, fmt.Errorf("虚谷对象 DDL 修复仅允许重新绑定原目标连接"))
+			return
+		}
+		if e := rebindXuguRepairTarget(j, b, dst); e != nil {
+			repairError(c, e)
+			return
+		}
+		c.JSON(200, bindingResponse(b, j))
 		return
 	}
 	if e = checkRepairConnection(j, dst, false); e != nil {
@@ -643,7 +663,7 @@ func validateRepairUnits(units []repair.Unit) error {
 }
 func SaveMigrationRepairDraft(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20)
-	j, binding, row, o, ok := loadRepairObject(c, true)
+	j, binding, row, o, ok := loadRepairObjectWithXuguDDL(c, true, true)
 	if !ok {
 		return
 	}
@@ -663,6 +683,17 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 	if req.Version != row.Version {
 		repairError(c, store.ErrRepairConflict)
 		return
+	}
+	xugu := j.DstDBType == "xugu"
+	if xugu {
+		if req.Mode != "manual_sql" || req.IndexPlan || req.SequencePlan || len(req.ColumnMapping) > 0 {
+			repairError(c, fmt.Errorf("虚谷对象修复仅接受单条手工 DDL，不支持生成计划或修改列映射"))
+			return
+		}
+		if err := checkXuguManualRepair(j, binding, o); err != nil {
+			repairError(c, err)
+			return
+		}
 	}
 	if req.Mode == "manual_sql" && (req.IndexPlan || req.SequencePlan) {
 		repairError(c, fmt.Errorf("请选择手工 SQL 或重新生成的计划"))
@@ -827,6 +858,12 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 		repairError(c, fmt.Errorf("执行单元过多"))
 		return
 	}
+	if xugu {
+		if err := target.ValidateXuguManualRepair(o, out); err != nil {
+			repairError(c, err)
+			return
+		}
+	}
 	if !manual && o.Index != nil && o.Index.PGUniqueConstraint {
 		if err := validateRepairObjectScope(o, out, j.DstDBType); err != nil {
 			repairError(c, err)
@@ -857,7 +894,7 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 		}
 	}
 	o.Units = out
-	if req.ColumnMapping != nil {
+	if req.ColumnMapping != nil && !xugu {
 		o.ColumnMapping = req.ColumnMapping
 	}
 	if manual {
@@ -1043,6 +1080,18 @@ func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 	}
 }
 func prepareRepairExecution(j *store.DataMigrationJob, b *store.MigrationRepairBinding, o *repair.Object) error {
+	if j.DstDBType == "xugu" {
+		if err := checkXuguManualRepair(j, b, *o); err != nil {
+			return err
+		}
+		if !o.ManualSQL || o.RequiresReview {
+			return fmt.Errorf("请先审阅并保存虚谷手工 DDL")
+		}
+		if err := validateRepairUnitSelection(o.Units); err != nil {
+			return err
+		}
+		return target.ValidateXuguManualRepair(*o, o.Units)
+	}
 	if o.ManualSQL {
 		if b.TargetSchema == "" || b.TargetSchema != o.Schema {
 			return fmt.Errorf("请绑定原迁移任务的目标 Schema")
@@ -1103,7 +1152,7 @@ func prepareRepairExecution(j *store.DataMigrationJob, b *store.MigrationRepairB
 }
 
 func ExecuteMigrationRepair(c *gin.Context) {
-	j, b, row, o, ok := loadRepairObject(c, true)
+	j, b, row, o, ok := loadRepairObjectWithXuguDDL(c, true, true)
 	if !ok {
 		return
 	}
@@ -1150,6 +1199,12 @@ func ExecuteMigrationRepair(c *gin.Context) {
 	if e != nil {
 		repairError(c, e)
 		return
+	}
+	if j.DstDBType == "xugu" {
+		if e := checkXuguRepairTarget(j, b, dst); e != nil {
+			repairError(c, e)
+			return
+		}
 	}
 	viewCompatibility := !o.ManualSQL && pgCompatibilityRepairView(j.DstDBType, o)
 	if viewCompatibility && src == nil && b.SrcConnID != 0 && sourceOverride(b, j.SrcDBType) != "" {
@@ -1267,6 +1322,7 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 	}
 	cfg.TargetSchema = schema
 	cfg.CaptureRepair = true
+	cfg.XuguIndexRepair = src.DBType == "mysql" && dst.DBType == "xugu"
 	j.DstSchema = schema
 	migrationSourceLocation(j, src, override)
 	j.RepairConfigJSON = repairJSON(cfg)

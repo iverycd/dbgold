@@ -64,6 +64,8 @@ type Config struct {
 	// New MySQL → Dameng data jobs persist their resolved strategy; an empty
 	// value in an older config retains its original row-by-row behavior.
 	DamengWriteStrategy string `json:"DamengWriteStrategy,omitempty"`
+	// Set on new MySQL-to-Xugu jobs by the server. Older index ledgers are read-only.
+	XuguIndexRepair bool `json:"XuguIndexRepair,omitempty"`
 }
 
 // objectMode 判断是否为"仅对象迁移"模式(只补主键/索引/序列/外键,不建表不迁数据)
@@ -1458,9 +1460,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				}
 			}
 			report.Indexes.Total = len(filtered)
-			if m.isMySQLDameng() {
-				// Create the strongest same-column index first. DM can reject a
-				// UNIQUE index if a non-unique index already uses those columns.
+			if m.isMySQLDameng() || m.isMySQLXugu() {
+				// Create UNIQUE indexes first. An ordinary index on the same
+				// keys can block a later UNIQUE index in Dameng and Xugu.
 				slices.SortStableFunc(filtered, func(a, b source.IndexInfo) int {
 					if a.IsUnique == b.IsUnique {
 						return 0
@@ -1552,7 +1554,11 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					report.Indexes.Items = append(report.Indexes.Items, result)
 				} else {
-					m.log.Indexf("创建索引 %s ... OK", indexName)
+					if m.isMySQLXugu() {
+						m.log.Indexf("迁移索引 %s ... OK", indexName)
+					} else {
+						m.log.Indexf("创建索引 %s ... OK", indexName)
+					}
 					report.Indexes.Success++
 					if idxCopy.PGUniqueConstraint {
 						m.recordMySQLPGUniqueConstraintWarning(report, idx, idxCopy)
