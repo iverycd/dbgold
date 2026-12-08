@@ -33,7 +33,7 @@ v3 及后续计划将配套函数命名为“按任务大小写设置处理后�
 `DBGOLD_MYSQLPG_TRIGGER_PRODUCT` 默认为 `postgres`，其他可选值为 `gaussdb`、`highgo`、`vastbase`、`gbase`、`seabox`、`kingbase`，分别使用项目真实 Writer 和驱动。
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestMySQLPGTriggerIntegration$' -count=1 -v
+go test ./datamigrate -run '^TestMySQLPGTriggerIntegration$' -count=1 -v
 ```
 
 覆盖六类事件以及提供的 `update_enableuser`、`update_isepoint` 两条业务触发器，共八个对象，比较源/目标数据和审计副作用。验证条件、NULL、历史数据只复制一次、多行 INSERT、汇总、DELETE、NOW 精度、失败回滚、INSERT SELECT 零行/多行及字符串大小写、重音、尾空格、`ß/s/ss`、组合字符、emoji。另有目标层 `TestMySQLPGTriggerSQLIntegration`，通过 `DBGOLD_TEST_POSTGRES_DSN`、`DBGOLD_TEST_GAUSSDB_DSN` 等七个产品 DSN 验证中文/双引号命名空间、已有对象冲突、冻结计划严格复用及补迁保护。未配置实库时测试明确跳过，不代表已验证。
@@ -55,7 +55,7 @@ openGauss-lite 5.0.3 的本次环境未提供可用 UUID 函数，现有 `get_uu
 `TestMySQLKingbaseNativeVariableIntegration` 在 MySQL `8.0.42 Source distribution` 与 KingbaseES `V009R003C018` MySQL 模式的随机 database/schema 中通过。覆盖 `modelmaxnumber_before`、`modelmaxnumber_after` 两条定义及 bigint 边界触发器的全量迁移、同连接变量读取、大小写、NULL、连接隔离、INSERT/UPDATE 回滚后变量保留、int32 上界加一与 signed bigint 溢出，以及原失败诊断重新生成方案和完整修复重试。测试清理全部夹具。
 
 ```sh
-DBGOLD_MYSQLPG_TRIGGER_PRODUCT=kingbase /Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestMySQLKingbaseNativeVariableIntegration$' -count=1 -v
+DBGOLD_MYSQLPG_TRIGGER_PRODUCT=kingbase go test ./datamigrate -run '^TestMySQLKingbaseNativeVariableIntegration$' -count=1 -v
 ```
 
 仍需设置上文两个 DSN 环境变量；凭据不写入代码或测试输出。

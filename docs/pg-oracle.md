@@ -46,8 +46,8 @@ Oracle 空字符串视为 NULL。类型检查、默认值及视图转换会对�
 无需数据库的回归检查：
 
 ```bash
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate/pgoracle ./datamigrate -run 'TestOracle|TestPGOracle' -count=1
-/Users/kay/sdk/go1.25.5/bin/go test ./api/handler -run 'TestPGOracle|TestCheckConstraint|TestOracleTargetRegistration' -count=1
+go test ./datamigrate/pgoracle ./datamigrate -run 'TestOracle|TestPGOracle' -count=1
+go test ./api/handler -run 'TestPGOracle|TestCheckConstraint|TestOracleTargetRegistration' -count=1
 cd frontend
 npm test
 npm run build
@@ -61,9 +61,9 @@ npm run build
 # 通过本地安全环境注入 DSN；不要把含密码的 DSN 写入仓库或测试日志。
 export DBGOLD_PG_ORACLE_ALLOW_DDL=1
 export DBGOLD_PG_ORACLE_19C_SCHEMA=DBGOLD_PG_TEST
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestPGOracleIntegration$' -count=1 -v
+go test ./datamigrate -run '^TestPGOracleIntegration$' -count=1 -v
 # 也可只执行一个已配置单元：
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestPGOracleIntegration/postgres/19C$' -count=1 -v
+go test ./datamigrate -run '^TestPGOracleIntegration/postgres/19C$' -count=1 -v
 ```
 
 夹具真实执行 Reader 快照 → 只读预检 → Run → 目标行数与普通视图结果核对 → 省略主键的后续 INSERT，验证序列继续分配且工具身份进入修复报告。输出实际源产品、版本、兼容模式、目录，以及 Oracle 版本与字符集。该夹具是首期主链验收，不覆盖全部分区、特殊字符集与异常恢复组合。

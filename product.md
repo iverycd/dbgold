@@ -181,7 +181,7 @@ MySQL、SQL Server、Oracle 和达梦支持列举源库中的数据库或 Schema
 
 ### 后端
 
-- Go 1.25.5
+- Go 1.27.4
 - Gin Web 框架
 - GORM 数据访问层
 - SQLite 本地持久化

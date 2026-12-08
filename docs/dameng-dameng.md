@@ -92,10 +92,10 @@ UDT 内 BFILE 成员按驱动原生类型描述符递归盘点，覆盖对象、
 本地自动检查：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate/... ./api/handler
-/Users/kay/sdk/go1.25.5/bin/go build ./...
+go test ./datamigrate/... ./api/handler
+go build ./...
 cd third_party/dm
-/Users/kay/sdk/go1.25.5/bin/go test ./...
+go test ./...
 cd ../../frontend
 npm test
 npm run build
@@ -110,7 +110,7 @@ npm run build
 运行：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestDamengNativeIntegration$' -v -count=1
+go test ./datamigrate -run '^TestDamengNativeIntegration$' -v -count=1
 ```
 
 测试在这两个 Schema 内创建并清理唯一命名的夹具，包含混合大小写、约束/索引/注释、序列、自增进度、函数/过程/包、触发器、对象类型数据、同义词/授权以及故意陈旧的 COMPLETE/ON DEMAND 物化视图。断言 38 位定点数、二进制/NUL、LOB、触发器复制无副作用、后续写入、冲突关闭零变更、覆盖恢复和目标独有对象保留。

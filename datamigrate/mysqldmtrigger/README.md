@@ -35,8 +35,8 @@
 常规验证：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./...
-/Users/kay/sdk/go1.25.5/bin/go build ./...
+go test ./...
+go build ./...
 cd frontend
 npm test
 npm run build
@@ -45,7 +45,7 @@ npm run build
 实库测试必须指向独立空测试 schema，配置 `MYSQL_DM_TEST_SOURCE_DSN`、`MYSQL_DM_TEST_TARGET_DSN`、`MYSQL_DM_TEST_SCHEMA` 和 `MYSQL_DM_TRIGGER_ALLOW_DDL=1` 后运行：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestMySQLDamengTriggerIntegration$' -count=1 -v
+go test ./datamigrate -run '^TestMySQLDamengTriggerIntegration$' -count=1 -v
 ```
 
 夹具创建唯一名称的表和触发器，覆盖同库限定名的无列名 INSERT、两种 UUID 格式、历史值保留及新值生成，检查历史导入无审计副作用，并比较迁移后增删改、触发顺序、局部查询与业务异常的实际结果。测试完成后清理夹具对象。

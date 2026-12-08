@@ -1,6 +1,6 @@
 module dbgold
 
-go 1.25.5
+go 1.27.4
 
 require (
 	gitee.com/XuguDB/go-xugu-driver v1.0.16

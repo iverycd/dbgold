@@ -3,7 +3,7 @@
 # 不覆盖数据库、.env、日志和上传数据；远程 Java 需预先安装。
 set -euo pipefail
 
-GO_BIN="${GO_BIN:-/Users/kay/sdk/go1.25.5/bin/go}"
+GO_BIN="${GO_BIN:-/Users/kay/sdk/go1.27.4/bin/go}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST=""
 REMOTE_USER=""

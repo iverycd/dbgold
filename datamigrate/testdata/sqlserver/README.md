@@ -19,8 +19,8 @@
 在项目根目录运行：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate/... ./api/handler/...
-/Users/kay/sdk/go1.25.5/bin/go build ./...
+go test ./datamigrate/... ./api/handler/...
+go build ./...
 ```
 
 在 frontend 目录运行 `npm test`、`npm run build`。
@@ -37,7 +37,7 @@
 - `DBGOLD_SQLSERVER_TEST_ALLOW_DDL=1`：启用测试对象创建和清理。
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestMySQLSQLServer2008Integration$' -count=1 -v
+go test ./datamigrate -run '^TestMySQLSQLServer2008Integration$' -count=1 -v
 ```
 
 该测试验证真实版本必须为 10.50.x；创建随机后缀测试表/视图，验证中文及补充字符、精确小数、日期精度、二进制、主键/唯一键/外键、注释、视图结果、自增续写和追加失败回滚，结束后仅清理这些测试对象。分别在 MySQL 5.7 和 8.0 上运行，保存版本和结果。
@@ -55,5 +55,5 @@ Oracle 使用连接的服务名和单独指定的 OWNER。PostgreSQL、GaussDB�
 复用上述三个 SQL Server 测试环境变量。Oracle 设置 `DBGOLD_ORACLE_SQLSERVER_TEST_DSN` 和 `DBGOLD_ORACLE_SQLSERVER_TEST_OWNER`，专用 OWNER 以 `DBGOLD_` 开头。PG 系列设置 `DBGOLD_PG_SQLSERVER_POSTGRES_DSN` 或将 `POSTGRES` 换为对应类型的大写标识，源账号需能创建专用测试 Schema。
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run 'Test(OracleSQLServer|PostgresFamilySQLServer)Integration' -count=1 -v
+go test ./datamigrate -run 'Test(OracleSQLServer|PostgresFamilySQLServer)Integration' -count=1 -v
 ```

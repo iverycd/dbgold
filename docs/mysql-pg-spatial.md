@@ -65,8 +65,8 @@ PostgreSQL 实测覆盖：自动启用 PostGIS、复用已启用扩展、扩展�
 常规回归和构建：
 
 ```bash
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate/... ./api/handler
-/Users/kay/sdk/go1.25.5/bin/go build ./...
+go test ./datamigrate/... ./api/handler
+go build ./...
 ```
 
 实库测试必须使用独立、可清理的测试数据库。源库要求支持测试中的 MySQL 8 空间 SRID 声明；目标服务器须已有 PostGIS 扩展软件包。测试创建唯一源表和目标 schema，结束后清理这些对象，不删除共享扩展：
@@ -76,10 +76,10 @@ export DBGOLD_MYSQLPG_SPATIAL_SOURCE_DSN='testuser:testpass@tcp(127.0.0.1:3306)/
 export DBGOLD_MYSQLPG_SPATIAL_TARGET_DSN='host=127.0.0.1 port=5432 user=testuser password=testpass dbname=spatial_target sslmode=disable'
 export DBGOLD_MYSQLPG_SPATIAL_PRODUCT='postgres'
 
-/Users/kay/sdk/go1.25.5/bin/go test -tags integration ./datamigrate \
+go test -tags integration ./datamigrate \
   -run '^TestMySQLPGSpatialIntegration$' -count=1 -v
 
-/Users/kay/sdk/go1.25.5/bin/go test -tags integration ./datamigrate/cdc \
+go test -tags integration ./datamigrate/cdc \
   -run '^TestPostgresSpatialCDCIntegration$' -count=1 -v
 ```
 

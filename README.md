@@ -20,8 +20,8 @@ http://服务器IP:18089/api/health/ready
 | Linux x86_64 | `portable-linux-amd64.tar.gz` |
 | Linux aarch64 | `portable-linux-arm64.tar.gz` |
 | Windows x64 | `portable-windows-amd64.zip` |
-| macOS 12 或更新版本，Intel | `portable-darwin-amd64.tar.gz` |
-| macOS 12 或更新版本，Apple Silicon | `portable-darwin-arm64.tar.gz` |
+| macOS 13 或更新版本，Intel | `portable-darwin-amd64.tar.gz` |
+| macOS 13 或更新版本，Apple Silicon | `portable-darwin-arm64.tar.gz` |
 
 将压缩包解压到自己可写、其他账号不能读取的目录。包的顶层目录都叫 `dbgold/`，包含程序、前端和神通 JDBC 驱动。普通账号可直接启动。只有连接神通数据库时才需要在目标机配置 Java。
 
@@ -80,14 +80,21 @@ dbgold/
 ### 构建与目标机验收
 
 ```sh
-GO_BIN=/Users/kay/sdk/go1.25.5/bin/go ./release.sh --portable v1.2.3
+GO_BIN=/Users/kay/sdk/go1.27.4/bin/go bash release.sh --portable v1.2.3
 ```
 
-构建机使用 Go 1.25.5、Node/npm、JDK 和归档工具。JDK 用于编译和验证随包发布的桥接 JAR。输出在 `release/portable/v1.2.3/`，包含五个压缩包、`SHA256SUMS` 和版本清单。每个压缩包另含文件级 `manifest.sha256`。发布前须确认神通 JDBC 再分发许可，并提供 `third_party/oscar/LICENSE` 与指定校验值的驱动。
+构建机使用 Go 1.27.4、Node/npm、JDK 和归档工具。JDK 用于编译和验证随包发布的桥接 JAR。输出在 `release/portable/v1.2.3/`，包含五个压缩包、`SHA256SUMS` 和版本清单。每个压缩包另含文件级 `manifest.sha256`。发布前须确认神通 JDBC 再分发许可，并提供 `third_party/oscar/LICENSE` 与指定校验值的驱动。
 
 可在目标系统用普通账号运行 `python3 deploy/tests/smoke_portable.py <刚解压的dbgold目录>`。脚本在临时副本中验证启动登录、附件路径、整目录搬移、端口冲突回退及升级后的历史记录，需本机端口 18089 可用。配置好系统 Java 后，加 `--check-oscar-java` 可验证 dbgold 能启动外部 Java 并加载神通驱动。现场验收时，连接实际神通测试库并迁移一张含主键及中文文本的小表，核对目标行数和字段值。
 
 ## 本地开发
+
+本项目最低需要 Go 1.27.4。以下命令将本机 SDK 加入当前终端的 `PATH`，并显示实际使用的版本。
+
+```bash
+export PATH="/Users/kay/sdk/go1.27.4/bin:$PATH"
+go version
+```
 
 后端默认监听 `0.0.0.0:18089`：
 
@@ -113,12 +120,12 @@ VITE_API_TARGET=http://localhost:18089
 
 `deploy.sh` 用于把当前工作区快速部署到可直接运行 Linux/amd64 二进制的测试或开发服务器。每次部署都会构建后端、前端和 Oscar Java 桥接程序，并一起发布 JDBC 驱动及存在的许可文件，避免新后端仍加载旧桥接 JAR。
 
-本机需要 Go 1.25.5、Node/npm、`sshpass`（macOS：`brew install sshpass`）及包含 `javac`、`jar` 的 JDK 9 或更高版本，前端依赖需提前安装。`GO_BIN` 默认为 `/Users/kay/sdk/go1.25.5/bin/go`，可通过环境变量覆盖。本机还必须有 `third_party/oscar/oscarJDBC8.jar` 和 `third_party/oscar/README.md`。`third_party/oscar/LICENSE` 为可选文件：存在时随包上传并校验，缺失不影响测试环境部署，也不会删除远程已有的许可文件。
+本机需要 Go 1.27.4、Node/npm、`sshpass`（macOS：`brew install sshpass`）及包含 `javac`、`jar` 的 JDK 9 或更高版本，前端依赖需提前安装。`GO_BIN` 默认为 `/Users/kay/sdk/go1.27.4/bin/go`，可通过环境变量覆盖。本机还必须有 `third_party/oscar/oscarJDBC8.jar` 和 `third_party/oscar/README.md`。`third_party/oscar/LICENSE` 为可选文件：存在时随包上传并校验，缺失不影响测试环境部署，也不会删除远程已有的许可文件。
 
 远程服务器需要允许密码 SSH 登录，提供 Java 8 或更高版本及 `sha256sum`、`readlink`、`pgrep`、`nohup`、`timeout` 等 Linux 工具。使用 `-j` 指定远程 Java 的绝对路径；未指定时依次查找 `<部署目录>/runtime/bin/java` 和远程 `PATH` 中的 `java`。脚本不会自动安装 Java。
 
 ```bash
-./deploy.sh -h <主机或IP> -u <远程账号> -p <远程密码> [-P <SSH端口>] [-d <部署目录>] [-r <服务端口>] [-j <远程Java绝对路径>]
+bash deploy.sh -h <主机或IP> -u <远程账号> -p <远程密码> [-P <SSH端口>] [-d <部署目录>] [-r <服务端口>] [-j <远程Java绝对路径>]
 ```
 
 - `-h`：远程主机或 IP，必填。
@@ -132,10 +139,10 @@ VITE_API_TARGET=http://localhost:18089
 示例：
 
 ```bash
-./deploy.sh -h 192.168.1.10 -u root -p 'secret' -P 22 -d /opt/dbgold -r 18089
+bash deploy.sh -h 192.168.1.10 -u root -p 'secret' -P 22 -d /opt/dbgold -r 18089
 
 # 使用其他本机 Go 路径，并指定远程 Java
-GO_BIN=/path/to/go ./deploy.sh -h 192.168.1.10 -u root -p 'secret' -j /usr/lib/jvm/java-17/bin/java
+GO_BIN=/path/to/go bash deploy.sh -h 192.168.1.10 -u root -p 'secret' -j /usr/lib/jvm/java-17/bin/java
 ```
 
 脚本先把全部产物上传到远程暂存目录，校验 SHA-256，并检查所选 Java 能加载桥接程序和 JDBC 驱动；构建、上传或这些预检失败时，旧服务继续运行。全部通过后才停止本部署目录对应的 dbgold 实例，最多等待 20 秒优雅退出，再替换产物并启动新进程。
@@ -150,16 +157,16 @@ GO_BIN=/path/to/go ./deploy.sh -h 192.168.1.10 -u root -p 'secret' -j /usr/lib/j
 
 ## 生成离线发布包
 
-开发机需要 Go 1.25.5、Node/npm、JDK、Docker Buildx、zip、tar。版本化发布默认要求 Git 工作区干净：
+开发机需要 Go 1.27.4、Node/npm、JDK、Docker Buildx、zip、tar。发布脚本默认从 `PATH` 查找 `go`，也可以通过 `GO_BIN` 指定。版本化发布默认从干净的 Git 工作区构建。
 
 ```bash
-GO_BIN=/Users/kay/sdk/go1.25.5/bin/go ./release.sh v1.2.3
+GO_BIN=/Users/kay/sdk/go1.27.4/bin/go bash release.sh v1.2.3
 ```
 
 构建机会访问 npm、Go 模块代理和基础镜像仓库；目标服务器无需联网。网络访问 `proxy.golang.org` 较慢时，可显式指定 Go 模块代理：
 
 ```bash
-GOPROXY=https://goproxy.cn,direct GO_BIN=/Users/kay/sdk/go1.25.5/bin/go ./release.sh v1.2.3
+GOPROXY=https://goproxy.cn,direct GO_BIN=/Users/kay/sdk/go1.27.4/bin/go bash release.sh v1.2.3
 ```
 
 脚本失败时默认清理临时文件；需要保留现场排查时，可增加 `KEEP_WORK_DIR=1`。开发阶段允许已跟踪文件未提交时，可使用 `ALLOW_DIRTY=1`，此时 manifest 的提交号会带 `-dirty` 标记；正式发布仍应在干净工作区执行。

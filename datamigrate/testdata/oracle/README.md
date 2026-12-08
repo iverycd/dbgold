@@ -14,7 +14,7 @@ Oracle 测试用户需要 CREATE SESSION、CREATE TABLE、CREATE VIEW、CREATE S
 - `DBGOLD_ORACLE_TEST_ALLOW_DDL=1`：显式启用测试对象的创建和清理。
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestMySQLOracleIntegration$' -count=1 -v
+go test ./datamigrate -run '^TestMySQLOracleIntegration$' -count=1 -v
 ```
 
 测试覆盖大小写、跨 int64 自增、BIT(64)、38 位小数、微秒、长 Unicode CLOB、空 LOB 与 NULL、零日期、DOUBLE 大指数、外键、视图依赖、自增续号和重复全量迁移。任一必要能力失败均令测试失败，不自动缩减覆盖范围。

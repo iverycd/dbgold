@@ -35,8 +35,8 @@ Oracle 视图使用受限 SELECT 解析，支持显式列、JOIN、WHERE、GROUP
 ## 自动化检查
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./...
-/Users/kay/sdk/go1.25.5/bin/go build ./...
+go test ./...
+go build ./...
 cd frontend
 npm test
 npm run build
@@ -68,7 +68,7 @@ export DBGOLD_CROSS_TEST_ORACLE_DSN='专用 Oracle 测试连接'
 export DBGOLD_CROSS_TEST_ORACLE_SCHEMA='DBGOLD_ORACLE_TEST'
 export DBGOLD_CROSS_TEST_SQLSERVER_DSN='专用 SQL Server 测试连接，database 以 DBGOLD_ 开头'
 export DBGOLD_CROSS_TEST_SQLSERVER_SCHEMA='DBGOLD_SQLSERVER_TEST'
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run TestCrossMigrationIntegration -v -count=1
+go test ./datamigrate -run TestCrossMigrationIntegration -v -count=1
 ```
 
 Schema 由测试管理员预先创建并授予测试账户所需权限。SQL Server 源数据库名必须以 `DBGOLD_` 开头，源 Schema 固定 `dbo`；其目标 Schema 单独配置且必须以 `DBGOLD_` 开头。DM 与 Oracle 配置的测试 Schema 也必须以 `DBGOLD_` 开头。各数据库应使用满足 Unicode 验收的字符集。测试不打印 DSN。

@@ -21,7 +21,7 @@ export ORACLE_DM_TEST_EXPECT_MODE=0
 # 可选专项：两端已安装、授权原生空间组件。
 # export ORACLE_DM_TEST_SPATIAL=1
 
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestOracleDamengIntegration$' -count=1 -v
+go test ./datamigrate -run '^TestOracleDamengIntegration$' -count=1 -v
 ```
 
 DSN 格式沿用相应驱动。需要源库读取当前 schema 元数据及创建表、索引、视图、序列、触发器和注释的权限，以及原生 XMLTYPE；目标库需要读取 `V$DM_INI`、目标元数据，以及在指定测试 schema 中创建和删除相同对象的权限。源库和目标库的字符集需能保存测试中的中文。生产迁移只按所选对象读取必要能力；本测试为了记录验收矩阵会额外读取实例模式。
@@ -52,7 +52,7 @@ Oracle 版本认证需要在实际 Oracle 11g 和实际较新版本各执行一�
 `TestOracleDamengReadOnlyCharacterCapabilities` 仅执行 SELECT，需要 `ORACLE_DM_TEST_TARGET_DSN`，可选 `ORACLE_DM_TEST_TARGET_SCHEMA`；不需要 Oracle 连接或 `ALLOW_DDL`，不会创建或修改任何对象：
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestOracleDamengReadOnlyCharacterCapabilities$' -count=1 -v
+go test ./datamigrate -run '^TestOracleDamengReadOnlyCharacterCapabilities$' -count=1 -v
 ```
 
 已在 DM8 构建 `03134284294-20240919-243448-20119` 的现有模式 4 实例上完成只读对照。实际参数为 `LENGTH_IN_CHAR=0`、`NVARCHAR_LENGTH_IN_CHAR=1`、`MY_STRICT_TABLES=1`、`SF_GET_UNICODE_FLAG()=1`（UTF-8）。

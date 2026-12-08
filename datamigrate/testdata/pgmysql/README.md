@@ -100,7 +100,7 @@ docker compose -f datamigrate/testdata/pgmysql/compose.yml up -d --wait
 ```sh
 DBGOLD_PGMYSQL_SOURCE_DSN='host=127.0.0.1 port=55432 user=postgres password=dbgold_fixture dbname=fixture sslmode=disable' \
 DBGOLD_PGMYSQL_TARGET_DSN='root:dbgold_fixture@tcp(127.0.0.1:55357)/fixture?parseTime=true&charset=utf8mb4' \
-/Users/kay/sdk/go1.25.5/bin/go test ./datamigrate -run '^TestPGMySQL(Integration|TextComparisonIntegration)$' -v -count=1
+go test ./datamigrate -run '^TestPGMySQL(Integration|TextComparisonIntegration)$' -v -count=1
 ```
 
 国产源使用相同夹具，替换两个 DSN，并设置 `DBGOLD_PGMYSQL_PRODUCT` 和 `DBGOLD_PGMYSQL_DRIVER`（gaussdb/opengauss、highgo/highgo，其他产品/postgres）。夹具需要创建并删除独立 schema/database 的权限，只操作本次生成的 `dbgold_it_*` / `dbgold_text_*` 对象，结束时清理；未设置 DSN 时跳过实库测试。
@@ -108,8 +108,8 @@ DBGOLD_PGMYSQL_TARGET_DSN='root:dbgold_fixture@tcp(127.0.0.1:55357)/fixture?pars
 夹具覆盖复合外键顺序、自增零值/序列空洞、identity、DECIMAL、二进制、中文与特殊名称、布尔、UUID、UTC 微秒、JSON、默认值、注释、视图、重复重建及结构/数据分阶段；检查阻止项不会删除已有目标数据。
 
 ```sh
-/Users/kay/sdk/go1.25.5/bin/go build ./...
-/Users/kay/sdk/go1.25.5/bin/go test ./...
+go build ./...
+go test ./...
 npm test --prefix frontend
 npm run build --prefix frontend
 docker compose -f datamigrate/testdata/pgmysql/compose.yml down --volumes

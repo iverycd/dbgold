@@ -80,13 +80,13 @@ preflight() {
 
   GO_BIN="${GO_BIN:-$(command -v go || true)}"
   [[ -n "$GO_BIN" && -x "$GO_BIN" ]] || {
-    printf 'Set GO_BIN to a Go 1.25.5 executable.\n' >&2
+    printf 'Set GO_BIN to a Go 1.27.4 executable.\n' >&2
     return 1
   }
   local go_version
   go_version="$("$GO_BIN" version | awk '{print $3}')"
-  if [[ "$go_version" != "go1.25.5" ]]; then
-    printf 'Go 1.25.5 is required, but %s reports %s.\n' "$GO_BIN" "$go_version" >&2
+  if [[ "$go_version" != "go1.27.4" ]]; then
+    printf 'Go 1.27.4 is required, but %s reports %s.\n' "$GO_BIN" "$go_version" >&2
     return 1
   fi
 
