@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
@@ -113,6 +114,8 @@ func (m *Migrator) dropXuguView(ctx context.Context, b *xuguViewBackup) error {
 		b.record.Status = "failed"
 		b.record.Units[0].Status = "failed"
 		b.record.Units[0].Error, b.record.Error = dropErr.Error(), dropErr.Error()
+		b.record.OriginalDriverError = failure.DriverDiagnostic(dropErr)
+		b.record.Units[0].DriverError = b.record.OriginalDriverError
 		var uncertain *target.XuguRebuildDropError
 		if errors.As(dropErr, &uncertain) && (uncertain.OutcomeUnknown || uncertain.Dropped) {
 			if uncertain.Dropped {
@@ -183,6 +186,9 @@ func (m *Migrator) restoreMySQLXuguViews(ctx context.Context, report *MigrationR
 			b.record.Status, b.record.RequiresReview = "failed", true
 			outcome = fmt.Sprintf("恢复迁移前的目标视图失败：%v", err)
 			b.record.Error = strings.TrimSpace(b.record.Error + "\n" + outcome)
+			if b.record.OriginalDriverError == nil {
+				b.record.OriginalDriverError = failure.DriverDiagnostic(err)
+			}
 		}
 		for j := 1; j < len(b.record.Units); j++ {
 			if err == nil {
@@ -196,11 +202,11 @@ func (m *Migrator) restoreMySQLXuguViews(ctx context.Context, report *MigrationR
 			outcome += "；恢复结果无法持久化：" + saveErr.Error()
 			err = errors.Join(err, saveErr)
 		}
-		m.recordXuguViewRestore(report, b, outcome, err != nil)
+		m.recordXuguViewRestore(report, b, outcome, err)
 	}
 }
 
-func (m *Migrator) recordXuguViewRestore(report *MigrationReport, b *xuguViewBackup, outcome string, failed bool) {
+func (m *Migrator) recordXuguViewRestore(report *MigrationReport, b *xuguViewBackup, outcome string, err error) {
 	m.log.Infof("虚谷视图 %s：%s", xuguObjectLabel(b.snapshot.Object), outcome)
 	for i := range report.Views.Items {
 		item := &report.Views.Items[i]
@@ -208,17 +214,20 @@ func (m *Migrator) recordXuguViewRestore(report *MigrationReport, b *xuguViewBac
 			continue
 		}
 		item.Suggestion = strings.TrimSpace(item.Suggestion + "\n" + outcome)
-		if failed {
+		if err != nil {
 			item.Suggestion += "；恢复 SQL 已保存至对象台账"
+			if item.DriverError == nil {
+				*item = item.withDriverError(err)
+			}
 		}
 		return
 	}
-	if failed {
+	if err != nil {
 		report.Views.Total++
 		report.Views.Failed++
-		report.Views.Items = append(report.Views.Items, ObjectResult{
+		report.Views.Items = append(report.Views.Items, (ObjectResult{
 			Name: b.snapshot.Object.Name, SourceName: b.record.SourceName, TargetName: b.snapshot.Object.Name,
 			TargetSchema: b.snapshot.Object.Schema, DDL: b.record.SuggestedDDL, Stage: "execute", Error: outcome,
-		})
+		}).withDriverError(err))
 	}
 }

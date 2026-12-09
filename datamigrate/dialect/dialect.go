@@ -24,6 +24,8 @@ type TypeOpt struct {
 	UseNvarchar2        bool
 	// SpatialSchema is the verified schema of the target geometry type/functions.
 	SpatialSchema string
+	// TargetColumnTypes carries validated repair declarations keyed by column name.
+	TargetColumnTypes map[string]string
 }
 
 // Statement is one independently executable SQL statement. A Writer executes

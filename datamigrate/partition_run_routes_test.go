@@ -130,7 +130,6 @@ func newPGPartitionRoute(t *testing.T) (*Migrator, *pgPartitionRouteReader, *pgP
 
 func expectPGPartitionExistingTarget(mock sqlmock.Sqlmock, ordinary bool) {
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
-	mock.ExpectQuery(`SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"s", "t", "c", "rs", "rt"}))
 	mock.ExpectQuery(`SELECT ENGINE,TABLE_TYPE`).WillReturnRows(sqlmock.NewRows([]string{"e", "t", "r"}).AddRow("InnoDB", "BASE TABLE", "Dynamic"))
 	mock.ExpectQuery(`SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE`).WillReturnRows(sqlmock.NewRows([]string{"name", "type", "nullable", "extra", "collation", "default", "generated"}).AddRow("Id", "bigint", "NO", "", nil, nil, nil))
 	if ordinary {
@@ -195,6 +194,12 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 			if scenario == "append" || scenario == "both" || scenario == "schema_only" {
 				require.False(t, report.HasFailures(), "preflight=%+v tables=%+v data=%+v", report.Preflight, report.Tables, report.Data)
 				require.Equal(t, "succeeded", report.PartitionMigration.Tables[0].Status)
+				if scenario != "append" {
+					plan := report.PartitionMigration.Tables[0].Plan
+					require.NotNil(t, plan)
+					require.NotContains(t, dialect.JoinSQL(plan.Statements), "DROP TABLE")
+					require.Equal(t, report.Preflight.Objects[0].Statements, plan.Statements)
+				}
 				if scenario == "schema_only" {
 					require.Empty(t, r.streamed)
 					require.Empty(t, w.copied)

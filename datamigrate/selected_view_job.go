@@ -134,7 +134,20 @@ func (m *Migrator) plannedViewResults(report MigrationReport) []ObjectResult {
 		issues = report.CrossPreflight.Issues
 	}
 	for _, issue := range issues {
-		if issue.Severity == "error" && !slices.ContainsFunc(results, func(item ObjectResult) bool {
+		if issue.Severity != "error" {
+			continue
+		}
+		// PG-to-MySQL may already have recorded a blocked view, including
+		// its mapped name or a dependency-specific failure message.
+		if report.Preflight != nil && issue.Object.Kind == "view" && slices.ContainsFunc(report.Views.Items, func(item ObjectResult) bool {
+			if item.SourceName != "" {
+				return item.SourceName == issue.Object.Name && item.Error != ""
+			}
+			return item.Name == issue.Object.Name && item.Error != ""
+		}) {
+			continue
+		}
+		if !slices.ContainsFunc(results, func(item ObjectResult) bool {
 			return item.Name == issue.Object.Name && item.Error == issue.Reason
 		}) {
 			results = append(results, ObjectResult{Name: issue.Object.Name, SourceName: issue.Object.Name, Error: issue.Reason, SourceDDL: issue.Definition, Stage: "preflight"})

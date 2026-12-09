@@ -3,10 +3,13 @@ package datamigrate
 import (
 	"context"
 	"fmt"
+	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/mysqldmtrigger"
 	"dbgold/datamigrate/mysqltrigger"
 	"dbgold/datamigrate/partition"
@@ -32,6 +35,12 @@ func defaultRecoveryOps() recoveryOps {
 // PreviewRecovery is read-only. It validates everything needed before a destructive
 // empty-and-reload operation and binds the exact metadata/counts to its fingerprint.
 func PreviewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, obj repair.Object, related []repair.Object, mapping map[string]string) (repair.RecoveryPreview, error) {
+	if plan := obj.TableAlterPlan; plan != nil {
+		switch plan.Status {
+		case "running", "unknown":
+			return repair.RecoveryPreview{}, fmt.Errorf("请先核对目标列类型修改的执行结果，再接续迁移")
+		}
+	}
 	if r.DBType() == "dameng" && w.DBType() == "dameng" {
 		return previewDamengNativeRecovery(ctx, r, w, cfg, obj, related, mapping)
 	}
@@ -189,6 +198,22 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	}
 	if err = validateRecoveryColumns(p.SourceColumns, p.TargetColumns, p.ColumnMapping); err != nil {
 		return p, err
+	}
+	p.TableTypePlan = recoveryTableTypes(obj, p.QualifiedTarget, p.ColumnMapping)
+	if p.TableTypePlan != nil {
+		obj.Schema, obj.TargetName, obj.TableTypePlan = schema, p.TargetTable, p.TableTypePlan
+		if err = target.VerifyRepairTableTypes(ctx, w, obj); err != nil {
+			return p, err
+		}
+		for i := range p.SourceColumns {
+			p.SourceColumns[i].RepairTargetType = p.TableTypePlan.ColumnTypes[p.SourceColumns[i].Name]
+		}
+	}
+	if source.IsPGFamily(r.DBType()) && w.DBType() == "mysql" {
+		p.PGMySQLColumns, err = planPGMySQLRecoveryColumns(ctx, r, cfg, p)
+		if err != nil {
+			return p, err
+		}
 	}
 	if oscarDameng {
 		mapped := slices.Clone(p.SourceColumns)
@@ -459,6 +484,53 @@ func validateRecoveryColumns(sourceCols, targetCols []source.ColumnInfo, mapping
 	return nil
 }
 
+var recoveryCreateTablePrefix = regexp.MustCompile(`(?i)^CREATE\s+TABLE\s+`)
+
+// Recovery binds to applied target types, independently of any saved draft.
+// The column mapping may have changed since the original type plan was saved.
+func recoveryTableTypes(obj repair.Object, qualifiedTarget string, mapping map[string]string) *repair.TableTypePlan {
+	targetTypes := make(map[string]string)
+	if obj.TableTypePlan != nil && recoveryTableCreated(obj, qualifiedTarget) {
+		maps.Copy(targetTypes, obj.TableTypePlan.TargetTypes)
+	}
+	maps.Copy(targetTypes, obj.AppliedTargetColumnTypes)
+	if len(targetTypes) == 0 {
+		return nil
+	}
+	sourceTypes := make(map[string]string, len(targetTypes))
+	for sourceName, targetName := range mapping {
+		if typ := targetTypes[targetName]; typ != "" {
+			sourceTypes[sourceName] = typ
+		}
+	}
+	return &repair.TableTypePlan{ColumnTypes: sourceTypes, TargetTypes: targetTypes}
+}
+
+func recoveryTableCreated(obj repair.Object, qualifiedTarget string) bool {
+	if obj.Status == "succeeded" {
+		return true
+	}
+	return slices.ContainsFunc(obj.Units, func(unit repair.Unit) bool {
+		if unit.Status != "succeeded" || unit.Destructive || unit.SQL != unit.OriginalSQL {
+			return false
+		}
+		sql := strings.TrimSpace(unit.SQL)
+		prefix := recoveryCreateTablePrefix.FindStringIndex(sql)
+		if prefix == nil {
+			return false
+		}
+		tail, matched := strings.CutPrefix(sql[prefix[1]:], qualifiedTarget)
+		return matched && strings.HasPrefix(strings.TrimSpace(tail), "(")
+	})
+}
+
+func recoveryPreviewTargetTypes(p repair.RecoveryPreview) map[string]string {
+	if p.TableTypePlan == nil {
+		return nil
+	}
+	return p.TableTypePlan.TargetTypes
+}
+
 // RunRecovery never appends after a failed run. Recheck the preview before TRUNCATE;
 // retain committed pages and stop immediately on the first uncertain/failed page.
 func RunRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview, truncate bool, progress func(repair.RecoveryResult) error) (res repair.RecoveryResult, err error) {
@@ -481,6 +553,7 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 				res.Status = "failed"
 			}
 			res.Error = e.Error()
+			res.DriverError = failure.DriverDiagnostic(e)
 			if ctx.Err() != nil {
 				res.Status = "unknown"
 			}
@@ -499,7 +572,7 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	if p.Fingerprint != recoveryFingerprint(cfg, p) {
 		return finish(fmt.Errorf("接续预览签名不匹配"))
 	}
-	obj := repair.Object{ID: p.ObjectID, Kind: "table", SourceName: p.SourceTable, SourceTable: p.SourceTable, Table: p.TargetTable, TargetName: p.TargetTable, SourceColumns: p.SourceColumns, ColumnMapping: p.ColumnMapping, PartitionPlan: p.PartitionPlan}
+	obj := repair.Object{ID: p.ObjectID, Kind: "table", AppliedTargetColumnTypes: recoveryPreviewTargetTypes(p), SourceName: p.SourceTable, SourceTable: p.SourceTable, Table: p.TargetTable, TargetName: p.TargetTable, SourceColumns: p.SourceColumns, ColumnMapping: p.ColumnMapping, PartitionPlan: p.PartitionPlan}
 	if !p.DataRequired {
 		obj.DataStatus = "succeeded"
 		if cfg.Content == "schema_only" || cfg.objectMode() || len(cfg.ViewNames) > 0 {
@@ -532,6 +605,29 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	}
 	if p.TargetRows > 0 && !truncate {
 		return finish(fmt.Errorf("目标表非空，必须单独确认清空本表后完整重导"))
+	}
+	pgMySQL := source.IsPGFamily(r.DBType()) && w.DBType() == "mysql"
+	if pgMySQL {
+		p.SourceColumns = fresh.PGMySQLColumns
+		if e = validatePGMySQLRecoveryNumbers(ctx, r, p, cfg.PageSize); e != nil {
+			return finish(e)
+		}
+	}
+	if p.TableTypePlan != nil {
+		types := p.TableTypePlan.ColumnTypes
+		if pgMySQL {
+			// The PG numeric codec has already checked the exact mapped range
+			// and scale. The generic checks still cover edited nonnumeric columns.
+			types = maps.Clone(types)
+			for _, c := range p.SourceColumns {
+				if pgMySQLNumericColumn(c) {
+					delete(types, c.Name)
+				}
+			}
+		}
+		if e = validateRepairTypeValues(ctx, r, p.SourceTable, p.SourceColumns, types, cfg.PageSize, w.DBType()); e != nil {
+			return finish(e)
+		}
 	}
 	contentValidation, e := freezePartitionRecoveryValidation(ctx, r, w, cfg, p)
 	if e != nil {
@@ -570,7 +666,13 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 		if pageSize <= 0 || pageSize > 20000 {
 			pageSize = 2000
 		}
-		cols, types, first, e := r.ReadPage(ctx, p.SourceTable, pks, 0, pageSize)
+		readPage := func(offset int64) ([]string, []string, [][]any, error) {
+			if pgMySQL {
+				return readPGMySQLPage(ctx, r, p.SourceTable, pks, offset, pageSize, p.SourceColumns)
+			}
+			return r.ReadPage(ctx, p.SourceTable, pks, offset, pageSize)
+		}
+		cols, types, first, e := readPage(0)
 		if e != nil {
 			return finish(e)
 		}
@@ -580,7 +682,7 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 		if p.SourceRows > 0 && len(first) == 0 {
 			return finish(fmt.Errorf("源行数与首批读取不一致，请重新预检"))
 		}
-		if source.IsPGFamily(r.DBType()) && w.DBType() == "mysql" {
+		if pgMySQL {
 			first, e = convertPGPage(source.PGTable{Info: source.TableDDLInfo{TableName: p.SourceTable, Columns: p.SourceColumns}}, cols, first)
 			if e != nil {
 				return finish(e)
@@ -626,14 +728,14 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 				if e = ctx.Err(); e != nil {
 					return finish(e)
 				}
-				cols, types, rows, e := r.ReadPage(ctx, p.SourceTable, pks, offset, pageSize)
+				cols, types, rows, e := readPage(offset)
 				if e != nil {
 					return finish(e)
 				}
 				if e = checkRecoveryPageColumns(p, cols); e != nil {
 					return finish(e)
 				}
-				if source.IsPGFamily(r.DBType()) && w.DBType() == "mysql" {
+				if pgMySQL {
 					rows, e = convertPGPage(source.PGTable{Info: source.TableDDLInfo{TableName: p.SourceTable, Columns: p.SourceColumns}}, cols, rows)
 					if e != nil {
 						return finish(e)

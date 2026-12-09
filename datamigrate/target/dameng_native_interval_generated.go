@@ -113,7 +113,7 @@ func nativeIntervalGeneratedTouch(ctx context.Context, conn *sql.Conn, schema st
 			retErr = errors.Join(retErr, fmt.Errorf("恢复冻结间隔生成键失败，需目录核对后补迁: %w", e))
 		}
 	}()
-	if _, err = conn.ExecContext(ctx, "ALTER TABLE "+q+" MODIFY "+declaration); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+q+" MODIFY "+declaration); err != nil {
 		return err
 	}
 	touch := *p.EmptyTouch

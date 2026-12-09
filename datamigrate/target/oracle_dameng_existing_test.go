@@ -44,6 +44,40 @@ func TestOracleDMExistingRejectsApproximateNumberTarget(t *testing.T) {
 	require.ErrorContains(t, w.ValidateOracleDamengExisting(context.Background(), info, dialect.TypeOpt{}), "不匹配")
 }
 
+func TestDamengExistingOnlyAcceptsConfirmedExactDecimalRepair(t *testing.T) {
+	for _, src := range []string{"oracle", "oscar"} {
+		for _, tc := range []struct {
+			name, approved, nullable string
+			identity                 int
+			wantError                bool
+		}{
+			{name: "confirmed", approved: "DECIMAL(20,6)", nullable: "Y"},
+			{name: "unreviewed", nullable: "Y", wantError: true},
+			{name: "changed scale", approved: "DECIMAL(20,5)", nullable: "Y", wantError: true},
+			{name: "rejects null", approved: "DECIMAL(20,6)", nullable: "N", wantError: true},
+			{name: "unexpected identity", approved: "DECIMAL(20,6)", nullable: "Y", identity: 1, wantError: true},
+		} {
+			t.Run(src+"/"+tc.name, func(t *testing.T) {
+				w, m := mockDM(t)
+				m.ExpectQuery(regexp.QuoteMeta(damengExistingColumnsSQL)).WithArgs("APP", "T").WillReturnRows(oracleDMExistingRows().AddRow("N", "NUMBER", 0, 22, 20, 6, tc.nullable, "B", tc.identity))
+				info := &source.TableDDLInfo{TableName: "T", Columns: []source.ColumnInfo{{Name: "N", DataType: "NUMBER", IsNullable: true, RepairTargetType: tc.approved}}}
+				var err error
+				if src == "oracle" {
+					err = w.ValidateOracleDamengExisting(t.Context(), info, dialect.TypeOpt{})
+				} else {
+					err = w.ValidateOscarDamengExisting(t.Context(), info)
+				}
+				if tc.wantError {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NoError(t, m.ExpectationsWereMet())
+			})
+		}
+	}
+}
+
 func TestOracleDMExistingNationalColumnRequiresCharacterUnits(t *testing.T) {
 	w, m := mockDM(t)
 	m.ExpectQuery("SELECT c.COLUMN_NAME,c.DATA_TYPE").WillReturnRows(oracleDMExistingRows().AddRow("N", "NVARCHAR2", 10, 10, 0, 0, "Y", "B", 0))

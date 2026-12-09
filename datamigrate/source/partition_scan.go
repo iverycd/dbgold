@@ -132,6 +132,10 @@ func (r *MySQLReader) QueryContext(ctx context.Context, query string, args ...in
 }
 
 func (r *PostgresReader) StreamPartitionRows(ctx context.Context, table string, batchSize int, consume func([]string, []string, [][]interface{}) error) error {
+	return r.streamPGPartitionWithProjection(ctx, table, batchSize, "*", consume)
+}
+
+func (r *PostgresReader) streamPGPartitionWithProjection(ctx context.Context, table string, batchSize int, projection string, consume func([]string, []string, [][]interface{}) error) error {
 	normalize := func(values []interface{}, types []string) {
 		for i, value := range values {
 			if bytes, ok := value.([]byte); ok && types[i] != "BYTEA" {
@@ -139,7 +143,7 @@ func (r *PostgresReader) StreamPartitionRows(ctx context.Context, table string, 
 			}
 		}
 	}
-	return streamPartitionQuery(ctx, r.db, "SELECT * FROM "+QuotePGIdent(r.schema)+"."+QuotePGIdent(table), batchSize, nil, normalize, consume)
+	return streamPartitionQuery(ctx, r.db, "SELECT "+projection+" FROM "+QuotePGIdent(r.schema)+"."+QuotePGIdent(table), batchSize, nil, normalize, consume)
 }
 
 func (r *OracleReader) StreamPartitionRows(ctx context.Context, table string, batchSize int, consume func([]string, []string, [][]interface{}) error) error {

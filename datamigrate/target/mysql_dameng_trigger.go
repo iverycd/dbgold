@@ -139,7 +139,7 @@ func (w *DaMengWriter) createMySQLDamengTrigger(ctx context.Context, p mysqldmtr
 		return fmt.Errorf("保存触发器执行前状态: %w", err)
 	}
 	started = true
-	if _, err = w.db.ExecContext(ctx, p.TriggerSQL); err != nil {
+	if _, err = executeTargetSQL(ctx, w.db, p.TriggerSQL); err != nil {
 		return errors.Join(err, repair.Observe(ctx, p.TriggerSQL, repairErrorStatus(err), err))
 	}
 	exists, err = w.inspectMySQLDamengTrigger(ctx, p)
@@ -318,7 +318,7 @@ func executeMySQLDamengTriggerRepair(ctx context.Context, w Writer, o repair.Obj
 		if e.SQL != o.MySQLDamengTrigger.TriggerSQL {
 			return fmt.Errorf("触发器执行出现未记录 SQL")
 		}
-		out[0].Status, out[0].Error = e.Status, e.Error
+		out[0].Status, out[0].Error, out[0].DriverError = e.Status, e.Error, e.DriverError
 		if e.Status == "reused" {
 			out[0].Status = "succeeded"
 		}

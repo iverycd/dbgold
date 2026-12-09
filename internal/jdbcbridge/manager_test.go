@@ -17,6 +17,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBridgeErrorKeepsBatchContextAndDatabaseDiagnostic(t *testing.T) {
+	var payload encoder
+	payload.string("")
+	payload.int32(0)
+	payload.string("batch failed (successful batch entries: 1)")
+	legacy := decodeBridgeError(newDecoder(payload.Bytes()))
+	require.Nil(t, legacy.Database)
+
+	payload.string("23505")
+	payload.int32(1001)
+	payload.string("duplicate key\nconstraint id")
+	withDiagnostic := decodeBridgeError(newDecoder(payload.Bytes()))
+	require.Equal(t, legacy.Error(), withDiagnostic.Error())
+	require.Equal(t, &DatabaseDiagnostic{SQLState: "23505", Code: 1001, Message: "duplicate key\nconstraint id"}, withDiagnostic.Database)
+}
+
 func TestHelperHandshake(t *testing.T) {
 	root := filepath.Clean(filepath.Join("..", ".."))
 	bridgeJar := filepath.Join(root, "jdbcbridge", "java", "build", "dbgold-oscar-bridge.jar")

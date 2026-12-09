@@ -143,7 +143,7 @@ func nativeHistoryGeneratedEmptyTouch(ctx context.Context, conn *sql.Conn, schem
 		if e != nil {
 			return e
 		}
-		if _, e = conn.ExecContext(ctx, "ALTER TABLE "+q+" MODIFY "+declaration); e != nil {
+		if _, e = executeTargetSQL(ctx, conn, "ALTER TABLE "+q+" MODIFY "+declaration); e != nil {
 			return e
 		}
 	}

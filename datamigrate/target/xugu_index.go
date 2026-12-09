@@ -23,7 +23,7 @@ func (w *XuguWriter) createXuguIndex(ctx context.Context, statement string, inde
 	if err := repair.Observe(ctx, statement, "running", nil); err != nil {
 		return fmt.Errorf("保存 DDL 执行前状态: %w", err)
 	}
-	_, err := w.db.ExecContext(ctx, statement)
+	_, err := executeTargetSQL(ctx, w.db, statement)
 	status := "succeeded"
 	var server *xg.ServerError
 	if errors.As(err, &server) && server.Code == "E12008" {

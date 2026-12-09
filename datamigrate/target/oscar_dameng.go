@@ -60,6 +60,12 @@ func (w *DaMengWriter) validateOscarDamengColumn(ctx context.Context, table stri
 		return fmt.Errorf("IDENTITY 属性与源列不一致")
 	}
 	base := oracleDMTypeFamily(want)
+	switch base {
+	case "TINYINT", "SMALLINT", "INT", "BIGINT", "NUMBER":
+		if isDamengRepairDecimal(src.RepairTargetType, c) {
+			return nil
+		}
+	}
 	actualBase := oracleDMTypeFamily(c.kind)
 	if actualBase == "DATETIME WITH TIME ZONE" {
 		actualBase = "TIMESTAMP WITH TIME ZONE"

@@ -1,9 +1,13 @@
 import type { DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
-import { formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
+import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
 
 // Historical PG/MySQL reports keep their original field and wire shape.
 export function migrationPGPreflight(report?: Pick<MigrationReport, 'preflight' | 'pg_oracle_preflight' | 'cross_preflight'> | null) {
   return report?.cross_preflight ?? report?.pg_oracle_preflight ?? report?.preflight ?? null
+}
+
+export function migrationReportPreflightPanel(report?: Pick<MigrationReport, 'pg_oracle_preflight' | 'cross_preflight'> | null) {
+  return report?.cross_preflight ?? report?.pg_oracle_preflight ?? null
 }
 
 // ready means every object passed. can_start also allows a healthy subset, and
@@ -229,7 +233,7 @@ export function reportCategories(report: MigrationReport) {
     const isCompatibility = !!compatibilityReport
     const items = category.items ?? []
     // View-only planners can record successful executions alongside failures.
-    const failureItems = key === 'views' ? items.filter(item => item.error) : items
+    const failureItems = key === 'views' ? items.filter(item => item.error || item.driver_error?.message) : items
     return {
       autoIncrementItems: isTriggerAdaptation && adaptation?.mode === 'mysql_auto_increment' ? adaptation.items ?? [] : [],
       ...category, ...presentation, key, label, isTrigger, isTriggerAdaptation, isCompatibility,
@@ -245,6 +249,7 @@ export function reportCategories(report: MigrationReport) {
       failed: isTrigger ? 0 : category.failed,
       items: isTrigger ? [] : failureItems.map((item, index) => ({
         ...item, ...describeFailure(item, key, dataIssues),
+        driver_error: key === 'data' ? driverErrorForDataResult(dataIssues, item) : item.driver_error,
         suggestedDDLLabel: key === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（手动创建）',
         repairKind: key.startsWith('native:') ? key.slice(7) : key,
         nameLabel: key === 'indexes' && failureStage(item) !== 'metadata' ? '索引名称：' : '',
@@ -270,14 +275,66 @@ export function migrationOverviewRows(rows: ReturnType<typeof reportCategories>)
   ]
 }
 
+export function overviewRowHasDetails(row: Record<string, unknown>) {
+  const compatibility = row.compatibilityReport as CompatibilityFunctionsReport | undefined
+  return (Array.isArray(row.autoIncrementItems) && row.autoIncrementItems.length > 0) || (row.isCompatibility
+    ? (Array.isArray(row.items) && row.items.length > 0) || !!compatibility?.extensions?.length
+    : typeof row.failed === 'number' && row.failed > 0)
+}
+
 type OriginalFailureEntry = { key: string; category: string } & (
   { name: string; item: ObjectResult; stageLabel: string } | { missing: number }
 )
 
+export function pgMySQLPreparationFailures(report: MigrationReport | null | undefined, categories: ReturnType<typeof reportCategories>) {
+  if (!report?.preflight || migrationReportPreflightPanel(report)) return []
+
+  const recordedByReason = new Map<string, { category: string; item: ObjectResult }[]>()
+  for (const row of categories) {
+    if (row.isInformational || row.isCompatibility || row.failed <= 0) continue
+    for (const item of row.items) {
+      const reason = item.error?.trim()
+      if (!reason) continue
+      const recorded = recordedByReason.get(reason) ?? []
+      recorded.push({ category: row.key, item })
+      recordedByReason.set(reason, recorded)
+    }
+  }
+
+  const seen = new Set<string>()
+  return (report.preflight.issues ?? []).flatMap(({ severity, object, reason, definition }) => {
+    const error = reason.trim()
+    if (severity !== 'error' || !error) return []
+
+    const { kind, table, name } = object
+    const key = JSON.stringify(['pg-mysql-preparation', kind, table || '', name, error])
+    if (seen.has(key)) return []
+    seen.add(key)
+
+    const alreadyRecorded = recordedByReason.get(error)?.some(({ category, item }) => {
+      const sourceName = item.source_name || item.name
+      // A blocked child can surface as the parent table's failure in the report.
+      if (table && category === 'tables' && sourceName === table && (!item.table || item.table === table)) return true
+      return sourceName === name && (!table || item.table === table)
+        && (!item.object_kind || item.object_kind === kind)
+    })
+    if (alreadyRecorded) return []
+
+    const label = table && table !== name ? `${table}.${name}` : name
+    const item: ObjectResult = {
+      object_kind: kind, name: label, source_name: name, table,
+      stage: 'preflight', ddl: '', source_ddl: definition, error: reason,
+    }
+    return [{ key, name: label, item, stageLabel: '迁移准备失败' }]
+  })
+}
+
 export function originalFailureDetails(categories: ReturnType<typeof reportCategories>) {
   const entries: OriginalFailureEntry[] = []
   for (const row of categories) {
-    if (row.isInformational || row.failed <= 0) continue
+    if (row.isInformational) continue
+    const extensions = row.compatibilityReport?.extensions?.filter(item => item.error || item.driver_error?.message) || []
+    if (row.failed <= 0 && !extensions.length) continue
     const items = row.compatibilityReport
       ? row.compatibilityReport.items.filter(item => item.status === 'failed').map(item => ({
         item, name: [item.schema, item.signature || item.name].filter(Boolean).join('.'), stageLabel: '兼容对象初始化',
@@ -285,6 +342,11 @@ export function originalFailureDetails(categories: ReturnType<typeof reportCateg
       : row.items.map(item => ({ item, name: item.name || item.target_name || item.source_name, stageLabel: item.stageLabel }))
     for (const [index, detail] of items.entries()) {
       entries.push({ ...detail, name: detail.name || '对象名未记录', key: `${row.key}:${index}`, category: row.label })
+    }
+    for (const [index, extension] of extensions.entries()) {
+      const name = [extension.schema, extension.name].filter(Boolean).join('.')
+      const item = { name, error: extension.error || '', ddl: extension.sql || '', driver_error: extension.driver_error }
+      entries.push({ key: `${row.key}:extension:${index}`, name, item, category: row.label, stageLabel: '兼容扩展初始化' })
     }
     if (row.failed > items.length) {
       entries.push({ key: `${row.key}:missing`, category: row.label, missing: row.failed - items.length })
@@ -361,7 +423,9 @@ export function formatReportCategories(report: MigrationReport): string[] {
         : ({ created: '新建', reused: '复用', failed: '失败' })[item.status] || item.status
       lines.push(`  ${item.schema}.${item.signature || item.name}：${status}`)
       if (item.generator) lines.push(`    底层函数：${item.generator}`)
-      if (item.error) lines.push(`    失败原因：${item.error}`)
+      if (item.error && item.error !== item.driver_error?.message) lines.push(`    失败原因：${item.error}`)
+      const driver = formatDriverError(item.driver_error)
+      if (driver) lines.push(`    数据库驱动异常：\n${driver}`)
       if (item.ddl) appendReportDDL(lines, `    ${routineLabel} DDL：`, item.ddl)
       else if (!item.definition_warning) lines.push(`    尚未生成${routineLabel} DDL`)
       if (item.definition_warning) lines.push(`    ${item.definition_warning}`)
@@ -369,7 +433,9 @@ export function formatReportCategories(report: MigrationReport): string[] {
     for (const extension of compatibility.extensions ?? []) {
       lines.push(`  扩展 ${extension.schema}.${extension.name}：${({ installed: '已安装', reused: '已复用', failed: '失败', rolled_back: '已回滚', unknown: '结果待核验' })[extension.status]}`)
       if (extension.sql) lines.push(`    SQL：${extension.sql}`)
-      if (extension.error) lines.push(`    原因：${extension.error}`)
+      if (extension.error && extension.error !== extension.driver_error?.message) lines.push(`    原因：${extension.error}`)
+      const driver = formatDriverError(extension.driver_error)
+      if (driver) lines.push(`    数据库驱动异常：\n${driver}`)
     }
   }
   lines.push('')
@@ -386,7 +452,10 @@ export function formatReportCategories(report: MigrationReport): string[] {
         if (item.targetTableLabel) lines.push(`    目标表：${item.targetTableLabel}`)
       }
       if (item.table) lines.push(`    所属表：${item.table}`)
-      lines.push(`    失败阶段：${item.stageLabel}`, `    失败原因：${item.error}`)
+      lines.push(`    失败阶段：${item.stageLabel}`)
+      if (item.error && item.error !== item.driver_error?.message) lines.push(`    失败原因：${item.error}`)
+      const driver = formatDriverError(item.driver_error)
+      if (driver) lines.push(`    数据库驱动异常：\n${driver}`)
       if (item.ddl?.trim()) {
         appendReportDDL(lines, '    目标 DDL：', item.ddl)
       } else if (item.showTargetDDL) {

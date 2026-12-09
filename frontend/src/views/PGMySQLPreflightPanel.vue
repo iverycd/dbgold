@@ -51,6 +51,7 @@
       <a-collapse class="preflight-versions">
         <a-collapse-item key="versions" header="数据库版本与兼容信息">
           <dl class="preflight-metadata">
+            <template v-if="scopeNote"><dt>检查范围</dt><dd>{{ scopeNote }}</dd></template>
             <dt>源库</dt><dd>{{ result.source.product }} · {{ result.source.version }} · {{ result.source.mode || '默认兼容模式' }}</dd>
             <dt>目标库</dt><dd>{{ targetDescription }}</dd>
             <dt>验证说明</dt><dd>{{ result.source.verification }}；{{ result.target.verification }}</dd>
@@ -117,6 +118,10 @@ import type { MigrationObjectRef, PGPreflight } from '@/api/migration'
 const props = withDefaults(defineProps<{ result?: PGPreflight | null; targetType?: 'mysql' | 'oracle' | 'sqlserver'; excluded?: MigrationObjectRef[]; busy?: boolean; disabled?: boolean; readonly?: boolean; compact?: boolean; summarySource?: 'page' | 'report' }>(), { excluded: () => [], summarySource: 'page' })
 const isOracle = computed(() => props.result?.kind === 'pg_oracle' || (props.result?.kind === 'cross' && props.result.target.product === 'oracle') || (!props.result && props.targetType === 'oracle'))
 const targetLabel = computed(() => isOracle.value ? 'Oracle' : props.result?.kind === 'cross' || props.targetType === 'sqlserver' ? 'SQL Server' : 'MySQL')
+const scopeNote = computed(() => {
+  const result = props.result
+  if (result && result.kind !== 'pg_oracle' && result.kind !== 'cross') return result.scope_note
+})
 const targetDescription = computed(() => {
   const result = props.result
   if (!result) return ''

@@ -369,11 +369,15 @@ func (m *Migrator) recordMySQLPGTriggerFailure(report *MigrationReport, p prepar
 	if p.err == nil {
 		ddl = dialect.JoinSQL(triggerStatements(p.plan))
 	}
-	report.Triggers.Items = append(report.Triggers.Items, ObjectResult{
+	result := ObjectResult{
 		Name: m.objName(p.source.Name), SourceName: p.source.Name, TargetName: m.objName(p.source.Name),
 		Table: p.source.TableName, TargetTable: m.objName(p.source.TableName), TargetSchema: m.cfg.TargetSchema,
 		Stage: stage, DDL: ddl, SourceDDL: triggerSourceDDL(p.source), Error: err.Error(),
-	})
+	}
+	if stage != "dependency" {
+		result = result.withDriverError(err)
+	}
+	report.Triggers.Items = append(report.Triggers.Items, result)
 	m.log.Errorf("触发器 [%s.%s] %s: %v", p.source.TableName, p.source.Name, stage, err)
 }
 

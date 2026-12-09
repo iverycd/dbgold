@@ -93,11 +93,14 @@ func (d *DaMengDialect) createTableStatements(schema string, info *source.TableD
 				return nil, err
 			}
 		}
-		dmType := d.MapType(col, srcType, opt)
+		dmType := opt.TargetColumnTypes[col.Name]
+		if dmType == "" {
+			dmType = d.MapType(col, srcType, opt)
+		}
 		if srcType == "mysql" && (strings.HasPrefix(dmType, "VARCHAR2(") || strings.HasPrefix(dmType, "NVARCHAR2(")) {
 			longRow = true
 		}
-		if srcType == "oscar" {
+		if srcType == "oscar" && opt.TargetColumnTypes[col.Name] == "" {
 			var err error
 			dmType, err = typemap.OscarToDamengChecked(col)
 			if err != nil {

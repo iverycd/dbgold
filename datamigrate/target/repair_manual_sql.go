@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 )
 
@@ -55,7 +56,7 @@ func executeManualRepairSQL(ctx context.Context, w Writer, obj repair.Object, un
 		return out, err
 	}
 	if oscar, ok := w.(*OscarWriter); ok {
-		execute := func(i int) error { return oscar.bridge.Exec(ctx, oscar.session, out[i].SQL) }
+		execute := func(i int) error { return failure.TargetDriver(oscar.bridge.Exec(ctx, oscar.session, out[i].SQL)) }
 		return out, runRepairSteps(ctx, out, selected, nil, execute, onStep)
 	}
 	a, err := repairAccess(w)
@@ -99,7 +100,7 @@ func executeManualRepairSQL(ctx context.Context, w Writer, obj repair.Object, un
 		}
 	}
 	err = runRepairSteps(ctx, out, selected, nil, func(i int) error {
-		_, err := conn.ExecContext(ctx, out[i].SQL)
+		_, err := executeTargetSQL(ctx, conn, out[i].SQL)
 		return err
 	}, onStep)
 	invalidateRecoveryCache(w)

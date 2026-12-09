@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
@@ -27,7 +29,7 @@ func normalizedMySQLType(s string) string {
 	s = integerDisplayWidth.ReplaceAllString(s, "$1")
 	return strings.ReplaceAll(s, "(0)", "")
 }
-func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, existing bool) error {
+func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, existing bool, stageLog *Logger) error {
 	var exists int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?`, p.Target.Database).Scan(&exists); err != nil {
 		return err
@@ -48,99 +50,33 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 			}
 		}
 	}
-	targets := map[string]string{}
-	allTargets := map[string]string{}
 	key := func(name string) string { return oracleMySQLTargetKey(name, p.Target.LowerCaseTableNames) }
-	for _, t := range p.tables {
-		allTargets[key(m.objName(t.Info.TableName))] = t.Info.TableName
-	}
-	var oldKeys []target.MySQLForeignKey
-	if full, ok := m.writer.(interface {
-		OracleMySQLForeignKeys(context.Context) ([]target.MySQLForeignKey, error)
-	}); ok && !existing {
-		var err error
-		oldKeys, err = full.OracleMySQLForeignKeys(ctx)
-		if err != nil {
-			return err
-		}
-	} else {
-		rows, err := db.QueryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=? GROUP BY TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME`, p.Target.Database)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var fk target.MySQLForeignKey
-			if err = rows.Scan(&fk.Schema, &fk.Table, &fk.ConstraintName, &fk.RefSchema, &fk.RefTable); err != nil {
-				rows.Close()
-				return err
-			}
-			oldKeys = append(oldKeys, fk)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-	}
 	if !existing {
-		p.targetSnapshot = oldKeys
-		// A retained child protects its parent, transitively. No target mutation
-		// is allowed to invalidate a table skipped by this migration.
-		changed := true
-		for changed {
-			changed = false
-			for _, fk := range oldKeys {
-				parent, selected := allTargets[key(fk.RefTable)]
-				if key(fk.RefSchema) != key(p.Target.Database) || !selected || p.objectBlocked(tableRef(parent)) {
-					continue
-				}
-				child, selected := allTargets[key(fk.Table)]
-				if key(fk.Schema) != key(p.Target.Database) || !selected || p.objectBlocked(tableRef(child)) {
-					p.add(tableRef(parent), fmt.Sprintf("目标表被保留的 %s.%s 外键 %s 引用，未执行 DROP", fk.Schema, fk.Table, fk.ConstraintName), false)
-					changed = true
-				}
-			}
+		replacing, err := m.inspectPGMySQLReplacements(ctx, p, db, stageLog)
+		if err == nil {
+			err = m.inspectPGTargetNamesAndViews(ctx, p, db, replacing, false)
 		}
-	}
-	for name, original := range allTargets {
-		if !p.objectBlocked(tableRef(original)) {
-			targets[name] = original
+		if err != nil {
+			return err // The caller records a global failure and removes every DROP.
 		}
+		return m.removePGMySQLTableDrops(p, func(obj PlannedObject) bool {
+			_, keep := replacing[key(obj.Target)]
+			return keep && !p.objectBlocked(obj.Object)
+		})
 	}
-	if !existing {
-		for _, fk := range oldKeys {
-			_, child := targets[key(fk.Table)]
-			_, parent := targets[key(fk.RefTable)]
-			if key(fk.Schema) == key(p.Target.Database) && key(fk.RefSchema) == key(p.Target.Database) && child && parent {
-				if fk.DropSQL == "" || fk.RestoreSQL == "" {
-					return fmt.Errorf("目标外键 %s 缺少完整恢复定义", fk.ConstraintName)
-				}
-				p.targetDependencies = append(p.targetDependencies, fk)
-			}
-		}
-	}
-	var rows *sql.Rows
-	var err error
 
+	targets := map[string]string{}
 	for _, t := range p.tables {
 		if p.objectBlocked(tableRef(t.Info.TableName)) {
 			continue
 		}
 		name := m.objName(t.Info.TableName)
+		targets[key(name)] = t.Info.TableName
 		ref := tableRef(t.Info.TableName)
 		var engine sql.NullString
 		var kind string
 		var rowFormat sql.NullString
 		e := db.QueryRowContext(ctx, `SELECT ENGINE,TABLE_TYPE,ROW_FORMAT FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, p.Target.Database, name).Scan(&engine, &kind, &rowFormat)
-		if !existing {
-			if e != nil && e != sql.ErrNoRows {
-				return e
-			}
-			if e == nil && kind != "BASE TABLE" {
-				p.add(ref, "目标同名对象不是普通表，不能覆盖", false)
-			}
-			continue
-		}
 		if e == sql.ErrNoRows {
 			p.add(ref, "目标表不存在", false)
 			continue
@@ -165,6 +101,11 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		}
 		for i, c := range t.Info.Columns {
 			actual := cols[i]
+			if legacy, ok := pgMySQLLegacyDecimal(c, actual); ok {
+				c = legacy
+				t.Info.Columns[i] = c
+				p.warn(ref, fmt.Sprintf("列 %s 按已有 DECIMAL(%d,0) 目标列的定义校验", c.Name, c.Precision))
+			}
 			typ, e := typemap.PGToMySQLChecked(c)
 			if e != nil {
 				p.add(ref, e.Error(), false)
@@ -259,34 +200,217 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		}
 	}
 	if m.cfg.Content != "data_only" {
-		if e := m.inspectPGTargetNamesAndViews(ctx, p, db, targets, existing); e != nil {
-			return e
-		}
+		return m.inspectPGTargetNamesAndViews(ctx, p, db, targets, true)
 	}
 	// Existing triggers can mutate copied rows even when the source has none.
-	if existing {
-		rows, err = db.QueryContext(ctx, `SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=?`, p.Target.Database)
-		if err != nil {
+	rows, err := db.QueryContext(ctx, `SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=?`, p.Target.Database)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t, n string
+		if err := rows.Scan(&t, &n); err != nil {
 			return err
 		}
-		for rows.Next() {
-			var t, n string
-			if err = rows.Scan(&t, &n); err != nil {
-				rows.Close()
-				return err
-			}
-			if _, hit := targets[t]; hit && m.cfg.Content == "data_only" {
-				p.add(ObjectRef{"trigger", t, n}, "已有目标触发器可能改变复制数据", false)
-			}
+		if original, hit := targets[key(t)]; hit {
+			p.add(ObjectRef{"trigger", original, n}, "已有目标触发器可能改变复制数据", false)
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
+	}
+	return rows.Err()
+}
+
+func pgMySQLDropTableSQL(database, name string) string {
+	return "DROP TABLE IF EXISTS " + dialect.NewMySQL().QualifyTable(database, name)
+}
+
+// Keep DROP only for active replacements. Plain CREATE yields a conflict if a
+// concurrent session creates a formerly absent target after this preflight.
+func (m *Migrator) removePGMySQLTableDrops(p *PGMySQLPreflight, keep func(PlannedObject) bool) error {
+	for i := range p.Objects {
+		obj := &p.Objects[i]
+		if obj.Stage != "table" || keep(*obj) {
+			continue
+		}
+		drop := pgMySQLDropTableSQL(p.Target.Database, obj.Target)
+		index := slices.IndexFunc(obj.Statements, func(s dialect.Statement) bool { return s.SQL == drop })
+		if index < 0 {
+			continue
+		}
+		obj.Statements = slices.Delete(slices.Clone(obj.Statements), index, index+1)
+		if s := m.partitionState; s != nil {
+			if t := s.tables[obj.Object.Name]; t != nil && t.Plan != nil {
+				plan, err := t.Plan.WithStatements(obj.Statements)
+				if err != nil {
+					return err
+				}
+				t.Plan = plan
+			}
 		}
 	}
 	return nil
 }
+
+func (m *Migrator) inspectPGMySQLReplacements(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, stageLog *Logger) (map[string]string, error) {
+	replacing := map[string]string{}
+	if p.globalError || !slices.ContainsFunc(p.Objects, func(obj PlannedObject) bool {
+		return obj.Stage == "table" && !p.objectBlocked(obj.Object)
+	}) {
+		return replacing, nil
+	}
+	key := func(name string) string { return oracleMySQLTargetKey(name, p.Target.LowerCaseTableNames) }
+	database := key(p.Target.Database)
+	rows, err := db.QueryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=?`, p.Target.Database)
+	if err != nil {
+		return nil, fmt.Errorf("读取目标 MySQL 表清单: %w", err)
+	}
+	type tableMetadata struct {
+		name, kind string
+		engine     sql.NullString
+	}
+	tables := map[string]tableMetadata{}
+	for rows.Next() {
+		var schema string
+		var table tableMetadata
+		if err = rows.Scan(&schema, &table.name, &table.kind, &table.engine); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("读取目标 MySQL 表清单: %w", err)
+		}
+		if key(schema) == database {
+			tables[key(table.name)] = table
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("读取目标 MySQL 表清单: %w", err)
+	}
+	var replacementNames []string
+	allInnoDB := true
+	for i := range p.Objects {
+		obj := &p.Objects[i]
+		if obj.Stage != "table" || p.objectBlocked(obj.Object) {
+			continue
+		}
+		name := key(obj.Target)
+		table, exists := tables[name]
+		if exists && m.cfg.CreateMissingOnly {
+			p.add(obj.Object, "目标同名对象已存在，仅创建缺失对象模式保留该对象", false)
+			continue
+		}
+		if exists && table.kind != "BASE TABLE" {
+			p.add(obj.Object, "目标同名对象不是普通表，不能覆盖", false)
+			continue
+		}
+		drop := pgMySQLDropTableSQL(p.Target.Database, obj.Target)
+		if exists && slices.ContainsFunc(obj.Statements, func(s dialect.Statement) bool { return s.SQL == drop }) {
+			replacing[name] = obj.Object.Name
+			replacementNames = append(replacementNames, table.name)
+			allInnoDB = allInnoDB && table.engine.Valid && strings.EqualFold(table.engine.String, "InnoDB")
+		}
+	}
+	if len(replacing) == 0 {
+		return replacing, nil
+	}
+	slices.Sort(replacementNames)
+	oldKeys, err := m.readPGMySQLTargetForeignKeys(ctx, db, p.Target, replacementNames, allInnoDB, stageLog)
+	if err != nil {
+		return nil, err
+	}
+	for _, fk := range oldKeys {
+		if _, selected := replacing[key(fk.RefTable)]; selected && key(fk.RefSchema) == database {
+			p.targetSnapshot = append(p.targetSnapshot, fk)
+		}
+	}
+	// A retained child protects its parent, including across databases.
+	// Repeat until a newly retained parent cannot put its own parent at risk.
+	for changed := true; changed; {
+		changed = false
+		for _, fk := range p.targetSnapshot {
+			parentName := key(fk.RefTable)
+			parent, selected := replacing[parentName]
+			if !selected {
+				continue
+			}
+			if _, childSelected := replacing[key(fk.Table)]; key(fk.Schema) != database || !childSelected {
+				p.add(tableRef(parent), fmt.Sprintf("目标表被保留的 %s.%s 外键 %s 引用，未执行 DROP", fk.Schema, fk.Table, fk.ConstraintName), false)
+				delete(replacing, parentName)
+				changed = true
+			}
+		}
+	}
+	for _, fk := range p.targetSnapshot {
+		_, parent := replacing[key(fk.RefTable)]
+		_, child := replacing[key(fk.Table)]
+		if parent && child && key(fk.Schema) == database {
+			if fk.DropSQL == "" || fk.RestoreSQL == "" {
+				return nil, fmt.Errorf("目标外键 %s 缺少完整恢复定义", fk.ConstraintName)
+			}
+			p.targetDependencies = append(p.targetDependencies, fk)
+		}
+	}
+	return replacing, nil
+}
+
+func (m *Migrator) readPGMySQLTargetForeignKeys(ctx context.Context, db *sql.DB, profile target.MySQLProfile, replacing []string, allInnoDB bool, stageLog *Logger) (result []target.MySQLForeignKey, err error) {
+	method := "兼容目录"
+	if stageLog != nil {
+		started := time.Now()
+		stageLog.Infof("正在检查目标外键依赖，待重建表 %d 张…", len(replacing))
+		defer func() {
+			elapsed := time.Since(started).Round(time.Millisecond)
+			if err != nil {
+				stageLog.Errorf("目标外键检查未完成，耗时 %s。%v", elapsed, err)
+			} else {
+				stageLog.Infof("目标外键检查完成，使用 %s 读取 %d 条约束，耗时 %s", method, len(result), elapsed)
+			}
+		}()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if scoped, ok := m.writer.(interface {
+		PGMySQLInboundForeignKeys(context.Context, target.MySQLProfile, []string) ([]target.MySQLForeignKey, bool, error)
+	}); ok && allInnoDB {
+		keys, checked, err := scoped.PGMySQLInboundForeignKeys(ctx, profile, replacing)
+		if err != nil {
+			return nil, fmt.Errorf("读取目标 InnoDB 外键依赖: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if checked {
+			method = "InnoDB 字典"
+			return keys, nil
+		}
+		if stageLog != nil {
+			stageLog.Info("目标外键检查改用兼容目录…")
+		}
+	}
+	if full, ok := m.writer.(interface {
+		OracleMySQLForeignKeys(context.Context) ([]target.MySQLForeignKey, error)
+	}); ok {
+		return full.OracleMySQLForeignKeys(ctx)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=? GROUP BY TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME`, profile.Database)
+	if err != nil {
+		return nil, fmt.Errorf("读取目标 MySQL 外键依赖: %w", err)
+	}
+	defer rows.Close()
+	var keys []target.MySQLForeignKey
+	for rows.Next() {
+		var fk target.MySQLForeignKey
+		if err = rows.Scan(&fk.Schema, &fk.Table, &fk.ConstraintName, &fk.RefSchema, &fk.RefTable); err != nil {
+			return nil, fmt.Errorf("读取目标 MySQL 外键依赖: %w", err)
+		}
+		keys = append(keys, fk)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取目标 MySQL 外键依赖: %w", err)
+	}
+	return keys, nil
+}
+
 func loadMySQLColumns(ctx context.Context, db *sql.DB, schema, table string) ([]mysqlColumn, error) {
 	rows, e := db.QueryContext(ctx, `SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME,COLUMN_DEFAULT,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION`, schema, table)
 	if e != nil {
@@ -672,7 +796,7 @@ func canonicalMySQLCheck(raw string) (string, error) {
 
 func (m *Migrator) inspectPGTargetNamesAndViews(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, targets map[string]string, existing bool) error {
 	planned := map[string]ObjectRef{}
-	views := map[string]bool{}
+	views := map[string]ObjectRef{}
 	for _, o := range p.Objects {
 		if p.objectBlocked(o.Object) {
 			continue
@@ -681,7 +805,7 @@ func (m *Migrator) inspectPGTargetNamesAndViews(ctx context.Context, p *PGMySQLP
 			planned[strings.ToLower(o.Target)] = o.Object
 		}
 		if o.Stage == "view" {
-			views[o.Target] = true
+			views[o.Target] = o.Object
 		}
 	}
 	if len(planned) > 0 {
@@ -708,14 +832,16 @@ func (m *Migrator) inspectPGTargetNamesAndViews(ctx context.Context, p *PGMySQLP
 			return e
 		}
 	}
-	for name := range views {
+	for name, ref := range views {
 		var kind string
 		e := db.QueryRowContext(ctx, `SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, p.Target.Database, name).Scan(&kind)
 		if e != nil && e != sql.ErrNoRows {
 			return e
 		}
-		if e == nil && kind != "VIEW" {
-			p.add(ObjectRef{Kind: "view", Name: name}, "目标同名对象不是视图，不能覆盖", false)
+		if e == nil && m.cfg.CreateMissingOnly {
+			p.add(ref, "目标同名对象已存在，仅创建缺失对象模式保留该对象", false)
+		} else if e == nil && kind != "VIEW" {
+			p.add(ref, "目标同名对象不是视图，不能覆盖", false)
 		}
 	}
 	if !existing && len(targets) > 0 {
@@ -730,7 +856,7 @@ func (m *Migrator) inspectPGTargetNamesAndViews(ctx context.Context, p *PGMySQLP
 				rows.Close()
 				return e
 			}
-			if views[name] {
+			if _, replacing := views[name]; replacing {
 				continue
 			}
 			tokens, err := sqlsyntax.Lex(def.String)
@@ -780,7 +906,10 @@ func (m *Migrator) checkPGMySQLPrivileges(ctx context.Context, p *PGMySQLPreflig
 		switch o.Stage {
 		case "table":
 			required["CREATE"] = true
-			required["DROP"] = true
+			drop := pgMySQLDropTableSQL(p.Target.Database, o.Target)
+			if slices.ContainsFunc(o.Statements, func(s dialect.Statement) bool { return s.SQL == drop }) {
+				required["DROP"] = true
+			}
 		case "index":
 			required["INDEX"] = true
 			required["ALTER"] = true

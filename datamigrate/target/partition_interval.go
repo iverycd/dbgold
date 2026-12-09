@@ -101,7 +101,7 @@ func (w *DaMengWriter) MaterializePartitionIntervals(ctx context.Context, plan *
 				_ = seedConn.Close()
 				return e
 			}
-			_, insertErr := tx.ExecContext(ctx, statement)
+			_, insertErr := executeTargetSQL(ctx, tx, statement)
 			rollbackErr := tx.Rollback()
 			if rollbackErr != nil {
 				_ = seedConn.Raw(func(any) error { return driver.ErrBadConn })
@@ -127,7 +127,7 @@ func (w *DaMengWriter) MaterializePartitionIntervals(ctx context.Context, plan *
 			}
 		}
 		if got != seed.PartitionName {
-			if _, err = w.db.ExecContext(ctx, "ALTER TABLE "+qualified+" RENAME PARTITION "+q(got)+" TO "+q(seed.PartitionName)); err != nil {
+			if _, err = executeTargetSQL(ctx, w.db, "ALTER TABLE "+qualified+" RENAME PARTITION "+q(got)+" TO "+q(seed.PartitionName)); err != nil {
 				return err
 			}
 			matched[seed.PartitionName] = seed.PartitionName

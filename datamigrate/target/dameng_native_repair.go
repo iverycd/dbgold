@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 )
 
@@ -75,7 +76,7 @@ func (w *DaMengNativeWriter) executeNativeRepair(ctx context.Context, obj repair
 				return out, err
 			}
 			if done {
-				out[i].Status, out[i].Error, out[i].Selected = "succeeded", "", false
+				out[i].Status, out[i].Error, out[i].Selected, out[i].DriverError = "succeeded", "", false, nil
 				if err = persist(); err != nil {
 					return out, err
 				}
@@ -93,7 +94,7 @@ func (w *DaMengNativeWriter) executeNativeRepair(ctx context.Context, obj repair
 		if err := run.Err(); err != nil {
 			return err
 		}
-		out[i].Status, out[i].Error = "running", ""
+		out[i].Status, out[i].Error, out[i].DriverError = "running", "", nil
 		if err := persist(); err != nil {
 			out[i].Status = "pending"
 			return fmt.Errorf("保存原生执行前状态失败: %w", err)
@@ -108,9 +109,10 @@ func (w *DaMengNativeWriter) executeNativeRepair(ctx context.Context, obj repair
 		}
 		if err != nil {
 			out[i].Status, out[i].Error = repairErrorStatus(err), err.Error()
+			out[i].DriverError = failure.DriverDiagnostic(err)
 			return errors.Join(err, persist())
 		}
-		out[i].Status, out[i].Error, out[i].Selected = "succeeded", "", false
+		out[i].Status, out[i].Error, out[i].Selected, out[i].DriverError = "succeeded", "", false, nil
 		if err = persist(); err != nil {
 			out[i].Status, out[i].Error = "unknown", err.Error()
 			return fmt.Errorf("原生 SQL 已执行但结果保存失败: %w", err)

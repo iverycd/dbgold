@@ -37,6 +37,21 @@ func TestPGDefaultsPreserveLiteralCategory(t *testing.T) {
 		}
 	}
 }
+
+func TestPGNonNullableTypedNullDefaultIsOmitted(t *testing.T) {
+	raw := "((NULL::varchar))"
+	col := source.ColumnInfo{Name: "appguid", DataType: "varchar", Length: 32, Default: &raw}
+	version := MySQLVersion{Major: 5, Minor: 7, Patch: 20}
+	got, err := PGColumnDefault(col, "VARCHAR(32)", version)
+	if err != nil || got != "" {
+		t.Fatalf("want no default on NOT NULL column, got %q, %v", got, err)
+	}
+	col.IsNullable = true
+	got, err = PGColumnDefault(col, "VARCHAR(32)", version)
+	if err != nil || got != " DEFAULT NULL" {
+		t.Fatalf("want nullable default NULL, got %q, %v", got, err)
+	}
+}
 func TestPGAutoIncrementIndexedAtCreation(t *testing.T) {
 	v, _ := ParseMySQLVersion("5.7.44")
 	table := source.PGTable{Info: source.TableDDLInfo{TableName: "Mixed", Columns: []source.ColumnInfo{{Name: "Id", DataType: "int4", Extra: "auto_increment"}}}, Indexes: []source.IndexInfo{{TableName: "Mixed", IndexName: "Mixed_pkey", Columns: []string{"Id"}, IsPrimary: true, IsUnique: true}}}

@@ -23,7 +23,8 @@
         <a-table-column title="校验结果" :width="200">
           <template #cell="{ record }">
             <a-tag :color="record.color">{{ record.label }}</a-tag>
-            <div v-if="record.detail && (!record.mismatch || record.color === 'red')" class="issue-reason">{{ record.detail }}</div>
+            <MigrationOriginalError v-if="record.driver_error" :error="record.detail" :driver-error="record.driver_error" @copy="copyError" />
+            <div v-else-if="record.detail && (!record.mismatch || record.color === 'red')" class="issue-reason">{{ record.detail }}</div>
           </template>
         </a-table-column>
       </template>
@@ -33,6 +34,9 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { Message } from '@arco-design/web-vue'
+import MigrationOriginalError from './MigrationOriginalError.vue'
+import { copyText } from '@/utils/clipboard'
 import type { rowCountEntries } from '@/utils/migrationDataIssues'
 
 const props = defineProps<{ entries: ReturnType<typeof rowCountEntries>; summary: string; attentionOnly?: boolean }>()
@@ -50,6 +54,10 @@ watch([filter, keyword], () => { page.value = 1; focusedTable.value = '' }, { fl
 
 function signedDifference(count: number) {
   return count.toLocaleString('zh-CN', { signDisplay: 'exceptZero' })
+}
+async function copyError(text: string) {
+  try { await copyText(text); Message.success('报错已复制') }
+  catch { Message.error('复制报错失败') }
 }
 async function focusTable(table?: string) {
   keyword.value = ''

@@ -726,7 +726,7 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 				dataOK[t] = e == nil
 				if e != nil {
 					m.blockMigrationTable(t, "data", e)
-					report.addDataIssue(t, m.objName(t), copyIssueKind(e), e.Error())
+					report.addDataFailure(t, m.objName(t), copyIssueKind(e), e)
 				} else {
 					m.markDataValidationCopied(t)
 				}
@@ -917,7 +917,7 @@ func (m *Migrator) recordOracleResult(c *CategoryReport, name, ddl string, err e
 	c.Total++
 	if err != nil {
 		c.Failed++
-		c.Items = append(c.Items, ObjectResult{Name: name, DDL: ddl, Error: err.Error()})
+		c.Items = append(c.Items, objectResultForError(name, ddl, err))
 		m.log.Errorf("[%s] %v", name, err)
 	} else {
 		c.Success++
@@ -1044,6 +1044,9 @@ func (m *Migrator) executeOracleViews(ctx context.Context, plans []oracleViewPla
 		if e != nil {
 			r.Error = e.Error()
 			r.Stage = stage
+			if stage != "dependency" {
+				r = r.withDriverError(e)
+			}
 			failed[v.view.ViewName] = true
 			m.blockMigrationObject(ObjectRef{Kind: "view", Name: v.sourceName}, e)
 			if m.stopMigrationTask(ctx, e) {

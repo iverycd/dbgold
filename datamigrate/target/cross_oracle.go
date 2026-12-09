@@ -65,11 +65,7 @@ func (w *OracleWriter) createCrossOracleSequence(ctx context.Context, s source.S
 				return err
 			}
 		}
-		var execErr error
-		if e.Error != "" {
-			execErr = fmt.Errorf("%s", e.Error)
-		}
-		return repair.Observe(parent, e.SQL, e.Status, execErr)
+		return repair.ObserveEvent(parent, e)
 	})
 	if err := w.execStatements(ctx, stmts); err != nil {
 		return err
@@ -95,6 +91,9 @@ func (w *OracleWriter) crossOracleCompatibleColumn(c source.ColumnInfo, dst valu
 	}
 	if c.IsNullable && !dst.Nullable {
 		return fmt.Errorf("目标列不允许源 NULL")
+	}
+	if c.RepairTargetType != "" {
+		return nil // The writer checks actual capacity when converting each value.
 	}
 	args := []int64{}
 	if start := strings.IndexByte(mapped, '('); start >= 0 {

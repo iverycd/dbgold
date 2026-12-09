@@ -11,6 +11,8 @@ type IdentityInfo struct {
 }
 
 type ColumnInfo struct {
+	// RepairTargetType is a reviewed target-only declaration for runtime binding.
+	RepairTargetType string `json:"-"`
 	// Exact next MySQL AUTO_INCREMENT value for the target IDENTITY seed.
 	XuguIdentityNext string `json:",omitempty"`
 	// A single-column key makes an AUTO_INCREMENT duplicate probe unnecessary.
@@ -22,6 +24,11 @@ type ColumnInfo struct {
 	// PGMySQLLongText is a private migration-plan override. Readers leave it false;
 	// the original VARCHAR length remains authoritative for conversion and CHECK.
 	PGMySQLLongText bool `json:"-"`
+	// PGMySQLDomainCast requests a trusted base-type projection for an
+	// Oracle-compatibility domain verified in the Kingbase catalog.
+	PGMySQLDomainCast string `json:"-"`
+	// PGMySQLNumericType records an explicit or previously deployed target type.
+	PGMySQLNumericType string `json:",omitempty"`
 	// SQL Server planning may resolve an unconstrained decimal from source data
 	// and arrange a generator/default after the initial table has been loaded.
 	SQLServerPrecision         int64  `json:",omitempty"`
@@ -113,6 +120,9 @@ type SequenceBinding struct {
 type IndexInfo struct {
 	GaussDB *GaussDBIndexPlan `json:"gaussdb,omitempty"`
 	PG      *PGIndexMetadata  `json:"pg,omitempty"`
+	// PGMySQLNullFilteredUnique marks a partial unique index that is
+	// enforced equivalently by a full unique index with standard NULL handling.
+	PGMySQLNullFilteredUnique bool `json:"-"`
 	// Locality is LOCAL or GLOBAL when the source catalog establishes it.
 	// Derived indexes belong to an already represented logical parent index.
 	Locality    string `json:"locality,omitempty"`

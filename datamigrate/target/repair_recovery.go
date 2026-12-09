@@ -256,7 +256,7 @@ func PrepareRecovery(ctx context.Context, w Writer, table string, columns []sour
 		for i, c := range info {
 			a := byName[c.Name]
 			switch strings.ToLower(a.DataType) {
-			case "tinyint", "smallint", "int", "bigint", "bit", "decimal", "numeric", "real", "float", "nvarchar", "nchar", "varbinary", "binary", "date", "datetime2", "time":
+			case "tinyint", "smallint", "int", "bigint", "bit", "decimal", "numeric", "real", "float", "nvarchar", "nchar", "varchar", "char", "varbinary", "binary", "date", "datetime2", "time":
 			case "datetimeoffset", "uniqueidentifier":
 				if !cross {
 					return fmt.Errorf("SQL Server 修复列 %s 类型 %s 尚不支持安全绑定", c.Name, a.DataType)
@@ -264,13 +264,22 @@ func PrepareRecovery(ctx context.Context, w Writer, table string, columns []sour
 			default:
 				return fmt.Errorf("SQL Server 修复列 %s 类型 %s 尚不支持安全绑定", c.Name, a.DataType)
 			}
+			if c.RepairTargetType != "" {
+				if canonicalRepairColumnType("sqlserver", sw.schema, a.FormattedType) != canonicalRepairColumnType("sqlserver", sw.schema, c.RepairTargetType) {
+					return fmt.Errorf("SQL Server 修复列 %s.%s 实际类型 %s 与已审阅类型 %s 不匹配", table, c.Name, a.FormattedType, c.RepairTargetType)
+				}
+				// Use the catalog spelling, including the effective precision
+				// and scale, in both the converter and the parameter cast.
+				info[i].RepairTargetType = a.FormattedType
+			}
 			if cross {
 				mapped, err := sw.dia.ColumnType(c)
 				if err != nil {
 					return err
 				}
 				actualType := strings.Replace(a.FormattedType, "NUMERIC(", "DECIMAL(", 1)
-				if actualType != mapped || (a.Extra == "auto_increment") != dialect.SQLServerHasIdentity(c, src) {
+				matchesType := c.RepairTargetType != "" || actualType == mapped
+				if !matchesType || (a.Extra == "auto_increment") != dialect.SQLServerHasIdentity(c, src) {
 					return fmt.Errorf("SQL Server 修复列 %s.%s 类型或自增状态不匹配: %s，预期 %s", table, c.Name, actualType, mapped)
 				}
 				if err := sw.validateSQLServerIdentityIncrement(ctx, table, c); err != nil {

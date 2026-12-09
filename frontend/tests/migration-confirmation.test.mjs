@@ -20,7 +20,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
   const compiled = ts.transpileModule(`${descriptor.scriptSetup.content}
     export { connections, dataMigrate, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
-      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu,
+      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu, isPGMySQLData,
       canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
@@ -410,7 +410,7 @@ test('object migration shows submission feedback while awaiting the task ID', as
   } finally { scope.stop() }
 })
 
-test('PG/MySQL preflight runs only after confirmation and a blocked check allows another attempt', async () => {
+test('PG/Oracle preflight runs only after confirmation and a blocked check allows another attempt', async () => {
   const scope = Vue.effectScope()
   try {
     let ready = false, now = 0
@@ -419,7 +419,7 @@ test('PG/MySQL preflight runs only after confirmation and a blocked check allows
       preflight: async () => { now += 65; return { data: { ready } } },
     }))
     p.connections.value[0].db_type = 'postgres'
-    p.connections.value[1].db_type = 'mysql'
+    p.connections.value[1].db_type = 'oracle'
     await Vue.nextTick()
     p.requestDataMigration()
     assert.equal(checks.length, 0)
@@ -434,6 +434,33 @@ test('PG/MySQL preflight runs only after confirmation and a blocked check allows
     await p.confirmDataMigration()
     assert.equal(checks.length, 2)
     assert.equal(starts.length, 1)
+  } finally { scope.stop() }
+})
+
+test('PG to MySQL confirmation warns about overwrite and source writes and only starts when confirmed', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, starts, checks } = scope.run(() => page())
+    p.connections.value[0].db_type = 'postgres'
+    p.connections.value[1].db_type = 'mysql'
+    await Vue.nextTick()
+    for (const content of ['both', 'schema_only', 'data_only']) {
+      p.dataMigrate.content = content
+      p.requestDataMigration()
+      const { html } = await renderConfirmation(p)
+      assert.match(html, /请在迁移和校验期间停止源库写入及结构变更/)
+      assert.equal(html.includes('现有数据会丢失'), content !== 'data_only')
+      p.dataMigrationConfirmVisible.value = false
+      await p.confirmDataMigration()
+      assert.equal(starts.length, 0)
+      assert.equal(checks.length, 0)
+    }
+    p.requestDataMigration()
+    await Promise.all([p.confirmDataMigration(), p.confirmDataMigration()])
+    assert.equal(checks.length, 0)
+    assert.equal(starts.length, 1)
+    assert.equal(p.dataMigrate.currentJobId, 'new-job')
+    assert.doesNotMatch(p.dataMigrate.logs.join('\n'), /预检|正在检查迁移条件/)
   } finally { scope.stop() }
 })
 

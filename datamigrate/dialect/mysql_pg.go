@@ -143,11 +143,15 @@ func pgCurrentTimeDefault(tokens []sqlsyntax.Token, typ string, v MySQLVersion) 
 // PGTableStatements consumes validated metadata. Indexes needed by AUTO_INCREMENT
 // are created atomically with the column; no temporary duplicate primary key.
 func (d *MySQLDialect) PGTableStatements(schema string, t source.PGTable, v MySQLVersion, name NameFunc) ([]Statement, []string, error) {
+	return d.PGTableStatementsWithTypes(schema, t, v, name, TypeOpt{})
+}
+
+func (d *MySQLDialect) PGTableStatementsWithTypes(schema string, t source.PGTable, v MySQLVersion, name NameFunc, opt TypeOpt) ([]Statement, []string, error) {
 	defs := []string{}
 	var auto string
 	inline := []string{}
 	for _, c := range t.Info.Columns {
-		typ, e := typemap.PGToMySQLChecked(c)
+		typ, e := tableColumnType(opt, c, func() (string, error) { return typemap.PGToMySQLChecked(c) })
 		if e != nil {
 			return nil, nil, e
 		}
@@ -229,11 +233,16 @@ func PGColumnDefault(c source.ColumnInfo, typ string, v MySQLVersion) (string, e
 	if strings.EqualFold(c.DataType, "bit") {
 		return pgBitDefault(c)
 	}
-	clause, e := PGDefault(*c.Default, typ, c.IsNullable, v)
+	clause, e := PGDefault(*c.Default, typ, true, v)
 	if e != nil {
 		return "", e
 	}
 	raw := strings.TrimPrefix(clause, " DEFAULT ")
+	if raw == "NULL" && !c.IsNullable {
+		// The PG→MySQL connection requires strict mode. Omitting this
+		// default keeps missing and explicit NULL inserts invalid.
+		return "", nil
+	}
 	currentTimeExpression := strings.HasPrefix(raw, "(CAST(CURRENT_TIMESTAMP(")
 	if c.DataType == "timestamptz" && (strings.HasPrefix(raw, "CURRENT_TIMESTAMP") || currentTimeExpression) {
 		if !v.Expressions() {
@@ -350,15 +359,14 @@ func pgBitDefault(c source.ColumnInfo) (string, error) {
 	if len(rest) != 0 {
 		return "", fmt.Errorf("BIT 默认值包含不支持的表达式")
 	}
-	var value any
-	if !literal.Is("NULL") {
-		value = literal.Value
-	}
-	if _, err := valueconv.PGMySQLValue(value, c); err != nil {
-		return "", err
-	}
 	if literal.Is("NULL") {
+		if !c.IsNullable {
+			return "", nil
+		}
 		return " DEFAULT NULL", nil
+	}
+	if _, err := valueconv.PGMySQLValue(literal.Value, c); err != nil {
+		return "", err
 	}
 	return " DEFAULT b'" + literal.Value + "'", nil
 }

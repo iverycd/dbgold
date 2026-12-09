@@ -31,10 +31,10 @@ func historyRebaseStorage(ctx context.Context, conn *sql.Conn, schema string, v 
 	if err = historyRedefinitionCutoff(ctx, conn, schema, v.Name, &cutoff); err != nil {
 		return err
 	}
-	if _, err = conn.ExecContext(ctx, `CALL SYS.DBMS_REDEFINITION.START_REDEF_TABLE(?,?,?,NULL,2)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, `CALL SYS.DBMS_REDEFINITION.START_REDEF_TABLE(?,?,?,NULL,2)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
 		return fmt.Errorf("物化视图 %s 向原始分区存储导入冻结快照失败: %w", v.Name, err)
 	}
-	if _, err = conn.ExecContext(ctx, `CALL SYS.DBMS_REDEFINITION.FINISH_REDEF_TABLE(?,?,?)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, `CALL SYS.DBMS_REDEFINITION.FINISH_REDEF_TABLE(?,?,?)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
 		return fmt.Errorf("物化视图 %s 完成原始分区存储导入失败: %w", v.Name, err)
 	}
 	if err = historyNormalizeRedefinitionNames(ctx, conn, schema, v); err != nil {
@@ -81,7 +81,7 @@ func historyReconcileRedefinition(ctx context.Context, conn *sql.Conn, schema st
 		if dependencies != 2 {
 			return fmt.Errorf("物化重定义临时对象 %s 的依赖不属于冻结工作表与原存储", generated)
 		}
-		if _, err := conn.ExecContext(ctx, `CALL SYS.DBMS_REDEFINITION.ABORT_REDEF_TABLE(?,?,?)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
+		if _, err := executeTargetSQL(ctx, conn, `CALL SYS.DBMS_REDEFINITION.ABORT_REDEF_TABLE(?,?,?)`, schema, v.Redefinition.WorkingTable, v.Table); err != nil {
 			return fmt.Errorf("物化视图 %s 清理未完成的原生重定义失败: %w", v.Name, err)
 		}
 	}
@@ -161,7 +161,7 @@ func historyNormalizeRedefinitionNames(ctx context.Context, conn *sql.Conn, sche
 		default:
 			return fmt.Errorf("物化视图 %s 重定义名称状态不属于冻结执行的任一步骤", v.Name)
 		}
-		if _, err = conn.ExecContext(ctx, "ALTER TABLE "+damengnative.Qualified(schema, from)+" RENAME TO "+damengnative.Quote(to)); err != nil {
+		if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+damengnative.Qualified(schema, from)+" RENAME TO "+damengnative.Quote(to)); err != nil {
 			return fmt.Errorf("物化视图 %s 恢复原存储名称失败: %w", v.Name, err)
 		}
 	}

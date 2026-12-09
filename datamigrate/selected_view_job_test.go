@@ -89,6 +89,29 @@ func TestSelectedViewJobRequiresInitialCheckpoint(t *testing.T) {
 	require.Empty(t, writer.created)
 }
 
+func TestPGMySQLSelectedViewResultsKeepOneFailureInPartialPlan(t *testing.T) {
+	m := NewMigrator(&pgPlanReader{}, &pgPlanWriter{}, &Job{LogCh: make(chan string, 16)}, Config{
+		ViewNames: []string{"MixedView", "Working"}, LowerCaseNames: true,
+	})
+	const reason = "目标同名对象不是视图，不能覆盖"
+	report := MigrationReport{
+		Views: CategoryReport{Total: 2, Success: 1, Failed: 1, Items: []ObjectResult{
+			{Name: "mixedview", SourceName: "MixedView", Error: "依赖对象未成功迁移：" + reason},
+		}},
+		Preflight: &PGMySQLPreflight{CanStart: true, Issues: []CompatibilityIssue{
+			{Object: ObjectRef{Kind: "view", Name: "MixedView"}, Severity: "error", Reason: reason},
+		}},
+	}
+
+	results := m.plannedViewResults(report)
+
+	require.Len(t, results, 2)
+	require.Equal(t, "MixedView", results[0].SourceName)
+	require.Contains(t, results[0].Error, reason)
+	require.Equal(t, "Working", results[1].SourceName)
+	require.Empty(t, results[1].Error)
+}
+
 func TestSelectedViewJobUsesFreshMetadataAndDependenciesWhenReused(t *testing.T) {
 	reader, writer := newOscarFixture(), &selectedViewWriter{}
 	reader.views = []source.ViewInfo{{ViewName: "SameName", Unsupported: "original source error"}}

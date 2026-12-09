@@ -8,6 +8,7 @@ import (
 
 	"dbgold/datamigrate"
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/pgoracle"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
@@ -37,20 +38,24 @@ func recoveryConfig(b *store.MigrationRepairBinding) (datamigrate.Config, error)
 func openRecovery(ctx context.Context, src, dst *store.Connection, b *store.MigrationRepairBinding) (source.Reader, target.Writer, error) {
 	r, e := buildSrcReaderContext(ctx, src, sourceOverride(b, src.DBType), source.ConnPoolConfig{}, dst.DBType)
 	if e != nil {
-		return nil, nil, e
+		return nil, nil, tableTypeStageError{"连接源库", e}
 	}
-	w, e := buildDstWriter(dst, b.TargetSchema, target.ConnPoolConfig{}, src.DBType)
+	w, e := buildDstWriterContext(ctx, dst, b.TargetSchema, target.ConnPoolConfig{}, src.DBType)
 	if e != nil {
 		r.Close()
-		return nil, nil, e
+		return nil, nil, tableTypeStageError{"连接目标库", e}
 	}
 	if setter, ok := w.(interface{ SetSourceType(string) }); ok {
 		setter.SetSourceType(src.DBType)
 	}
 	return r, w, nil
 }
-func recoveryRelated(jobID string, o repair.Object, ids []string) ([]repair.Object, map[string]int, error) {
-	objects, rows, e := repairObjects(jobID)
+func recoveryRelated(job *store.DataMigrationJob, o repair.Object, ids []string) ([]repair.Object, map[string]int, error) {
+	objects, rows, e := repairObjects(job.JobID)
+	if e != nil {
+		return nil, nil, e
+	}
+	duplicates, e := duplicatePGMySQLSequenceRepairs(job, objects, rows)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -61,7 +66,7 @@ func recoveryRelated(jobID string, o repair.Object, ids []string) ([]repair.Obje
 	versions := map[string]int{}
 	related := []repair.Object{}
 	for i, item := range objects {
-		if item.ID == o.ID {
+		if _, duplicate := duplicates[item.ID]; duplicate || item.ID == o.ID {
 			continue
 		}
 		eligible := item.Table == o.TargetName || item.Table == o.Name
@@ -178,7 +183,7 @@ func PreviewMigrationRecovery(c *gin.Context) {
 		repairError(c, store.ErrRepairConflict)
 		return
 	}
-	if o.Kind == "table" && o.Status != "succeeded" {
+	if o.Kind == "table" && o.Status != "succeeded" && len(o.AppliedTargetColumnTypes) == 0 {
 		repairError(c, fmt.Errorf("请先成功执行表结构修复 DDL"))
 		return
 	}
@@ -192,19 +197,19 @@ func PreviewMigrationRecovery(c *gin.Context) {
 		repairError(c, e)
 		return
 	}
-	related, versions, e := recoveryRelated(j.JobID, o, req.RelatedObjectIDs)
+	related, versions, e := recoveryRelated(j, o, req.RelatedObjectIDs)
 	if e != nil {
 		repairError(c, e)
 		return
 	}
-	mapping := o.ColumnMapping
+	previewObject, e := recoveryPreviewObject(j.JobID, o, versions)
+	if e != nil {
+		repairError(c, e)
+		return
+	}
+	mapping := previewObject.ColumnMapping
 	if req.ColumnMapping != nil {
 		mapping = req.ColumnMapping
-	}
-	previewObject, e := recoveryPreviewObject(j.JobID, o)
-	if e != nil {
-		repairError(c, e)
-		return
 	}
 	r, w, e := openRecovery(c.Request.Context(), src, dst, b)
 	if e != nil {
@@ -413,6 +418,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			return store.DB.Model(&store.MigrationRepairAttempt{}).Where("id = ? AND status = ?", a.ID, "running").Update("result_json", a.ResultJSON).Error
 		})
 		a.ResultJSON = repairJSON(result)
+		recordAttemptDriverError(a, result.DriverError)
 		if result.DataStatus == "succeeded" {
 			o.DataStatus = "succeeded"
 			if o.Kind == "data" {
@@ -454,6 +460,9 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 		var firstErr error
 		sequenceColumns := map[string]bool{}
 		orderedRelated := orderedRecoveryObjects(fresh.Related)
+		for i := range orderedRelated {
+			orderedRelated[i].Units = repair.AttemptUnits(orderedRelated[i].Units)
+		}
 		var functionNames []string
 		functionNamesLoaded := false
 		for position, item := range orderedRelated {
@@ -494,6 +503,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 				item.Units = units
 				executedUnits = append(executedUnits, units...)
 				if executeErr != nil {
+					recordAttemptDriverError(a, failure.DriverDiagnostic(executeErr))
 					item.Status = "failed"
 					for _, unit := range units {
 						if unit.Status == "unknown" || unit.Status == "running" {
@@ -565,6 +575,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			if calibrationErr != nil && firstErr == nil {
 				firstErr = fmt.Errorf("数据已完成，最终自增校准失败: %w", calibrationErr)
 			}
+			recordAttemptDriverError(a, failure.DriverDiagnostic(calibrationErr))
 		}
 		if firstErr == nil && src.DBType == "dameng" && dst.DBType == "dameng" {
 			var pin func(context.Context, func(context.Context) error) error
@@ -647,6 +658,8 @@ func recoveryAttemptObserver(a *store.MigrationRepairAttempt, units *[]repair.Un
 		}
 		(*units)[index].Status = event.Status
 		(*units)[index].Error = event.Error
+		(*units)[index].DriverError = event.DriverError
+		recordAttemptDriverError(a, event.DriverError)
 		a.UnitsJSON = repairJSON(*units)
 		result := store.DB.Model(&store.MigrationRepairAttempt{}).Where("id = ? AND status = ?", a.ID, "running").Update("units_json", a.UnitsJSON)
 		if result.Error != nil {
@@ -731,6 +744,7 @@ func syncNativeRecoveryUnits(object *repair.Object, executed []repair.Unit) {
 			unit := &object.Units[i]
 			if unit.SQL == observed.SQL && unit.SQL == unit.OriginalSQL {
 				unit.Status, unit.Error, unit.Selected = "succeeded", "", false
+				unit.DriverError = nil
 			}
 		}
 	}

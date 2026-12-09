@@ -1,6 +1,7 @@
 package datamigrate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/tidb/pkg/parser"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 	"github.com/stretchr/testify/require"
@@ -74,7 +76,7 @@ func TestVastbaseViewDefinitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := source.ViewInfo{ViewName: tc.name, Definition: string(def), Columns: pgViewTestColumns(tc.outputs)}
-			got, deps, err := translatePGView(v, "njjwgch_djg_basedata_4_0_kf", "target", relations, strings.ToLower)
+			got, deps, err := translatePGView(v, "njjwgch_djg_basedata_4_0_kf", "target", relations, strings.ToLower, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +111,7 @@ func TestPGViewCastsAndUnionBoundaries(t *testing.T) {
 		{`SELECT DISTINCT id FROM t UNION ALL SELECT DISTINCT id FROM t`, "int8", " UNION ALL SELECT DISTINCT "},
 	} {
 		v := source.ViewInfo{Definition: tc.def, Columns: []source.ColumnInfo{{Name: "value", DataType: tc.typ, Length: 20}}}
-		got, _, err := translatePGView(v, "public", "target", relations, strings.ToLower)
+		got, _, err := translatePGView(v, "public", "target", relations, strings.ToLower, false)
 		if err != nil || !strings.Contains(got, tc.contains) {
 			t.Fatalf("%s: %s %v", tc.def, got, err)
 		}
@@ -124,7 +126,7 @@ func TestPGViewCastsAndUnionBoundaries(t *testing.T) {
 		`SELECT DISTINCT ON (s) id FROM t`,
 	} {
 		v := source.ViewInfo{Definition: def, Columns: []source.ColumnInfo{{Name: "value", DataType: "int8"}}}
-		if got, _, err := translatePGView(v, "public", "target", relations, strings.ToLower); err == nil {
+		if got, _, err := translatePGView(v, "public", "target", relations, strings.ToLower, false); err == nil {
 			t.Fatalf("unsafe SQL accepted: %s -> %s", def, got)
 		}
 	}
@@ -142,7 +144,7 @@ func TestPGViewTextCoalesce(t *testing.T) {
 		{`COALESCE(s)`, "`t`.`s`"},
 	} {
 		v := source.ViewInfo{Definition: "SELECT " + tc.expr + " AS value FROM t", Columns: []source.ColumnInfo{{Name: "value", DataType: "text"}}}
-		got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower)
+		got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower, false)
 		if err != nil || !strings.HasPrefix(got, "SELECT "+tc.want+" AS `value`") {
 			t.Fatalf("%s: %s %v", tc.expr, got, err)
 		}
@@ -152,7 +154,7 @@ func TestPGViewTextCoalesce(t *testing.T) {
 	}
 	for _, expr := range []string{`COALESCE()`, `COALESCE(s,)`, `COALESCE(s, 1)`, `COALESCE(s, n)`, `COALESCE(s, now())`, `COALESCE(s = 'x', fallback)`, `COALESCE(s, n::text)`, `COALESCE(s, fallback)::integer`} {
 		v := source.ViewInfo{Definition: "SELECT " + expr + " FROM t", Columns: []source.ColumnInfo{{Name: "value", DataType: "text"}}}
-		if got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower); err == nil {
+		if got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower, false); err == nil {
 			t.Fatalf("accepted unsafe expression %s: %s", expr, got)
 		}
 	}
@@ -165,7 +167,7 @@ func TestPGViewBitPredicates(t *testing.T) {
 	}}
 	for _, predicate := range []string{`disabled = B'0'::"bit"`, `B'1'::bit = disabled`, `disabled <> B'1' AND id = 1`, `disabled IS NULL OR disabled = B'0'`, `flags = B'00110001'::bit(8)`, `wide = B'` + strings.Repeat("1", 64) + `'::bit(64)`} {
 		v := source.ViewInfo{Definition: "SELECT id FROM t WHERE " + predicate, Columns: []source.ColumnInfo{{Name: "id", DataType: "int8"}}}
-		got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower)
+		got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower, false)
 		if err != nil {
 			t.Fatalf("%s: %v", predicate, err)
 		}
@@ -175,10 +177,34 @@ func TestPGViewBitPredicates(t *testing.T) {
 	}
 	for _, predicate := range []string{`flags = B'1'`, `disabled = B'01'`, `disabled = flags`, `id = B'0'`, `disabled = 0`, `disabled = B'2'`, `disabled = B'01'::bit`, `disabled = B'1'::bit(8)`, `disabled = B'0'::integer`, `disabled = B''`, `disabled = B'` + strings.Repeat("0", 65) + `'`} {
 		v := source.ViewInfo{Definition: "SELECT id FROM t WHERE " + predicate, Columns: []source.ColumnInfo{{Name: "id", DataType: "int8"}}}
-		if got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower); err == nil {
+		if got, _, err := translatePGView(v, "public", "dst", relations, strings.ToLower, false); err == nil {
 			t.Fatalf("accepted unsafe predicate %s: %s", predicate, got)
 		}
 	}
+}
+
+func TestKingbaseMySQLViewPreservesCatalogCase(t *testing.T) {
+	relations := map[string][]source.ColumnInfo{
+		"Source": {{Name: "RowGuid", DataType: "varchar"}, {Name: "Disabled", DataType: "bit", Length: 1}},
+		"Other":  {{Name: "ROWGUID", DataType: "varchar"}},
+	}
+	view := source.ViewInfo{
+		Definition: `SELECT A.RowGuid FROM MySchema.Source A JOIN MySchema.Other B ON A.RowGuid::text=B."ROWGUID"::text WHERE A.Disabled::integer=0`,
+		Columns:    []source.ColumnInfo{{Name: "RowGuid", DataType: "varchar"}},
+	}
+	sql, deps, err := translatePGView(view, "MySchema", "dst", relations, strings.ToLower, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"Source", "Other"}, deps)
+	require.Contains(t, sql, "`a`.`rowguid` = `b`.`rowguid`")
+	require.Contains(t, sql, "CAST(`a`.`disabled` AS UNSIGNED) = 0")
+	_, err = parser.New().ParseOneStmt(sql, "utf8mb4", "utf8mb4_bin")
+	require.NoError(t, err)
+	_, _, err = translatePGView(view, "MySchema", "dst", relations, strings.ToLower, false)
+	require.Error(t, err)
+
+	relations["Source"][1].Length = 2
+	_, _, err = translatePGView(view, "MySchema", "dst", relations, strings.ToLower, true)
+	require.ErrorContains(t, err, "BIT(1)")
 }
 
 func TestPGMySQLViewRepairUsesPreflightStatements(t *testing.T) {
@@ -231,4 +257,42 @@ func TestPGMySQLUnreadableCatalogViewHasEditableFailure(t *testing.T) {
 	require.True(t, item.CanEditDDL())
 	require.Empty(t, item.Units)
 	require.Empty(t, item.SourceDDL)
+}
+
+func TestPGMySQLSelectedViewMappedToExistingTableIsBlocked(t *testing.T) {
+	const sourceName = "MixedView"
+	const targetName = "mixedview"
+	const definition = "SELECT id FROM base"
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	table := pgPartialTable("base", "int4")
+	reader := &pgPlanReader{snapshot: &source.PGSnapshot{
+		Profile: source.PGProfile{Schema: "public"},
+		Tables:  []source.PGTable{table},
+		Views:   []source.ViewInfo{{ViewName: sourceName, Definition: definition, Columns: table.Info.Columns}},
+	}}
+	writer := &pgPlanWriter{db: db}
+	m := NewMigrator(reader, writer, &Job{LogCh: make(chan string, 32)}, Config{Mode: "all", ViewNames: []string{sourceName}, LowerCaseNames: true})
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WithArgs("target").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT ENGINE,TABLE_TYPE,ROW_FORMAT`).WithArgs("target", "base").WillReturnRows(sqlmock.NewRows([]string{"engine", "kind", "format"}).AddRow("InnoDB", "BASE TABLE", "Dynamic"))
+	mock.ExpectQuery(`SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME,COLUMN_DEFAULT,GENERATION_EXPRESSION`).WithArgs("target", "base").WillReturnRows(sqlmock.NewRows([]string{"name", "type", "nullable", "extra", "collation", "default", "generated"}).AddRow("id", "int", "YES", "", nil, nil, nil))
+	mock.ExpectQuery(`SELECT INDEX_NAME,COLUMN_NAME,NON_UNIQUE`).WithArgs("target", "base").WillReturnRows(sqlmock.NewRows([]string{"name", "column", "unique", "prefix", "method"}))
+	mock.ExpectQuery(`SELECT TABLE_TYPE FROM information_schema.TABLES`).WithArgs("target", targetName).WillReturnRows(sqlmock.NewRows([]string{"kind"}).AddRow("BASE TABLE"))
+
+	report, results := m.RunSelectedViews(context.Background())
+
+	require.Zero(t, writer.mutations)
+	require.True(t, report.HasFailures())
+	require.False(t, report.Preflight.CanStart)
+	require.Len(t, report.Preflight.Issues, 1)
+	require.Equal(t, ObjectRef{Kind: "view", Name: sourceName}, report.Preflight.Issues[0].Object)
+	require.Equal(t, 1, report.Views.Failed)
+	require.Len(t, results, 1)
+	require.Equal(t, sourceName, results[0].SourceName)
+	require.Equal(t, targetName, results[0].TargetName)
+	require.Equal(t, "preflight", results[0].Stage)
+	require.Contains(t, results[0].Error, "目标同名对象不是视图")
+	require.Equal(t, definition, results[0].SourceDDL)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -18,10 +18,10 @@ type mysqlRangePlanner interface {
 	MySQLScanRanges(context.Context, string, int) ([]source.MySQLScanRange, error)
 }
 
-func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool, string) {
+func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) error {
 	reader, ok := m.reader.(mysqlTableStreamer)
 	if !ok {
-		return false, fmt.Sprintf("表 %s 的源库不支持 MySQL 流式读取", table)
+		return fmt.Errorf("表 %s 的源库不支持 MySQL 流式读取", table)
 	}
 	limit := max(1, m.cfg.IntraTableParallel)
 	var spans []source.MySQLScanRange
@@ -35,11 +35,11 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool
 				m.stopMigrationTask(taskCtx, err)
 				message := fmt.Sprintf("读取主键范围失败 [%s]: %v", table, err)
 				m.log.Errorf("%s", message)
-				return false, message
+				return dataDiagnosticError{message: message, cause: err}
 			}
 		}
 	default:
-		return false, fmt.Sprintf("未知 MySQL 读取策略 %q", m.cfg.MySQLReadStrategy)
+		return fmt.Errorf("未知 MySQL 读取策略 %q", m.cfg.MySQLReadStrategy)
 	}
 
 	ctx, cancel := context.WithCancelCause(taskCtx)
@@ -49,7 +49,7 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool
 	fail := func(err error, diagnostic string) {
 		if ctx.Err() == nil {
 			m.stopMigrationTask(taskCtx, err)
-			cancel(fmt.Errorf("%s", diagnostic))
+			cancel(dataDiagnosticError{message: diagnostic, cause: err})
 		}
 	}
 	var wg sync.WaitGroup
@@ -120,10 +120,10 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) (bool
 	wg.Wait()
 	if err := context.Cause(ctx); err != nil {
 		m.log.Errorf("%s", err)
-		return false, err.Error()
+		return err
 	}
 	if batches.Load() == 0 {
 		m.log.Dataf("迁移 %s: 空表 ... OK", table)
 	}
-	return true, ""
+	return nil
 }

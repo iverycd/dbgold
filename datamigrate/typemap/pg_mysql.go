@@ -15,6 +15,31 @@ func init() {
 // PGToMySQL returns no fallback for unsupported types. The planner uses the
 // checked form and must reject a table before any target mutation.
 func PGToMySQL(c source.ColumnInfo, _, _ bool) string { t, _ := PGToMySQLChecked(c); return t }
+
+// PGMySQLNumericInteger returns the target integer type for an exact numeric
+// column. Explicit DECIMAL mappings also cover legacy, already-created targets.
+func PGMySQLNumericInteger(c source.ColumnInfo) string {
+	if !strings.EqualFold(c.DataType, "numeric") && !strings.EqualFold(c.DataType, "decimal") {
+		return ""
+	}
+	switch c.PGMySQLNumericType {
+	case "INT", "BIGINT":
+		return c.PGMySQLNumericType
+	case "DECIMAL":
+		return ""
+	}
+	if c.Precision == 0 && c.Scale == 0 {
+		return "INT"
+	}
+	if c.Precision <= 0 || c.Scale > 0 {
+		return ""
+	}
+	if c.Precision-c.Scale <= 9 {
+		return "INT"
+	}
+	return "BIGINT"
+}
+
 func PGToMySQLChecked(c source.ColumnInfo) (string, error) {
 	if c.TypeKind != "" && c.TypeKind != "b" {
 		return "", fmt.Errorf("类型 %s (%s) 不支持自动转换", c.FormattedType, c.TypeKind)
@@ -37,6 +62,9 @@ func PGToMySQLChecked(c source.ColumnInfo) (string, error) {
 	case "float8", "double precision":
 		return "DOUBLE", nil
 	case "numeric", "decimal":
+		if integer := PGMySQLNumericInteger(c); integer != "" {
+			return integer, nil
+		}
 		if c.Precision <= 0 || c.Precision > 65 || c.Scale < 0 || c.Scale > 30 || c.Scale > c.Precision {
 			return "", fmt.Errorf("numeric(%d,%d) 超出 MySQL DECIMAL 范围或无界", c.Precision, c.Scale)
 		}

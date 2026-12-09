@@ -41,7 +41,7 @@ func sqlServerDecimalDigits(n decimal.Decimal) (integer, fraction int) {
 // ConvertSQLServerForSource checks the exact mapped type before database/sql
 // binds a parameter. Explicit target casts can otherwise round or truncate.
 func ConvertSQLServerForSource(v any, c source.ColumnInfo, src string) (any, error) {
-	if src == "" || src == "mysql" {
+	if c.RepairTargetType == "" && (src == "" || src == "mysql") {
 		return ConvertSQLServer(v, c)
 	}
 	target, err := typemap.SQLServerTypeForSource(c, src)
@@ -67,12 +67,19 @@ func ConvertSQLServerForSource(v any, c source.ColumnInfo, src string) (any, err
 		case "f", "false", "0":
 			return false, nil
 		}
+	case "TINYINT":
+		if n, err := strconv.ParseUint(s, 10, 8); err == nil {
+			return int64(n), nil
+		}
 	case "SMALLINT", "INT", "BIGINT":
 		bits := map[string]int{"SMALLINT": 16, "INT": 32, "BIGINT": 64}[typ]
 		if n, err := strconv.ParseInt(s, 10, bits); err == nil {
 			return n, nil
 		}
-	case "DECIMAL":
+	case "DECIMAL", "NUMERIC":
+		if len(args) != 2 || args[0] < 1 || args[0] > 38 || args[1] < 0 || args[1] > args[0] {
+			return fail()
+		}
 		n, err := decimal.NewFromString(strings.TrimSpace(s))
 		if err != nil {
 			return fail()
@@ -100,7 +107,7 @@ func ConvertSQLServerForSource(v any, c source.ColumnInfo, src string) (any, err
 				}
 			}
 		}
-	case "NVARCHAR":
+	case "NVARCHAR", "NCHAR", "VARCHAR", "CHAR":
 		if !utf8.ValidString(s) || c.Length > 0 && int64(utf8.RuneCountInString(s)) > c.Length {
 			return fail()
 		}
@@ -115,10 +122,13 @@ func ConvertSQLServerForSource(v any, c source.ColumnInfo, src string) (any, err
 				units++
 			}
 		}
+		if typ == "VARCHAR" || typ == "CHAR" {
+			units = len(s)
+		}
 		if units <= limit {
 			return s, nil
 		}
-	case "VARBINARY":
+	case "VARBINARY", "BINARY":
 		b, ok := v.([]byte)
 		if ok && len(b) <= 2147483647 && (len(args) == 0 || len(b) <= args[0]) {
 			return append([]byte{}, b...), nil

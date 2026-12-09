@@ -97,7 +97,9 @@ func (d *OracleDialect) CreateTableStatements(schema string, info *source.TableD
 			return nil, fmt.Errorf("表 %s 的列名转大写后冲突: %s", info.TableName, n)
 		}
 		seen[n] = true
-		t, err := typemap.OracleTypeForSource(c, src, opt.UseNvarchar2, d.CharBytes, d.NCharBytes)
+		t, err := tableColumnType(opt, c, func() (string, error) {
+			return typemap.OracleTypeForSource(c, src, opt.UseNvarchar2, d.CharBytes, d.NCharBytes)
+		})
 		if err != nil {
 			return nil, fmt.Errorf("表 %s: %w", info.TableName, err)
 		}

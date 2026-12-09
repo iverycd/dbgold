@@ -88,7 +88,7 @@ func (m *Migrator) checkMySQLXuguMigration(ctx context.Context) bool {
 // target shape without persisting any bound row data in the job history.
 func (m *Migrator) xuguCopyFailure(ctx context.Context, table string, err error) ObjectResult {
 	targetName := m.objName(table)
-	result := ObjectResult{Name: table, SourceName: table, TargetName: targetName, TargetSchema: m.cfg.TargetSchema, Stage: "data", Error: err.Error()}
+	result := (ObjectResult{Name: table, SourceName: table, TargetName: targetName, TargetSchema: m.cfg.TargetSchema, Stage: "data", Error: err.Error()}).withDriverError(err)
 	info, metadataErr := m.sourceTableDDLInfo(ctx, table)
 	if metadataErr != nil || info == nil || len(info.Columns) == 0 {
 		return result

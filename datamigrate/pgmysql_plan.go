@@ -54,6 +54,7 @@ type PGMySQLPreflight struct {
 	Objects            []PlannedObject      `json:"objects"`
 	RowsChecked        int64                `json:"rows_checked"`
 	CheckScope         string               `json:"check_scope,omitempty"`
+	ScopeNote          string               `json:"scope_note,omitempty"`
 	textRules          map[string]map[string]target.MySQLTextRules
 	tables             []source.PGTable
 	snapshot           *source.PGSnapshot
@@ -72,6 +73,9 @@ type pgSnapshotReader interface {
 type pgScopedSnapshotReader interface {
 	ReadPGSnapshotForTables(context.Context, []string) (*source.PGSnapshot, error)
 }
+type pgMySQLSnapshotReader interface {
+	ReadPGMySQLSnapshot(context.Context, source.PGMySQLSnapshotOptions) (*source.PGSnapshot, error)
+}
 type mysqlInspector interface {
 	InspectMySQL(context.Context) (target.MySQLProfile, error)
 	InspectionDB() *sql.DB
@@ -81,7 +85,14 @@ func (m *Migrator) isPGMySQL() bool {
 	return source.IsPGFamily(m.reader.DBType()) && m.writer.DBType() == "mysql"
 }
 func (p *PGMySQLPreflight) add(ref ObjectRef, reason string, excludable bool) {
-	p.Issues = append(p.Issues, CompatibilityIssue{Object: ref, Severity: "error", Reason: reason, Excludable: excludable, Suggestion: "受影响表及依赖对象将跳过；可调整定义后重新预检"})
+	suggestion := "受影响表及依赖对象将跳过；可调整定义后重新预检"
+	if ref.Table == "" {
+		switch ref.Kind {
+		case "metadata", "target", "permission", "config":
+			suggestion = "任务无法启动。请处理错误后重新预检"
+		}
+	}
+	p.Issues = append(p.Issues, CompatibilityIssue{Object: ref, Severity: "error", Reason: reason, Excludable: excludable, Suggestion: suggestion})
 	p.blockIssue(ref, fmt.Errorf("%s", reason))
 }
 func (p *PGMySQLPreflight) warn(ref ObjectRef, reason string) {
@@ -143,6 +154,10 @@ func (m *Migrator) wantPGObject(kind string) bool {
 // PreflightPGMySQL performs structure checks and SQL planning without scanning business rows.
 // It never calls Writer mutation methods. Run always builds a fresh plan.
 func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
+	return m.planPGMySQL(ctx, nil)
+}
+
+func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPreflight {
 	p := &PGMySQLPreflight{blocked: map[ObjectRef]error{}, dependencies: map[ObjectRef][]ObjectRef{}, viewOnly: len(m.cfg.ViewNames) > 0, objectOnly: m.cfg.objectMode(), CheckScope: "structure", Issues: []CompatibilityIssue{}, Objects: []PlannedObject{}, Excluded: append([]ObjectRef{}, m.cfg.ExcludedObjects...)}
 	if _, ok := m.reader.(source.PartitionReader); ok {
 		p.PartitionPreflight = m.preparePartitions(ctx)
@@ -164,8 +179,20 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	if !m.isPGMySQL() {
 		return fail(fmt.Errorf("此预检仅支持 PG 系 → MySQL"))
 	}
-	if pp := p.PartitionPreflight; pp != nil && (pp.FatalError != "" || !pp.CanStart && len(pp.Tables) > 0) {
-		return p // The partition diagnostics already explain a wholly blocked scope.
+	if m.cfg.CreateMissingOnly && (m.cfg.OverwriteExisting || m.cfg.Content == "data_only" || p.objectOnly) {
+		return fail(fmt.Errorf("仅创建缺失对象适用于表或视图迁移，不能启用覆盖"))
+	}
+	if pp := p.PartitionPreflight; pp != nil {
+		if pp.FatalError != "" {
+			return fail(fmt.Errorf("%s", pp.FatalError))
+		}
+		if !pp.CanStart && len(pp.Tables) > 0 {
+			return p // The partition diagnostics already explain a wholly blocked scope.
+		}
+	}
+	schemaRun := !p.objectOnly && !p.viewOnly && m.cfg.Content != "data_only"
+	if schemaRun {
+		p.ScopeNote = "源库的函数和存储过程需单独导出并按 MySQL 语法适配。"
 	}
 	r, ok := m.reader.(pgSnapshotReader)
 	if !ok {
@@ -178,29 +205,39 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	var err error
 	p.Target, err = w.InspectMySQL(ctx)
 	if err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("探测目标 MySQL: %w", err))
 	}
+	if profile, ok := r.(interface{ PGProfile() source.PGProfile }); ok {
+		p.Source = profile.PGProfile()
+	}
+	var chosenTables []string
+	if p.PartitionPreflight != nil {
+		chosenTables = m.pgMySQLSnapshotTables()
+	}
+	finishSource := startPGMySQLPreparationStage(ctx, stageLog, "读取源库元数据")
 	var snap *source.PGSnapshot
-	if tolerant, enabled := r.(interface {
+	if scoped, enabled := r.(pgMySQLSnapshotReader); enabled {
+		snap, err = scoped.ReadPGMySQLSnapshot(ctx, m.pgMySQLSnapshotOptions(chosenTables, schemaRun))
+	} else if tolerant, enabled := r.(interface {
 		ReadPGMigrationSnapshot(context.Context, []string) (*source.PGSnapshot, error)
 	}); enabled {
-		var chosen []string
-		if m.partitionState != nil && p.PartitionPreflight != nil {
-			chosen = m.pgMySQLSnapshotTables()
-		}
-		snap, err = tolerant.ReadPGMigrationSnapshot(ctx, chosen)
+		snap, err = tolerant.ReadPGMigrationSnapshot(ctx, chosenTables)
 	} else if scoped, enabled := r.(pgScopedSnapshotReader); enabled && m.partitionState != nil && p.PartitionPreflight != nil {
-		chosen := m.pgMySQLSnapshotTables()
-		if len(chosen) == 0 && len(m.partitionState.blocked) > 0 && len(m.cfg.ViewNames) == 0 {
+		if len(chosenTables) == 0 && len(m.partitionState.blocked) > 0 && !p.viewOnly {
 			p.PartitionPreflight.CanStart = false
+			finishSource(nil, p.PartitionPreflight.Issues)
 			return p
 		}
-		snap, err = scoped.ReadPGSnapshotForTables(ctx, chosen)
+		snap, err = scoped.ReadPGSnapshotForTables(ctx, chosenTables)
 	} else {
 		snap, err = r.ReadPGSnapshot(ctx)
 	}
+	finishSource(err, nil)
 	if err != nil {
-		return fail(err)
+		if p.Source.Schema == "" {
+			return fail(fmt.Errorf("读取源库元数据: %w", err))
+		}
+		return fail(fmt.Errorf("读取源 Schema %q 的元数据: %w", p.Source.Schema, err))
 	}
 	p.Source = snap.Profile
 	p.snapshot = snap
@@ -210,6 +247,9 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	}
 	if m.cfg.Content != "" && m.cfg.Content != "both" && m.cfg.Content != "schema_only" && m.cfg.Content != "data_only" {
 		return fail(fmt.Errorf("非法迁移内容"))
+	}
+	if err := ValidatePGMySQLNumericOverrides(m.cfg.PGMySQLNumericOverrides); err != nil {
+		return fail(err)
 	}
 	if m.cfg.Distributed || m.cfg.ChangeOwner {
 		return fail(fmt.Errorf("MySQL 不支持分布列或修改对象 owner"))
@@ -255,6 +295,11 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	}
 	excluded := map[ObjectRef]bool{}
 	for _, ref := range m.cfg.ExcludedObjects {
+		// Routines are outside this migration's scope. Previously saved, valid
+		// routine exclusions can still be submitted without reading signatures.
+		if ref.Kind == "routine" && ref.Table == "" && strings.TrimSpace(ref.Name) != "" {
+			continue
+		}
 		if !available[ref] {
 			p.add(ref, "排除项不存在或不允许排除（不能排除列或从属自增属性）", false)
 			p.globalError = true
@@ -296,6 +341,13 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 			p.add(ObjectRef{Kind: "selection", Name: "表范围"}, "没有可迁移的表", false)
 		} else if p.PartitionPreflight != nil {
 			p.PartitionPreflight.CanStart = false
+		}
+	}
+	var numericOverrides map[[2]string]PGMySQLNumericOverride
+	if !viewOnly {
+		numericOverrides, err = pgMySQLNumericOverridesForTables(m.cfg.PGMySQLNumericOverrides, tablesByName, selected)
+		if err != nil {
+			return fail(err)
 		}
 	}
 	skippedForeignKeys := map[ObjectRef]bool{}
@@ -369,10 +421,10 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 		// Keep source metadata intact. DDL, defaults, preflight and copy must all
 		// consume the same target precision in this plan's private column slice.
 		t.Info.Columns = append([]source.ColumnInfo(nil), original.Info.Columns...)
-		if !isExisting {
-			m.fitPGMySQLRow(p, &t)
-		}
 		ref := tableRef(t.Info.TableName)
+		for i, c := range t.Info.Columns {
+			t.Info.Columns[i] = planPGMySQLNumericColumn(p, ref, c, numericOverrides[[2]string{t.Info.TableName, c.Name}])
+		}
 		registerName("relation", m.objName(t.Info.TableName), t.Info.TableName)
 		for _, u := range t.Unsupported {
 			if !excluded[pgRef(u)] {
@@ -388,28 +440,23 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 			if excluded[idxRef(idx)] {
 				continue
 			}
+			if equivalentPGMySQLPartialUnique(idx, p.Source.Product == "kingbase") {
+				idx.PGMySQLNullFilteredUnique = true
+				idx.Unsupported = ""
+			}
 			if idx.Unsupported != "" && m.wantPGObject(idxRef(idx).Kind) {
 				p.add(idxRef(idx), idx.Unsupported, true)
+				p.Issues[len(p.Issues)-1].Definition = idx.Definition
 			}
 			t.Indexes = append(t.Indexes, idx)
 		}
+		if !isExisting {
+			m.fitPGMySQLRow(p, &t)
+		}
 		var auto []source.ColumnInfo
 		validColumns := true
-		for i, c := range t.Info.Columns {
+		for _, c := range t.Info.Columns {
 			registerName("column:"+t.Info.TableName, m.objName(c.Name), t.Info.TableName+"."+c.Name)
-			if (strings.EqualFold(c.DataType, "numeric") || strings.EqualFold(c.DataType, "decimal")) && c.Precision > 65 {
-				mapped := c
-				mapped.Precision = 65
-				if _, err := typemap.PGToMySQLChecked(mapped); err == nil {
-					p.Issues = append(p.Issues, CompatibilityIssue{
-						Object: ref, Severity: "warning",
-						Reason:     fmt.Sprintf("列 %s: numeric(%d,%d) 将映射为 DECIMAL(65,%d)，保留小数位；实际数据在复制时逐值校验", c.Name, c.Precision, c.Scale, c.Scale),
-						Suggestion: fmt.Sprintf("目标最多容纳 %d 位整数、%d 位小数；默认值超限将阻止预检；实际数据超限会在复制时停止，已提交批次可能保留，后续业务写入也须遵守此范围", 65-c.Scale, c.Scale),
-					})
-					c = mapped
-					t.Info.Columns[i] = mapped
-				}
-			}
 			typ, e := typemap.PGToMySQLChecked(c)
 			if e != nil {
 				p.add(ref, "列 "+c.Name+": "+e.Error(), true)
@@ -573,15 +620,13 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 					if skip {
 						continue
 					}
-					copy := mappedPGIndex(idx, m.objName)
-					p.Objects = append(p.Objects, PlannedObject{idxRef(idx), copy.IndexName, "index", dia.IndexStatements(p.Target.Database, copy)})
+					p.Objects = append(p.Objects, m.planPGMySQLIndex(idx, p.Target.Database, dia))
 				}
 			}
 		} else if m.cfg.objectMode() {
 			for _, idx := range t.Indexes {
 				if m.wantPGObject(idxRef(idx).Kind) {
-					copy := mappedPGIndex(idx, m.objName)
-					p.Objects = append(p.Objects, PlannedObject{idxRef(idx), copy.IndexName, "index", dia.IndexStatements(p.Target.Database, copy)})
+					p.Objects = append(p.Objects, m.planPGMySQLIndex(idx, p.Target.Database, dia))
 				}
 			}
 		}
@@ -652,9 +697,9 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 			}
 		}
 	}
-	if !m.cfg.objectMode() && m.cfg.Content != "data_only" && !viewOnly {
+	if schemaRun {
 		for _, o := range snap.Objects {
-			if o.Table != "" && !selected[o.Table] {
+			if o.Kind == "routine" || o.Table != "" && !selected[o.Table] {
 				continue
 			}
 			if !excluded[pgRef(o)] {
@@ -665,8 +710,16 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	if m.wantPGObject("view") && m.cfg.Content != "data_only" {
 		m.planPGViews(p, selected, excluded, registerName)
 	}
-	if err = m.inspectPGMySQLTarget(ctx, p, w.InspectionDB(), isExisting); err != nil {
-		p.add(ObjectRef{Kind: "target", Name: p.Target.Database}, err.Error(), false)
+	if viewOnly {
+		if err := m.planPGMySQLViewNumericColumns(p, tablesByName); err != nil {
+			return fail(err)
+		}
+	}
+	finishTarget := startPGMySQLPreparationStage(ctx, stageLog, "检查目标库结构及依赖")
+	targetIssues := len(p.Issues)
+	targetErr := m.inspectPGMySQLTarget(ctx, p, w.InspectionDB(), isExisting, stageLog)
+	if targetErr != nil {
+		p.add(ObjectRef{Kind: "target", Name: p.Target.Database}, targetErr.Error(), false)
 	}
 	m.checkPGMySQLTextStructure(p)
 	if m.cfg.Content == "data_only" {
@@ -675,11 +728,21 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 	p.finish()
 	if p.CanStart {
 		if e := m.checkPGMySQLPrivileges(ctx, p, w.InspectionDB()); e != nil {
+			targetErr = e
 			p.add(ObjectRef{Kind: "permission", Name: p.Target.Database}, e.Error(), false)
 			p.finish()
 		}
 	}
+	finishTarget(targetErr, p.Issues[targetIssues:])
+	if stageLog != nil {
+		m.validatePGMySQLNumericRows(ctx, p, stageLog)
+		m.validatePGMySQLPartialUniqueRows(ctx, p, w.InspectionDB(), stageLog)
+		p.finish()
+	}
 	if p.CanStart && !isExisting {
+		finishDefaults := startPGMySQLPreparationStage(ctx, stageLog, "检查字符默认值")
+		defaultIssues := len(p.Issues)
+		var defaultsErr error
 		for {
 			err := validatePGTextDefaults(ctx, p, w.InspectionDB())
 			if err == nil {
@@ -689,6 +752,7 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 			if !m.stopMigrationTask(ctx, err) && errors.As(err, &objectErr) {
 				p.add(objectErr.Object, err.Error(), true)
 			} else {
+				defaultsErr = err
 				p.add(ObjectRef{Kind: "target", Name: p.Target.Database}, err.Error(), false)
 				break
 			}
@@ -697,16 +761,49 @@ func (m *Migrator) PreflightPGMySQL(ctx context.Context) *PGMySQLPreflight {
 				break
 			}
 		}
+		finishDefaults(defaultsErr, p.Issues[defaultIssues:])
 	}
 	p.linkTableDependencies()
 	p.protectTargetDependencies(m)
+	if err := m.removePGMySQLTableDrops(p, func(obj PlannedObject) bool {
+		return !m.cfg.CreateMissingOnly && !p.globalError && !p.objectBlocked(obj.Object)
+	}); err != nil {
+		p.add(ObjectRef{Kind: "metadata", Name: "目标 DDL"}, err.Error(), false)
+	}
 
 	// Stable execution order; dependency order among views is already topological.
 	order := map[string]int{"drop_dependency": 0, "table": 1, "index": 2, "sequence": 3, "check": 4, "foreign_key": 5, "comment": 6, "view": 7}
 	sort.SliceStable(p.Objects, func(i, j int) bool { return order[p.Objects[i].Stage] < order[p.Objects[j].Stage] })
-	p.warn(ObjectRef{Kind: "migration", Name: "迁移前提"}, fmt.Sprintf("停写及停止结构变更期间执行；忽略源排序规则，采用目标配置。新表继承目标数据库 %s / %s，已有表使用各列实际配置", p.Target.TargetCharset, p.Target.TargetCollation))
 	p.finish()
 	return p
+}
+
+func (m *Migrator) pgMySQLSnapshotOptions(tables []string, schemaRun bool) source.PGMySQLSnapshotOptions {
+	options := source.PGMySQLSnapshotOptions{Tables: tables, ReadTriggers: schemaRun}
+	if schemaRun {
+		return options
+	}
+	options.ViewDefinitions = []string{}
+	excludedViews := map[string]bool{}
+	for _, ref := range m.cfg.ExcludedObjects {
+		switch ref.Kind {
+		case "trigger":
+			options.ReadTriggers = true
+		case "view":
+			if ref.Table == "" && ref.Name != "" {
+				excludedViews[ref.Name] = true
+				options.ViewIdentities = append(options.ViewIdentities, ref.Name)
+			}
+		}
+	}
+	if m.cfg.Content != "data_only" {
+		for _, name := range m.cfg.ViewNames {
+			if !excludedViews[name] {
+				options.ViewDefinitions = append(options.ViewDefinitions, name)
+			}
+		}
+	}
+	return options
 }
 
 func mapNames(in []string, name func(string) string) []string {

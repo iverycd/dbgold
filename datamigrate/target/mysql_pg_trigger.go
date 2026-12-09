@@ -168,7 +168,7 @@ func createMySQLPGTrigger(ctx context.Context, w Writer, p mysqltrigger.Plan, ow
 		if !allowReuse {
 			return fmt.Errorf("目标触发器及辅助函数已存在，普通迁移禁止覆盖或接管")
 		}
-		if err = tx.Commit(); err != nil {
+		if err = commitTargetWrite(tx); err != nil {
 			return err
 		}
 		started = true
@@ -206,15 +206,15 @@ func execMySQLPGTriggerOwner(ctx context.Context, tx *sql.Tx, p mysqltrigger.Pla
 		if err := repair.Observe(ctx, s.SQL, "running", nil); err != nil {
 			return rollback(err)
 		}
-		if _, err := tx.ExecContext(ctx, s.SQL); err != nil {
+		if _, err := executeTargetSQL(ctx, tx, s.SQL); err != nil {
 			return rollback(errors.Join(err, repair.Observe(ctx, s.SQL, repairErrorStatus(err), err)))
 		}
 		executed = append(executed, s)
 	}
-	if _, err := tx.ExecContext(ctx, "ALTER FUNCTION "+qualifiedTriggerIdent(p.Schema, p.FunctionName)+"() OWNER TO "+quoteTriggerIdent(p.Owner)); err != nil {
+	if _, err := executeTargetSQL(ctx, tx, "ALTER FUNCTION "+qualifiedTriggerIdent(p.Schema, p.FunctionName)+"() OWNER TO "+quoteTriggerIdent(p.Owner)); err != nil {
 		return rollback(err)
 	}
-	commitErr := tx.Commit()
+	commitErr := commitTargetWrite(tx)
 	status := "succeeded"
 	if commitErr != nil {
 		status = "unknown"
@@ -453,7 +453,7 @@ func executeMySQLPGTriggerRepair(ctx context.Context, w Writer, o repair.Object,
 		for i, q := range o.MySQLPGTrigger.Statements() {
 			if q == e.SQL {
 				out[i].Status = e.Status
-				out[i].Error = e.Error
+				out[i].Error, out[i].DriverError = e.Error, e.DriverError
 				if e.Status == "reused" {
 					out[i].Status = "succeeded"
 				}

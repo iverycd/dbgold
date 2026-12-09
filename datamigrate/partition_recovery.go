@@ -53,12 +53,13 @@ func recoverPartitionRows(ctx context.Context, r source.Reader, w target.Writer,
 	if size <= 0 || size > 20000 {
 		size = 2000
 	}
-	err := reader.StreamPartitionRows(ctx, p.SourceTable, size, func(cols, types []string, rows [][]any) error {
+	pgMySQL := source.IsPGFamily(r.DBType()) && w.DBType() == "mysql"
+	consume := func(cols, types []string, rows [][]any) error {
 		if e := checkRecoveryPageColumns(p, cols); e != nil {
 			return e
 		}
 		var e error
-		if source.IsPGFamily(r.DBType()) && w.DBType() == "mysql" {
+		if pgMySQL {
 			rows, e = convertPGPage(source.PGTable{Info: source.TableDDLInfo{TableName: p.SourceTable, Columns: p.SourceColumns}}, cols, rows)
 			if e != nil {
 				return e
@@ -80,7 +81,13 @@ func recoverPartitionRows(ctx context.Context, r source.Reader, w target.Writer,
 			return progress(*res)
 		}
 		return nil
-	})
+	}
+	var err error
+	if pgMySQL {
+		err = streamPGMySQLPartitionRows(ctx, reader, p.SourceTable, size, p.SourceColumns, consume)
+	} else {
+		err = reader.StreamPartitionRows(ctx, p.SourceTable, size, consume)
+	}
 	if err != nil {
 		return err
 	}

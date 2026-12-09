@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1017,10 +1018,14 @@ public final class BridgeMain {
         if (error instanceof BatchUpdateException) {
             message += " (successful batch entries: " + ((BatchUpdateException) error).getUpdateCounts().length + ")";
         }
-        writeError(requestId, state, code, message);
+        writeError(requestId, state, code, message, findDatabaseDiagnostic(sql));
     }
 
     private void writeError(long requestId, String state, int code, String message) {
+        writeError(requestId, state, code, message, null);
+    }
+
+    private void writeError(long requestId, String state, int code, String message, SQLException diagnostic) {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream body = new DataOutputStream(bytes);
@@ -1031,6 +1036,13 @@ public final class BridgeMain {
             writeString(body, state);
             body.writeInt(code);
             writeString(body, message);
+            // Keep the contextual diagnostic readable by older Go clients.
+            // Newer clients can also read the database exception unmodified.
+            if (diagnostic != null) {
+                writeString(body, diagnostic.getSQLState() == null ? "" : diagnostic.getSQLState());
+                body.writeInt(diagnostic.getErrorCode());
+                writeString(body, safeMessage(diagnostic));
+            }
             writeFrame(bytes.toByteArray());
         } catch (IOException error) {
             System.err.println("Oscar bridge error response failed: " + safeMessage(error));
@@ -1052,6 +1064,25 @@ public final class BridgeMain {
             current = current.getCause();
         }
         return null;
+    }
+
+    private static SQLException findDatabaseDiagnostic(SQLException error) {
+        Set<SQLException> seen = Collections.newSetFromMap(new IdentityHashMap<SQLException, Boolean>());
+        // A batch exception can provide only counts and generic text. Its
+        // next exception commonly carries the actual failed statement.
+        SQLException current = error instanceof BatchUpdateException ? error.getNextException() : error;
+        while (current != null && seen.add(current)) {
+            if (hasDatabaseDiagnostic(current)) return current;
+            current = current.getNextException();
+        }
+        return error != null && hasDatabaseDiagnostic(error) ? error : null;
+    }
+
+    private static boolean hasDatabaseDiagnostic(SQLException error) {
+        if (error.getErrorCode() != 0) return true;
+        String state = error.getSQLState();
+        // The bridge emits these states itself when sessions or batches close.
+        return state != null && !state.isEmpty() && !state.startsWith("08") && !"25000".equals(state) && !"57014".equals(state);
     }
 
     private static String safeMessage(Throwable error) {

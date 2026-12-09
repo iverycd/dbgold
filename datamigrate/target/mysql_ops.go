@@ -55,7 +55,7 @@ func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string,
 	}
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 		w.qualifiedTable(table), strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "))
-	stmt, err := tx.PrepareContext(ctx, insertSQL)
+	stmt, err := prepareTargetWrite(ctx, tx, insertSQL)
 	if err != nil {
 		return err
 	}
@@ -77,11 +77,11 @@ func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string,
 				}
 			}
 		}
-		if _, err := stmt.ExecContext(ctx, conv...); err != nil {
+		if _, err := executeTargetWrite(ctx, stmt, conv...); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return commitTargetWrite(tx)
 }
 
 // convertRow 对一行的每个值按列类型经 ValueConverter 落地为 MySQL 形态。

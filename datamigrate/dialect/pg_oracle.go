@@ -354,7 +354,9 @@ func (d *OracleDialect) pgCreateTableStatements(schema string, info *source.Tabl
 			return nil, fmt.Errorf("表 %s 的列名转大写后冲突: %s", info.TableName, n)
 		}
 		seen[n] = true
-		t, err := typemap.PGToOracleChecked(c, opt.UseNvarchar2, d.CharBytes, d.NCharBytes)
+		t, err := tableColumnType(opt, c, func() (string, error) {
+			return typemap.PGToOracleChecked(c, opt.UseNvarchar2, d.CharBytes, d.NCharBytes)
+		})
 		if err != nil {
 			return nil, err
 		}

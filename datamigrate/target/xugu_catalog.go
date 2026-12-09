@@ -28,7 +28,7 @@ type xuguPhysicalColumn struct {
 	replaceNull bool
 }
 
-func readXuguColumns(ctx context.Context, db *sql.DB, schema, table string) ([]xuguPhysicalColumn, error) {
+func readXuguColumns(ctx context.Context, db repairAlterCatalog, schema, table string) ([]xuguPhysicalColumn, error) {
 	rows, err := db.QueryContext(ctx, xuguColumnCatalog, schema, table)
 	if err != nil {
 		return nil, err

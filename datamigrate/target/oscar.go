@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/valueconv"
 	"dbgold/internal/jdbcbridge"
@@ -94,7 +95,7 @@ func (w *OscarWriter) CopyData(ctx context.Context, table string, columns []stri
 	sql := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", w.dia.QualifyTable(w.schema, table), strings.Join(quoted, ", "), strings.Join(params, ", "))
 	batch, err := w.bridge.BeginBatch(ctx, w.session, sql)
 	if err != nil {
-		return err
+		return failure.TargetDriver(err)
 	}
 	committed := false
 	defer func() {
@@ -113,7 +114,7 @@ func (w *OscarWriter) CopyData(ctx context.Context, table string, columns []stri
 			return nil
 		}
 		if err := w.bridge.AddBatch(ctx, batch, chunk); err != nil {
-			return err
+			return failure.TargetDriver(err)
 		}
 		chunk = chunk[:0]
 		return nil
@@ -144,7 +145,7 @@ func (w *OscarWriter) CopyData(ctx context.Context, table string, columns []stri
 		return err
 	}
 	if err := w.bridge.CommitBatch(ctx, batch); err != nil {
-		return err
+		return failure.TargetDriver(err)
 	}
 	committed = true
 	return nil

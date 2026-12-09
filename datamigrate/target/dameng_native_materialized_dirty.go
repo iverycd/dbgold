@@ -165,12 +165,12 @@ func nativeHistoryTouch(ctx context.Context, conn *sql.Conn, schema string, stat
 			}
 		}()
 		if present {
-			if _, err := conn.ExecContext(ctx, p.drop); err != nil {
+			if _, err := executeTargetSQL(ctx, conn, p.drop); err != nil {
 				return err
 			}
 		}
 	}
-	result, err := conn.ExecContext(ctx, p.update)
+	result, err := executeTargetSQL(ctx, conn, p.update)
 	if err != nil {
 		return err
 	}

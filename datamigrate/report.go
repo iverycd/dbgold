@@ -6,6 +6,7 @@ import (
 
 	"dbgold/datamigrate/damengnative"
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/target"
 	"dbgold/datamigrate/validation"
 	"dbgold/datamigrate/valueconv"
@@ -24,6 +25,7 @@ type ObjectResult struct {
 	DDL           string                       `json:"ddl"`
 	SourceDDL     string                       `json:"source_ddl,omitempty"` // Source definition for reference, never executable target SQL.
 	Error         string                       `json:"error"`
+	DriverError   *failure.DriverError         `json:"driver_error,omitempty"`
 	CommittedRows int64                        `json:"committed_rows,omitempty"`
 	FailedPage    int                          `json:"failed_page,omitempty"`
 	SuggestedDDL  string                       `json:"suggested_ddl,omitempty"`
@@ -32,7 +34,7 @@ type ObjectResult struct {
 }
 
 func objectResultForError(name, ddl string, err error) ObjectResult {
-	result := ObjectResult{Name: name, DDL: ddl, Error: err.Error()}
+	result := (ObjectResult{Name: name, DDL: ddl, Error: err.Error()}).withDriverError(err)
 	var issue *dialect.DamengColumnNameError
 	if errors.As(err, &issue) {
 		result.DDL = issue.OriginalDDL
@@ -41,6 +43,11 @@ func objectResultForError(name, ddl string, err error) ObjectResult {
 		result.ColumnRenames = issue.ColumnRenames
 	}
 	return result
+}
+
+func (r ObjectResult) withDriverError(err error) ObjectResult {
+	r.DriverError = failure.DriverDiagnostic(err)
+	return r
 }
 
 // CategoryReport 一类对象的迁移统计
@@ -158,10 +165,11 @@ type TableRowCount struct {
 // DataIssue records what failed while the copy or verification stage is known.
 // It supplements the original category counters without changing job outcomes.
 type DataIssue struct {
-	Table       string `json:"table"`
-	TargetTable string `json:"target_table,omitempty"`
-	Kind        string `json:"kind"`
-	Message     string `json:"message,omitempty"`
+	Table       string               `json:"table"`
+	TargetTable string               `json:"target_table,omitempty"`
+	Kind        string               `json:"kind"`
+	Message     string               `json:"message,omitempty"`
+	DriverError *failure.DriverError `json:"driver_error,omitempty"`
 }
 
 const (
@@ -174,6 +182,12 @@ const (
 
 func (r *MigrationReport) addDataIssue(table, target, kind, message string) {
 	r.DataIssues = append(r.DataIssues, DataIssue{Table: table, TargetTable: target, Kind: kind, Message: message})
+}
+
+func (r *MigrationReport) addDataFailure(table, target, kind string, err error) {
+	r.DataIssues = append(r.DataIssues, DataIssue{
+		Table: table, TargetTable: target, Kind: kind, Message: err.Error(), DriverError: failure.DriverDiagnostic(err),
+	})
 }
 
 // Carry a preparation/verification cause across copy routines that also return

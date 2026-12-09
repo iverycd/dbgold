@@ -43,6 +43,13 @@ type BridgeError struct {
 	SQLState string
 	Code     int32
 	Message  string
+	Database *DatabaseDiagnostic
+}
+
+type DatabaseDiagnostic struct {
+	SQLState string
+	Code     int32
+	Message  string
 }
 
 func (e *BridgeError) MigrationFailureScope() string {
@@ -67,6 +74,25 @@ func (e *BridgeError) Error() string {
 		prefix += fmt.Sprintf(" code %d", e.Code)
 	}
 	return prefix + ": " + e.Message
+}
+
+func decodeBridgeError(d *decoder) *BridgeError {
+	state, _ := d.string()
+	code, _ := d.int32()
+	message, err := d.string()
+	if err != nil {
+		return &BridgeError{Message: "malformed error response from Oscar JDBC bridge"}
+	}
+	result := &BridgeError{SQLState: state, Code: code, Message: message}
+	if d.Len() != 0 {
+		state, stateErr := d.string()
+		code, codeErr := d.int32()
+		message, messageErr := d.string()
+		if stateErr == nil && codeErr == nil && messageErr == nil {
+			result.Database = &DatabaseDiagnostic{SQLState: state, Code: code, Message: message}
+		}
+	}
+	return result
 }
 
 type response struct {
@@ -425,13 +451,7 @@ func (m *Manager) readLoop(gen uint64, r io.Reader) {
 		}
 		resp := response{}
 		if status != 0 {
-			state, _ := d.string()
-			code, _ := d.int32()
-			message, msgErr := d.string()
-			if msgErr != nil {
-				message = "malformed error response from Oscar JDBC bridge"
-			}
-			resp.err = &BridgeError{SQLState: state, Code: code, Message: message}
+			resp.err = decodeBridgeError(d)
 		} else {
 			resp.body = make([]byte, d.Len())
 			_, _ = io.ReadFull(d.Reader, resp.body)

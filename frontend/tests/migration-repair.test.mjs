@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { migrationDataIssueUtils } from './helpers/migration-report.mjs'
+import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
@@ -28,9 +29,10 @@ const recoveryDescriptor = parse(readFileSync(new URL('../src/components/TableRe
 const recoveryContext = { exports: {}, require: id => id === 'vue' ? Vue : utils }
 vm.runInNewContext(transpile(compileScript(recoveryDescriptor, { id: 'table-recovery', inlineTemplate: true }).content), recoveryContext)
 const fields = 'records, binding, job, activeAttempt, editing, draftUnits, mappingForm, addColumnMapping, editorVisible, executionSnapshot, executionKey, recoveryVisible, recoveryObject, recoveryForm, recoveryPlan, canRecover, canExecute, stats, addUnit, restoreOriginal, attempts, openEditor, closeEditor, useSuggested, prepareExecute, confirmExecute, saveDraft, openRecovery, reviewRelated, loadPreview, invalidatePreview, confirmRecovery, refresh, refreshHistory, exportHistory, bindingForm, openBinding, saveBinding, summary, focusObject, page, highlightedObjectID, pendingFocus, showAllObjects, repairSection, errorDetailsVisible, errorObjectID, errorDetailRecord, openErrorDetails, closeErrorDetails'
-const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
+const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, copyRepairError, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
 const batchFields = 'selectedObjectIDs, batchPreviewVisible, batchReviewed, batchPreparing, batchRunning, batchItems, batchStopped, batchHasRun, batchError, selectAllFiltered, clearBatchSelection, prepareBatch, confirmBatch, stopBatch, batchIneligibleReason, batchExecutableCount, batchCompletedCount, batchItemStatus, leaveBatchPage, restoreBatchPage'
 const xuguFields = 'xuguLedger, repairBindingReady, xuguDraftReady, canEditTargetDDL, canExecuteTargetDDL'
+const tableTypeFields = 'tableTypeMode, tableTypeOperation, alteringTable, tableAlterReviewed, tableTypeCandidate, savedTableTypeDraft, tableTypeEditAllowed, tableTypeReadOnlyReason, tableTypePreviewNotice, tableTypeEditorAvailable, recoveryBlockedByAlter, tableTypeEntryLabel, tableTypeOutcomeUnknown, tableTypeColumnKey, tableTypeColumns, tableTypeValues, tableTypeMappings, tableTypeSearch, tableTypePage, tableTypePageSize, tableTypeLoading, tableTypeError, tableTypeCatalogFresh, tableTypeReloadObject, retryTableTypeCatalog, tableTypeDisabled, tableTypeMappingEditable, tableTypeMappingError, tableTypeChanges, tableTypeFilteredColumns, tableTypePageColumns, tableTypePreviewUnits, tableTypePreviewStale, tableTypeSavedBindingStale, canGenerateTableTypePlan, canSaveTableTypeDraft, xuguTableTypeBinding, needsBindingConfig, selectTableTypeMode, refreshTableTypePlan, saveTableTypeDraft'
 function panel(props, overrides = {}) {
   const lifecycle = {}, messages = [], scheduled = [], emitted = []
   let uuid = 0
@@ -58,12 +60,30 @@ function panel(props, overrides = {}) {
       throw new Error(`Unexpected import ${id}`)
     },
   }
-  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { ${fields}, ${renderFields}, ${batchFields}, ${xuguFields} };`), context)
+  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { ${fields}, ${renderFields}, ${batchFields}, ${xuguFields}, ${tableTypeFields} };`), context)
   return { ...context.exports, lifecycle, messages, scheduled, emitted }
 }
 const tick = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
 const unit = (id, status, extra = {}) => ({ id, status, sql: `CREATE ${id}`, original_sql: `CREATE ${id}`, selected: true, destructive: false, ...extra })
 const record = (extra = {}) => ({ version: 1, object: { id: 'obj', kind: 'table', name: 'Orders', target_name: 'Orders', schema: 'public', ddl: 'CREATE TABLE Orders (id INT)', status: 'failed', units: [unit('table', 'failed')], dependencies: [], legacy: false, requires_review: false, ...extra } })
+
+test('table type requests have bounded timeouts while ordinary DDL drafts retain the API default', async () => {
+  const calls = []
+  const api = { post: async (...args) => calls.push(args), put: async (...args) => calls.push(args) }
+  const context = { exports: {}, require: () => ({ default: api }) }
+  vm.runInNewContext(transpile(readFileSync(new URL('../src/api/migrationRepair.ts', import.meta.url), 'utf8')), context)
+  const { previewTableTypeRepairPlan, saveRepairDraft } = context.exports
+  const column_types = { id: 'BIGINT' }
+  await previewTableTypeRepairPlan('job/a', 'row b', { version: 1 })
+  await previewTableTypeRepairPlan('job/a', 'row b', { version: 1, column_types })
+  await previewTableTypeRepairPlan('job/a', 'row b', { version: 1, operation: 'alter', column_types })
+  const draft = { mode: 'table_types', version: 1, column_types, plan_fingerprint: 'plan' }
+  await saveRepairDraft('job/a', 'row b', draft)
+  await saveRepairDraft('job/a', 'row b', { ...draft, operation: 'alter' })
+  await saveRepairDraft('job/a', 'row b', { version: 1, mode: 'manual_sql', units: [] })
+  assert.equal(calls[0][0], '/migration/data-migrate/job%2Fa/repairs/row%20b/table-type-plan')
+  assert.deepEqual(calls.map(call => call[2]?.timeout), [35_000, 135_000, 40_000, 135_000, 40_000, undefined])
+})
 
 test('data status text distinguishes import outcomes and preserves unfamiliar statuses', () => {
   const cases = [
@@ -108,6 +128,26 @@ test('repair history labels table structure and data separately and exports each
     assert.equal(history.match(new RegExp(`数据：${expected}`, 'g'))?.length, 1)
     assert.doesNotMatch(history, /表结构：|数据状态：|：待修复/)
   }
+})
+
+test('repair history keeps the migration driver error and each later attempt without repeating nested diagnostics', () => {
+  const original = { message: 'original driver rejection', code: '1064' }
+  const latest = { message: 'latest failed write\n  with context', sql_state: '22003', detail: 'raw value' }
+  const table = record({ original_error: 'original create failed', original_driver_error: original, error: 'later write failed', units: [unit('create', 'failed', { error: 'original create failed', driver_error: original })] })
+  const attempt = {
+    id: 'a', object_id: table.object.id, kind: 'recovery', status: 'failed', error: '接续失败', driver_error: latest,
+    units: [unit('insert', 'failed', { error: '写入失败', driver_error: latest })],
+    result: { status: 'failed', committed_rows: 3, source_rows: 5, target_rows: 3, error: '部分写入失败', driver_error: latest },
+  }
+  const result = utils.formatRepairHistory([table], [attempt]).join('\n')
+  assert.equal(result.match(/original driver rejection/g)?.length, 1)
+  assert.equal(result.match(/latest failed write/g)?.length, 1)
+  assert.match(result, /已提交 3 行；源 5 行 \/ 目标 3 行/)
+  assert.match(result, /latest failed write\n  with context\nSQLSTATE：22003\nDETAIL：raw value/)
+  assert.equal(utils.repairAttemptErrors(attempt).length, 0)
+  const noUnitError = utils.repairAttemptErrors({ ...attempt, units: [] })
+  assert.equal(noUnitError.length, 1)
+  assert.equal(noUnitError[0].driver, latest)
 })
 
 test('pure row-count differences are actionable review items and the original numbers survive recovery', async () => {
@@ -329,6 +369,7 @@ async function renderPanel({ inspectRecovery, inspectEditor, ...p }, onRender, o
     render(...args) { const tree = render.apply(this, args); onRender?.(tree); return tree },
   })
   app.component('TableRecoveryModal', recoveryContext.exports.default)
+  app.component('MigrationOriginalError', MigrationOriginalError)
   const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
   for (const name of ['a-textarea', 'a-space', 'a-pagination', 'a-button', 'a-alert', 'a-spin', 'a-select', 'a-option', 'a-input-search', 'a-collapse', 'a-collapse-item', 'a-checkbox', 'a-form', 'a-form-item', 'a-input', 'a-input-number', 'a-switch']) app.component(name, passthrough)
   app.component('a-tooltip', { props: ['trigger'], setup: (props, { slots }) => () => {
@@ -1156,6 +1197,331 @@ test('rendered manual repair shows its entry and editor while keeping source def
     p.records.value = [] // Inspect diagnostic controls without the table's explanatory batch text.
     const diagnostic = await renderPanel(p)
     for (const label of ['添加执行单元', '保存草稿', '保存并执行']) assert.ok(!diagnostic.includes(label), label)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('failed table without original DDL previews, saves and executes the revised column types', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const failed = record({ table_type_editable: true, ddl: '', units: [], original_error: '不能将含小数的 NUMERIC 写入 INT' })
+    const sql = 'CREATE TABLE Orders (weight DECIMAL(18,4))'
+    const columns = [{ source_name: 'ReferenceWeight', source_type: 'NUMERIC', target_name: 'referenceweight', target_type: 'INT' }]
+    const generated = [unit('create', 'pending', { sql, original_sql: sql })]
+    const previewRequests = []
+    let saved = failed, saveRequest, executeRequest
+    const attempt = { id: 'table-type-attempt', kind: 'ddl', object_id: 'obj', status: 'running', units: generated }
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => repairList([saved]),
+      previewTableTypeRepairPlan: async (_job, _object, request) => {
+        previewRequests.push(JSON.parse(JSON.stringify(request)))
+        return { data: { version: request.version, columns, units: request.column_types ? generated : [], fingerprint: request.column_types ? 'preview' : undefined } }
+      },
+      saveRepairDraft: async (_job, _object, request) => {
+        saveRequest = JSON.parse(JSON.stringify(request))
+        saved = { version: 2, object: { ...failed.object, status: 'draft', units: generated, table_type_plan: { column_types: saveRequest.column_types, binding_version: 1 }, column_mapping: saveRequest.column_mapping } }
+        return { data: saved }
+      },
+      executeRepair: async (_job, _object, request) => {
+        executeRequest = JSON.parse(JSON.stringify(request))
+        return { data: attempt }
+      },
+      getRepairAttempt: async () => ({ data: attempt }),
+    }))
+    await tick()
+    p.openEditor(failed)
+    await tick()
+    assert.deepEqual(previewRequests, [{ version: 1 }])
+    const html = await renderPanel(p)
+    assert.match(html, /目标列类型/)
+    assert.match(html, /ReferenceWeight/)
+    assert.match(html, /不能将含小数的 NUMERIC 写入 INT/)
+    assert.doesNotMatch(html, /<textarea/)
+    p.tableTypeSearch.value = 'invalid'
+    await tick()
+    assert.match(await renderPanel(p), /没有匹配的列/)
+    p.tableTypeSearch.value = ''
+
+    p.tableTypeValues.value.ReferenceWeight = 'DECIMAL(18,4)'
+    assert.equal(p.canExecute.value, false)
+    await p.refreshTableTypePlan(true)
+    assert.equal(p.canExecute.value, true)
+    p.tableTypeMappings.value.ReferenceWeight = 'weight'
+    assert.equal(p.canExecute.value, false)
+    assert.match(await renderPanel(p), /列设置已更改/)
+    await p.refreshTableTypePlan(true)
+    assert.match(await renderPanel(p), /CREATE TABLE Orders \(weight DECIMAL\(18,4\)\)/)
+    await p.saveTableTypeDraft()
+    assert.deepEqual(saveRequest, {
+      version: 1, mode: 'table_types', reviewed: true, column_mapping: { ReferenceWeight: 'weight' },
+      column_types: { ReferenceWeight: 'DECIMAL(18,4)' }, plan_fingerprint: 'preview',
+    })
+    assert.equal(executeRequest, undefined)
+    p.closeEditor()
+    columns[0].target_name = 'weight'
+    p.openEditor(saved)
+    await tick()
+    assert.equal(p.tableTypeValues.value.ReferenceWeight, 'DECIMAL(18,4)')
+    assert.equal(p.canExecute.value, true)
+    p.binding.value.version = 2
+    assert.equal(p.canExecute.value, false)
+    assert.match(await renderPanel(p), /连接绑定已更改/)
+    p.binding.value.version = 1
+    await p.prepareExecute()
+    assert.deepEqual(executeRequest, { version: 2, request_id: 'uuid-2', confirmed: true })
+    assert.equal(p.executionSnapshot.value[0].sql, sql)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('an existing target uses catalog column names and requires explicit confirmation before ALTER', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const existing = record({ diagnostic_only: true, table_type_editable: true, table_alter_editable: true, ddl: '', units: [], data_status: 'failed', original_error: 'original preflight failure' })
+    const sql = 'ALTER TABLE public."Orders" ALTER COLUMN "LocalWeight" TYPE DECIMAL(18,4)'
+    const columns = [
+      { source_name: 'WeightInSource', source_type: 'NUMERIC', target_name: 'Weight', target_type: 'INT' },
+      { source_name: '', source_type: '', target_name: 'LocalWeight', target_type: 'SMALLINT' },
+    ]
+    const generated = [unit('alter', 'pending', { sql, original_sql: sql })]
+    const previewRequests = []
+    let saved = existing, saveRequest, executeRequest
+    const attempt = { id: 'alter-attempt', kind: 'table_type_alter', object_id: 'obj', status: 'succeeded', units: generated }
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => {
+        const response = repairList([saved])
+        if (!executeRequest) response.data.binding.configured = false // ALTER can use a verified target-only binding.
+        return response
+      },
+      previewTableTypeRepairPlan: async (_job, _object, request) => {
+        previewRequests.push(JSON.parse(JSON.stringify(request)))
+        return { data: { version: request.version, operation: 'alter', columns, units: request.column_types ? generated : [], fingerprint: request.column_types ? 'preview' : undefined } }
+      },
+      saveRepairDraft: async (_job, _object, request) => {
+        saveRequest = JSON.parse(JSON.stringify(request))
+        saved = { version: 2, object: { ...existing.object, table_alter_plan: { status: 'draft', object_version: 2, column_types: saveRequest.column_types, units: generated } } }
+        return { data: saved }
+      },
+      executeRepair: async (_job, _object, request) => {
+        executeRequest = JSON.parse(JSON.stringify(request))
+        columns[1].target_type = 'DECIMAL(18,4)'
+        saved = { version: 3, object: { ...saved.object, table_alter_plan: { ...saved.object.table_alter_plan, status: 'succeeded', units: [unit('alter', 'succeeded', { sql })] }, applied_target_column_types: { LocalWeight: 'DECIMAL(18,4)' } } }
+        return { data: attempt }
+      },
+      getRepairAttempt: async () => ({ data: attempt }),
+    }))
+    await tick()
+    p.openEditor(existing)
+    await tick()
+    assert.deepEqual(previewRequests[0], { version: 1 })
+    assert.equal(p.alteringTable.value, true)
+    assert.equal(p.tableTypeMappingEditable.value, false)
+    assert.match(await renderPanel(p), /调整已有目标表的列类型[^]*当前类型[^]*LocalWeight[^]*SMALLINT/)
+
+    p.tableTypeValues.value.LocalWeight = 'DECIMAL(18,4)'
+    await p.refreshTableTypePlan(true)
+    assert.deepEqual(previewRequests[1], { version: 1, operation: 'alter', column_types: { LocalWeight: 'DECIMAL(18,4)' } })
+    assert.match(await renderPanel(p), /确认类型转换可能造成舍入或截断/)
+    await p.prepareExecute()
+    assert.equal(executeRequest, undefined)
+    p.tableAlterReviewed.value = true
+    assert.equal(p.canExecute.value, true)
+    assert.equal(await p.saveTableTypeDraft(), true)
+    assert.deepEqual(saveRequest, { mode: 'table_types', operation: 'alter', version: 1, reviewed: true, column_types: { LocalWeight: 'DECIMAL(18,4)' }, plan_fingerprint: 'preview' })
+    assert.equal(saved.object.status, 'failed')
+    assert.deepEqual(saved.object.units, [])
+    p.closeEditor()
+    p.openEditor(saved)
+    await tick()
+    assert.equal(p.canExecute.value, false)
+    p.tableAlterReviewed.value = true
+    assert.equal(p.canExecute.value, true)
+    await p.prepareExecute()
+    assert.deepEqual(executeRequest, { operation: 'alter', version: 2, request_id: 'uuid-1', confirmed: true })
+    assert.equal(p.executionSnapshot.value[0].sql, sql)
+    assert.equal(p.editorVisible.value, true)
+    assert.equal(p.canExecute.value, false)
+    assert.equal(p.tableTypeColumns.value[1].target_type, 'DECIMAL(18,4)')
+    assert.match(await renderPanel(p), /已应用/)
+    assert.match(await renderPanel(p), /接续迁移/)
+    p.openRecovery(saved)
+    assert.equal(p.recoveryVisible.value, true)
+    assert.match(utils.formatRepairHistory([saved], [attempt]).join('\n'), /已应用目标类型：LocalWeight DECIMAL\(18,4\)[^]*列类型调整/)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('a catalog timeout is recoverable in the modal and a fresh read retains edits to existing columns', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const failed = record({ table_type_editable: true })
+    const columns = [
+      { source_name: 'id', source_type: 'INTEGER', target_name: 'id', target_type: 'INT' },
+      { source_name: 'removed', source_type: 'NUMERIC', target_name: 'removed', target_type: 'INT' },
+    ]
+    let reads = 0
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => repairList([failed]),
+      previewTableTypeRepairPlan: async () => {
+        reads++
+        if (reads === 1) throw Object.assign(new Error('timeout of 30000ms exceeded'), { code: 'ECONNABORTED' })
+        if (reads === 3) throw { response: { status: 504, data: { error: '连接目标库超时，请重试。' } } }
+        return { data: { version: 1, operation: 'create', columns: reads === 4 ? columns.slice(0, 1) : columns, units: [] } }
+      },
+    }))
+    await tick()
+    p.openEditor(failed)
+    await tick()
+    const html = await renderPanel(p)
+    assert.match(html, /读取列类型超时[^]*重试读取列类型[^]*核对连接/)
+    assert.doesNotMatch(html, /timeout of 30000ms/)
+    assert.equal(p.canExecute.value, false)
+    await p.retryTableTypeCatalog()
+    assert.equal(p.tableTypeCatalogFresh.value, true)
+    assert.equal(p.tableTypeColumns.value.length, 2)
+    p.tableTypeMappings.value.id = 'new_id'
+    p.tableTypeValues.value.id = 'BIGINT'
+    p.tableTypeValues.value.removed = 'DECIMAL(18,4)'
+    await p.retryTableTypeCatalog()
+    assert.equal(p.tableTypeCatalogFresh.value, false)
+    assert.equal(p.canGenerateTableTypePlan.value, false)
+    assert.match(await renderPanel(p), /连接目标库超时/)
+    await p.retryTableTypeCatalog()
+    assert.equal(p.tableTypeValues.value.id, 'BIGINT')
+    assert.equal(p.tableTypeMappings.value.id, 'new_id')
+    assert.equal('removed' in p.tableTypeValues.value, false)
+    assert.match(await renderPanel(p), /部分列已不存在/)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('a stale catalog version reloads the repair record before making another request', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const initial = record({ table_type_editable: true }), latest = { ...initial, version: 2 }
+    let reads = 0
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => repairList([reads ? latest : initial]),
+      previewTableTypeRepairPlan: async (_job, _object, { version }) => {
+        reads++
+        if (version === 1) throw { response: { status: 409 } }
+        return { data: { version, operation: 'create', columns: [{ source_name: 'id', source_type: 'INTEGER', target_name: 'id', target_type: 'INT' }], units: [] } }
+      },
+    }))
+    await tick()
+    p.openEditor(initial)
+    await tick()
+    assert.match(await renderPanel(p), /重新加载修复对象/)
+    await p.retryTableTypeCatalog()
+    await tick()
+    assert.equal(reads, 2)
+    assert.equal(p.editing.value.version, 2)
+    assert.equal(p.tableTypeCatalogFresh.value, true)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('an uncertain ALTER opens the current target catalog read-only and a failed ALTER requires a fresh plan', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const previous = { column_types: { id: 'BIGINT' }, units: [unit('alter', 'failed', { sql: 'ALTER TABLE Orders ALTER COLUMN id TYPE BIGINT' })] }
+    const unknown = record({ table_alter_plan: { ...previous, status: 'unknown', error: 'driver disconnected' } })
+    const failed = record({ table_alter_plan: { ...previous, status: 'failed' }, table_alter_editable: true })
+    let reads = 0
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => repairList([unknown]),
+      previewTableTypeRepairPlan: async () => {
+        reads++
+        return { data: { version: 1, operation: 'alter', columns: [{ source_name: '', source_type: '', target_name: 'id', target_type: 'SMALLINT' }], units: [] } }
+      },
+    }))
+    await tick()
+    assert.match(await renderPanel(p), /查看目标列/)
+    p.openEditor(unknown)
+    await tick()
+    assert.equal(reads, 1)
+    assert.equal(p.tableTypeDisabled.value, true)
+    const html = await renderPanel(p)
+    assert.match(html, /上次类型调整的执行结果未知[^]*driver disconnected[^]*SMALLINT/)
+    assert.doesNotMatch(html, /生成调整 SQL|执行类型调整|保存草稿/)
+    p.openRecovery(unknown)
+    assert.equal(p.recoveryVisible.value, false)
+
+    p.openEditor(failed)
+    await tick()
+    assert.equal(p.canGenerateTableTypePlan.value, true)
+    assert.equal(p.canExecute.value, false)
+    assert.match(await renderPanel(p), /上次调整失败，请根据当前列类型重新生成调整 SQL/)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('table-type preview ignores closed editors and restores an archived hand-written draft', async () => {
+  const scope = Vue.effectScope()
+  try {
+    let resolveOld
+    const recordWithPlan = record({
+      table_type_editable: true, table_type_plan: { column_types: { id: 'BIGINT' } },
+      table_type_manual_draft: { units: [unit('manual', 'pending', { sql: 'CREATE TABLE Orders (historical INT)' })], column_mapping: { id: 'historical' } },
+    })
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      listRepairs: async () => repairList([]),
+      previewTableTypeRepairPlan: (_job, id, request) => id === 'old' ? new Promise(resolve => { resolveOld = resolve }) : Promise.resolve({
+        data: { version: request.version, columns: [{ source_name: 'id', source_type: 'INT', target_name: 'id', target_type: 'INT' }], units: [] },
+      }),
+    }))
+    await tick()
+    p.openEditor(record({ id: 'old', table_type_editable: true }))
+    p.closeEditor()
+    p.openEditor(recordWithPlan)
+    await tick()
+    resolveOld({ data: { version: 1, columns: [{ source_name: 'old column' }], units: [] } })
+    await tick()
+    assert.equal(p.tableTypeColumns.value[0].source_name, 'id')
+    p.tableTypeValues.value.id = 'DECIMAL(12,2)'
+    p.selectTableTypeMode(false)
+    assert.equal(p.draftUnits.value[0].sql, 'CREATE TABLE Orders (historical INT)')
+    assert.equal(p.mappingForm.values.id, 'historical')
+    assert.match(await renderPanel(p), /CREATE TABLE Orders \(historical INT\)/)
+    p.selectTableTypeMode(true)
+    assert.equal(p.tableTypeValues.value.id, 'DECIMAL(12,2)')
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('Xugu structured table repair binds the original source for preview and keeps column names read-only', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const failed = record({ table_type_editable: true, xugu_manual_ddl_editable: true, ddl: '', units: [] })
+    let request
+    const p = scope.run(() => panel({ jobID: 'job' }, {
+      getDataMigrationJob: async () => ({ data: { status: 'failed', src_db_type: 'mysql', dst_db_type: 'xugu' } }),
+      listRepairs: async () => ({
+        data: { objects: [failed], binding: { configured: !!request, legacy: true, src_conn_id: request?.src_conn_id, dst_conn_id: 9, target_schema: 'public' } },
+      }),
+      listConnections: async () => ({ data: [{ id: 1, db_type: 'mysql' }, { id: 9, db_type: 'xugu' }] }),
+      bindRepairConnections: async (_job, params) => { request = JSON.parse(JSON.stringify(params)); return { data: {} } },
+      previewTableTypeRepairPlan: async () => {
+        if (!request) throw new Error('请绑定原 MySQL 源连接')
+        return { data: { version: 1, columns: [{ source_name: 'id', source_type: 'INT', target_name: 'ID', target_type: 'INTEGER' }], units: [] } }
+      },
+    }))
+    await tick()
+    p.openEditor(failed)
+    await tick()
+    assert.match(await renderPanel(p), /请绑定原 MySQL 源连接/)
+    await p.openBinding()
+    p.bindingForm.src_conn_id = 1
+    p.bindingForm.config.Content = 'both'
+    assert.match(await renderPanel(p), /源连接（生成建表计划时使用）/)
+    await p.saveBinding()
+    await tick()
+    assert.equal(request.src_conn_id, 1)
+    assert.equal(request.config.Content, 'both')
+    assert.equal('source_database' in request, false)
+    assert.equal('source_schema' in request, false)
+    assert.equal(p.tableTypeColumns.value.length, 1)
+    assert.equal(p.tableTypeMappingEditable.value, false)
     p.lifecycle.unmount()
   } finally { scope.stop() }
 })

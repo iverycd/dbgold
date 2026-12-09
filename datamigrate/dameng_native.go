@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
 )
 
@@ -606,7 +607,7 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 			}
 			report.addRowCount(name, t.Name, TableRowCount{Table: name, Src: t.Rows, Dst: dstRows, Match: err == nil}, readErr, detail)
 		} else {
-			report.addDataIssue(name, t.Name, copyError, err.Error())
+			report.addDataFailure(name, t.Name, copyError, err)
 			// Native reports have always retained a row entry for a failed copy.
 			report.RowCounts = append(report.RowCounts, TableRowCount{Table: name, Src: t.Rows, Dst: dstRows})
 		}
@@ -614,7 +615,7 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 			states[t.ObjectID] = nativeObjectFailure("execute", err)
 			m.blockMigrationTable(name, "execute", err)
 			report.Data.Failed++
-			report.Data.Items = append(report.Data.Items, ObjectResult{Name: name, TargetName: t.Name, Stage: "execute", Error: err.Error()})
+			report.Data.Items = append(report.Data.Items, (ObjectResult{Name: name, TargetName: t.Name, Stage: "execute", Error: err.Error()}).withDriverError(err))
 			m.log.Errorf("复制 [%s] 失败: %v", name, err)
 		} else {
 			report.Data.Success++
@@ -858,6 +859,10 @@ func nativeSourceTable(t damengnative.Table) string {
 }
 
 func copyDamengNativeTable(ctx context.Context, r damengnative.Reader, w damengnative.Writer, t damengnative.Table, targetSchema string, pageSize int, progress func(int64) error) (int64, error) {
+	return copyDamengNativeTableWithTypes(ctx, r, w, t, targetSchema, pageSize, nil, progress)
+}
+
+func copyDamengNativeTableWithTypes(ctx context.Context, r damengnative.Reader, w damengnative.Writer, t damengnative.Table, targetSchema string, pageSize int, targetTypes map[string]source.ColumnInfo, progress func(int64) error) (int64, error) {
 	var err error
 	targetTable := t
 	targetTable.Schema = targetSchema
@@ -869,6 +874,11 @@ func copyDamengNativeTable(ctx context.Context, r damengnative.Reader, w damengn
 		targetTable.Columns[i].SQLType, _, err = damengnative.RewriteSchema(c.SQLType, t.Schema, targetSchema)
 		if err != nil {
 			return 0, err
+		}
+		if revised, ok := targetTypes[c.Name]; ok {
+			targetTable.Columns[i].SQLType = revised.FormattedType
+			targetTable.Columns[i].DataType = revised.DataType
+			targetTable.Columns[i].Precision, targetTable.Columns[i].Scale = revised.Precision, revised.Scale
 		}
 		targetTable.Columns[i].DefaultSQL, _, err = damengnative.RewriteSchema(c.DefaultSQL, t.Schema, targetSchema)
 		if err != nil {

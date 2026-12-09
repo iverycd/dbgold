@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/pgoracle"
 	"dbgold/datamigrate/repair"
 )
@@ -65,13 +66,13 @@ func executePGOracleSequenceRepair(ctx context.Context, w Writer, obj repair.Obj
 	if exists && (!calibration || out[0].Status == "succeeded") {
 		// This is a read-only identity/definition proof, never CREATE OR REPLACE
 		// and never a NEXTVAL that could advance an already-successful object.
-		out[0].Status, out[0].Error, out[0].Selected = "succeeded", "", false
+		out[0].Status, out[0].Error, out[0].Selected, out[0].DriverError = "succeeded", "", false, nil
 		return out, persist()
 	}
 	if !out[0].Selected {
 		return out, fmt.Errorf("未选择执行步骤")
 	}
-	out[0].Status, out[0].Error = "running", ""
+	out[0].Status, out[0].Error, out[0].DriverError = "running", "", nil
 	if err := persist(); err != nil {
 		out[0].Status = "pending"
 		return out, fmt.Errorf("保存执行前状态失败，未执行 SQL: %w", err)
@@ -79,6 +80,7 @@ func executePGOracleSequenceRepair(ctx context.Context, w Writer, obj repair.Obj
 	err := ow.ExecutePGOracleStatements(ctx, obj.Kind, obj.TargetName, []dialect.Statement{{SQL: out[0].SQL}})
 	if err != nil {
 		out[0].Status, out[0].Error = repairErrorStatus(err), err.Error()
+		out[0].DriverError = failure.DriverDiagnostic(err)
 		return out, errors.Join(err, persist())
 	}
 	if obj.Kind == "sequence" {
@@ -91,7 +93,7 @@ func executePGOracleSequenceRepair(ctx context.Context, w Writer, obj repair.Obj
 		// identity with the successful unit before another repair may proceed.
 		p.Identity = identity
 	}
-	out[0].Status, out[0].Error, out[0].Selected = "succeeded", "", false
+	out[0].Status, out[0].Error, out[0].Selected, out[0].DriverError = "succeeded", "", false, nil
 	if err := persist(); err != nil {
 		out[0].Status, out[0].Error = "unknown", err.Error()
 		return out, fmt.Errorf("SQL 已执行但保存对象身份/结果失败: %w", err)

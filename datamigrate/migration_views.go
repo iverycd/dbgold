@@ -299,6 +299,8 @@ func (m *Migrator) migrateIndependentViews(ctx context.Context, views []source.V
 				if prepared, prepareErr := m.preparedMigrationView(ctx, v); prepareErr == nil {
 					result.DDL = dialect.JoinSQL(m.writer.Dialect().ViewStatements(m.cfg.TargetSchema, prepared))
 				}
+			} else {
+				result = result.withDriverError(err)
 			}
 			m.attachSQLServerViewIssue(&result, v, err)
 			m.blockMigrationObject(ObjectRef{Kind: "view", Name: v.ViewName}, err)

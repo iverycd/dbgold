@@ -22,8 +22,9 @@
           <span>原始报告记录失败</span>
           <div class="report-failure-stat">
             <strong :class="{ 'report-danger': failedCount > 0 }">{{ failedCount }}</strong>
-            <a-button v-if="failedCount > 0" type="text" size="mini" @click="showOriginalFailures">查看失败原因</a-button>
+            <a-button v-if="failedCount > 0 || preparationFailures.length" type="text" size="mini" @click="showOriginalFailures">查看失败原因</a-button>
           </div>
+          <small v-if="preparationFailures.length" class="report-danger">迁移准备问题 {{ preparationFailures.length }} 项，需要处理</small>
         </div>
         <div><span>行数不一致</span><strong :class="{ 'row-count-mismatch': rowSummary.mismatched > 0 }">{{ rowSummary.checked ? rowSummary.mismatched : '—' }}</strong></div>
         <div><span>数据内容校验</span><strong :class="{ 'report-danger': dataValidationNeedsAttention(report.dataValidation) }">{{ dataValidationLabel(report.dataValidation) }}</strong></div>
@@ -48,6 +49,10 @@
       <a-tabs v-model:active-key="activeTab" :lazy-load="false" :destroy-on-hide="false">
         <!-- ===== 迁移概览 ===== -->
         <a-tab-pane key="overview" title="迁移概览">
+          <a-alert v-if="preparationFailures.length" type="error" class="row-notice">
+            迁移准备报错 {{ preparationFailures.length }} 项
+            <a-button type="text" size="mini" @click="showOriginalFailures">查看原始报错</a-button>
+          </a-alert>
           <a-alert v-if="rowIssueCount" type="warning" class="row-notice">
             {{ rowSummary.text }}
             <a-button type="text" size="mini" @click="showRowDifference()">{{ rowSummary.mismatched ? '查看行数差异' : '查看行数校验' }}</a-button>
@@ -58,8 +63,8 @@
             :pagination="{ pageSize: 10 }"
             :scroll="{ x: 600 }"
             size="small"
-            :row-class="record => record.autoIncrementItems?.length || (record.isCompatibility || record.failed > 0) && record.items?.length > 0 ? '' : 'report-row-no-details'"
-            :expandable="{ icon: (_, record) => record.autoIncrementItems?.length || (record.isCompatibility || record.failed > 0) && record.items?.length > 0 ? undefined : null }"
+            :row-class="record => overviewRowHasDetails(record) ? '' : 'report-row-no-details'"
+            :expandable="{ icon: (_, record) => overviewRowHasDetails(record) ? undefined : null }"
           >
             <template #columns>
               <a-table-column title="对象类型" data-index="label" :width="120" />
@@ -119,7 +124,7 @@
                   </template>
                   <div v-if="item.table" class="failure-context">所属表：{{ item.table }}</div>
                   <div class="failure-context">失败阶段：{{ item.stageLabel }}</div>
-                  <div class="failure-error">失败原因：{{ item.error }}</div>
+                  <MigrationOriginalError :error="item.error" :driver-error="item.driver_error" @copy="copyReportText($event, '报错')" />
                   <div v-if="item.showTargetDDL" class="failure-ddl">
                     <template v-if="item.ddl?.trim()">
                       <div class="ddl-header">
@@ -170,6 +175,7 @@
                     </template>
                   </div>
                 </div>
+                <div v-if="record.failed > record.items.length" class="failure-context">另有 {{ record.failed - record.items.length }} 项未保存错误明细，请查看任务执行日志。</div>
               </div>
             </template>
           </a-table>
@@ -211,7 +217,7 @@
             <div class="failure-name">{{ detail.category }} · {{ detail.name }}</div>
             <div v-if="detail.item.table" class="failure-context">所属表：{{ detail.item.table }}</div>
             <div class="failure-context">失败阶段：{{ detail.stageLabel }}</div>
-            <div class="failure-error">{{ detail.item.error?.trim() ? detail.item.error : '报告未保存该对象的错误原文，请查看任务执行日志。' }}</div>
+            <MigrationOriginalError :error="detail.item.error" :driver-error="detail.item.driver_error" @copy="copyReportText($event, '报错')" />
             <details v-for="[label, ddl] in recordedFailureDDL(detail.item)" :key="label" class="source-table-details">
               <summary>{{ label }}</summary>
               <pre class="ddl-code">{{ ddl }}</pre>
@@ -239,13 +245,14 @@ import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
 import { indexMigrationDataIssues, rowCountEntries, summarizeRowCounts } from '@/utils/migrationDataIssues'
 import MigrationRepairPanel from '@/components/MigrationRepairPanel.vue'
+import MigrationOriginalError from '@/components/MigrationOriginalError.vue'
 import MigrationTimingSummary from '@/components/MigrationTimingSummary.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
-import { reportCategories, migrationOverviewRows, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -268,7 +275,7 @@ const repairPanel = ref<InstanceType<typeof MigrationRepairPanel> | null>(null)
 const activeTab = ref('overview')
 const repairSummary = ref<RepairSummary>({ jobID: props.jobID, state: 'loading', repaired: 0, attention: 0 })
 const report = ref<MigrationReport | null>(null)
-const savedPGPreflight = computed(() => migrationPGPreflight(report.value))
+const savedPGPreflight = computed(() => migrationReportPreflightPanel(report.value))
 const timingJob = ref<DataMigrationJob | null>(null)
 const timingLoading = ref(false)
 const timingUnavailable = ref(false)
@@ -331,9 +338,13 @@ async function showRowDifference(table?: string) {
   if (id === props.jobID) await rowPanel.value?.focusTable(table)
 }
 const failedCount = computed(() => tableRows.value.reduce((total, row) => total + (row.isInformational ? 0 : row.failed), 0))
+const preparationFailures = computed(() => report.value ? pgMySQLPreparationFailures(report.value, tableRows.value) : [])
 const originalFailuresVisible = ref(false)
 const originalFailurePage = ref(1)
-const originalFailures = computed(() => originalFailureDetails(tableRows.value))
+const originalFailures = computed(() => [
+  ...preparationFailures.value.map(detail => ({ ...detail, category: '迁移准备问题' })),
+  ...originalFailureDetails(tableRows.value),
+])
 const visibleOriginalFailures = computed(() => originalFailures.value.slice((originalFailurePage.value - 1) * 10, originalFailurePage.value * 10))
 
 function showOriginalFailures() {
@@ -379,7 +390,7 @@ async function loadReport() {
     const res = await getDataMigrationReport(jobID)
     if (request !== reportRequest) return
     report.value = res.data
-    const preflight = migrationPGPreflight(res.data)
+    const preflight = savedPGPreflight.value
     preflightActiveKeys.value = preflight && !preflight.ready ? ['preflight'] : []
     emit('loaded', jobID, res.data)
   } catch (e: any) {
@@ -441,10 +452,12 @@ async function exportReport() {
   }
 }
 
-async function copyDDL(ddl: string) {
+function copyDDL(ddl: string) { return copyReportText(ddl, 'DDL') }
+
+async function copyReportText(value: string, label: string) {
   try {
-    await copyText(ddl)
-    Message.success('DDL 已复制')
+    await copyText(value)
+    Message.success(`${label}已复制`)
   } catch {
     Message.error('复制失败')
   }
@@ -487,12 +500,6 @@ onUnmounted(() => { reportRequest++ })
 .report-repair-summary { margin: -8px 0 20px; color: var(--color-text-2); font-size: 13px; }
 .auto-repair-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding: 8px 12px; margin-bottom: 12px; border-radius: 4px; background: var(--color-fill-1); color: var(--color-text-2); font-size: 13px; }
 .auto-repair-summary strong { color: var(--color-text-1); font-variant-numeric: tabular-nums; }
-.failure-error {
-  color: #f53f3f;
-  margin-bottom: 4px;
-  font-size: 13px;
-  white-space: pre-wrap;
-}
 .failure-suggestion { margin-top: 12px; }
 .failure-source-ddl { margin-top: 12px; }
 .source-table-details { margin-top: 12px; }
@@ -530,7 +537,7 @@ onUnmounted(() => { reportRequest++ })
 .report-danger { color: #dc2626; }
 .row-notice { margin-bottom: 12px; }
 .row-count-mismatch { color: #ff7d00; }
-.failure-error, .failure-name { overflow-wrap: anywhere; }
+.failure-name { overflow-wrap: anywhere; }
 .migration-report-panel :deep(.arco-table-cell) { overflow-wrap: anywhere; }
 /* Arco 2.58 falls back to its default icon for null. Keep the icon contract,
    and remove non-actionable buttons from both pointer and keyboard navigation. */

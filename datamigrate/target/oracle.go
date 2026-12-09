@@ -238,7 +238,7 @@ func (w *OracleWriter) executeView(ctx context.Context, name string, statements 
 	if err := repair.Observe(ctx, query, "running", nil); err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, query)
+	_, err = executeTargetSQL(ctx, conn, query)
 	if err == nil {
 		err = w.validateCreatedView(ctx, conn, name)
 	}
@@ -447,7 +447,7 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, query)
+	stmt, err := prepareTargetWrite(ctx, tx, query)
 	if err != nil {
 		return err
 	}
@@ -514,11 +514,11 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 			// Bind by name so textual placeholder order cannot swap the arrays.
 			args[i] = sql.Named(fmt.Sprintf("p%d", i+1), arrays[i])
 		}
-		if _, err = stmt.ExecContext(ctx, args...); err != nil {
+		if _, err = executeTargetWrite(ctx, stmt, args...); err != nil {
 			return fmt.Errorf("表 %s 页内第 %d–%d 行: %w", table, offset+1, end, err)
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	if err = commitTargetWrite(tx); err != nil {
 		return err
 	}
 	w.mu.Lock()

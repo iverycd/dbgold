@@ -82,7 +82,11 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		c := pgCategory(&report, o.Object.Kind)
 		c.Total++
 		c.Failed++
-		c.Items = append(c.Items, ObjectResult{ObjectKind: o.Object.Kind, Name: o.Object.Name, SourceName: o.Object.Name, Table: o.Object.Table, TargetName: o.Target, TargetSchema: m.cfg.TargetSchema, Stage: stage, DDL: dialect.JoinSQL(o.Statements), SourceDDL: p.sourceDDL[o.Object], Error: e.Error()})
+		item := ObjectResult{ObjectKind: o.Object.Kind, Name: o.Object.Name, SourceName: o.Object.Name, Table: o.Object.Table, TargetName: o.Target, TargetSchema: m.cfg.TargetSchema, Stage: stage, DDL: dialect.JoinSQL(o.Statements), SourceDDL: p.sourceDDL[o.Object], Error: e.Error()}
+		if stage != "dependency" {
+			item = item.withDriverError(e)
+		}
+		c.Items = append(c.Items, item)
 		m.log.Errorf("%s %s [%s]: %v", o.Object.Kind, o.Object.Name, stage, e)
 		if err := m.markPGOracleObjectFailure(p, o, stage, e); err != nil {
 			m.stopMigrationTask(ctx, err)
@@ -211,11 +215,11 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 				}
 				report.addRowCount(ref.Name, rc.Table, rc, countReadError(se, de), detail)
 			} else {
-				report.addDataIssue(ref.Name, m.objName(ref.Name), copyIssueKind(err), err.Error())
+				report.addDataFailure(ref.Name, m.objName(ref.Name), copyIssueKind(err), err)
 			}
 			if err != nil {
 				report.Data.Failed++
-				report.Data.Items = append(report.Data.Items, ObjectResult{Name: ref.Name, Table: ref.Name, TargetName: m.objName(ref.Name), Stage: "execute", CommittedRows: copied, FailedPage: failedPage, Error: fmt.Sprintf("已提交 %d 行；%v", copied, err)})
+				report.Data.Items = append(report.Data.Items, (ObjectResult{Name: ref.Name, Table: ref.Name, TargetName: m.objName(ref.Name), Stage: "execute", CommittedRows: copied, FailedPage: failedPage, Error: fmt.Sprintf("已提交 %d 行；%v", copied, err)}).withDriverError(err))
 				p.blocked[ref] = err
 				m.blockMigrationTable(ref.Name, "data", err)
 				m.log.Errorf("表 %s 数据失败，保留此前提交的 %d 行: %v", ref.Name, copied, err)

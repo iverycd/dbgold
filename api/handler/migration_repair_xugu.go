@@ -96,7 +96,11 @@ func rebindXuguRepairTarget(j *store.DataMigrationJob, b *store.MigrationRepairB
 			return store.ErrRepairConflict
 		}
 		result := tx.Model(&store.MigrationRepairBinding{}).Where("job_id = ? AND version = ?", j.JobID, b.Version).
-			Updates(map[string]any{"dst_conn_id": dst.ID, "target_fingerprint": fingerprint, "version": b.Version + 1})
+			Updates(map[string]any{
+				"dst_conn_id": dst.ID, "target_fingerprint": fingerprint, "version": b.Version + 1,
+				"src_conn_id": b.SrcConnID, "source_fingerprint": b.SourceFingerprint, "source_database": b.SourceDatabase,
+				"configured": b.Configured, "config_json": b.ConfigJSON,
+			})
 		if result.Error != nil {
 			return result.Error
 		}

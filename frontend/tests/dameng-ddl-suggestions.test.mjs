@@ -11,9 +11,16 @@ import { compile } from '@vue/compiler-dom'
 import { renderToString } from '@vue/server-renderer'
 import Arco from '@arco-design/web-vue'
 import { createCompatibilityPanel } from './helpers/compatibility-functions.mjs'
+import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationReportPanel.vue', import.meta.url), 'utf8'))
-const script = ts.transpileModule(`${descriptor.scriptSetup.content}\nexport { report, loading, fetchError, noReport, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary, showRowDifference, rowPanel, preflightActiveKeys, copyDDL, exportReport, activeTab, repairSummary, updateRepairSummary, goToRepair, repairPanel, getFailurePagination, setFailurePage, setFailurePageSize, pagedFailureItems, originalFailuresVisible, originalFailurePage, originalFailures, visibleOriginalFailures, showOriginalFailures, recordedFailureDDL };`, {
+const script = ts.transpileModule(`${descriptor.scriptSetup.content}
+export {
+  report, loading, fetchError, noReport, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary,
+  showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, copyDDL, copyReportText, exportReport, activeTab,
+  repairSummary, updateRepairSummary, goToRepair, repairPanel, getFailurePagination, setFailurePage, setFailurePageSize,
+  pagedFailureItems, originalFailuresVisible, originalFailurePage, originalFailures, visibleOriginalFailures, showOriginalFailures, recordedFailureDDL,
+};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 const renderCode = compile(descriptor.template.content, { mode: 'function', prefixIdentifiers: true }).code
@@ -42,7 +49,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
   const render = vm.runInNewContext(`(function() { ${renderCode} })()`, { Vue })
   const app = Vue.createSSRApp({ setup: () => ({ ...migrationReportUtils, ...p, jobID: 'job-manual-ddl' }), render })
   const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
-  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'icon-download', 'a-spin', 'a-table-column', 'PGMySQLPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
+  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'icon-download', 'a-spin', 'a-table-column', 'PGPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
   app.component('a-tabs', {
     props: ['activeKey', 'lazyLoad', 'destroyOnHide'],
     setup: (props, { slots }) => () => {
@@ -54,6 +61,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
   app.component('a-tab-pane', Arco.TabPane)
   app.component('a-modal', { setup: (_, { slots }) => () => Vue.h('section', { role: 'dialog' }, slots.default?.()) })
   app.component('a-pagination', Arco.Pagination)
+  app.component('MigrationOriginalError', MigrationOriginalError)
   app.component('CompatibilityFunctionsPanel', createCompatibilityPanel(copied))
   app.component('a-space', passthrough)
   app.component('MigrationRepairPanel', { props: ['jobID'], setup: (props, { slots }) => {
@@ -72,7 +80,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
     props: ['data', 'expandable'],
     setup: (props, { slots }) => () => Vue.h('div', (props.data ?? []).flatMap(record => {
       if (!slots['expand-row']) return []
-      assert.equal(props.expandable.icon(null, record), (record.isCompatibility || record.failed > 0) && record.items?.length > 0 ? undefined : null)
+      assert.equal(props.expandable.icon(null, record), record.autoIncrementItems.length || (record.isCompatibility ? record.items.length : record.failed) ? undefined : null)
       return (record.isCompatibility || record.failed > 0) ? slots['expand-row']({ record }) : []
     })),
   })
@@ -109,6 +117,9 @@ test('both failure links open original report errors when repair attention is ze
     h.p.updateRepairSummary({ jobID: 'job-manual-ddl', state: 'ready', repaired: 0, attention: 0 })
     const overview = await renderToString(h.app)
     assert.match(overview, /原始报告记录失败 2 项，[^]*当前无待处理对象/)
+    assert.match(overview, /原始报错[^]*first line\nsecond line/)
+    await h.clicks.find(button => button.label === '复制报错').handler()
+    assert.deepEqual(h.copied, ['first line\nsecond line'])
     for (const label of ['查看失败原因', '查看原始失败原因']) {
       h.clicks.find(button => button.label === label).handler()
       const html = (await renderToString(h.app)).match(/<section role="dialog"[^]*?<\/section>/)[0]
@@ -122,6 +133,24 @@ test('both failure links open original report errors when repair attention is ze
     h.p.report.value.tables.failed = 2
     h.p.showOriginalFailures()
     assert.match(await renderToString(h.app), /表：另有 1 项未保存错误明细，请查看任务执行日志/)
+  } finally { scope.stop() }
+})
+
+test('overview preserves migration context and copies multiline driver diagnostics verbatim', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const h = scope.run(harness)
+    const driver_error = { message: 'out of range\n  signed value', code: '1264', sql_state: '22003', detail: '<referenceweight>\n  decimal value', column: 'referenceweight', hint: 'increase scale' }
+    h.p.report.value = report({ name: 'Orders', stage: 'execute', ddl: '', error: '迁移 Orders 建表失败', driver_error })
+    const overview = await renderToString(h.app)
+    assert.match(overview, /原始报错[^]*迁移 Orders 建表失败/)
+    assert.match(overview, /数据库驱动异常[^]*out of range\n  signed value\n错误码：1264\nSQLSTATE：22003\n列：referenceweight\nDETAIL：&lt;referenceweight&gt;\n  decimal value\nHINT：increase scale/)
+    await h.clicks.find(button => button.label === '复制驱动异常').handler()
+    assert.deepEqual(h.copied, ['out of range\n  signed value\n错误码：1264\nSQLSTATE：22003\n列：referenceweight\nDETAIL：<referenceweight>\n  decimal value\nHINT：increase scale'])
+    h.p.report.value = report({ name: 'Older', stage: 'preflight', ddl: '', error: '只能使用 INT' })
+    const earlier = await renderToString(h.app)
+    assert.match(earlier, /原始报错[^]*只能使用 INT/)
+    assert.doesNotMatch(earlier, /数据库驱动异常/)
   } finally { scope.stop() }
 })
 
@@ -148,6 +177,37 @@ test('original failures page ten at a time and switch to the newly loaded job', 
     assert.equal(h.p.visibleOriginalFailures.value.length, 1)
     assert.equal(h.p.visibleOriginalFailures.value[0].item.error, 'new job error')
   } finally { scope.stop() }
+})
+
+test('history overview expands recorded errors and preserves missing historical errors and preparation errors', async () => {
+  const source = readFileSync(new URL('../src/views/DataMigrationJobDetailView.vue', import.meta.url), 'utf8')
+  const overviewTemplate = parse(source).descriptor.template.content.match(/<a-tab-pane key="overview"[\s\S]*?<\/a-tab-pane>/)[0]
+  const render = vm.runInNewContext(`(function() { ${compile(overviewTemplate, { mode: 'function', prefixIdentifiers: true }).code} })()`, { Vue })
+  const error = 'ERROR 1264 (22003): out of range\nDETAIL: <referenceweight>'
+  const r = report({ name: 'mt_task_design', ddl: 'CREATE TABLE mt_task_design', stage: 'execute', error })
+  r.tables.failed = 2
+  r.preflight = { issues: [{ object: { kind: 'metadata', name: '读取目录' }, severity: 'error', reason: 'permission denied' }] }
+  const categories = migrationReportUtils.reportCategories(r)
+  const app = Vue.createSSRApp({
+    setup: () => ({
+      report: r, rowIssueCount: 0, overviewRows: migrationReportUtils.migrationOverviewRows(categories),
+      preparationFailures: migrationReportUtils.pgMySQLPreparationFailures(r, categories),
+      overviewRowHasDetails: migrationReportUtils.overviewRowHasDetails, focusRepair() {}, copy() {},
+    }),
+    render,
+  })
+  const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
+  for (const name of ['a-tab-pane', 'a-alert', 'a-collapse', 'a-collapse-item', 'a-button', 'a-list-item', 'a-table-column', 'OracleMySQLAutoIncrementPanel', 'CompatibilityFunctionsPanel']) app.component(name, passthrough)
+  app.component('a-list', { props: ['data'], setup: (props, { slots }) => () => props.data.flatMap(item => slots.item({ item })) })
+  app.component('a-table', {
+    props: ['data', 'expandable'],
+    setup: (props, { slots }) => () => props.data.flatMap(record => props.expandable.icon(false, record) === undefined ? slots['expand-row']({ record }) : []),
+  })
+  app.component('MigrationOriginalError', MigrationOriginalError)
+  const html = await renderToString(app)
+  assert.match(html, /mt_task_design[^]*DDL 执行失败[^]*原始报错[^]*ERROR 1264 \(22003\): out of range\nDETAIL: &lt;referenceweight&gt;/)
+  assert.match(html, /1 项未保存错误明细/)
+  assert.match(html, /读取目录[^]*permission denied/)
 })
 
 function memoryRenderer() {
@@ -557,7 +617,7 @@ test('legacy metadata failure explains absent DDL and keeps counting failure eve
     assert.equal(h.p.tableRows.value[0].totalLabel, '未知')
     assert.equal(h.p.tableRows.value[0].failedLabel, '未知')
     assert.equal(h.p.failedCount.value, 1)
-    assert.ok(!h.clicks.some(c => c.label.includes('复制')))
+    assert.deepEqual(h.clicks.filter(c => c.label.includes('复制')).map(c => c.label), ['复制报错'])
     await h.p.exportReport()
     assert.match(await h.downloads[0].text(), /总计 未知\s+成功 0\s+失败 未知/)
   } finally { scope.stop() }

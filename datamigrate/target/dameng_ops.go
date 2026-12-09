@@ -86,7 +86,7 @@ func (w *DaMengWriter) copyData(ctx context.Context, table string, cols, colType
 				retErr = errors.Join(retErr, fmt.Errorf("清理 IDENTITY_INSERT: %w", e))
 			}
 		}()
-		if _, err = tx.ExecContext(ctx, "SET IDENTITY_INSERT "+w.qualifiedTable(table)+" ON"); err != nil {
+		if _, err = executeTargetSQL(ctx, tx, "SET IDENTITY_INSERT "+w.qualifiedTable(table)+" ON"); err != nil {
 			return err
 		}
 	}
@@ -125,16 +125,16 @@ func (w *DaMengWriter) copyData(ctx context.Context, table string, cols, colType
 	}
 
 	if hasIdentity {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET IDENTITY_INSERT %s OFF`, w.qualifiedTable(table))); err != nil {
+		if _, err := executeTargetSQL(ctx, tx, fmt.Sprintf(`SET IDENTITY_INSERT %s OFF`, w.qualifiedTable(table))); err != nil {
 			return err
 		}
 		identityEnabled = false
 	}
-	return tx.Commit()
+	return commitTargetWrite(tx)
 }
 
 func (w *DaMengWriter) writeScalarRows(ctx context.Context, tx *sql.Tx, insertSQL, table string, cols, colTypes []string, rows, oracleRows [][]any) error {
-	stmt, err := tx.PrepareContext(ctx, insertSQL)
+	stmt, err := prepareTargetWrite(ctx, tx, insertSQL)
 	if err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func (w *DaMengWriter) writeScalarRows(ctx context.Context, tx *sql.Tx, insertSQ
 		default:
 			conv = w.convertRow(row, colTypes)
 		}
-		if _, err := stmt.ExecContext(ctx, conv...); err != nil {
+		if _, err := executeTargetWrite(ctx, stmt, conv...); err != nil {
 			if w.srcType == "mysql" {
 				return fmt.Errorf("表 %s 页内第 %d 行: %w", table, rowIndex+1, err)
 			}

@@ -102,6 +102,10 @@ var repairMySQLVisibility = regexp.MustCompile(`(?i)^/\*![0-9]+\s+(?:INVISIBLE|V
 // This delimiter scanner preserves untouched SHOW CREATE bytes. It rejects
 // uncertain lexical forms instead of approximating a whole MySQL grammar.
 func repairMySQLTokens(s string) ([]repairMySQLToken, error) {
+	return scanRepairMySQLTokens(s, false)
+}
+
+func scanRepairMySQLTokens(s string, allowOpaqueTableOptions bool) ([]repairMySQLToken, error) {
 	var out []repairMySQLToken
 	depth := 0
 	for i := 0; i < len(s); {
@@ -116,7 +120,7 @@ func repairMySQLTokens(s string) ([]repairMySQLToken, error) {
 				return nil, fmt.Errorf("SHOW CREATE 注释未闭合")
 			}
 			i += end + 4
-			if !repairMySQLVisibility.MatchString(s[start:i]) {
+			if !repairMySQLVisibility.MatchString(s[start:i]) && !(allowOpaqueTableOptions && depth == 0 && strings.HasPrefix(s[start:i], "/*!")) {
 				return nil, fmt.Errorf("SHOW CREATE 含无法安全保留的扩展注释")
 			}
 			out = append(out, repairMySQLToken{start, i, depth, 'v', s[start:i]})

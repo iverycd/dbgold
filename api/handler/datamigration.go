@@ -157,8 +157,10 @@ func validateDataValidationMode(content string, enabled bool) error {
 }
 
 type startDataMigrationRequest struct {
-	DamengWriteStrategy string `json:"dameng_write_strategy" binding:"omitempty,oneof=row batch"`
-	MySQLReadStrategy   string `json:"mysql_read_strategy" binding:"omitempty,oneof=offset stream"`
+	DamengWriteStrategy     string                               `json:"dameng_write_strategy" binding:"omitempty,oneof=row batch"`
+	MySQLReadStrategy       string                               `json:"mysql_read_strategy" binding:"omitempty,oneof=offset stream"`
+	CreateMissingOnly       bool                                 `json:"create_missing_only"`
+	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
 
 	OverwriteExisting  bool                    `json:"overwrite_existing"`
 	ValidateData       bool                    `json:"validate_data"`
@@ -224,6 +226,10 @@ func StartDataMigration(c *gin.Context) {
 	}
 
 	if err := req.resolveCopyStrategies(srcConn.DBType, dstConn.DBType, req.MigrateContent); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validatePGMySQLMigrationOptions(srcConn.DBType, dstConn.DBType, req.MigrateContent, req.CreateMissingOnly, req.OverwriteExisting, req.PGMySQLNumericOverrides); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -313,8 +319,10 @@ func StartDataMigration(c *gin.Context) {
 	}
 
 	p := migrationParams{
-		DamengWriteStrategy: req.DamengWriteStrategy,
-		MySQLReadStrategy:   req.MySQLReadStrategy,
+		DamengWriteStrategy:     req.DamengWriteStrategy,
+		MySQLReadStrategy:       req.MySQLReadStrategy,
+		CreateMissingOnly:       req.CreateMissingOnly,
+		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
 
 		OverwriteExisting:  req.OverwriteExisting,
 		ValidateData:       req.ValidateData,
@@ -355,8 +363,10 @@ func StartDataMigration(c *gin.Context) {
 
 // migrationParams 承载一次数据迁移所需的全部参数，由单任务请求或批量行构造。
 type migrationParams struct {
-	DamengWriteStrategy string
-	MySQLReadStrategy   string
+	DamengWriteStrategy     string
+	MySQLReadStrategy       string
+	CreateMissingOnly       bool
+	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride
 
 	OverwriteExisting bool
 	ValidateData      bool
@@ -455,8 +465,10 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		}
 	}
 	cfg := datamigrate.Config{
-		DamengWriteStrategy: p.DamengWriteStrategy,
-		MySQLReadStrategy:   p.MySQLReadStrategy,
+		DamengWriteStrategy:     p.DamengWriteStrategy,
+		MySQLReadStrategy:       p.MySQLReadStrategy,
+		CreateMissingOnly:       p.CreateMissingOnly,
+		PGMySQLNumericOverrides: p.PGMySQLNumericOverrides,
 
 		OverwriteExisting:    p.OverwriteExisting,
 		ValidateData:         p.ValidateData,
@@ -841,10 +853,20 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "dameng" {
 		return source.NewMySQLForDameng(dsn, db, pool)
 	}
-	if source.IsPGFamily(conn.DBType) && len(targetTypes) > 0 && targetTypes[0] == "oracle" {
+	if source.IsPGFamily(conn.DBType) && len(targetTypes) > 0 && (targetTypes[0] == "oracle" || targetTypes[0] == "mysql") {
 		driverName := pgCompatibleDriverName(conn.DBType)
 		if conn.DBType == "gaussdb" {
 			driverName = "opengauss"
+		}
+		if targetTypes[0] == "mysql" {
+			if deadline, ok := ctx.Deadline(); ok {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				seconds := (time.Until(deadline) + time.Second - 1) / time.Second
+				dsn += " connect_timeout=" + strconv.Itoa(int(min(max(seconds, 1), 10)))
+			}
+			return source.NewPostgresProductForMySQLContext(ctx, conn.DBType, driverName, dsn, srcDatabase, pool)
 		}
 		return source.NewPostgresProductForOracle(conn.DBType, driverName, dsn, srcDatabase, pool)
 	}
@@ -916,6 +938,10 @@ func resolvedMigrationSourceScope(reader source.Reader, srcType, dstType, reques
 
 // buildDstWriter 根据目标连接类型构造对应的 Writer(消除多处重复的初始化 switch)
 func buildDstWriter(dstConn *store.Connection, targetSchema string, pool target.ConnPoolConfig, sourceTypes ...string) (target.Writer, error) {
+	return buildDstWriterContext(context.Background(), dstConn, targetSchema, pool, sourceTypes...)
+}
+
+func buildDstWriterContext(ctx context.Context, dstConn *store.Connection, targetSchema string, pool target.ConnPoolConfig, sourceTypes ...string) (target.Writer, error) {
 	dstDSN := buildDSN(dstConn)
 	switch dstConn.DBType {
 	case "sqlserver":
@@ -940,7 +966,7 @@ func buildDstWriter(dstConn *store.Connection, targetSchema string, pool target.
 	case "seabox":
 		return target.NewPostgresCompatible(dstDSN, targetSchema, "seabox", pool)
 	case "mysql":
-		return target.NewMySQL(dstDSN, targetSchema, pool)
+		return target.NewMySQLContext(ctx, dstDSN, targetSchema, pool)
 	case "xugu":
 		if err := validateXuguConnection(dstConn); err != nil {
 			return nil, err
@@ -975,22 +1001,29 @@ func ListConnectionViews(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
 		return
 	}
-	reader, err := buildSrcReaderContext(c.Request.Context(), conn, c.Query("database"), source.ConnPoolConfig{}, c.Query("target_type"))
+	ctx, targetType := c.Request.Context(), c.Query("target_type")
+	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, targetType)
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
 	defer reader.Close()
-	views, err := reader.GetViews(c.Request.Context())
+	var names []string
+	if pgReader, ok := reader.(*source.PostgresReader); targetType == "mysql" && ok {
+		names, err = pgReader.ListViewNames(ctx)
+	} else {
+		var views []source.ViewInfo
+		views, err = reader.GetViews(ctx)
+		names = make([]string, 0, len(views))
+		for _, view := range views {
+			names = append(names, view.ViewName)
+		}
+	}
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
-	}
-	names := make([]string, 0, len(views))
-	for _, v := range views {
-		names = append(names, v.ViewName)
 	}
 	c.JSON(http.StatusOK, names)
 }
@@ -1024,16 +1057,18 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
-	ValidateData     bool                    `json:"validate_data"`
-	ExcludedObjects  []datamigrate.ObjectRef `json:"excluded_objects"`
-	SrcConnID        uint                    `json:"src_conn_id" binding:"required"`
-	DstConnID        uint                    `json:"dst_conn_id" binding:"required"`
-	ViewNames        []string                `json:"view_names" binding:"required,min=1"`
-	SrcDatabase      string                  `json:"src_database"`
-	TargetSchema     string                  `json:"target_schema"`
-	LowerCaseNames   bool                    `json:"lower_case_names"`
-	ChangeOwner      *bool                   `json:"change_owner"` // nil: PG 兼容目标 true，其他目标 false
-	StripViewSchemas string                  `json:"strip_view_schemas"`
+	CreateMissingOnly       bool                                 `json:"create_missing_only"`
+	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
+	ValidateData            bool                                 `json:"validate_data"`
+	ExcludedObjects         []datamigrate.ObjectRef              `json:"excluded_objects"`
+	SrcConnID               uint                                 `json:"src_conn_id" binding:"required"`
+	DstConnID               uint                                 `json:"dst_conn_id" binding:"required"`
+	ViewNames               []string                             `json:"view_names" binding:"required,min=1"`
+	SrcDatabase             string                               `json:"src_database"`
+	TargetSchema            string                               `json:"target_schema"`
+	LowerCaseNames          bool                                 `json:"lower_case_names"`
+	ChangeOwner             *bool                                `json:"change_owner"` // nil: PG 兼容目标 true，其他目标 false
+	StripViewSchemas        string                               `json:"strip_view_schemas"`
 }
 
 // MigrateViews 按所选视图名同步批量在目标库创建视图,返回每个视图的结果
@@ -1066,6 +1101,10 @@ func MigrateViews(c *gin.Context) {
 	}
 
 	if err := validateViewMigration(srcConn.DBType, dstConn.DBType); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validatePGMySQLMigrationOptions(srcConn.DBType, dstConn.DBType, "schema_only", req.CreateMissingOnly, false, req.PGMySQLNumericOverrides); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -1122,13 +1161,15 @@ func MigrateViews(c *gin.Context) {
 	defer func() { close(job.LogCh); <-done }()
 
 	cfg := datamigrate.Config{
-		ExcludedObjects:  req.ExcludedObjects,
-		Mode:             "all",
-		LowerCaseNames:   req.LowerCaseNames,
-		TargetSchema:     req.TargetSchema,
-		ChangeOwner:      changeOwner,
-		TargetDBType:     dstConn.DBType,
-		StripViewSchemas: stripSchemas,
+		CreateMissingOnly:       req.CreateMissingOnly,
+		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
+		ExcludedObjects:         req.ExcludedObjects,
+		Mode:                    "all",
+		LowerCaseNames:          req.LowerCaseNames,
+		TargetSchema:            req.TargetSchema,
+		ChangeOwner:             changeOwner,
+		TargetDBType:            dstConn.DBType,
+		StripViewSchemas:        stripSchemas,
 	}
 	runSelectedViewJob(c, reader, writer, job, srcConn, dstConn, cfg, req)
 }

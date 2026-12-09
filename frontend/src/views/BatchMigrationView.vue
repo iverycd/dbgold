@@ -169,7 +169,7 @@
           <a-alert v-if="!onlyXuguRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
           <a-alert v-if="nativeDamengRows.length" type="info">达梦同库行执行整个 Schema 的全部对象与数据迁移，自动保留原生定义与大小写。共享转换选项对这些行不生效；每行执行前重新预检，阻止项会记录到任务报告。源库需停写，目标 Schema 需提前创建。</a-alert>
           <a-card v-if="pgMySQLRows.length" title="PG → MySQL 对象排除（按 Excel 行生效）" size="small">
-            <a-alert type="info">上面的校验只检查迁移组合。每行启动时都会执行完整兼容预检，阻止项会保存在任务报告中。可根据报告明确排除独立对象或整表后重新提交；排除后仍会重新检查依赖。源 schema 可使用 Excel 可选列 source_schema 指定，未填时为 public。</a-alert>
+            <a-alert type="info">上传校验只检查迁移组合。每行任务的兼容性问题会记录在迁移报告中，可根据报告排除对象或整表后重新提交。源 Schema 可在 Excel 的 source_schema 列指定，默认使用 public。</a-alert>
             <a-space wrap style="margin: 12px 0">
               <a-select v-model="batchObjectDraft.row" placeholder="Excel 行" style="width:120px"><a-option v-for="row in pgMySQLRows" :key="row.row_num" :value="row.row_num">第 {{ row.row_num }} 行</a-option></a-select>
               <a-select v-model="batchObjectDraft.kind" style="width:140px"><a-option v-for="kind in exclusionKinds" :key="kind.value" :value="kind.value">{{ kind.label }}</a-option></a-select>
@@ -334,7 +334,7 @@ watch([batchTriggerMode, () => options.migrate_content], ([mode, content]) => {
 const exclusionKinds = [
   { value: 'table', label: '整表' }, { value: 'index', label: '索引' }, { value: 'primary_key', label: '主键' },
   { value: 'foreign_key', label: '外键' }, { value: 'check', label: 'CHECK' }, { value: 'constraint', label: '排除约束' },
-  { value: 'view', label: '视图' }, { value: 'routine', label: '函数/过程' }, { value: 'trigger', label: '触发器' }, { value: 'sequence', label: '独立序列' },
+  { value: 'view', label: '视图' }, { value: 'trigger', label: '触发器' }, { value: 'sequence', label: '独立序列' },
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])

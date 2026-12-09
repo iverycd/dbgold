@@ -459,7 +459,7 @@ func nativeHistoryEmptyTouch(ctx context.Context, conn *sql.Conn, schema string,
 	for i := len(constraints) - 1; i >= 0; i-- {
 		c := constraints[i]
 		if c.enabled && (c.kind == "P" && !c.clustered || c.kind == "R") {
-			if _, err = conn.ExecContext(ctx, "ALTER TABLE "+damengnative.Qualified(schema, c.table)+" DISABLE CONSTRAINT "+damengnative.Quote(c.name)); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+damengnative.Qualified(schema, c.table)+" DISABLE CONSTRAINT "+damengnative.Quote(c.name)); err != nil {
 				return err
 			}
 		}
@@ -470,7 +470,7 @@ func nativeHistoryEmptyTouch(ctx context.Context, conn *sql.Conn, schema string,
 			return e
 		}
 		if present {
-			if _, err = conn.ExecContext(ctx, identity.drop); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, identity.drop); err != nil {
 				return err
 			}
 		}
@@ -483,12 +483,12 @@ func nativeHistoryEmptyTouch(ctx context.Context, conn *sql.Conn, schema string,
 		}
 		seen[c.Name] = true
 		if c.DefaultOnNull && c.ValueSQL == "" {
-			if _, err = conn.ExecContext(ctx, "ALTER TABLE "+q+" ALTER COLUMN "+damengnative.Quote(c.Name)+" DROP DEFAULT"); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+q+" ALTER COLUMN "+damengnative.Quote(c.Name)+" DROP DEFAULT"); err != nil {
 				return err
 			}
 		}
 		if c.NotNull && c.ValueSQL == "" {
-			if _, err = conn.ExecContext(ctx, "ALTER TABLE "+q+" ALTER COLUMN "+damengnative.Quote(c.Name)+" SET NULL"); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+q+" ALTER COLUMN "+damengnative.Quote(c.Name)+" SET NULL"); err != nil {
 				return err
 			}
 		}
@@ -521,21 +521,21 @@ func nativeHistoryEmptyTouch(ctx context.Context, conn *sql.Conn, schema string,
 			sessionClean = true
 		}
 	}()
-	r, err := tx.ExecContext(ctx, "INSERT INTO "+q+"("+strings.Join(cols, ",")+") VALUES("+strings.Join(values, ",")+")")
+	r, err := executeTargetSQL(ctx, tx, "INSERT INTO "+q+"("+strings.Join(cols, ",")+") VALUES("+strings.Join(values, ",")+")")
 	if err != nil {
 		return err
 	}
 	if n, e := r.RowsAffected(); e != nil || n != 1 {
 		return errors.Join(fmt.Errorf("空基表临时行插入数不同: %d", n), e)
 	}
-	r, err = tx.ExecContext(ctx, "DELETE FROM "+q)
+	r, err = executeTargetSQL(ctx, tx, "DELETE FROM "+q)
 	if err != nil {
 		return err
 	}
 	if n, e := r.RowsAffected(); e != nil || n != 1 {
 		return errors.Join(fmt.Errorf("空基表临时行删除数不同: %d", n), e)
 	}
-	err = tx.Commit()
+	err = commitTargetWrite(tx)
 	if err == nil {
 		sessionClean = true
 	}

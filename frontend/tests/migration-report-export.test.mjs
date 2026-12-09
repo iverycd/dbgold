@@ -13,7 +13,7 @@ const largeLineCount = 200000
 const jobID = '12345678-report-export'
 const scripts = new Map(views.map(view => {
   const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8'))
-  const fields = `report, repairPanel, exportReport, overviewRows, rowSummary, rowPanel, showRowDifference, activeTab${view === 'DataMigrationJobDetailView' ? ', job' : ', loadReport, timingJob, timingLoading, timingUnavailable, exporting'}`
+  const fields = `report, repairPanel, exportReport, overviewRows, rowSummary, rowPanel, showRowDifference, activeTab${view === 'DataMigrationJobDetailView' ? ', job, reportPreflightPanel, reportHealthText, failedItems, filteredFailedItems, failedObjectCount, failedCategoryOptions, failureCategory, failureKeyword, risks' : ', loadReport, timingJob, timingLoading, timingUnavailable, exporting'}`
   return [view, ts.transpileModule(`${descriptor.scriptSetup.content}\nexport { ${fields} };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText]
@@ -96,6 +96,64 @@ async function exportedText(h) {
   assert.equal(h.downloads[0].type, 'text/plain;charset=utf-8')
   return h.downloads[0].text()
 }
+
+test('history shows a saved PG to MySQL preparation failure without counting it as an executed object', async () => {
+  const h = harness('DataMigrationJobDetailView')
+  try {
+    const plan = {
+      ready: false, can_start: false, excluded: [],
+      issues: [{ object: { kind: 'metadata', name: '源库目录' }, severity: 'error', reason: '源库目录读取失败', suggestion: '检查目录权限' }],
+      objects: [{ object: { kind: 'table', name: 'Orders' }, statements: [{ SQL: 'CREATE TABLE `target`.`orders` (`id` INT)' }] }],
+    }
+    h.page.job.value = { job_id: jobID, status: 'done' }
+    h.page.report.value.preflight = plan
+
+    assert.equal(h.page.reportPreflightPanel.value, null)
+    assert.equal(h.page.reportHealthText.value, '需要处理')
+    assert.equal(h.page.failedObjectCount.value, 0)
+    assert.equal(h.page.failedItems.value.length, 1)
+    assert.equal(h.page.failedItems.value[0].name, '源库目录')
+    assert.equal(h.page.failedItems.value[0].stageLabel, '迁移准备失败')
+    assert.equal(h.page.failedItems.value[0].suggestion, undefined)
+    assert.equal(h.page.risks.value.find(risk => risk.key === 'preparation')?.tab, 'failures')
+    assert.ok((await exportedText(h)).includes(JSON.stringify(plan, null, 2)), 'the legacy plan and its SQL remain in exports')
+
+    h.page.report.value.preflight = { ...plan, issues: [] }
+    assert.equal(h.page.reportHealthText.value, '需要处理', 'a plan that refused to run stays visible as a failed task')
+    assert.equal(h.page.failedObjectCount.value, 0)
+  } finally { h.stop() }
+})
+
+test('history keeps real failures, supplements missing preparation errors, and retains the Oracle panel', () => {
+  const h = harness('DataMigrationJobDetailView')
+  try {
+    const tableError = '无法映射数据类型'
+    const viewDDL = 'SELECT id FROM orders'
+    const report = h.page.report.value
+    report.tables = { total: 2, success: 1, failed: 1, items: [{ name: 'Orders', stage: 'preflight', error: tableError }] }
+    report.preflight = {
+      ready: false, can_start: true, excluded: [], objects: [],
+      issues: [
+        { object: { kind: 'table', name: 'Orders' }, severity: 'error', reason: tableError },
+        { object: { kind: 'view', name: 'OrderView' }, severity: 'error', reason: '视图定义无法转换', definition: viewDDL },
+        { object: { kind: 'table', name: 'Healthy' }, severity: 'warning', reason: '类型转换提示' },
+      ],
+    }
+    assert.equal(h.page.failedObjectCount.value, 1)
+    assert.equal(h.page.failedItems.value.length, 2)
+    assert.deepEqual(Array.from(h.page.failedItems.value, item => item.name), ['OrderView', 'Orders'])
+    assert.equal(h.page.failedCategoryOptions.value.find(row => row.key === 'preparation')?.label, '迁移准备')
+    h.page.failureCategory.value = 'preparation'
+    h.page.failureKeyword.value = 'orderview'
+    assert.equal(h.page.filteredFailedItems.value.length, 1)
+    assert.equal(h.page.filteredFailedItems.value[0].source_ddl, viewDDL)
+
+    delete report.preflight
+    report.pg_oracle_preflight = { kind: 'pg_oracle', ready: true, objects: [], issues: [], excluded: [] }
+    assert.equal(h.page.reportPreflightPanel.value?.kind, 'pg_oracle')
+    assert.equal(h.page.failedItems.value.length, 1)
+  } finally { h.stop() }
+})
 
 for (const view of views) {
   test(`${view} displays and exports an entirely failed category`, async () => {

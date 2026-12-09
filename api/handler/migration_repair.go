@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"sort"
@@ -15,6 +16,7 @@ import (
 
 	"dbgold/datamigrate"
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
@@ -283,12 +285,26 @@ func loadRepairObjectWithXuguDDL(c *gin.Context, write, allowXuguDDL bool) (*sto
 		repairError(c, e)
 		return nil, nil, nil, repair.Object{}, false
 	}
+	if write && isPGMySQLRepairJob(j) && legacyPGMySQLSequencePlaceholder(o, row.Version) {
+		inventory, rows, err := repairObjects(j.JobID)
+		if err == nil {
+			var duplicates map[string]struct{}
+			duplicates, err = duplicatePGMySQLSequenceRepairs(j, inventory, rows)
+			if _, duplicate := duplicates[o.ID]; duplicate {
+				err = fmt.Errorf("此序列的自增调整已有成功记录")
+			}
+		}
+		if err != nil {
+			repairError(c, err)
+			return nil, nil, nil, repair.Object{}, false
+		}
+	}
 	objects := []repair.Object{o}
 	enrichRepairReferences(j.JobID, objects)
 	return j, b, row, objects[0], true
 }
 func bindingResponse(b *store.MigrationRepairBinding, j *store.DataMigrationJob) gin.H {
-	return gin.H{"src_conn_id": b.SrcConnID, "dst_conn_id": b.DstConnID, "source_database": b.SourceDatabase, "source_schema": b.SourceSchema, "target_schema": b.TargetSchema, "configured": b.Configured, "legacy": b.Legacy, "src_db_type": j.SrcDBType, "dst_db_type": j.DstDBType}
+	return gin.H{"src_conn_id": b.SrcConnID, "dst_conn_id": b.DstConnID, "source_database": b.SourceDatabase, "source_schema": b.SourceSchema, "target_schema": b.TargetSchema, "configured": b.Configured, "legacy": b.Legacy, "src_db_type": j.SrcDBType, "dst_db_type": j.DstDBType, "version": b.Version}
 }
 func ListMigrationRepairs(c *gin.Context) {
 	j, ok := ownedRepairJob(c, false)
@@ -304,8 +320,16 @@ func ListMigrationRepairs(c *gin.Context) {
 		repairError(c, e)
 		return
 	}
+	duplicates, e := duplicatePGMySQLSequenceRepairs(j, objects, rows)
+	if e != nil {
+		repairError(c, e)
+		return
+	}
 	out := make([]gin.H, 0, len(objects))
 	for i, o := range objects {
+		if _, duplicate := duplicates[o.ID]; duplicate {
+			continue
+		}
 		out = append(out, gin.H{"object": repairObjectResponse(j, o), "version": rows[i].Version})
 	}
 	b, e := store.GetMigrationRepairBinding(j.JobID)
@@ -395,9 +419,41 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		return
 	}
 	if j.DstDBType == "xugu" {
-		if req.SrcConnID != 0 || req.Config != nil || req.SourceDatabase != "" || req.SourceSchema != "" {
-			repairError(c, fmt.Errorf("虚谷对象 DDL 修复仅允许重新绑定原目标连接"))
+		if req.Config != nil && (req.SrcConnID == 0 || b.Configured || !b.Legacy) || req.SourceDatabase != "" || req.SourceSchema != "" {
+			repairError(c, fmt.Errorf("请使用原任务连接及配置绑定虚谷修复"))
 			return
+		}
+		if req.SrcConnID != 0 {
+			src, err := store.GetConnectionOwned(req.SrcConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
+			if err != nil {
+				repairError(c, fmt.Errorf("请绑定有权限的原源库连接"))
+				return
+			}
+			if err = checkRepairConnection(j, src, true); err != nil {
+				repairError(c, err)
+				return
+			}
+			if b.SourceFingerprint != "" && connectionFingerprint(src) != b.SourceFingerprint || b.SourceFingerprint == "" && (j.SrcConnHost == "" || j.SrcConnPort == 0 || j.SrcConnUsername == "" || b.SourceDatabase == "" && j.SrcConnDatabase == "") {
+				repairError(c, fmt.Errorf("请绑定可核对身份的原 MySQL 源连接"))
+				return
+			}
+			b.SrcConnID, b.SourceFingerprint = src.ID, connectionFingerprint(src)
+			if b.SourceDatabase == "" {
+				b.SourceDatabase = j.SrcConnDatabase
+				if b.SourceDatabase == "" {
+					b.SourceDatabase = src.Database
+				}
+			}
+			if req.Config != nil {
+				cfg := *req.Config
+				if cfg.Content != "both" && cfg.Content != "schema_only" && cfg.Content != "data_only" || cfg.TargetSchema != "" && cfg.TargetSchema != b.TargetSchema {
+					repairError(c, fmt.Errorf("请核对历史任务的迁移内容和原目标 Schema"))
+					return
+				}
+				cfg.TargetSchema, cfg.TargetDBType = b.TargetSchema, j.DstDBType
+				cfg.CaptureRepair = false
+				b.ConfigJSON, b.Configured = repairJSON(cfg), true
+			}
 		}
 		if e := rebindXuguRepairTarget(j, b, dst); e != nil {
 			repairError(c, e)
@@ -668,13 +724,12 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Mode          string            `json:"mode"`
-		Version       int               `json:"version"`
-		Units         []repair.Unit     `json:"units"`
-		ColumnMapping map[string]string `json:"column_mapping"`
-		Reviewed      bool              `json:"reviewed"`
-		SequencePlan  bool              `json:"sequence_plan"`
-		IndexPlan     bool              `json:"index_plan"`
+		tableTypeRepairRequest
+		Mode         string        `json:"mode"`
+		Units        []repair.Unit `json:"units"`
+		Reviewed     bool          `json:"reviewed"`
+		SequencePlan bool          `json:"sequence_plan"`
+		IndexPlan    bool          `json:"index_plan"`
 	}
 	if e := c.ShouldBindJSON(&req); e != nil {
 		repairError(c, e)
@@ -683,6 +738,29 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 	if req.Version != row.Version {
 		repairError(c, store.ErrRepairConflict)
 		return
+	}
+	if req.Mode == "table_types" {
+		if req.Operation == "alter" {
+			saveMigrationTableAlter(c, j, binding, row, o, req.tableTypeRepairRequest)
+			return
+		}
+		if req.Operation != "" && req.Operation != "create" {
+			repairError(c, fmt.Errorf("不支持的列类型修复操作"))
+			return
+		}
+		saveMigrationRepairTableTypes(c, j, binding, row, o, req.tableTypeRepairRequest)
+		return
+	}
+	if o.TableTypePlan != nil {
+		if req.Mode != "manual_sql" || tableTypeRepairBlocker(j, o) != "" || o.Native != nil || o.PartitionPlan != nil {
+			repairError(c, fmt.Errorf("请通过目标列类型编辑器更新建表方案"))
+			return
+		}
+		o.TableTypePlan = nil
+		if saved := o.TableTypeManualDraft; saved != nil {
+			o.Units, o.ColumnMapping = saved.Units, saved.ColumnMapping
+		}
+		o.TableTypeManualDraft = nil
 	}
 	xugu := j.DstDBType == "xugu"
 	if xugu {
@@ -835,6 +913,9 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 				repairError(c, fmt.Errorf("只读步骤不可修改"))
 				return
 			}
+			if old.SQL != u.SQL {
+				old.DriverError = nil
+			}
 			old.SQL = u.SQL
 			old.Selected = u.Selected && old.Status != "succeeded" && !(manual && old.Destructive)
 			u = old
@@ -842,6 +923,7 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 			u.OriginalSQL = ""
 			u.Status = "pending"
 			u.Error = ""
+			u.DriverError = nil
 			if manual {
 				u.Destructive = false
 			}
@@ -933,7 +1015,12 @@ func attemptResponse(a *store.MigrationRepairAttempt) gin.H {
 	if a.ResultJSON != "" {
 		_ = json.Unmarshal([]byte(a.ResultJSON), &result)
 	}
-	return gin.H{"id": a.ID, "job_id": a.JobID, "owner_id": a.OwnerID, "object_id": a.ObjectID, "kind": a.Kind, "status": a.Status, "units": units, "result": result, "verification": verification, "error": a.Error, "created_at": a.CreatedAt, "finished_at": a.FinishedAt, "cancel_requested": a.CancelRequested}
+	response := gin.H{"id": a.ID, "job_id": a.JobID, "owner_id": a.OwnerID, "object_id": a.ObjectID, "kind": a.Kind, "status": a.Status, "units": units, "result": result, "verification": verification, "error": a.Error, "created_at": a.CreatedAt, "finished_at": a.FinishedAt, "cancel_requested": a.CancelRequested}
+	var driverError *failure.DriverError
+	if a.DriverErrorJSON != "" && json.Unmarshal([]byte(a.DriverErrorJSON), &driverError) == nil && driverError != nil {
+		response["driver_error"] = driverError
+	}
+	return response
 }
 func ListMigrationRepairAttempts(c *gin.Context) {
 	j, ok := ownedRepairJob(c, false)
@@ -1016,7 +1103,12 @@ func startRepairWorker(a *store.MigrationRepairAttempt, fn func(context.Context)
 				if row, err := store.GetMigrationRepairObject(a.JobID, a.ObjectID); err == nil {
 					var o repair.Object
 					if json.Unmarshal([]byte(row.ObjectJSON), &o) == nil {
-						if a.Kind == "ddl" {
+						if a.Kind == repair.TableAlterAttemptKind {
+							o.MarkTableAlterUnknown(a.Error)
+							if o.TableAlterPlan != nil {
+								a.UnitsJSON = repairJSON(o.TableAlterPlan.Units)
+							}
+						} else if a.Kind == "ddl" {
 							o.Status = "unknown"
 						} else {
 							var result repair.RecoveryResult
@@ -1025,9 +1117,11 @@ func startRepairWorker(a *store.MigrationRepairAttempt, fn func(context.Context)
 								o.DataStatus = "unknown"
 							}
 						}
-						for i := range o.Units {
-							if o.Units[i].Status == "running" {
-								o.Units[i].Status = "unknown"
+						if a.Kind != repair.TableAlterAttemptKind {
+							for i := range o.Units {
+								if o.Units[i].Status == "running" {
+									o.Units[i].Status = "unknown"
+								}
 							}
 						}
 						payload = repairJSON(o)
@@ -1046,6 +1140,7 @@ func startRepairWorker(a *store.MigrationRepairAttempt, fn func(context.Context)
 func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 	if err != nil {
 		a.Error = err.Error()
+		recordAttemptDriverError(a, failure.DriverDiagnostic(err))
 		if a.Status == "running" {
 			a.Status = "failed"
 		}
@@ -1064,7 +1159,7 @@ func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 	}
 	if a.Kind == "ddl" {
 		o.Status = a.Status
-		if o.ManualSQL || o.NativeViewDraft != nil || o.ManualTrigger != nil && o.ManualTrigger.FunctionSQL != "" {
+		if o.ManualSQL || o.TableTypePlan != nil || o.NativeViewDraft != nil || o.ManualTrigger != nil && o.ManualTrigger.FunctionSQL != "" {
 			o.Error = a.Error
 		}
 		o.Verification = nil
@@ -1073,13 +1168,42 @@ func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 		o.Units = nil
 		_ = json.Unmarshal([]byte(a.UnitsJSON), &o.Units)
 	}
+	if a.Kind == repair.TableAlterAttemptKind && o.TableAlterPlan != nil {
+		plan := o.TableAlterPlan
+		plan.Status, plan.Error = a.Status, a.Error
+		_ = json.Unmarshal([]byte(a.UnitsJSON), &plan.Units)
+		if a.Status == "succeeded" {
+			if o.AppliedTargetColumnTypes == nil {
+				o.AppliedTargetColumnTypes = map[string]string{}
+			}
+			maps.Copy(o.AppliedTargetColumnTypes, plan.ColumnTypes)
+		}
+	}
 	now := time.Now()
 	a.FinishedAt = &now
 	if e := store.FinishRepairAttempt(a, repairJSON(o)); e != nil {
 		slog.Error("persist repair completion failed", "attempt", a.ID, "err", e)
 	}
 }
+
+func recordAttemptDriverError(a *store.MigrationRepairAttempt, diagnostic *failure.DriverError) {
+	if a.DriverErrorJSON == "" && diagnostic != nil {
+		a.DriverErrorJSON = repairJSON(diagnostic)
+	}
+}
 func prepareRepairExecution(j *store.DataMigrationJob, b *store.MigrationRepairBinding, o *repair.Object) error {
+	if o.TableTypePlan != nil {
+		if o.TableTypePlan.BindingVersion != b.Version {
+			return store.ErrRepairConflict
+		}
+		if b.TargetSchema != o.Schema || tableTypeRepairBlocker(j, *o) != "" {
+			return fmt.Errorf("此对象无法再次执行建表修复，请核对目标状态")
+		}
+		if e := validateTableTypeRepairPlan(*o, j.DstDBType); e != nil {
+			return e
+		}
+		return validateMigrationRepairDependencies(j.JobID, *o)
+	}
 	if j.DstDBType == "xugu" {
 		if err := checkXuguManualRepair(j, b, *o); err != nil {
 			return err
@@ -1151,22 +1275,33 @@ func prepareRepairExecution(j *store.DataMigrationJob, b *store.MigrationRepairB
 	return validateMigrationRepairDependencies(j.JobID, *o)
 }
 
+type executeMigrationRepairRequest struct {
+	Version   int    `json:"version"`
+	RequestID string `json:"request_id"`
+	Confirmed bool   `json:"confirmed"`
+	Operation string `json:"operation"`
+}
+
 func ExecuteMigrationRepair(c *gin.Context) {
 	j, b, row, o, ok := loadRepairObjectWithXuguDDL(c, true, true)
 	if !ok {
 		return
 	}
-	if !o.CanExecuteDDL() {
-		repairError(c, fmt.Errorf("此记录不是可执行 DDL 的目标对象"))
-		return
-	}
-	var req struct {
-		Version   int    `json:"version"`
-		RequestID string `json:"request_id"`
-		Confirmed bool   `json:"confirmed"`
-	}
+	var req executeMigrationRepairRequest
 	if e := c.ShouldBindJSON(&req); e != nil {
 		repairError(c, e)
+		return
+	}
+	if req.Operation == "alter" {
+		executeMigrationTableAlter(c, j, b, row, o, req)
+		return
+	}
+	if req.Operation != "" && req.Operation != "create" {
+		repairError(c, fmt.Errorf("不支持的列类型修复操作"))
+		return
+	}
+	if o.TableTypePlan == nil && !o.CanExecuteDDL() {
+		repairError(c, fmt.Errorf("此记录不是可执行 DDL 的目标对象"))
 		return
 	}
 	hash := repair.Hash([]any{"ddl", o.ID, req.Version, req.Confirmed})
@@ -1195,7 +1330,7 @@ func ExecuteMigrationRepair(c *gin.Context) {
 			needsLinkSource = needsLinkSource || unit.SourceSQLHash != ""
 		}
 	}
-	src, dst, e := resolveRepairConnections(c, j, b, needsLinkSource || needsNativeFinalState)
+	src, dst, e := resolveRepairConnections(c, j, b, needsLinkSource || needsNativeFinalState || o.TableTypePlan != nil)
 	if e != nil {
 		repairError(c, e)
 		return
@@ -1214,6 +1349,7 @@ func ExecuteMigrationRepair(c *gin.Context) {
 	}
 	o.Verification = nil
 	o.ManualVerification = nil
+	o.Units = repair.AttemptUnits(o.Units)
 	a := &store.MigrationRepairAttempt{ID: uuid.NewString(), JobID: j.JobID, RequestID: req.RequestID, RequestHash: hash, ObjectID: o.ID, OwnerID: middleware.GetCurrentUserID(c), Kind: "ddl", Status: "running", Scope: migrationScope(dst, b.TargetSchema), SnapshotJSON: repairJSON(gin.H{"object": o, "binding": b}), UnitsJSON: repairJSON(o.Units)}
 	claimed, newAttempt, e := store.ClaimRepairAttempt(a, row.Version, b.Version)
 	if e != nil {
@@ -1242,6 +1378,15 @@ func ExecuteMigrationRepair(c *gin.Context) {
 			return
 		}
 		defer w.Close()
+		if setter, ok := w.(interface{ SetSourceType(string) }); ok {
+			setter.SetSourceType(j.SrcDBType)
+		}
+		if o.TableTypePlan != nil {
+			if e = recheckRepairTableTypePlan(ctx, src, dst, b, w, o); e != nil {
+				finishRepair(a, o, e)
+				return
+			}
+		}
 		if needsLinkSource || needsNativeFinalState {
 			r, err := buildSrcReaderContext(ctx, src, sourceOverride(b, src.DBType), source.ConnPoolConfig{}, dst.DBType)
 			if err != nil {
@@ -1278,9 +1423,6 @@ func ExecuteMigrationRepair(c *gin.Context) {
 				}
 			}
 		}
-		if setter, ok := w.(interface{ SetSourceType(string) }); ok {
-			setter.SetSourceType(j.SrcDBType)
-		}
 		if nativeRetry {
 			if e := checkNativeRepairEventSafety(ctx, w, o); e != nil {
 				finishRepair(a, o, e)
@@ -1300,6 +1442,11 @@ func ExecuteMigrationRepair(c *gin.Context) {
 		units, e := target.ExecuteRepair(ctx, w, o, o.Units, func(units []repair.Unit) error {
 			return persistRepairProgress(a, o, units, nil)
 		}, functionNames...)
+		if e == nil && o.TableTypePlan != nil {
+			if e = target.VerifyRepairTableTypes(ctx, w, o); e != nil {
+				a.Status = "unknown"
+			}
+		}
 		for i := range units {
 			if units[i].Status == "succeeded" {
 				units[i].Selected = false
@@ -1343,8 +1490,13 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 }
 
 func persistRepairProgress(a *store.MigrationRepairAttempt, obj repair.Object, units []repair.Unit, previous []repair.Unit) error {
-	obj.Units = units
-	obj.Status = "running"
+	if a.Kind == repair.TableAlterAttemptKind {
+		obj.TableAlterPlan.Units = units
+		obj.TableAlterPlan.Status = "running"
+	} else {
+		obj.Units = units
+		obj.Status = "running"
+	}
 	a.UnitsJSON = repairJSON(append(append([]repair.Unit{}, previous...), units...))
 	return store.DB.Transaction(func(tx *gorm.DB) error {
 		if e := tx.Model(&store.MigrationRepairAttempt{}).Where("id = ? AND status = ?", a.ID, "running").Update("units_json", a.UnitsJSON).Error; e != nil {

@@ -29,12 +29,17 @@ type MySQLWriter struct {
 // dsn 格式:user:password@tcp(host:port)/database?parseTime=true&charset=utf8mb4
 // schema 为目标 database 名;为空时使用 DSN 中的默认库。
 func NewMySQL(dsn, schema string, pool ConnPoolConfig) (*MySQLWriter, error) {
+	return NewMySQLContext(context.Background(), dsn, schema, pool)
+}
+
+// NewMySQLContext bounds the initial connection check by the caller's context.
+func NewMySQLContext(ctx context.Context, dsn, schema string, pool ConnPoolConfig) (*MySQLWriter, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, err
 	}
 	pool.applyTo(db)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}

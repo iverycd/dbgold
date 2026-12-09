@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/source"
 )
 
@@ -26,23 +27,25 @@ type CompatibilityFunctionsReport struct {
 }
 
 type CompatibilityFunctionResult struct {
-	Name              string `json:"name"`
-	Kind              string `json:"kind,omitempty"`
-	Signature         string `json:"signature,omitempty"`
-	Schema            string `json:"schema"`
-	Status            string `json:"status"` // created | reused | failed
-	Generator         string `json:"generator,omitempty"`
-	DDL               string `json:"ddl"`
-	Error             string `json:"error"`
-	DefinitionWarning string `json:"definition_warning,omitempty"`
+	Name              string               `json:"name"`
+	Kind              string               `json:"kind,omitempty"`
+	Signature         string               `json:"signature,omitempty"`
+	Schema            string               `json:"schema"`
+	Status            string               `json:"status"` // created | reused | failed
+	Generator         string               `json:"generator,omitempty"`
+	DDL               string               `json:"ddl"`
+	Error             string               `json:"error"`
+	DriverError       *failure.DriverError `json:"driver_error,omitempty"`
+	DefinitionWarning string               `json:"definition_warning,omitempty"`
 }
 
 type CompatibilityExtensionResult struct {
-	Name   string `json:"name"`
-	Schema string `json:"schema"`
-	Status string `json:"status"` // installed | reused | failed | rolled_back | unknown
-	SQL    string `json:"sql,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Name        string               `json:"name"`
+	Schema      string               `json:"schema"`
+	Status      string               `json:"status"` // installed | reused | failed | rolled_back | unknown
+	SQL         string               `json:"sql,omitempty"`
+	Error       string               `json:"error,omitempty"`
+	DriverError *failure.DriverError `json:"driver_error,omitempty"`
 }
 
 // CompatibilityRoutineNames is the source catalog inventory for one migration scope.
@@ -186,6 +189,7 @@ func (r *CompatibilityFunctionsReport) finish(err error) {
 		if item.Status != "reused" && err != nil {
 			item.Status = "failed"
 			item.Error = err.Error()
+			item.DriverError = failure.DriverDiagnostic(err)
 		}
 		switch item.Status {
 		case "created":
@@ -213,6 +217,7 @@ func (r *CompatibilityFunctionsReport) extensionCommitUnknown(err error) {
 		if r.Extensions[i].Status == "installed" {
 			r.Extensions[i].Status = "unknown"
 			r.Extensions[i].Error = err.Error()
+			r.Extensions[i].DriverError = failure.DriverDiagnostic(err)
 		}
 	}
 }
@@ -315,11 +320,11 @@ func preparePGUUIDCompatibility(ctx context.Context, db *sql.DB, schema, product
 	}
 	item.Generator = generator
 	item.DDL = uuidFunctionDDL(schema, item.Name, generator, typ)
-	if _, err = tx.ExecContext(ctx, item.DDL); err != nil {
+	if _, err = executeTargetSQL(ctx, tx, item.DDL); err != nil {
 		return report, fmt.Errorf("创建 %s.%s 失败: %w", schema, item.Name, err)
 	}
 	item.Status = "created"
-	if err = tx.Commit(); err != nil {
+	if err = commitTargetWrite(tx); err != nil {
 		report.extensionCommitUnknown(err)
 		return report, fmt.Errorf("提交 get_uuid 初始化事务失败，执行结果需核验: %w", err)
 	}
@@ -474,9 +479,10 @@ func prepareUUIDExtension(ctx context.Context, tx *sql.Tx, catalog, schema strin
 		return err
 	}
 	extension.SQL = `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"`
-	_, err = tx.ExecContext(ctx, extension.SQL)
+	_, err = executeTargetSQL(ctx, tx, extension.SQL)
 	if err != nil {
 		extension.Error = err.Error()
+		extension.DriverError = failure.DriverDiagnostic(err)
 		report.Extensions = append(report.Extensions, extension)
 		return fmt.Errorf("get_uuid 初始化失败，执行 %s: %w", extension.SQL, err)
 	}

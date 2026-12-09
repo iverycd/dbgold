@@ -54,14 +54,13 @@ func (w *pgPlanWriter) CopyData(context.Context, string, []string, []string, [][
 	return nil
 }
 func TestPGPreflightBlocksBeforeAnyMutation(t *testing.T) {
-	for _, dt := range []string{"_int4", "numeric", "interval"} {
+	for _, dt := range []string{"_int4", "interval"} {
 		t.Run(dt, func(t *testing.T) {
 			db, mock, _ := sqlmock.New()
 			defer db.Close()
 			r := &pgPlanReader{snapshot: &source.PGSnapshot{Profile: source.PGProfile{Schema: "public"}, Tables: []source.PGTable{{Info: source.TableDDLInfo{TableName: "T", Columns: []source.ColumnInfo{{Name: "id", DataType: dt}}}}}}}
 			w := &pgPlanWriter{db: db}
 			mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
-			mock.ExpectQuery(`SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"s", "t", "c", "rs", "rt"}))
 			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 128)}, Config{Mode: "all", TargetDBType: "mysql", Content: "both"})
 			report := m.Run(context.Background())
 			if !report.HasFailures() || report.Preflight.Ready || w.mutations != 0 {
@@ -77,13 +76,13 @@ func TestPGViewRestrictedTranslation(t *testing.T) {
 	cols := []source.ColumnInfo{{Name: "Id"}, {Name: "Text"}}
 	relations := map[string][]source.ColumnInfo{"Mixed": cols}
 	v := source.ViewInfo{ViewName: "View", Columns: []source.ColumnInfo{{Name: "Id"}}, Definition: `SELECT m."Id" AS "Id" FROM "public"."Mixed" m WHERE m."Text" = 'a::b'::text`}
-	sql, deps, e := translatePGView(v, "public", "dst", relations, strings.ToLower)
+	sql, deps, e := translatePGView(v, "public", "dst", relations, strings.ToLower, false)
 	if e != nil || len(deps) != 1 || !strings.Contains(sql, "`dst`.`mixed`") || !strings.Contains(sql, "'a::b'") {
 		t.Fatal(sql, deps, e)
 	}
 	for _, def := range []string{`SELECT count(*) FROM "Mixed"`, `WITH x AS (SELECT 1) SELECT * FROM x`, `SELECT "Id"::varchar FROM "Mixed"`, `SELECT "Id" FROM other."Mixed"`} {
 		v.Definition = def
-		if _, _, e = translatePGView(v, "public", "dst", relations, strings.ToLower); e == nil {
+		if _, _, e = translatePGView(v, "public", "dst", relations, strings.ToLower, false); e == nil {
 			t.Fatal(def)
 		}
 	}
@@ -114,13 +113,11 @@ func TestPGKeyPreservesServerWeightBytes(t *testing.T) {
 
 func expectPGEmptyTarget(mock sqlmock.Sqlmock, grant string) {
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
-	mock.ExpectQuery(`SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"s", "t", "c", "rs", "rt"}))
-	mock.ExpectQuery(`SELECT ENGINE,TABLE_TYPE`).WillReturnRows(sqlmock.NewRows([]string{"e", "t", "r"}))
-	mock.ExpectQuery(`SELECT TABLE_NAME,VIEW_DEFINITION`).WillReturnRows(sqlmock.NewRows([]string{"name", "def"}))
+	mock.ExpectQuery(`SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE`).WillReturnRows(sqlmock.NewRows([]string{"schema", "name", "kind", "engine"}))
 	mock.ExpectQuery(`SHOW GRANTS`).WillReturnRows(sqlmock.NewRows([]string{"grant"}).AddRow(grant))
 }
 func TestPGStartupRechecksMetadataAndPrivileges(t *testing.T) {
-	for _, grant := range []string{"GRANT ALL PRIVILEGES ON *.* TO 'test'@'localhost'", "GRANT SELECT, DROP ON *.* TO 'test'@'localhost'"} {
+	for _, grant := range []string{"GRANT SELECT, CREATE ON *.* TO 'test'@'localhost'", "GRANT SELECT, DROP ON *.* TO 'test'@'localhost'"} {
 		t.Run(grant, func(t *testing.T) {
 			db, mock, _ := sqlmock.New()
 			defer db.Close()
@@ -129,8 +126,7 @@ func TestPGStartupRechecksMetadataAndPrivileges(t *testing.T) {
 			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 128)}, Config{Mode: "all", Content: "schema_only"})
 			expectPGEmptyTarget(mock, grant)
 			preview := m.PreflightPGMySQL(context.Background())
-			all := strings.Contains(grant, "ALL PRIVILEGES")
-			if preview.Ready != all {
+			if preview.Ready != strings.Contains(grant, "CREATE") {
 				t.Fatalf("unexpected preview: %+v", preview)
 			}
 			// A valid preview cannot authorize a later run with failed extraction.

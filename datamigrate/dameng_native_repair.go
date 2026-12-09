@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 )
@@ -149,15 +150,15 @@ func (m *Migrator) executeNativeSavedUnit(ctx context.Context, w damengnative.Wr
 		o := &r.objects[idx]
 		u := &o.Units[unit]
 		u.Status = event.Status
-		u.Error = ""
-		if event.Error != "" {
-			u.Error = event.Error
-		}
+		u.Error, u.DriverError = event.Error, event.DriverError
 		u.Selected = event.Status != "succeeded" && !u.Destructive
 		o.Status = "running"
 		o.Error = u.Error
 		if event.Status == "failed" || event.Status == "unknown" {
 			o.Status = event.Status
+			if o.OriginalDriverError == nil {
+				o.OriginalDriverError = event.DriverError
+			}
 		}
 		return m.flushRepairObjectLocked(*o)
 	})
@@ -178,6 +179,9 @@ func (m *Migrator) setNativeDataStatus(id string, cause error) error {
 			if cause != nil {
 				o.DataStatus = "failed"
 				o.Error = cause.Error()
+				if o.OriginalDriverError == nil {
+					o.OriginalDriverError = failure.DriverDiagnostic(cause)
+				}
 			}
 			return m.flushRepairObjectLocked(*o)
 		}
@@ -283,7 +287,11 @@ func (m *Migrator) collectNativeResults(report *MigrationReport, p *damengnative
 			for _, u := range o.Units {
 				ddl = append(ddl, u.SQL)
 			}
-			cat.Items = append(cat.Items, ObjectResult{Name: o.Name, TargetName: o.Name, TargetSchema: o.Schema, Table: o.Table, DDL: strings.Join(ddl, "\n"), Stage: nativeFailureStage(err), Error: err.Error()})
+			result := ObjectResult{Name: o.Name, TargetName: o.Name, TargetSchema: o.Schema, Table: o.Table, DDL: strings.Join(ddl, "\n"), Stage: nativeFailureStage(err), Error: err.Error()}
+			if result.Stage == "execute" {
+				result = result.withDriverError(err)
+			}
+			cat.Items = append(cat.Items, result)
 		}
 	}
 	// Managed inventory entries are represented by their parent's result, while
@@ -324,6 +332,9 @@ func (m *Migrator) collectNativeResults(report *MigrationReport, p *damengnative
 				markNativeBlockedRecord(o, cause)
 				if cause != nil && nativeFailureStage(cause) == "validation" {
 					o.Error, o.RequiresReview = cause.Error(), true
+				}
+				if cause != nil && nativeFailureStage(cause) == "execute" && o.OriginalDriverError == nil {
+					o.OriginalDriverError = failure.DriverDiagnostic(cause)
 				}
 				o.Status = state
 				if (state == "failed" || state == "blocked") && o.Error == "" {

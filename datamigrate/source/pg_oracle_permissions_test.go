@@ -13,7 +13,11 @@ func TestPGOracleProfileOptionalPermissionsDoNotBlockTables(t *testing.T) {
 	for _, oracle := range []bool{false, true} {
 		t.Run(fmt.Sprintf("oracle_%t", oracle), func(t *testing.T) {
 			db, mock := partitionCatalogMock(t)
-			r := &PostgresReader{db: db, schema: "MiXeD", oracleMetadata: oracle}
+			mode := pgMetadataLegacy
+			if oracle {
+				mode = pgMetadataOptionalObjects
+			}
+			r := &PostgresReader{db: db, schema: "MiXeD", metadataMode: mode}
 			mock.ExpectQuery(`SELECT version\(\)`).WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("PostgreSQL 15"))
 			fields := sqlmock.NewRows([]string{"table", "column"})
 			for _, field := range [][2]string{{"pg_class", "relname"}, {"pg_attribute", "attname"}, {"pg_attribute", "atttypid"}, {"pg_type", "typtype"}, {"pg_index", "indkey"}, {"pg_constraint", "conkey"}, {"pg_constraint", "confkey"}, {"pg_depend", "refobjid"}} {
@@ -45,7 +49,7 @@ func TestPGOracleProfileOptionalPermissionsDoNotBlockTables(t *testing.T) {
 
 func TestPGOracleSnapshotMissingOptionalMetadataStillReadsColumns(t *testing.T) {
 	db, mock := partitionCatalogMock(t)
-	r := &PostgresReader{db: db, schema: "MiXeD", oracleMetadata: true, profile: PGProfile{Catalog: "pg_catalog", Functions: map[string]bool{"pg_get_expr": true, "format_type": true, "has_table_privilege": true}}}
+	r := &PostgresReader{db: db, schema: "MiXeD", metadataMode: pgMetadataOptionalObjects, profile: PGProfile{Catalog: "pg_catalog", Functions: map[string]bool{"pg_get_expr": true, "format_type": true, "has_table_privilege": true}}}
 	mock.ExpectQuery(`SELECT c.oid,c.relname,c.relkind,.*NULL::text,has_table_privilege`).WithArgs("MiXeD").WillReturnRows(pgSnapshotIdentityRows().AddRow(1, "Orders", "r", false, nil, true, false))
 	mock.ExpectQuery(`SELECT a.attnum,a.attname,t.typname,.*NULL::text,format_type`).WithArgs("MiXeD", "Orders").WillReturnRows(sqlmock.NewRows([]string{"ordinal", "name", "type", "kind", "type_schema", "mod", "nullable", "default", "identity", "generated", "comment", "formatted"}).AddRow(1, "MiXeDColumn", "int8", "b", "pg_catalog", -1, false, nil, "", "", nil, "bigint"))
 	mock.ExpectQuery(`SELECT t.relname,i.relname FROM`).WithArgs("MiXeD").WillReturnRows(sqlmock.NewRows([]string{"table", "index"}))

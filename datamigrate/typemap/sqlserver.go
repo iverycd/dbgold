@@ -16,6 +16,9 @@ func init() {
 }
 
 func IsSQLServerUnboundedDecimal(c source.ColumnInfo, src string) bool {
+	if c.RepairTargetType != "" {
+		return false
+	}
 	if src == "dameng" {
 		t := strings.ToLower(c.DataType)
 		return c.DamengFloatStorage == "decimal" || c.Precision <= 0 && (t == "number" || t == "numeric" || t == "decimal")
@@ -36,6 +39,9 @@ func IsSQLServerUnboundedDecimal(c source.ColumnInfo, src string) bool {
 
 // SQLServerTypeForSource uses a checked mapping for target DDL and parameter casts.
 func SQLServerTypeForSource(c source.ColumnInfo, src string) (string, error) {
+	if c.RepairTargetType != "" {
+		return c.RepairTargetType, nil
+	}
 	switch {
 	case src == "" || src == "mysql":
 		return SQLServerType(c)

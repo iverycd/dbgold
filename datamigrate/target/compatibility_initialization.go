@@ -166,10 +166,10 @@ func preparePGBuiltinCompatibility(ctx context.Context, db *sql.DB, schema, prod
 	if err != nil {
 		return report, fmt.Errorf("准备 %s.%s 失败: %w", schema, spec.signature, err)
 	}
-	if _, err = tx.ExecContext(ctx, item.DDL); err != nil {
+	if _, err = executeTargetSQL(ctx, tx, item.DDL); err != nil {
 		return report, fmt.Errorf("创建 %s.%s 失败: %w", schema, spec.signature, err)
 	}
-	if err = tx.Commit(); err != nil {
+	if err = commitTargetWrite(tx); err != nil {
 		report.extensionCommitUnknown(err)
 		return report, fmt.Errorf("提交 %s 初始化事务失败，执行结果需核验: %w", spec.name, err)
 	}

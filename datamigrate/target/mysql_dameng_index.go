@@ -83,7 +83,7 @@ func (w *DaMengWriter) createMySQLDamengIndex(ctx context.Context, idx source.In
 		if err := repair.Observe(ctx, statement.SQL, "running", nil); err != nil {
 			return fmt.Errorf("保存 DDL 执行前状态: %w", err)
 		}
-		_, err := w.db.ExecContext(ctx, statement.SQL)
+		_, err := executeTargetSQL(ctx, w.db, statement.SQL)
 		status := "succeeded"
 		if err == nil {
 			// Persistence can fail after CREATE commits. Retain the actual target

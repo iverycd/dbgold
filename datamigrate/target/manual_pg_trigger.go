@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 )
@@ -65,6 +66,7 @@ func executePGManualTriggerRepair(ctx context.Context, w Writer, o repair.Object
 				out[i].Status, out[i].Error = "unknown", rollbackErr.Error()
 			case i == failed:
 				out[i].Status, out[i].Error = "failed", cause.Error()
+				out[i].DriverError = failure.DriverDiagnostic(cause)
 			default:
 				out[i].Status, out[i].Error = "rolled_back", ""
 			}
@@ -92,7 +94,7 @@ func executePGManualTriggerRepair(ctx context.Context, w Writer, o repair.Object
 
 	for i, label := range []string{"创建触发器函数", "创建触发器"} {
 		before := out[i]
-		out[i].Status, out[i].Error = "running", ""
+		out[i].Status, out[i].Error, out[i].DriverError = "running", "", nil
 		if err = persist(); err != nil {
 			out[i] = before
 			return rollback(-1, fmt.Errorf("保存执行前状态: %w", err))
@@ -124,7 +126,7 @@ func executePGManualTriggerRepair(ctx context.Context, w Writer, o repair.Object
 		return rollback(1, fmt.Errorf("目标触发器未绑定到本次创建的函数"))
 	}
 	if owner := o.ManualTrigger.Owner; owner != "" {
-		_, err = tx.ExecContext(ctx, "ALTER FUNCTION "+qualifiedTriggerIdent(def.Schema, def.FunctionName)+"() OWNER TO "+quoteTriggerIdent(owner))
+		_, err = executeTargetSQL(ctx, tx, "ALTER FUNCTION "+qualifiedTriggerIdent(def.Schema, def.FunctionName)+"() OWNER TO "+quoteTriggerIdent(owner))
 		if err != nil {
 			return rollback(0, fmt.Errorf("设置触发器函数所有者: %w", err))
 		}
@@ -132,14 +134,15 @@ func executePGManualTriggerRepair(ctx context.Context, w Writer, o repair.Object
 	unknown := func(cause error) ([]repair.Unit, error) {
 		for i := range out {
 			out[i].Status, out[i].Error = "unknown", cause.Error()
+			out[i].DriverError = failure.DriverDiagnostic(cause)
 		}
 		return out, errors.Join(cause, persist())
 	}
-	if err = tx.Commit(); err != nil {
+	if err = commitTargetWrite(tx); err != nil {
 		return unknown(fmt.Errorf("触发器事务提交结果无法确认，请核对目标库: %w", err))
 	}
 	for i := range out {
-		out[i].Status, out[i].Error, out[i].Selected = "succeeded", "", false
+		out[i].Status, out[i].Error, out[i].Selected, out[i].DriverError = "succeeded", "", false, nil
 	}
 	if err = persist(); err != nil {
 		return unknown(fmt.Errorf("触发器事务已提交，执行结果保存失败，请核对目标库: %w", err))
@@ -203,10 +206,10 @@ func readPGManualTriggerFunction(ctx context.Context, tx *sql.Tx, schema, name s
 func execPreparedPGTriggerSQL(ctx context.Context, tx *sql.Tx, sqlText string) error {
 	// The extended protocol rejects multiple top-level commands. Keep the
 	// authored function body intact and prepare each unit on the transaction.
-	stmt, err := tx.PrepareContext(ctx, sqlText)
+	stmt, err := prepareTargetWrite(ctx, tx, sqlText)
 	if err != nil {
 		return err
 	}
-	_, err = stmt.ExecContext(ctx)
+	_, err = executeTargetWrite(ctx, stmt)
 	return errors.Join(err, stmt.Close())
 }

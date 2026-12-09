@@ -215,7 +215,7 @@ func (w *SQLServerWriter) CopyData(ctx context.Context, table string, cols, type
 	defer tx.Rollback()
 	q := w.dia.QualifyTable(w.schema, table)
 	if identity {
-		if _, e = tx.ExecContext(ctx, "SET IDENTITY_INSERT "+q+" ON"); e != nil {
+		if _, e = executeTargetSQL(ctx, tx, "SET IDENTITY_INSERT "+q+" ON"); e != nil {
 			return e
 		}
 		defer func() {
@@ -249,16 +249,16 @@ func (w *SQLServerWriter) CopyData(ctx context.Context, table string, cols, type
 			}
 			values = append(values, "("+strings.Join(ps, ",")+")")
 		}
-		if _, e = tx.ExecContext(ctx, "INSERT INTO "+q+" ("+strings.Join(names, ",")+") VALUES "+strings.Join(values, ","), args...); e != nil {
+		if _, e = executeTargetSQL(ctx, tx, "INSERT INTO "+q+" ("+strings.Join(names, ",")+") VALUES "+strings.Join(values, ","), args...); e != nil {
 			return e
 		}
 	}
 	if identity {
-		if _, e = tx.ExecContext(ctx, "SET IDENTITY_INSERT "+q+" OFF"); e != nil {
+		if _, e = executeTargetSQL(ctx, tx, "SET IDENTITY_INSERT "+q+" OFF"); e != nil {
 			return e
 		}
 	}
-	return tx.Commit()
+	return commitTargetWrite(tx)
 }
 
 // SQLServerNameError retains every original input spelling affected by a name

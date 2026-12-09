@@ -351,7 +351,7 @@ func (w *XuguWriter) CopyData(ctx context.Context, table string, columns, _ []st
 			values = append(values, "("+strings.Join(placeholders, ",")+")")
 			first++
 		}
-		if _, err := tx.ExecContext(ctx, header+strings.Join(values, ","), args...); err != nil {
+		if _, err := executeTargetSQL(ctx, tx, header+strings.Join(values, ","), args...); err != nil {
 			var serverErr *xg.ServerError
 			if errors.As(err, &serverErr) && serverErr != nil && serverErr.Code == "E14024" {
 				err = fmt.Errorf("本批 %d 行未提交。重试前请核对已提交的数据，并调低每批行数或确认目标库 max_trans_modify: %w", len(rows), err)
@@ -359,7 +359,7 @@ func (w *XuguWriter) CopyData(ctx context.Context, table string, columns, _ []st
 			return fmt.Errorf("写入虚谷表 %s 第 %d–%d 行（%d 个绑定参数）: %w", table, start+1, first, len(args), err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitTargetWrite(tx); err != nil {
 		if failure.IsTaskError(err) {
 			return fmt.Errorf("虚谷表 %s 写入事务提交结果未知（本批 %d 行）: %w", table, len(rows), err)
 		}

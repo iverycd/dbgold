@@ -109,7 +109,7 @@ func (w *PostgresWriter) CopyData(ctx context.Context, table string, cols []stri
 		quotedCols[i] = fmt.Sprintf(`"%s"`, c)
 	}
 	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, w.qualifiedTable(table), strings.Join(quotedCols, ", "))
-	stmt, err := tx.PrepareContext(ctx, copySQL)
+	stmt, err := prepareTargetWrite(ctx, tx, copySQL)
 	if err != nil {
 		return err
 	}
@@ -120,14 +120,14 @@ func (w *PostgresWriter) CopyData(ctx context.Context, table string, cols []stri
 		if err != nil {
 			return fmt.Errorf("表 %s 数据转换失败: %w", table, err)
 		}
-		if _, err := stmt.ExecContext(ctx, conv...); err != nil {
+		if _, err := executeTargetWrite(ctx, stmt, conv...); err != nil {
 			return err
 		}
 	}
-	if _, err := stmt.ExecContext(ctx); err != nil {
+	if _, err := executeTargetWrite(ctx, stmt); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commitTargetWrite(tx)
 }
 
 // convertRow 对一行的每个值按列类型经 ValueConverter 落地。

@@ -1,15 +1,70 @@
 package handler
 
-import "dbgold/datamigrate/repair"
+import (
+	"fmt"
+	"slices"
+
+	"dbgold/datamigrate/repair"
+)
 
 // recoveryPreviewObject reloads sibling data records before each preview. The
 // derived state belongs only to the preview copy, never to the saved draft.
-func recoveryPreviewObject(jobID string, object repair.Object) (repair.Object, error) {
-	objects, _, err := repairObjects(jobID)
+func recoveryPreviewObject(jobID string, object repair.Object, relatedVersions ...map[string]int) (repair.Object, error) {
+	objects, rows, err := repairObjects(jobID)
 	if err != nil {
 		return object, err
 	}
-	return recoveryObjectWithDataState(object, objects), nil
+	object = recoveryObjectWithDataState(object, objects)
+	if object.Kind == "data" {
+		parent, err := recoveryAlterParent(object, objects)
+		if err != nil {
+			return object, err
+		}
+		if parent >= 0 {
+			table := objects[parent]
+			object.TableAlterPlan = table.TableAlterPlan
+			object.AppliedTargetColumnTypes = table.AppliedTargetColumnTypes
+			if len(object.ColumnMapping) == 0 {
+				object.ColumnMapping = table.ColumnMapping
+			}
+			for _, versions := range relatedVersions {
+				if versions != nil {
+					versions[table.ID] = rows[parent].Version
+				}
+			}
+		}
+	}
+	if plan := object.TableAlterPlan; plan != nil && (plan.Status == "unknown" || plan.Status == "running") {
+		return object, fmt.Errorf("请先核对目标列类型修改结果，再接续数据迁移")
+	}
+	return object, nil
+}
+
+func recoveryAlterParent(data repair.Object, objects []repair.Object) (int, error) {
+	name, valid := recoveryStateIdentity(data, false)
+	if !valid || name == "" {
+		return -1, nil
+	}
+	var candidates []int
+	var hasAlter bool
+	for i, table := range objects {
+		if !recoveryStateTableKind(table.Kind) || !recoveryStateCompatibleTable(table, data) {
+			continue
+		}
+		targetName, _ := recoveryStateIdentity(table, false)
+		if targetName != name || len(data.Dependencies) > 0 && !slices.Contains(data.Dependencies, table.ID) {
+			continue
+		}
+		candidates = append(candidates, i)
+		hasAlter = hasAlter || table.TableAlterPlan != nil || len(table.AppliedTargetColumnTypes) > 0
+	}
+	if !hasAlter {
+		return -1, nil
+	}
+	if len(candidates) != 1 {
+		return -1, fmt.Errorf("无法唯一核对修改过列类型的目标表，请从表结构修复记录接续")
+	}
+	return candidates[0], nil
 }
 
 // recoveryObjectWithDataState follows the display grouping rules so a successful

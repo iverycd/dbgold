@@ -103,7 +103,11 @@ func TestXuguIndexDuplicateRequiresVerifiedCoverage(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, original)
 				require.ErrorContains(t, err, tc.verification)
-				require.Equal(t, repair.Event{SQL: ddl, Status: "failed", Error: err.Error()}, events[1])
+				require.Equal(t, ddl, events[1].SQL)
+				require.Equal(t, "failed", events[1].Status)
+				require.Equal(t, err.Error(), events[1].Error)
+				require.NotNil(t, events[1].DriverError)
+				require.Equal(t, original.Code, events[1].DriverError.Code)
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})

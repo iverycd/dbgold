@@ -12,7 +12,17 @@ export interface SupportedPair {
   target: string
 }
 
+export interface PGMySQLNumericOverride {
+  table: string
+  column: string
+  type: 'int' | 'bigint' | 'decimal'
+  precision?: number
+  scale?: number
+}
+
 export interface StartDataMigrationRequest {
+  create_missing_only?: boolean
+  pg_mysql_numeric_overrides?: PGMySQLNumericOverride[]
   overwrite_existing?: boolean
   validate_data?: boolean
   migrate_triggers?: boolean
@@ -127,6 +137,16 @@ export const createDataMigrateEventSource = (jobID: string): EventSource => {
 
 // ===== 迁移报告 =====
 
+export interface MigrationDriverError {
+  message: string
+  code?: string
+  sql_state?: string
+  detail?: string
+  context?: string
+  hint?: string
+  column?: string
+}
+
 export interface ObjectResult {
   object_kind?: string
   name: string
@@ -139,6 +159,7 @@ export interface ObjectResult {
   ddl: string
   source_ddl?: string
   error: string
+  driver_error?: MigrationDriverError
   committed_rows?: number
   failed_page?: number
   suggested_ddl?: string
@@ -166,6 +187,7 @@ export interface MigrationDataIssue {
   target_table?: string
   kind: 'copy_error' | 'row_count_mismatch' | 'row_count_error' | 'content_validation' | 'verification_error'
   message?: string
+  driver_error?: MigrationDriverError
 }
 
 export interface CompatibilityFunctionResult extends ObjectResult {
@@ -182,6 +204,7 @@ export interface CompatibilityExtensionResult {
   status: 'installed' | 'reused' | 'failed' | 'rolled_back' | 'unknown'
   sql?: string
   error?: string
+  driver_error?: MigrationDriverError
 }
 export interface CompatibilityFunctionsReport {
   total: number
@@ -547,6 +570,8 @@ export const acknowledgeIncrementalDDL = (jobID: string) => api.post(`/migration
 // ===== 视图迁移 =====
 
 export interface MigrateViewsRequest {
+  create_missing_only?: boolean
+  pg_mysql_numeric_overrides?: PGMySQLNumericOverride[]
   excluded_objects?: MigrationObjectRef[]
   src_conn_id: number
   dst_conn_id: number
@@ -721,7 +746,8 @@ export interface CompatibilityIssue {
 export interface PGMySQLPreflight {
   kind?: 'pg_mysql'
   partition_preflight?: PartitionPreflight
-  check_scope?: 'structure'
+  check_scope?: 'structure' | 'structure_and_numeric'
+  scope_note?: string
   ready: boolean
   can_start?: boolean
   source: { product: string; version: string; mode: string; schema: string; verification: string }
@@ -731,7 +757,7 @@ export interface PGMySQLPreflight {
   objects: { object: MigrationObjectRef; target: string; stage: string; statements: { SQL: string }[] }[]
   rows_checked: number
 }
-export interface PGOraclePreflight extends Omit<PGMySQLPreflight, 'kind' | 'target'> {
+export interface PGOraclePreflight extends Omit<PGMySQLPreflight, 'kind' | 'target' | 'scope_note'> {
   kind: 'pg_oracle'
   target: { product: string; version: string; schema: string; charset: string; ncharset: string; verification: string }
 }

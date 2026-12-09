@@ -45,6 +45,11 @@ public final class BridgeMainLOBTest {
     private static void check(boolean success, String message) {
         if (!success) throw new AssertionError(message);
     }
+    private static String readText(DataInputStream stream) throws IOException {
+        byte[] text = new byte[stream.readInt()];
+        stream.readFully(text);
+        return new String(text, StandardCharsets.UTF_8);
+    }
     private interface Body { void write(DataOutputStream out) throws Exception; }
     private static DataInputStream body(Body writer) throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -335,6 +340,25 @@ public final class BridgeMainLOBTest {
         }
     }
 
+    private static void batchResponsePreservesTheDatabaseException() throws Exception {
+        try (Fixture f = new Fixture()) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            set(f.bridge, "output", new DataOutputStream(bytes));
+            BatchUpdateException batch = new BatchUpdateException("batch failed", null, 0, new int[]{1});
+            batch.setNextException(new SQLException("duplicate key\nconstraint id", "23505", 1001));
+            call(f.bridge, "writeThrowable", new Class<?>[]{long.class, Throwable.class}, 7L, batch);
+            DataInputStream wire = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+            check(wire.readInt() == bytes.size() - 4, "invalid error frame size");
+            wire.readUnsignedByte(); // protocol version
+            wire.readUnsignedByte(); // response kind
+            check(wire.readLong() == 7L && wire.readUnsignedByte() == 1, "invalid error frame header");
+            check(readText(wire).isEmpty() && wire.readInt() == 0, "legacy error metadata changed");
+            check(readText(wire).contains("successful batch entries: 1"), "batch context was lost");
+            check(readText(wire).equals("23505") && wire.readInt() == 1001, "database error identity was lost");
+            check(readText(wire).equals("duplicate key\nconstraint id"), "database message was altered");
+        }
+    }
+
     @SuppressWarnings("unchecked") private static void cancellationClosesBatchBeforeCleanup() throws Exception {
         try (final Fixture f = new Fixture()) {
             f.batch(1); f.upload(1, 1, 1, new byte[]{'x'}); f.blockExecute = true;
@@ -357,6 +381,7 @@ public final class BridgeMainLOBTest {
         largeAndUnicodeRoundtrip();
         invalidUploadsAndReferences();
         laterFailureRollsBackAndCloseCleansUploads();
+        batchResponsePreservesTheDatabaseException();
         cancellationClosesBatchBeforeCleanup();
         closeDuringBatchOpening();
         explicitCloseCancelsBeforeWaitingForBatch();

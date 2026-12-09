@@ -20,6 +20,16 @@ type Token struct {
 func (t Token) Is(s string) bool {
 	return t.Kind != 's' && t.Kind != 'q' && strings.EqualFold(t.Text, s)
 }
+
+// Identifier returns the catalog spelling of an identifier. Some deparsers
+// preserve the spelling of unquoted source identifiers instead of folding it.
+func (t Token) Identifier(preserveCase bool) string {
+	if preserveCase && t.Kind == 'i' {
+		return t.Text
+	}
+	return t.Value
+}
+
 func Lex(s string) ([]Token, error) {
 	var out []Token
 	for i := 0; i < len(s); {
@@ -171,6 +181,8 @@ type Expr struct {
 	Tokens  []Token
 	Pos     int
 	Resolve func([]string) (string, error)
+	// PreserveIdentifierCase affects only reference names, including qualifiers.
+	PreserveIdentifierCase bool
 	// CastReference is opt-in: callers must validate source metadata before
 	// translating a column cast. Defaults and CHECK expressions leave it nil.
 	CastReference func(reference, target string) (string, error)
@@ -310,7 +322,7 @@ func (p *Expr) atom() (string, error) {
 		if t.Kind != 'i' && t.Kind != 'q' {
 			return "", fmt.Errorf("不支持的表达式 %s", t.Text)
 		}
-		parts := []string{t.Value}
+		parts := []string{t.Identifier(p.PreserveIdentifierCase)}
 		for p.take(".") {
 			if p.Pos >= len(p.Tokens) {
 				return "", fmt.Errorf("标识符不完整")
@@ -319,7 +331,7 @@ func (p *Expr) atom() (string, error) {
 			if n.Kind != 'i' && n.Kind != 'q' {
 				return "", fmt.Errorf("无效标识符")
 			}
-			parts = append(parts, n.Value)
+			parts = append(parts, n.Identifier(p.PreserveIdentifierCase))
 			p.Pos++
 		}
 		if p.Resolve == nil {

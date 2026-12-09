@@ -1,6 +1,6 @@
 import type { RecoveryPreview, RepairAttempt, RepairObject, RepairRecord, RepairUnit } from '@/api/migrationRepair'
-import { indexMigrationDataIssues, issuesForRepairRow, formatRowCountDetail, issueLabels, type MigrationTableEvidence } from './migrationDataIssues'
-import type { MigrationReport, ObjectResult } from '@/api/migration'
+import { formatDriverError, indexMigrationDataIssues, issuesForRepairRow, formatRowCountDetail, issueLabels, sameMigrationError, type MigrationTableEvidence } from './migrationDataIssues'
+import type { MigrationDriverError, MigrationReport, ObjectResult } from '@/api/migration'
 
 export interface RepairSummary {
   jobID: string
@@ -12,7 +12,8 @@ export interface RepairSummary {
 export type RepairFocusTarget = Pick<ObjectResult, 'name' | 'source_name' | 'target_name' | 'table' | 'target_table' | 'target_schema'> & { kind: string }
 
 export function needsRepairAttention(object: RepairObject): boolean {
-  return !unitCommitted(object.status) || !!(object.data_status && object.data_status !== 'not_required' && !unitCommitted(object.data_status))
+  return !unitCommitted(object.status) || !!(object.data_status && object.data_status !== 'not_required' && !unitCommitted(object.data_status)) ||
+    !!(object.table_alter_plan && !unitCommitted(object.table_alter_plan.status))
 }
 
 export const repairCategories = [
@@ -38,12 +39,14 @@ export function matchesRepairFilter(object: RepairObject, filter: RepairFilter, 
     case 'all': return true
     case 'attention': return needsRepairAttention(object)
     case 'repaired':
+      if (object.table_alter_plan?.status === 'succeeded') return true
       return unitCommitted(object.status) && object.original_status !== 'succeeded' && !!(
         object.original_status || object.original_error || object.error ||
         object.units?.some(unit => unitCommitted(unit.status)) ||
         attempts.some(attempt => attempt.object_id === object.id && ['ddl', 'recovery'].includes(attempt.kind) && unitCommitted(attempt.status))
       )
-    case 'pending': return !unitCommitted(object.status) && object.status !== 'blocked'
+    case 'pending': return !unitCommitted(object.status) && object.status !== 'blocked' ||
+      !!(object.table_alter_plan && !unitCommitted(object.table_alter_plan.status))
     case 'blocked': return object.status === 'blocked'
     case 'review': return false // Review depends on the complete table, including grouped data records.
     case 'data': {
@@ -127,7 +130,7 @@ export function repairVerificationStatus(status: string): string {
   return status === 'succeeded' ? '核验通过' : status === 'failed' ? '核验未通过' : '待人工核验'
 }
 export function repairAttemptKind(kind: string) {
-  return ({ ddl: 'DDL 修复', recovery: '接续迁移', verification: '历史自动核验（旧版本）', manual_verification: '历史人工核验（旧版本）' } as Record<string, string>)[kind] || kind
+  return ({ ddl: 'DDL 修复', table_type_alter: '列类型调整', recovery: '接续迁移', verification: '历史自动核验（旧版本）', manual_verification: '历史人工核验（旧版本）' } as Record<string, string>)[kind] || kind
 }
 export function repairAttemptStatus(attempt: RepairAttempt) {
   if (attempt.kind === 'manual_verification') return '人工核验通过'
@@ -211,26 +214,81 @@ export function formatRepairHistory(records: RepairRecord[], attempts: RepairAtt
     const statuses = repairDisplayStatuses(row).filter(status => object.kind !== 'data' || status.label === '数据').map(({ label, text }) => `${label ? `${label}：` : ''}${text}`).join('；')
     lines.push(`【${repairKind(object.kind)}】${object.schema ? `${object.schema}.` : ''}${object.target_name}：${statuses}；草稿版本 ${version}`)
     if (row.object.id === object.id) {
-      for (const detail of reportDataDetails(row)) lines.push(`原始数据核对：${detail}`)
+      for (const detail of reportDataDetails(row)) {
+        if (detail.text && detail.text !== detail.driver?.message) lines.push(`原始数据核对：${detail.text}`)
+        if (!row.members.some(member => member.object.original_driver_error?.message &&
+          sameMigrationError(detail.text, detail.driver, member.object.original_error ?? member.object.error, member.object.original_driver_error))) {
+          appendRepairDriverError(lines, detail.driver)
+        }
+      }
     }
-    if (object.original_error ?? object.error) lines.push(`原始错误：${object.original_error ?? object.error}`)
+    const original = object.original_error ?? object.error
+    if (original && original !== object.original_driver_error?.message) lines.push(`原始错误：${original}`)
+    appendRepairDriverError(lines, object.original_driver_error)
     if (object.original_error !== undefined && object.error && object.original_error !== object.error) lines.push(`当前错误：${object.error}`)
     if (object.ddl) lines.push(`原始 DDL：\n${object.ddl}`)
     if (object.source_ddl) lines.push(`源端定义（仅供参考）：\n${object.source_ddl}`)
     for (const [src, dst] of Object.entries(object.column_mapping || {})) lines.push(`列映射：${src} → ${dst}`)
-    for (const unit of object.units || []) lines.push(`草稿步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
+    for (const [name, type] of Object.entries(object.applied_target_column_types || {})) lines.push(`已应用目标类型：${name} ${type}`)
+    if (object.table_alter_plan) {
+      lines.push(`列类型调整：${repairStatus(object.table_alter_plan.status)}`)
+      if (object.table_alter_plan.error) lines.push(`错误：${object.table_alter_plan.error}`)
+      for (const unit of object.table_alter_plan.units || []) {
+        lines.push(`调整步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
+        appendRepairError(lines, unit.error, unit.driver_error)
+      }
+    }
+    for (const unit of object.units || []) {
+      lines.push(`草稿步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
+      if (!sameMigrationError(original, object.original_driver_error, unit.error, unit.driver_error)) {
+        appendRepairError(lines, unit.error, unit.driver_error)
+      }
+    }
   }
   lines.push('', '=== 执行历史（提交时的 SQL 快照） ===')
   if (!attempts.length) lines.push('尚未执行修复')
   for (const attempt of attempts) {
     lines.push(`${attempt.created_at} ${attempt.id} 对象 ${attempt.object_id} ${repairAttemptKind(attempt.kind)}：${repairAttemptStatus(attempt)}`)
     if (attempt.kind === 'manual_verification') lines.push(`确认人：用户 #${attempt.owner_id}；确认时间：${attempt.finished_at || attempt.created_at}；核验依据：${attempt.verification?.message || ''}`)
-    for (const unit of attempt.units || []) lines.push(`步骤 ${unit.id}（${repairExecutionStatus(unit.status)}）：\n${unit.sql}${unit.error ? `\n错误：${unit.error}` : ''}`)
-    if (attempt.error) lines.push(`错误：${attempt.error}`)
+    for (const unit of attempt.units || []) {
+      lines.push(`步骤 ${unit.id}（${repairExecutionStatus(unit.status)}）：\n${unit.sql}`)
+      appendRepairError(lines, unit.error, unit.driver_error)
+    }
     if (attempt.verification) lines.push(`历史核验（旧版本，${repairVerificationStatus(attempt.verification.status)}）：${attempt.verification.message}`)
-    if (attempt.result) lines.push(`已提交 ${attempt.result.committed_rows} 行；源 ${attempt.result.source_rows} 行 / 目标 ${attempt.result.target_rows} 行；${attempt.result.error || ''}`)
+    if (attempt.result) lines.push(`已提交 ${attempt.result.committed_rows} 行；源 ${attempt.result.source_rows} 行 / 目标 ${attempt.result.target_rows} 行`)
+    for (const error of repairAttemptErrors(attempt)) appendRepairError(lines, error.text, error.driver)
   }
   return lines
+}
+
+function appendRepairDriverError(lines: string[], error?: MigrationDriverError) {
+  const driver = formatDriverError(error)
+  if (driver) lines.push(`数据库驱动异常：\n${driver}`)
+}
+
+function appendRepairError(lines: string[], text?: string, driver?: MigrationDriverError) {
+  if (text && text !== driver?.message) lines.push(`错误：${text}`)
+  appendRepairDriverError(lines, driver)
+}
+
+export function repairAttemptErrors(attempt: RepairAttempt) {
+  const errors: { label: string; text?: string; driver?: MigrationDriverError }[] = []
+  for (const candidate of [
+    { label: '本次尝试报错', text: attempt.error, driver: attempt.driver_error },
+    { label: '接续迁移报错', text: attempt.result?.error, driver: attempt.result?.driver_error },
+  ]) {
+    if (!candidate.text && !candidate.driver?.message) continue
+    if (attempt.units?.some(unit => (!candidate.driver || unit.driver_error) && sameMigrationError(unit.error, unit.driver_error, candidate.text, candidate.driver))) continue
+    const duplicate = errors.find(error => sameMigrationError(error.text, error.driver, candidate.text, candidate.driver))
+    if (duplicate) duplicate.driver ??= candidate.driver
+    else errors.push(candidate)
+  }
+  return errors
+}
+
+export function showRepairUnitError(object: RepairObject, unit: RepairUnit) {
+  return !!(unit.error || unit.driver_error?.message) && !(object.original_driver_error?.message &&
+    sameMigrationError(object.original_error ?? object.error, object.original_driver_error, unit.error, unit.driver_error))
 }
 
 function repairTableIdentity(object: RepairObject, source = false): { name: string; valid: boolean } {
@@ -321,25 +379,36 @@ export function presentRepairRecords(records: RepairRecord[], attempts: RepairAt
   return rows
 }
 
-function reportDataDetails(row: RepairDisplayRow): string[] {
+function reportDataDetails(row: RepairDisplayRow) {
   if (!row.evidence) return []
   const difference = repairCountDifference(row)
-  const messages = row.evidence.issues.map(issue => issue.kind === 'row_count_mismatch' && difference
-    ? difference.detail : issue.message || issueLabels[issue.kind])
-  return [...new Set(messages.filter(Boolean))]
+  const details: { text: string; driver?: MigrationDriverError }[] = []
+  for (const issue of row.evidence.issues) {
+    const text = issue.kind === 'row_count_mismatch' && difference ? difference.detail : issue.message || issueLabels[issue.kind]
+    const duplicate = details.find(detail => sameMigrationError(detail.text, detail.driver, text, issue.driver_error))
+    if (duplicate) duplicate.driver ??= issue.driver_error
+    else details.push({ text, driver: issue.driver_error })
+  }
+  return details
 }
 
-export function repairDisplayErrors(row: RepairDisplayRow): { label: '结构' | '数据' | ''; text: string }[] {
-  const errors: { label: '结构' | '数据' | ''; text: string }[] = []
+export function repairDisplayErrors(row: RepairDisplayRow) {
+  const errors: { label: '结构' | '数据' | ''; text: string; driver?: MigrationDriverError }[] = []
+  function add(label: typeof errors[number]['label'], text: string, driver?: MigrationDriverError, anyLabel = false) {
+    const existing = errors.find(error => (anyLabel || error.label === label) && sameMigrationError(error.text, error.driver, text, driver))
+    if (existing) {
+      if (driver) existing.driver ??= driver
+    } else if (text || driver?.message) {
+      errors.push({ label, text: text || driver!.message, ...(driver ? { driver } : {}) })
+    }
+  }
   for (const { object } of row.members) {
-    const text = object.original_error ?? object.error
-    if (!text) continue
     const label = object.kind === 'data' ? '数据' : ['table', 'tables'].includes(object.kind) ? '结构' : ''
-    if (!errors.some(error => error.label === label && error.text === text)) errors.push({ label, text })
+    add(label, object.original_error ?? object.error ?? '', object.original_driver_error)
   }
   // A pure count difference is already displayed below the current status.
-  for (const text of repairCountDifference(row)?.current ? [] : reportDataDetails(row)) {
-    if (!errors.some(error => error.text === text)) errors.push({ label: '数据', text })
+  for (const detail of repairCountDifference(row)?.current ? [] : reportDataDetails(row)) {
+    add('数据', detail.text, detail.driver, true)
   }
   return errors
 }

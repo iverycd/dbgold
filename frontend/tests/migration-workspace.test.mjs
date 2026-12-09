@@ -10,12 +10,13 @@ import { parse } from '@vue/compiler-sfc'
 
 const flushRequests = () => new Promise(resolve => setImmediate(resolve))
 
-function panel(name, props, exports, { api = {}, emit = () => {}, copied = [], lifecycle = {} } = {}) {
+function panel(name, props, exports, { api = {}, emit = () => {}, copied = [], lifecycle = {}, globals = {} } = {}) {
   const { descriptor } = parse(readFileSync(new URL(`../src/views/${name}.vue`, import.meta.url), 'utf8'))
   const source = ts.transpileModule(`${descriptor.scriptSetup.content}\nexport { ${exports} };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
   const context = {
+    ...globals,
     exports: {},
     defineProps: () => props,
     withDefaults: value => value,
@@ -369,12 +370,12 @@ test('report errors and missing reports have distinct states and a successful re
   } finally { scope.stop() }
 })
 
-test('report preflight expands failures by default and can focus a saved successful record', async () => {
+test('Oracle report preflight expands failures by default and can focus a saved successful record', async () => {
   const scope = Vue.effectScope()
   try {
     let ready = false
     const p = scope.run(() => panel('MigrationReportPanel', { jobID: 'job' }, 'loadReport, preflightActiveKeys, preflightSection, showPreflight', {
-      api: { getDataMigrationReport: async () => ({ data: { preflight: { ready } } }) },
+      api: { getDataMigrationReport: async () => ({ data: { pg_oracle_preflight: { kind: 'pg_oracle', ready } } }) },
     }))
     await p.loadReport()
     assert.deepEqual(Array.from(p.preflightActiveKeys.value), ['preflight'])
@@ -386,6 +387,45 @@ test('report preflight expands failures by default and can focus a saved success
     await p.showPreflight()
     assert.deepEqual(Array.from(p.preflightActiveKeys.value), ['preflight'])
     assert.deepEqual(actions, ['focus', 'scroll'])
+  } finally { scope.stop() }
+})
+
+test('PG to MySQL report hides the preflight panel while showing preparation failures and retaining the full export', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const reason = '读取源 Schema 元数据失败'
+    const plan = {
+      ready: false,
+      issues: [{ severity: 'error', object: { kind: 'metadata', name: '源库元数据' }, reason }],
+      objects: [{ object: { kind: 'table', name: 'T' }, statements: [{ SQL: 'CREATE TABLE `T` (id INT)' }] }],
+    }
+    const downloads = []
+    const p = scope.run(() => panel('MigrationReportPanel', { jobID: 'job' },
+      'loadReport, savedPGPreflight, preflightActiveKeys, preflightSection, showPreflight, failedCount, preparationFailures, showOriginalFailures, originalFailuresVisible, visibleOriginalFailures, exportReport', {
+        api: { getDataMigrationReport: async () => ({ data: { preflight: plan } }) },
+        globals: {
+          Blob,
+          URL: { createObjectURL: blob => { downloads.push(blob); return 'blob:report' }, revokeObjectURL() {} },
+          document: { createElement: () => ({ click() {} }) },
+        },
+      }))
+    await p.loadReport()
+    assert.equal(p.savedPGPreflight.value, null)
+    assert.equal(p.preflightActiveKeys.value.length, 0)
+    const actions = []
+    p.preflightSection.value = { focus: () => actions.push('focus'), scrollIntoView: () => actions.push('scroll') }
+    await p.showPreflight()
+    assert.equal(p.preflightActiveKeys.value.length, 0)
+    assert.deepEqual(actions, [])
+    assert.equal(p.failedCount.value, 0)
+    assert.equal(p.preparationFailures.value.length, 1)
+    p.showOriginalFailures()
+    assert.equal(p.originalFailuresVisible.value, true)
+    assert.equal(p.visibleOriginalFailures.value[0].category, '迁移准备问题')
+    assert.equal(p.visibleOriginalFailures.value[0].item.error, reason)
+    await p.exportReport()
+    assert.equal(downloads.length, 1)
+    assert.ok((await downloads[0].text()).includes(JSON.stringify(plan, null, 2)))
   } finally { scope.stop() }
 })
 

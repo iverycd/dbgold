@@ -71,7 +71,7 @@ func (w *DaMengNativeWriter) InstallDamengNativeEvent(ctx context.Context, objec
 	if err = repair.Observe(ctx, unit.SQL, "running", nil); err != nil {
 		return fmt.Errorf("保存事件触发器安装前状态: %w", err)
 	}
-	_, createErr := conn.ExecContext(ctx, ddl)
+	_, createErr := executeTargetSQL(ctx, conn, ddl)
 	if createErr != nil {
 		return errors.Join(createErr, repair.Observe(ctx, unit.SQL, repairErrorStatus(createErr), createErr))
 	}

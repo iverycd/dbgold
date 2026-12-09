@@ -176,3 +176,31 @@ func TestRecoveryPreviewObjectRereadsGroupedDataWithoutWritingLedger(t *testing.
 	require.NoError(t, json.Unmarshal([]byte(stored.ObjectJSON), &original))
 	require.Equal(t, table, original)
 }
+
+func TestRecoveryPreviewBindsConfirmedAlterFromParentTable(t *testing.T) {
+	db := repairPersistenceDB(t)
+	require.NoError(t, db.AutoMigrate(&store.DataMigrationReport{}))
+	table, data := recoveryStateTable(), recoveryStateData("failed")
+	table.AppliedTargetColumnTypes = map[string]string{"id": "DECIMAL(20,6)"}
+	table.TableAlterPlan = &repair.TableAlterPlan{Status: "draft", ColumnTypes: map[string]string{"id": "DECIMAL(7,2)"}}
+	rows := []store.MigrationRepairObject{
+		{JobID: "recovery-state", ObjectID: table.ID, Version: 7, ObjectJSON: repairJSON(table)},
+		{JobID: "recovery-state", ObjectID: data.ID, Version: 3, ObjectJSON: repairJSON(data)},
+	}
+	require.NoError(t, db.Create(&rows).Error)
+	versions := map[string]int{}
+	got, err := recoveryPreviewObject("recovery-state", data, versions)
+	require.NoError(t, err)
+	require.Equal(t, table.AppliedTargetColumnTypes, got.AppliedTargetColumnTypes)
+	require.Equal(t, table.ColumnMapping, got.ColumnMapping)
+	require.Equal(t, map[string]int{table.ID: 7}, versions)
+	require.Equal(t, data.OriginalError, got.OriginalError)
+
+	table.TableAlterPlan.Status = "unknown"
+	require.NoError(t, db.Model(&rows[0]).Update("object_json", repairJSON(table)).Error)
+	_, err = recoveryPreviewObject("recovery-state", data)
+	require.ErrorContains(t, err, "请先核对目标列类型修改结果")
+	stored, err := store.GetMigrationRepairObject("recovery-state", data.ID)
+	require.NoError(t, err)
+	require.JSONEq(t, repairJSON(data), stored.ObjectJSON)
+}

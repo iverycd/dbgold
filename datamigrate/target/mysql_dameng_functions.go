@@ -115,6 +115,7 @@ func (w *DaMengWriter) EnsureMySQLDamengBusinessFunctions(ctx context.Context, b
 			err = fmt.Errorf("任务已终止，未创建%s: %w", spec.label(), stopped)
 		} else {
 			err = w.ensureDMBusinessRoutine(ctx, spec, blockedTables, &item)
+			item.DriverError = failure.DriverDiagnostic(err)
 		}
 		if err != nil {
 			item.Error = err.Error()
@@ -153,7 +154,7 @@ func (w *DaMengWriter) ensureDMBusinessRoutine(ctx context.Context, spec dmBusin
 		}
 	}
 	// DMSQL is one execution unit. No DELIMITER, client slash, or splitting.
-	if _, err := w.db.ExecContext(ctx, item.DDL); err != nil {
+	if _, err := executeTargetSQL(ctx, w.db, item.DDL); err != nil {
 		return fmt.Errorf("创建%s %s: %w", label, spec.name, err)
 	}
 	var status string

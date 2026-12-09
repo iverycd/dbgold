@@ -17,7 +17,7 @@ import (
 
 const oscarMySQLAutoIndex = "__migration_auto"
 
-func (d *MySQLDialect) oscarTableStatements(schema string, info *source.TableDDLInfo, name NameFunc) ([]Statement, error) {
+func (d *MySQLDialect) oscarTableStatements(schema string, info *source.TableDDLInfo, opt TypeOpt, name NameFunc) ([]Statement, error) {
 	if info == nil || len(info.Columns) == 0 {
 		return nil, fmt.Errorf("Oscar 源表缺少列元数据")
 	}
@@ -42,7 +42,7 @@ func (d *MySQLDialect) oscarTableStatements(schema string, info *source.TableDDL
 			return nil, fmt.Errorf("表 %s 的目标列名 %q 无效或冲突", info.TableName, column)
 		}
 		seenColumns[folded] = true
-		typ, err := typemap.OscarToMySQLChecked(col)
+		typ, err := tableColumnType(opt, col, func() (string, error) { return typemap.OscarToMySQLChecked(col) })
 		if err != nil {
 			return nil, fmt.Errorf("表 %s 列 %s: %w", info.TableName, col.Name, err)
 		}
@@ -83,7 +83,7 @@ func (d *MySQLDialect) oscarTableStatements(schema string, info *source.TableDDL
 }
 
 func oscarMySQLColumnBytes(col source.ColumnInfo, typ string) int64 {
-	switch {
+	switch typ = strings.ToLower(typ); {
 	case strings.HasPrefix(typ, "varchar("):
 		return col.Length*4 + 2
 	case strings.HasPrefix(typ, "char("):
@@ -116,6 +116,7 @@ func validOscarMySQLName(name string) bool {
 }
 
 func oscarMySQLIdentityType(typ string) bool {
+	typ = strings.ToLower(typ)
 	switch typ {
 	case "tinyint", "smallint", "int", "bigint":
 		return true

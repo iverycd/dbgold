@@ -145,7 +145,7 @@ func (r *PostgresReader) detectProfile(ctx context.Context, product string) erro
 		return fmt.Errorf("无法识别 PG 系统目录: %v", last)
 	}
 	fieldsRequired := []string{"pg_attribute.atttypid", "pg_index.indkey", "pg_constraint.conkey", "pg_constraint.confkey", "pg_depend.refobjid", "pg_type.typtype"}
-	if r.oracleMetadata {
+	if r.metadataMode == pgMetadataOptionalObjects {
 		fieldsRequired = []string{"pg_attribute.atttypid", "pg_type.typtype"}
 	}
 	for _, f := range fieldsRequired {
@@ -172,9 +172,12 @@ func (r *PostgresReader) detectProfile(ctx context.Context, product string) erro
 	if err != nil {
 		return err
 	}
-	functionsRequired := []string{"pg_get_expr", "pg_get_indexdef", "pg_get_constraintdef", "pg_get_triggerdef", "pg_get_viewdef", "col_description", "obj_description", "format_type", "oidvectortypes", "has_table_privilege"}
-	if r.oracleMetadata {
-		functionsRequired = []string{"pg_get_expr", "format_type", "has_table_privilege"}
+	functionsRequired := []string{"pg_get_expr", "format_type", "has_table_privilege"}
+	if r.metadataMode != pgMetadataOptionalObjects {
+		functionsRequired = append(functionsRequired, "pg_get_indexdef", "pg_get_constraintdef", "col_description", "obj_description")
+	}
+	if r.metadataMode == pgMetadataLegacy {
+		functionsRequired = append(functionsRequired, "pg_get_triggerdef", "pg_get_viewdef", "oidvectortypes")
 	}
 	for _, name := range functionsRequired {
 		if !r.profile.Functions[name] {
@@ -232,7 +235,7 @@ func ParsePGNumbers(raw string) ([]int, error) {
 }
 
 func (r *PostgresReader) pgColumns(ctx context.Context, table string) (*TableDDLInfo, error) {
-	return r.pgColumnsForTarget(ctx, table, r.oracleMetadata)
+	return r.pgColumnsForTarget(ctx, table, r.metadataMode == pgMetadataOptionalObjects)
 }
 
 func (r *PostgresReader) pgColumnsForTarget(ctx context.Context, table string, neutral bool) (*TableDDLInfo, error) {
@@ -615,14 +618,14 @@ func (r *PostgresReader) ReadPGOracleSnapshot(ctx context.Context, tables []stri
 			selected[table] = true
 		}
 	}
-	return r.readPGSnapshotForTarget(ctx, selected, true, true)
+	return r.readPGSnapshotForTarget(ctx, selected, true, true, nil)
 }
 
 func (r *PostgresReader) readPGSnapshot(ctx context.Context, selected map[string]bool, partial bool) (*PGSnapshot, error) {
-	return r.readPGSnapshotForTarget(ctx, selected, partial, false)
+	return r.readPGSnapshotForTarget(ctx, selected, partial, false, nil)
 }
 
-func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected map[string]bool, partial, neutral bool) (*PGSnapshot, error) {
+func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected map[string]bool, partial, neutral bool, mysql *PGMySQLSnapshotOptions) (*PGSnapshot, error) {
 	snap := &PGSnapshot{Profile: r.profile}
 	found := make(map[string]bool, len(selected))
 	partition := "false"
@@ -809,92 +812,13 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 			}
 		}
 	}
-	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "trigger", "触发器元数据", "pg_get_triggerdef", `SELECT t.relname,g.tgname,pg_get_triggerdef(g.oid) FROM `+r.qcat("pg_trigger")+` g JOIN `+r.qcat("pg_class")+` t ON t.oid=g.tgrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND NOT g.tgisinternal ORDER BY t.relname,g.tgname`, r.schema)
+	if mysql != nil {
+		err = r.readPGMySQLSnapshotObjects(ctx, snap, *mysql)
+	} else {
+		err = r.readPGSnapshotObjects(ctx, snap, partial, neutral)
+	}
 	if err != nil {
 		return nil, err
-	}
-	for rows != nil && rows.Next() {
-		o := PGObject{Kind: "trigger", Reason: "触发器需要人工适配"}
-		if err = rows.Scan(&o.Table, &o.Name, &o.Definition); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		snap.Objects = append(snap.Objects, o)
-	}
-	err = pgFinishOptionalRows(rows)
-	if err != nil {
-		if !neutral || failure.IsTaskError(err) {
-			return nil, err
-		}
-		pgObjectMetadataFailure(snap, "trigger", "触发器元数据", err)
-	}
-	// Do not claim a routine is absent because information_schema hides it.
-	prokind := r.field("pg_proc", "prokind", "p", "'f'")
-	filter := `p.proisagg=false`
-	if r.profile.Fields["pg_proc.prokind"] {
-		filter = `p.prokind IN ('f','p')`
-	}
-	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "routine", "函数/过程元数据", "oidvectortypes", `SELECT p.proname,oidvectortypes(p.proargtypes),`+prokind+` FROM `+r.qcat("pg_proc")+` p JOIN `+r.qcat("pg_namespace")+` n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND `+filter+` ORDER BY p.proname,p.oid`, r.schema)
-	if err != nil {
-		return nil, err
-	}
-	for rows != nil && rows.Next() {
-		var n, args, k string
-		if err = rows.Scan(&n, &args, &k); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		snap.Objects = append(snap.Objects, PGObject{Kind: "routine", Name: n + "(" + args + ")", Reason: "函数/过程仅支持原始定义导出，不进行跨库转换"})
-	}
-	err = pgFinishOptionalRows(rows)
-	if err != nil {
-		if !neutral || failure.IsTaskError(err) {
-			return nil, err
-		}
-		pgObjectMetadataFailure(snap, "routine", "函数/过程元数据", err)
-	}
-	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "view", "视图元数据", "pg_get_viewdef", `SELECT c.relname,pg_get_viewdef(c.oid,true) FROM `+r.qcat("pg_class")+` c JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='v' ORDER BY c.relname`, r.schema)
-	if err != nil {
-		return nil, err
-	}
-	for rows != nil && rows.Next() {
-		var v ViewInfo
-		var def sql.NullString
-		if err = rows.Scan(&v.ViewName, &def); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if !def.Valid || strings.TrimSpace(def.String) == "" {
-			if !partial {
-				rows.Close()
-				return nil, fmt.Errorf("视图 %s 定义不可读取", v.ViewName)
-			}
-			v.Unsupported = "视图定义不可读取"
-		} else {
-			v.Definition = strings.TrimRight(strings.TrimSpace(def.String), ";")
-		}
-		snap.Views = append(snap.Views, v)
-	}
-	err = pgFinishOptionalRows(rows)
-	if err != nil {
-		if !neutral || failure.IsTaskError(err) {
-			return nil, err
-		}
-		pgObjectMetadataFailure(snap, "view", "视图元数据", err)
-	}
-	for i := range snap.Views {
-		if snap.Views[i].Unsupported != "" {
-			continue
-		}
-		info, e := r.pgColumnsForTarget(ctx, snap.Views[i].ViewName, neutral)
-		if e != nil {
-			if !partial || failure.IsTaskError(e) {
-				return nil, e
-			}
-			snap.Views[i].Unsupported = e.Error()
-			continue
-		}
-		snap.Views[i].Columns = info.Columns
 	}
 	if neutral {
 		err = r.loadPGOracleSequences(ctx, snap, selected)
@@ -908,6 +832,97 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		pgObjectMetadataFailure(snap, "sequence", "序列元数据", err)
 	}
 	return snap, nil
+}
+
+func (r *PostgresReader) readPGSnapshotObjects(ctx context.Context, snap *PGSnapshot, partial, neutral bool) error {
+	rows, err := r.pgOptionalObjectQuery(ctx, snap, neutral, "trigger", "触发器元数据", "pg_get_triggerdef", `SELECT t.relname,g.tgname,pg_get_triggerdef(g.oid) FROM `+r.qcat("pg_trigger")+` g JOIN `+r.qcat("pg_class")+` t ON t.oid=g.tgrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND NOT g.tgisinternal ORDER BY t.relname,g.tgname`, r.schema)
+	if err != nil {
+		return err
+	}
+	for rows != nil && rows.Next() {
+		o := PGObject{Kind: "trigger", Reason: "触发器需要人工适配"}
+		if err = rows.Scan(&o.Table, &o.Name, &o.Definition); err != nil {
+			rows.Close()
+			return err
+		}
+		snap.Objects = append(snap.Objects, o)
+	}
+	err = pgFinishOptionalRows(rows)
+	if err != nil {
+		if !neutral || failure.IsTaskError(err) {
+			return err
+		}
+		pgObjectMetadataFailure(snap, "trigger", "触发器元数据", err)
+	}
+	// Do not claim a routine is absent because information_schema hides it.
+	prokind := r.field("pg_proc", "prokind", "p", "'f'")
+	filter := `p.proisagg=false`
+	if r.profile.Fields["pg_proc.prokind"] {
+		filter = `p.prokind IN ('f','p')`
+	}
+	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "routine", "函数/过程元数据", "oidvectortypes", `SELECT p.proname,oidvectortypes(p.proargtypes),`+prokind+` FROM `+r.qcat("pg_proc")+` p JOIN `+r.qcat("pg_namespace")+` n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND `+filter+` ORDER BY p.proname,p.oid`, r.schema)
+	if err != nil {
+		return err
+	}
+	for rows != nil && rows.Next() {
+		var n, args, k string
+		if err = rows.Scan(&n, &args, &k); err != nil {
+			rows.Close()
+			return err
+		}
+		snap.Objects = append(snap.Objects, PGObject{Kind: "routine", Name: n + "(" + args + ")", Reason: "函数/过程仅支持原始定义导出，不进行跨库转换"})
+	}
+	err = pgFinishOptionalRows(rows)
+	if err != nil {
+		if !neutral || failure.IsTaskError(err) {
+			return err
+		}
+		pgObjectMetadataFailure(snap, "routine", "函数/过程元数据", err)
+	}
+	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "view", "视图元数据", "pg_get_viewdef", `SELECT c.relname,pg_get_viewdef(c.oid,true) FROM `+r.qcat("pg_class")+` c JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='v' ORDER BY c.relname`, r.schema)
+	if err != nil {
+		return err
+	}
+	for rows != nil && rows.Next() {
+		var v ViewInfo
+		var def sql.NullString
+		if err = rows.Scan(&v.ViewName, &def); err != nil {
+			rows.Close()
+			return err
+		}
+		if !def.Valid || strings.TrimSpace(def.String) == "" {
+			if !partial {
+				rows.Close()
+				return fmt.Errorf("视图 %s 定义不可读取", v.ViewName)
+			}
+			v.Unsupported = "视图定义不可读取"
+		} else {
+			v.Definition = strings.TrimRight(strings.TrimSpace(def.String), ";")
+		}
+		snap.Views = append(snap.Views, v)
+	}
+	err = pgFinishOptionalRows(rows)
+	if err != nil {
+		if !neutral || failure.IsTaskError(err) {
+			return err
+		}
+		pgObjectMetadataFailure(snap, "view", "视图元数据", err)
+	}
+	for i := range snap.Views {
+		if snap.Views[i].Unsupported != "" {
+			continue
+		}
+		info, e := r.pgColumnsForTarget(ctx, snap.Views[i].ViewName, neutral)
+		if e != nil {
+			if !partial || failure.IsTaskError(e) {
+				return e
+			}
+			snap.Views[i].Unsupported = e.Error()
+			continue
+		}
+		snap.Views[i].Columns = info.Columns
+	}
+	return nil
 }
 
 func (r *PostgresReader) loadPGSequences(ctx context.Context, snap *PGSnapshot) error {

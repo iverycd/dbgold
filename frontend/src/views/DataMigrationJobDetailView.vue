@@ -63,7 +63,7 @@
         <div class="metric-item">
           <span class="metric-label">报告项</span>
           <strong>{{ objectSuccessCount }} / {{ objectTotalCount }}</strong>
-          <a-button v-if="failedItems.length" type="text" size="mini" @click="activeTab = 'failures'">原始报告记录失败 {{ failedObjectCount }} 项</a-button>
+          <a-button v-if="recordedFailedItems.length" type="text" size="mini" @click="activeTab = 'failures'">原始报告记录失败 {{ failedObjectCount }} 项</a-button>
           <span v-else class="metric-note">原始报告记录失败 {{ failedObjectCount }} 项</span>
         </div>
         <div class="metric-item">
@@ -106,9 +106,9 @@
       <section class="detail-tabs-surface">
         <DamengNativePreflightPanel v-if="report?.native_schema" :result="report.native_schema.preflight" :inventory="report.native_schema.inventory" :verification="report.native_schema.verification" readonly />
         <PartitionPreflightPanel v-if="report?.partition_migration" :result="report.partition_migration" readonly />
-        <a-collapse v-if="savedPGPreflight" style="margin: 16px 0">
-          <a-collapse-item key="pg-preflight" :header="`迁移前预检记录（${preflightStatusLabel(savedPGPreflight)}）`">
-            <PGPreflightPanel :result="savedPGPreflight" :excluded="savedPGPreflight.excluded" readonly />
+        <a-collapse v-if="reportPreflightPanel" style="margin: 16px 0">
+          <a-collapse-item key="pg-preflight" :header="`迁移前预检记录（${preflightStatusLabel(reportPreflightPanel)}）`">
+            <PGPreflightPanel :result="reportPreflightPanel" :excluded="reportPreflightPanel.excluded" readonly />
           </a-collapse-item>
         </a-collapse>
         <div v-if="report?.auto_repairs?.length" class="auto-repair-summary" aria-label="自动修复汇总">
@@ -129,9 +129,21 @@
                 {{ rowSummary.text }}
                 <a-button type="text" size="mini" @click="showRowDifference()">{{ rowSummary.mismatched ? '查看行数差异' : '查看行数校验' }}</a-button>
               </a-alert>
+              <a-collapse v-if="preparationFailures.length" class="overview-preparation">
+                <a-collapse-item key="preparation-errors" :header="`迁移准备报错（${preparationFailures.length}）`">
+                  <a-list :data="preparationFailures" :bordered="false" :pagination-props="preparationFailures.length > 5 ? { pageSize: 5 } : undefined" size="small">
+                    <template #item="{ item }">
+                      <a-list-item :key="item.key">
+                        <strong class="overview-failure-name">{{ item.name }}</strong>
+                        <MigrationOriginalError :error="item.item.error" :driver-error="item.item.driver_error" @copy="copy($event, '报错')" />
+                      </a-list-item>
+                    </template>
+                  </a-list>
+                </a-collapse-item>
+              </a-collapse>
               <a-table :data="overviewRows" row-key="key" :pagination="{ pageSize: 10 }" size="small" :scroll="{ x: 760 }"
-                :row-class="record => record.autoIncrementItems?.length || record.isCompatibility && record.items.length ? '' : 'category-no-details'"
-                :expandable="{ icon: (_, record) => record.autoIncrementItems?.length || record.isCompatibility && record.items.length ? undefined : null }">
+                :row-class="record => overviewRowHasDetails(record) ? '' : 'category-no-details'"
+                :expandable="{ icon: (_, record) => overviewRowHasDetails(record) ? undefined : null }">
                 <template #columns>
                   <a-table-column title="对象类型" data-index="label" :width="150" />
                   <a-table-column title="总数" data-index="totalLabel" :width="100" />
@@ -154,6 +166,24 @@
                 <template #expand-row="{ record }">
                   <OracleMySQLAutoIncrementPanel v-if="record.autoIncrementItems?.length" :items="record.autoIncrementItems" />
                   <CompatibilityFunctionsPanel v-else-if="record.compatibilityReport" :report="record.compatibilityReport" :kind="record.compatibilityKind" />
+                  <div v-else class="overview-failures">
+                    <a-list v-if="record.items.length" :data="record.items" :bordered="false" :pagination-props="record.items.length > 5 ? { pageSize: 5 } : undefined" size="small">
+                      <template #item="{ item }">
+                        <a-list-item :key="item.key">
+                          <div class="overview-failure-heading">
+                            <strong class="overview-failure-name">{{ item.name }}</strong>
+                            <a-button type="text" size="mini" @click="focusRepair(item)">去修复</a-button>
+                          </div>
+                          <div class="overview-failure-context">
+                            <span>{{ item.stageLabel }}</span>
+                            <span v-if="item.table && item.table !== item.name">所属表 {{ item.table }}</span>
+                          </div>
+                          <MigrationOriginalError :error="item.error" :driver-error="item.driver_error" @copy="copy($event, '报错')" />
+                        </a-list-item>
+                      </template>
+                    </a-list>
+                    <p v-if="record.failed > record.items.length" class="overview-failure-context">{{ record.failed - record.items.length }} 项未保存错误明细，请查看任务执行日志。</p>
+                  </div>
                 </template>
               </a-table>
             </div>
@@ -182,12 +212,12 @@
                 <template #columns>
                   <a-table-column title="对象" data-index="name" :width="260" />
                   <a-table-column title="分类" data-index="categoryLabel" :width="130" />
-                  <a-table-column title="错误摘要"><template #cell="{ record }"><span v-if="record.category === 'data'" class="issue-stage">{{ record.stageLabel }}</span><span class="error-clamp">{{ record.error || '—' }}</span></template></a-table-column>
+                  <a-table-column title="错误摘要"><template #cell="{ record }"><span v-if="record.category === 'data' || record.category === preparationCategory.key" class="issue-stage">{{ record.stageLabel }}</span><span class="error-clamp">{{ record.error || '—' }}</span></template></a-table-column>
                   <a-table-column title="DDL" :width="90"><template #cell="{ record }"><a-tag :color="record.ddl ? 'orange' : 'gray'">{{ record.ddl ? '有' : '无' }}</a-tag></template></a-table-column>
                 </template>
                 <template #expand-row="{ record }">
                   <div class="failure-detail">
-                    <div><strong>完整错误</strong><pre>{{ record.error || '—' }}</pre><a-button size="mini" type="text" @click="copy(record.error, '错误详情')"><icon-copy /> 复制错误</a-button></div>
+                    <MigrationOriginalError :error="record.error" :driver-error="record.driver_error" @copy="copy($event, '报错')" />
                     <div v-if="record.ddl"><strong>失败 DDL</strong><pre>{{ record.ddl }}</pre><a-button size="mini" type="text" @click="copy(record.ddl, '失败 DDL')"><icon-copy /> 复制 DDL</a-button></div>
                     <div v-if="record.source_ddl"><strong>源端定义（只读，仅供适配参考）</strong><pre>{{ record.source_ddl }}</pre><a-button size="mini" type="text" @click="copy(record.source_ddl, '源端定义')"><icon-copy /> 复制源端定义</a-button></div>
                     <a-alert v-if="record.suggestion" type="warning">{{ record.suggestion }}</a-alert>
@@ -264,12 +294,13 @@ import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
 import { indexMigrationDataIssues, rowCountEntries, summarizeRowCounts } from '@/utils/migrationDataIssues'
 import MigrationRepairPanel from '@/components/MigrationRepairPanel.vue'
+import MigrationOriginalError from '@/components/MigrationOriginalError.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
 import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { reportCategories, migrationOverviewRows, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
@@ -299,6 +330,7 @@ watch(repairPanel, panel => {
 const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
 const savedPGPreflight = computed(() => migrationPGPreflight(report.value))
+const reportPreflightPanel = computed(() => migrationReportPreflightPanel(report.value))
 const loading = ref(false)
 const refreshing = ref(false)
 const loadError = ref('')
@@ -322,8 +354,18 @@ const objectTotalCount = computed(() => migratedCategories.value.reduce((sum, ro
 const objectSuccessCount = computed(() => migratedCategories.value.reduce((sum, row) => sum + row.success, 0))
 const failedObjectCount = computed(() => migratedCategories.value.reduce((sum, row) => sum + row.failed, 0))
 const failedBusinessObjectCount = computed(() => migratedCategories.value.filter(row => !row.isCompatibility).reduce((sum, row) => sum + row.failed, 0))
-const failedItems = computed<FailedItem[]>(() => migratedCategories.value.filter(row => !row.isCompatibility).flatMap(row => row.items.map((item, index) => ({ ...item, key: `${row.key}-${item.name}-${index}`, category: row.key, categoryLabel: row.label }))))
-const failedCategoryOptions = computed(() => migratedCategories.value.filter(row => !row.isCompatibility && row.items.length).map(row => ({ key: row.key, label: row.label })))
+const recordedFailedItems = computed<FailedItem[]>(() => migratedCategories.value.filter(row => !row.isCompatibility).flatMap(row => row.items.map((item, index) => ({ ...item, key: `${row.key}-${item.name}-${index}`, category: row.key, categoryLabel: row.label }))))
+const preparationCategory = { key: 'preparation', label: '迁移准备' }
+const preparationFailures = computed(() => report.value ? pgMySQLPreparationFailures(report.value, categoryRows.value) : [])
+const failedItems = computed<FailedItem[]>(() => [
+  ...preparationFailures.value.map(({ key, name, item, stageLabel }) => ({ ...item, key, name, stageLabel, category: preparationCategory.key, categoryLabel: preparationCategory.label })),
+  ...recordedFailedItems.value,
+])
+const failedCategoryOptions = computed(() => {
+  const options = migratedCategories.value.filter(row => !row.isCompatibility && row.items.length).map(row => ({ key: row.key, label: row.label }))
+  if (preparationFailures.value.length) options.push(preparationCategory)
+  return options
+})
 const filteredFailedItems = computed(() => {
   const keyword = failureKeyword.value.trim().toLowerCase()
   return failedItems.value.filter(item => (failureCategory.value === 'all' || item.category === failureCategory.value) && (!keyword || item.name.toLowerCase().includes(keyword)))
@@ -352,14 +394,17 @@ const pendingTriggerCount = computed(() => report.value?.trigger_migration_enabl
   ? Math.max(0, report.value.triggers.total - report.value.triggers.success - report.value.triggers.failed) : 0)
 const reportHealthText = computed(() => {
   if (!report.value) return job.value?.status === 'running' ? '生成中' : '暂无报告'
-  if (nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || rowIssueCount.value || contentValidationAttention.value) return '需要处理'
+  const plan = report.value.preflight
+  const mysqlTaskFailed = plan && !reportPreflightPanel.value && (plan.can_start === false || job.value?.status === 'failed')
+  if (mysqlTaskFailed || nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || preparationFailures.value.length || rowIssueCount.value || contentValidationAttention.value) return '需要处理'
   if (pendingTriggerCount.value) return '尚未完成'
   return '全部通过'
 })
 const summaryText = computed(() => job.value?.summary || (job.value?.status === 'running' ? '迁移正在执行，完成后将在此生成对象与行数校验报告。' : reportHealthText.value === '全部通过' ? (report.value?.dataValidation ? '迁移对象、行数与数据内容校验均已通过。' : '迁移对象与行数校验均已通过；数据内容校验未启用。') : pendingTriggerCount.value ? '迁移已结束，部分触发器尚未执行，请核对迁移概览。' : '迁移已结束，请核对失败对象、行数及数据内容校验结果。'))
 const risks = computed<RiskItem[]>(() => {
   const items: RiskItem[] = []
-  if (job.value?.status === 'failed' && (failedObjectCount.value || !rowIssueCount.value)) items.push({ key: 'job-failed', level: 'danger', title: '迁移任务以失败状态结束', description: '请核对原始报告记录的失败原因。', tab: failedItems.value.length ? 'failures' : 'overview', action: '查看结果' })
+  if (preparationFailures.value.length) items.push({ key: 'preparation', level: 'danger', title: `迁移准备有 ${preparationFailures.value.length} 个阻止项`, description: '查看阻止原因和相关对象。', tab: 'failures', action: '查看失败明细' })
+  else if (job.value?.status === 'failed' && (failedObjectCount.value || !rowIssueCount.value)) items.push({ key: 'job-failed', level: 'danger', title: '迁移任务以失败状态结束', description: '请核对原始报告记录的失败原因。', tab: failedItems.value.length ? 'failures' : 'overview', action: '查看结果' })
   for (const row of categoryRows.value.filter(row => row.isCompatibility && row.failed > 0)) {
     items.push({ key: row.key, level: 'danger', title: `${row.label}初始化失败`, description: `在迁移概览展开${row.label}，查看初始化结果、DDL 和错误明细。`, tab: 'overview', action: `查看${row.label}` })
   }
@@ -382,6 +427,10 @@ async function copy(value: string, label: string) {
   } catch {
     Message.error('复制失败')
   }
+}
+
+function focusRepair(item: ReturnType<typeof reportCategories>[number]['items'][number]) {
+  return repairPanel.value?.focusObject({ ...item, kind: item.repairKind })
 }
 
 async function loadReport(current: DataMigrationJob, version: number) {
@@ -480,6 +529,11 @@ onUnmounted(() => {
 
 <style scoped>
 .detail-page :deep(.category-no-details .arco-table-expand-btn) { display: none; }
+.overview-preparation { margin-bottom: 12px; }
+.overview-failures { padding: 4px 10px; }
+.overview-failure-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.overview-failure-name { overflow-wrap: anywhere; color: var(--color-text-1); }
+.overview-failure-context { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--color-text-2); font-size: 12px; }
 .detail-page { width: min(100%, 1440px); margin: 0 auto; padding-bottom: 40px; }
 .page-loading { display: flex; justify-content: center; padding: 120px 0; }
 .task-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; padding: 16px 20px; margin: 0 0 18px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-sm); }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
@@ -34,6 +35,7 @@ type OracleMySQLDependencyResult struct {
 	DropStatus    string                 `json:"drop_status"`
 	RestoreStatus string                 `json:"restore_status"`
 	Error         string                 `json:"error,omitempty"`
+	DriverError   *failure.DriverError   `json:"driver_error,omitempty"`
 }
 
 type oracleMySQLRunState struct {
@@ -266,6 +268,10 @@ func (m *Migrator) oracleMySQLForeignKeyInScope(fk source.FKInfo) bool {
 }
 
 func (m *Migrator) planOracleMySQLTable(ctx context.Context, table string, info *source.TableDDLInfo) (*dialect.OracleMySQLTablePlan, error) {
+	return m.planOracleMySQLTableWithTypes(ctx, table, info, nil, nil, m.objName)
+}
+
+func (m *Migrator) planOracleMySQLTableWithTypes(ctx context.Context, table string, info *source.TableDDLInfo, types, names map[string]string, name dialect.NameFunc) (*dialect.OracleMySQLTablePlan, error) {
 	s := m.oracleMySQLState()
 	if p, ok := s.plans[table]; ok {
 		return p, s.planErrors[table]
@@ -314,12 +320,12 @@ func (m *Migrator) planOracleMySQLTable(ctx context.Context, table string, info 
 	for _, c := range keys {
 		protected[c] = true
 	}
-	opt := dialect.OracleMySQLOptions{ProtectedColumns: protected, BlockPromotion: opaque, Version: s.version}
-	p, err := dialect.NewMySQL().PlanOracleMySQLTable(m.cfg.TargetSchema, info, opt, m.objName)
+	opt := dialect.OracleMySQLOptions{ProtectedColumns: protected, BlockPromotion: opaque, Version: s.version, TargetColumnTypes: types, TargetColumnNames: names}
+	p, err := dialect.NewMySQL().PlanOracleMySQLTable(m.cfg.TargetSchema, info, opt, name)
 	if errors.Is(err, dialect.ErrOracleMySQLVersionRequired) {
 		opt.Version, err = m.oracleMySQLTargetVersion(ctx)
 		if err == nil {
-			p, err = dialect.NewMySQL().PlanOracleMySQLTable(m.cfg.TargetSchema, info, opt, m.objName)
+			p, err = dialect.NewMySQL().PlanOracleMySQLTable(m.cfg.TargetSchema, info, opt, name)
 		}
 	}
 	s.plans[table], s.planErrors[table] = p, err
@@ -603,7 +609,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		if err := m.executeOracleMySQLDependency(ctx, target, i, false); err != nil {
 			report.Constraints.Total++
 			report.Constraints.Failed++
-			report.Constraints.Items = append(report.Constraints.Items, ObjectResult{Name: s.dependencies[i].ForeignKey.ConstraintName, Stage: "drop_dependency", DDL: s.dependencies[i].ForeignKey.DropSQL, Error: err.Error()})
+			report.Constraints.Items = append(report.Constraints.Items, (ObjectResult{Name: s.dependencies[i].ForeignKey.ConstraintName, Stage: "drop_dependency", DDL: s.dependencies[i].ForeignKey.DropSQL, Error: err.Error()}).withDriverError(err))
 			m.restoreOracleMySQLDependencies(target)
 			return
 		}
@@ -621,7 +627,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		stmts := s.statements[table]
 		if err := m.repairTable(ctx, table, stmts); err != nil {
 			report.Tables.Failed++
-			report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: table, Stage: "execute", DDL: dialect.JoinSQL(stmts), Error: err.Error()})
+			report.Tables.Items = append(report.Tables.Items, (ObjectResult{Name: table, Stage: "execute", DDL: dialect.JoinSQL(stmts), Error: err.Error()}).withDriverError(err))
 			m.blockMigrationTable(table, "execute", err)
 			s.blocked[table] = err
 			m.log.Errorf("表 %s DROP/CREATE 失败，跳过该表继续迁移: %v；SQL: %s", table, err, dialect.JoinSQL(stmts))
@@ -708,11 +714,10 @@ func (m *Migrator) copyOracleMySQLTables(ctx context.Context, tables []string, r
 			continue
 		}
 		if err := failed[table]; err != nil {
-			message := err.Error()
 			s.postEligible[table] = false
 			report.Data.Failed++
-			report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "execute", Error: message})
-			report.addDataIssue(table, m.objName(table), copyIssueKind(err), message)
+			report.Data.Items = append(report.Data.Items, (ObjectResult{Name: table, Stage: "execute", Error: err.Error()}).withDriverError(err))
+			report.addDataFailure(table, m.objName(table), copyIssueKind(err), err)
 			continue
 		}
 		report.Data.Success++
@@ -785,11 +790,14 @@ func (m *Migrator) saveOracleMySQLDependency(index int) error {
 	o.Units[0].Status, o.Units[1].Status = dep.DropStatus, dep.RestoreStatus
 	for i := range o.Units {
 		o.Units[i].Error = ""
+		o.Units[i].DriverError = nil
 		if o.Units[i].Status == "failed" || o.Units[i].Status == "unknown" || o.Units[i].Status == "blocked" {
 			o.Units[i].Error = dep.Error
+			o.Units[i].DriverError = dep.DriverError
 		}
 	}
 	o.Error = dep.Error
+	o.OriginalDriverError = dep.DriverError
 	o.Status = dep.DropStatus
 	if dep.RestoreStatus != "not_required" {
 		o.Status = dep.RestoreStatus
@@ -822,6 +830,7 @@ func (m *Migrator) executeOracleMySQLDependency(ctx context.Context, w oracleMyS
 		*status = event.Status
 		if event.Error != "" {
 			dep.Error = event.Error
+			dep.DriverError = event.DriverError
 		}
 		return m.saveOracleMySQLDependency(index)
 	})
@@ -834,9 +843,13 @@ func (m *Migrator) executeOracleMySQLDependency(ctx context.Context, w oracleMyS
 	}
 	if err != nil {
 		dep.Error = fmt.Sprintf("%s失败，SQL: %s；%v", stage, query, err)
+		if driverError := failure.DriverDiagnostic(err); driverError != nil {
+			dep.DriverError = driverError
+		}
 		m.log.Errorf("%s", dep.Error)
 	} else if restore {
 		dep.Error = ""
+		dep.DriverError = nil
 	}
 	return errors.Join(err, m.saveOracleMySQLDependency(index))
 }

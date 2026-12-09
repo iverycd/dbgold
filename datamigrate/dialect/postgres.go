@@ -77,7 +77,10 @@ func (d *PostgresDialect) CreateTableStatements(schema string, info *source.Tabl
 				return nil, fmt.Errorf("%s.%s: MySQL 空间类型 %s 尚未完成目标空间能力检测", info.TableName, col.Name, col.DataType)
 			}
 		}
-		pgType := d.MapType(col, srcType, opt)
+		pgType := opt.TargetColumnTypes[col.Name]
+		if pgType == "" {
+			pgType = d.MapType(col, srcType, opt)
+		}
 		colDef := fmt.Sprintf(`%s %s`, d.QuoteIdent(name(col.Name)), pgType)
 		if !col.IsNullable {
 			colDef += " NOT NULL"

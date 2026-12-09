@@ -44,7 +44,10 @@ var oscarNumericLiteral = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$`)
 func (d *OscarDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, srcType string, opt TypeOpt, name NameFunc) ([]Statement, error) {
 	columns := make([]string, 0, len(info.Columns))
 	for _, col := range info.Columns {
-		mappedType := d.MapType(col, srcType, opt)
+		mappedType := opt.TargetColumnTypes[col.Name]
+		if mappedType == "" {
+			mappedType = d.MapType(col, srcType, opt)
+		}
 		definition := d.QuoteIdent(name(col.Name)) + " " + mappedType
 		if !col.IsNullable {
 			definition += " NOT NULL"

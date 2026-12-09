@@ -96,7 +96,7 @@ func (d *SQLServerDialect) CreateTableStatements(schema string, info *source.Tab
 			return nil, fmt.Errorf("列名冲突: %s", n)
 		}
 		seen[n] = true
-		t, e := typemap.SQLServerTypeForSource(c, src)
+		t, e := tableColumnType(opt, c, func() (string, error) { return typemap.SQLServerTypeForSource(c, src) })
 		if e != nil {
 			return nil, e
 		}
@@ -106,6 +106,9 @@ func (d *SQLServerDialect) CreateTableStatements(schema string, info *source.Tab
 		}
 		s := d.QuoteIdent(n) + " " + t
 		if SQLServerHasIdentity(c, src) {
+			if opt.TargetColumnTypes[c.Name] != "" {
+				return nil, fmt.Errorf("列 %s 的 IDENTITY 类型由源自增计划决定", c.Name)
+			}
 			identities++
 			if identities > 1 {
 				return nil, fmt.Errorf("SQL Server 每表只支持一个 IDENTITY")

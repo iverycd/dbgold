@@ -128,7 +128,7 @@ func TestNativeCopyDefaultCleanupUsesIndependentContextAndReportsFailure(t *test
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			err = g.restore(ctx)
+			err = g.restore(ctx, true)
 			if fail {
 				require.ErrorContains(t, err, "按整表计划补迁")
 			} else {

@@ -12,7 +12,8 @@
         <a-button v-if="item.ddl" size="mini" type="text" @click="copyDDL(item.ddl)">复制 DDL</a-button>
       </div>
       <div v-if="item.generator">底层函数：{{ item.generator }}</div>
-      <a-alert v-if="item.error" type="error">{{ item.error }}</a-alert>
+      <MigrationOriginalError v-if="item.driver_error" :error="item.error" :driver-error="item.driver_error" @copy="copyError" />
+      <a-alert v-else-if="item.error" type="error">{{ item.error }}</a-alert>
       <p v-if="item.definition_warning">{{ item.definition_warning }}</p>
       <details v-if="item.ddl" class="sql-details">
         <summary>查看 DDL</summary>
@@ -28,7 +29,8 @@
         <summary>查看 SQL</summary>
         <pre>{{ extension.sql }}</pre>
       </details>
-      <a-alert v-if="extension.error" type="error">{{ extension.error }}</a-alert>
+      <MigrationOriginalError v-if="extension.driver_error" :error="extension.error" :driver-error="extension.driver_error" @copy="copyError" />
+      <a-alert v-else-if="extension.error" type="error">{{ extension.error }}</a-alert>
     </article>
   </section>
 </template>
@@ -38,6 +40,7 @@ import { computed, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import type { CompatibilityFunctionsReport } from '@/api/migration'
 import { copyText } from '@/utils/clipboard'
+import MigrationOriginalError from './MigrationOriginalError.vue'
 const props = defineProps<{ report: CompatibilityFunctionsReport; kind?: 'function' | 'procedure' }>()
 const page = ref(1)
 const visibleItems = computed(() => props.report.items.slice((page.value - 1) * 10, page.value * 10))
@@ -47,6 +50,10 @@ const extensionStatus = { installed: '已安装', reused: '已复用', failed: '
 async function copyDDL(ddl: string) {
   try { await copyText(ddl); Message.success('DDL 已复制') }
   catch { Message.error('复制失败') }
+}
+async function copyError(text: string) {
+  try { await copyText(text); Message.success('报错已复制') }
+  catch { Message.error('复制报错失败') }
 }
 </script>
 

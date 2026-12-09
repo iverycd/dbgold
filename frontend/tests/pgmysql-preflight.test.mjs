@@ -18,7 +18,7 @@ function page(preflight, starts, errors, options = {}) {
   const helpers = load(readFileSync(new URL('../src/utils/migrationOptions.ts', import.meta.url), 'utf8'), () => {})
   const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
   return load(`${descriptor.scriptSetup.content}
-    export { connections, supportedPairs, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, runPGCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
+    export { connections, supportedPairs, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, isPGPreflightSelection, runPGCheck, runPartitionCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
     switch (id) {
       case 'vue': return { ...Vue, provide() {}, onMounted() {}, onUnmounted() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -43,7 +43,7 @@ function page(preflight, starts, errors, options = {}) {
   })
 }
 async function select(p) {
-  p.connections.value = [{ id: 1, db_type: 'gaussdb' }, { id: 2, db_type: 'mysql' }]
+  p.connections.value = [{ id: 1, db_type: 'gaussdb' }, { id: 2, db_type: 'oracle' }]
   p.dataMigrate.srcConnId = 1
   p.dataMigrate.dstConnId = 2
   p.dataMigrate.srcDatabase = 'public'
@@ -52,6 +52,50 @@ async function select(p) {
 }
 
 for (const source of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']) {
+  test(`${source} → MySQL: all three entries submit directly and leave view failures available to repair`, async () => {
+    const scope = Vue.effectScope()
+    try {
+      const checks = [], starts = [], warnings = []
+      const p = scope.run(() => page(async request => { checks.push(request); return { data: { can_start: false } } }, starts, [], {
+        warnings,
+        migrateViews: async request => {
+          starts.push(request)
+          return { data: { job_id: 'view-job', results: [{ name: 'MixedView', error: '需要目标 SQL' }] } }
+        },
+      }))
+      p.connections.value = [{ id: 1, db_type: source }, { id: 2, db_type: 'mysql' }]
+      p.supportedPairs.value = [{ source, target: 'mysql' }]
+      for (const [kind, stateKey, launchKey] of [['data', 'dataMigrate', 'startDataMigration'], ['views', 'viewMigrate', 'handleMigrateViews'], ['objects', 'objMigrate', 'startObjectMigration']]) {
+        const state = p[stateKey]
+        Object.assign(state, { srcConnId: 1, dstConnId: 2, srcDatabase: 'MixedSchema', dstSchema: 'target' })
+        if (kind === 'views') state.selected = ['MixedView']
+        if (kind === 'objects') Object.assign(state, { selected: ['MixedTable'], objects: ['indexes'] })
+        await Vue.nextTick()
+        assert.equal(p.isPGPreflightSelection(kind), false)
+        await p.runPGCheck(kind)
+        if (kind === 'data') await p.runPartitionCheck()
+        p.excludePGObject(kind, { kind: 'table', name: 'MixedTable' })
+        assert.equal(p.pgExclusions[kind].length, 0)
+        const before = starts.length
+        await p[launchKey]()
+        assert.equal(starts.length, before + 1)
+        assert.equal(checks.length, 0)
+        assert.equal(p.pgChecks[kind], null)
+        assert.equal(starts.at(-1).src_database, 'MixedSchema')
+        assert.equal(starts.at(-1).target_schema, 'target')
+        assert.equal(starts.at(-1).excluded_objects, undefined)
+        if (kind === 'views') {
+          assert.equal(p.viewMigrate.jobId, 'view-job')
+          assert.equal(p.viewMigrate.results[0].error, '需要目标 SQL')
+          assert.equal(warnings.length, 1)
+        } else {
+          assert.equal(state.currentJobId, 'job')
+          assert.equal(p.pgTaskSummaries.value[kind], null)
+        }
+      }
+    } finally { scope.stop() }
+  })
+
   test(`${source} → Oracle: all three entries require the shared preflight and preserve selected scope`, async () => {
     const scope = Vue.effectScope()
     try {
@@ -102,7 +146,7 @@ test('CHECK object selection follows the advertised capability and is removed on
   } finally { scope.stop() }
 })
 
-test('PG/MySQL launch blocks on preflight and carries explicit exclusions into a fresh check and launch', async () => {
+test('PG/Oracle launch blocks on preflight and carries explicit exclusions into a fresh check and launch', async () => {
   const scope = Vue.effectScope()
   try {
     let ready = false
@@ -246,9 +290,25 @@ test('a failed manual recheck cannot leave a previous successful result reusable
 test('batch request serializes exclusions under the intended Excel row', () => {
   const requests = []
   const api = load(readFileSync(new URL('../src/api/migration.ts', import.meta.url), 'utf8'), () => ({ default: { post: (url, data) => requests.push({ url, data }) } }))
-  const exclusions = { 2: [{ kind: 'view', name: 'ComplexView' }] }
+  const exclusions = { 2: [{ kind: 'view', name: 'ComplexView' }], 3: [{ kind: 'routine', name: 'OldRoutine()' }] }
   api.startBatch(new Blob(['fixture']), [], { excluded_objects_by_row: exclusions })
   assert.deepEqual(JSON.parse(requests[0].data.get('excluded_objects_by_row')), exclusions)
+})
+
+test('PG to MySQL batch exclusion menu does not offer routines', () => {
+  const { descriptor } = parse(readFileSync(new URL('../src/views/BatchMigrationView.vue', import.meta.url), 'utf8'))
+  const scope = Vue.effectScope()
+  try {
+    const page = scope.run(() => load(`${descriptor.scriptSetup.content}\nexport { exclusionKinds };`, id => {
+      if (id === 'vue') return { ...Vue, onUnmounted() {} }
+      if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({}) }
+      return {}
+    }))
+    const kinds = new Set(page.exclusionKinds.map(option => option.value))
+    assert.equal(kinds.has('routine'), false)
+    assert.equal(kinds.has('view'), true)
+    assert.equal(kinds.has('table'), true)
+  } finally { scope.stop() }
 })
 
 for (const [kind, stateKey, launchKey] of [
@@ -411,6 +471,8 @@ for (const [kind, stateKey, launchKey, resetKey] of [
       const pending = []
       const p = scope.run(() => page((request, signal) => new Promise(resolve => pending.push({ signal, resolve })), []))
       await select(p)
+      Object.assign(p[stateKey], { srcConnId: 1, dstConnId: 2, srcDatabase: 'public', dstSchema: 'target' })
+      await Vue.nextTick()
       const old = p.runPGCheck(kind)
       p[resetKey]()
       assert.equal(pending[0].signal.aborted, true)
@@ -541,14 +603,14 @@ for (const [source, target] of [['dameng', 'oracle'], ['dameng', 'sqlserver'], [
   })
 }
 
-test('view-only preflight opens a repair job for selected view errors and still blocks global errors', async () => {
+test('PG to Oracle view-only preflight opens a repair job for selected view errors and still blocks global errors', async () => {
   const scope = Vue.effectScope()
   try {
     const starts = []
     const viewIssue = { object: { kind: 'view', name: 'Broken' }, severity: 'error', reason: '需要目标 SQL' }
     let issues = [viewIssue]
     const p = scope.run(() => page(async () => ({ data: { ready: false, can_start: false, issues } }), starts))
-    p.connections.value = [{ id: 1, db_type: 'postgres' }, { id: 2, db_type: 'mysql' }]
+    p.connections.value = [{ id: 1, db_type: 'postgres' }, { id: 2, db_type: 'oracle' }]
     Object.assign(p.viewMigrate, { srcConnId: 1, dstConnId: 2, srcDatabase: 'public', dstSchema: 'target' })
     await Vue.nextTick()
     p.viewMigrate.selected = ['Broken']

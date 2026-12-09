@@ -38,10 +38,14 @@ var xuguCurrentTime = regexp.MustCompile(`(?i)^(?:current_timestamp|now)(?:\(([0
 var xuguBitDefault = regexp.MustCompile(`(?i)^b'([01]+)'$`)
 
 func XuguColumnDeclaration(c source.ColumnInfo, targetName string) (string, error) {
+	return xuguColumnDeclaration(c, targetName, TypeOpt{})
+}
+
+func xuguColumnDeclaration(c source.ColumnInfo, targetName string, opt TypeOpt) (string, error) {
 	if c.Generated != "" || strings.Contains(strings.ToUpper(c.Extra), "VIRTUAL GENERATED") || strings.Contains(strings.ToUpper(c.Extra), "STORED GENERATED") {
 		return "", fmt.Errorf("生成列暂不能等价迁移")
 	}
-	typ, err := typemap.MySQLToXugu(c)
+	typ, err := tableColumnType(opt, c, func() (string, error) { return typemap.MySQLToXugu(c) })
 	if err != nil {
 		return "", err
 	}
@@ -185,7 +189,7 @@ func xuguValidName(s string) bool {
 	return s != "" && len(s) <= 127 && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
-func (d *XuguDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, src string, _ TypeOpt, name NameFunc) ([]Statement, error) {
+func (d *XuguDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, src string, opt TypeOpt, name NameFunc) ([]Statement, error) {
 	if src != "mysql" || info == nil || len(info.Columns) == 0 {
 		return nil, fmt.Errorf("虚谷建表缺少 MySQL 列元数据")
 	}
@@ -205,7 +209,7 @@ func (d *XuguDialect) CreateTableStatements(schema string, info *source.TableDDL
 			return nil, fmt.Errorf("表 %s 的目标列名 %s 冲突", table, col)
 		}
 		seen[col] = true
-		def, err := XuguColumnDeclaration(c, col)
+		def, err := xuguColumnDeclaration(c, col, opt)
 		if err != nil {
 			return nil, fmt.Errorf("表 %s 列 %s: %w", info.TableName, c.Name, err)
 		}

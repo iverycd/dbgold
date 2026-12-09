@@ -101,13 +101,13 @@ func (w *DaMengWriter) writeMySQLBatches(ctx context.Context, tx *sql.Tx, insert
 	writeScalar := func(row []any, index int) error {
 		if stmt == nil {
 			var err error
-			stmt, err = tx.PrepareContext(ctx, insert)
+			stmt, err = prepareTargetWrite(ctx, tx, insert)
 			if err != nil {
 				return err
 			}
 		}
 		scalarRows++
-		if _, err := stmt.ExecContext(ctx, row...); err != nil {
+		if _, err := executeTargetWrite(ctx, stmt, row...); err != nil {
 			return fmt.Errorf("表 %s 页内第 %d 行: %w", table, index+1, err)
 		}
 		return nil
@@ -127,7 +127,7 @@ func (w *DaMengWriter) writeMySQLBatches(ctx context.Context, tx *sql.Tx, insert
 			// A single [][]any argument is the DM connection's array-binding
 			// protocol. sql.Stmt would enforce one argument per placeholder.
 			w.mysqlDMBulkExecs.Add(1)
-			result, err := tx.ExecContext(ctx, insert, batch)
+			result, err := executeTargetSQL(ctx, tx, insert, batch)
 			if err != nil {
 				return fmt.Errorf("表 %s 页内第 %d–%d 行: %w", table, start+1, start+len(batch), err)
 			}

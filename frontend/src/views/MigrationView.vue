@@ -409,7 +409,7 @@
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
-          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : isMySQLXugu ? '任务启动后可在执行日志中查看预检进度。' : '开始迁移后将自动检查分区兼容性。'" :busy="dataMigrate.running">
+          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative || isPGMySQLData ? '配置完成后可开始迁移' : isMySQLXugu ? '任务启动后可在执行日志中查看预检进度。' : '开始迁移后将自动检查分区兼容性。'" :busy="dataMigrate.running">
             <a-button
               type="primary"
               :disabled="!canStartMigration"
@@ -1020,6 +1020,7 @@
         <template v-else>
           本次迁移范围内的目标同名表将<strong>被删除重建</strong>，<strong>现有数据会丢失</strong>，请确认已完成备份。
         </template>
+        <div v-if="isPGMySQLData">请在迁移和校验期间停止源库写入及结构变更。</div>
         <div v-if="isMySQLXugu">
           虚谷可能移除 CHAR / VARCHAR {{ dataMigrate.content === 'data_only' ? '字符值' : dataMigrate.content === 'schema_only' ? '列默认值' : '字符值及列默认值' }}末尾的半角空格。
         </div>
@@ -1239,6 +1240,7 @@ function sourceUsesSchema(connection?: Connection): boolean {
 const isDamengNative = computed(() => selectedSrc.value?.db_type === 'dameng' && selectedDst.value?.db_type === 'dameng')
 const isOscarDameng = computed(() => selectedSrc.value?.db_type === 'oscar' && selectedDst.value?.db_type === 'dameng')
 const isMySQLXugu = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'xugu')
+const isPGMySQLData = computed(() => isPGMySQLSelection('data'))
 watch(isDamengNative, enabled => {
   if (!enabled) return
   Object.assign(dataMigrate, { mode: 'all', filter: '', content: 'both', migrateTriggers: true, lowerCaseNames: false, charInLength: false, useNvarchar2: false, distributed: false, changeOwner: false, stripViewSchemas: '' })
@@ -1338,7 +1340,7 @@ async function startDataMigration() {
     Message.error('请选择目标 Schema')
     return
   }
-  const checkBeforeSubmit = !isMySQLXugu.value
+  const checkBeforeSubmit = !isMySQLXugu.value && !isPGMySQLData.value
   dataMigrate.running = true
   dataMigrate.finished = false
   dataMigrationChecking.value = checkBeforeSubmit
@@ -1674,7 +1676,7 @@ async function handleMigrateViews() {
       }
     }
     const res = await apiMigrateViews({
-      excluded_objects: pgExclusions.views,
+      excluded_objects: isPGMySQLSelection('views') ? undefined : pgExclusions.views,
       src_conn_id: viewMigrate.srcConnId!,
       dst_conn_id: viewMigrate.dstConnId!,
       view_names: viewMigrate.selected,
@@ -1867,7 +1869,7 @@ async function startObjectMigration() {
     }
     const submitted = preparePGSubmission('objects')
     const res = await apiStartObjectMigration({
-      excluded_objects: pgExclusions.objects,
+      excluded_objects: isPGMySQLSelection('objects') ? undefined : pgExclusions.objects,
       src_conn_id: objMigrate.srcConnId!,
       dst_conn_id: objMigrate.dstConnId!,
       migrate_objects: objMigrate.objects,
@@ -2162,11 +2164,17 @@ async function showPGTaskResult(kind: PGTaskKind, destination: 'logs' | 'report'
   }
 }
 
-function isPGPreflightSelection(kind: PGCheckKind) {
-  const state = kind === 'data' ? dataMigrate : kind === 'views' ? viewMigrate : objMigrate
+function isPGMySQLSelection(kind: PGCheckKind) {
+  const state = migrationState(kind)
   const src = connections.value.find(c => c.id === state.srcConnId)
   const dst = connections.value.find(c => c.id === state.dstConnId)
-  return !!src && ((src.db_type === 'dameng' && (dst?.db_type === 'oracle' || dst?.db_type === 'sqlserver')) || (src.db_type === 'sqlserver' && dst?.db_type === 'oracle') || (isPostgresDatabase(src.db_type) && (dst?.db_type === 'mysql' || dst?.db_type === 'oracle')))
+  return !!src && isPostgresDatabase(src.db_type) && dst?.db_type === 'mysql'
+}
+function isPGPreflightSelection(kind: PGCheckKind) {
+  const state = migrationState(kind)
+  const src = connections.value.find(c => c.id === state.srcConnId)
+  const dst = connections.value.find(c => c.id === state.dstConnId)
+  return !!src && ((src.db_type === 'dameng' && (dst?.db_type === 'oracle' || dst?.db_type === 'sqlserver')) || (dst?.db_type === 'oracle' && (src.db_type === 'sqlserver' || isPostgresDatabase(src.db_type))))
 }
 function pgTargetType(kind: PGCheckKind): 'mysql' | 'oracle' | 'sqlserver' {
   const state = migrationState(kind)
@@ -2202,7 +2210,7 @@ return {
       dst_max_open_conns: dataMigrate.dstMaxOpenConns || undefined,
       dst_max_idle_conns: dataMigrate.dstMaxIdleConns || undefined,
       dst_conn_max_lifetime: dataMigrate.dstConnMaxLifetime || undefined,
-      excluded_objects: isDamengNative.value ? [] : pgExclusions.data,
+      excluded_objects: isPGMySQLData.value ? undefined : isDamengNative.value ? [] : pgExclusions.data,
   }
 }
 const nativeCheck = ref<DamengNativePreflight | null>(null)
@@ -2211,7 +2219,7 @@ let nativeCheckAbort: AbortController | null = null
 const partitionCheck = ref<PartitionPreflight | null>(null)
 const partitionCheckBusy = ref(false)
 const partitionCheckError = ref('')
-const dataPartitionCheck = computed(() => isDamengNative.value ? null
+const dataPartitionCheck = computed(() => isDamengNative.value || isPGMySQLData.value ? null
   : isPGPreflightSelection('data') ? pgChecks.data?.partition_preflight ?? null : partitionCheck.value)
 const partitionCheckIssues = computed(() => {
   const result = dataPartitionCheck.value
@@ -2234,7 +2242,7 @@ async function ensurePartitionCheck() {
 }
 async function runPartitionCheck() {
   clearPartitionCheck()
-  if (isDamengNative.value || isPGPreflightSelection('data') || databaseSelectionBlocked('data') || !dataMigrate.srcConnId || !dataMigrate.dstConnId) return
+  if (isDamengNative.value || isPGMySQLData.value || isPGPreflightSelection('data') || databaseSelectionBlocked('data') || !dataMigrate.srcConnId || !dataMigrate.dstConnId) return
   const controller = new AbortController()
   partitionCheckAbort = controller
   partitionCheckBusy.value = true
@@ -2336,7 +2344,7 @@ function clearPGCheck(kind: PGCheckKind, clearExclusions = false) {
 }
 async function runPGCheck(kind: PGCheckKind) {
   clearPGCheck(kind)
-  if (databaseSelectionBlocked(kind)) return
+  if (isPGMySQLSelection(kind) || databaseSelectionBlocked(kind)) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)
@@ -2355,10 +2363,12 @@ async function runPGCheck(kind: PGCheckKind) {
 }
 function objectKey(o: MigrationObjectRef) { return JSON.stringify([o.kind, o.table ?? '', o.name]) }
 function excludePGObject(kind: PGCheckKind, object: MigrationObjectRef) {
+  if (isPGMySQLSelection(kind)) return
   if (!pgExclusions[kind].some(o => objectKey(o) === objectKey(object))) pgExclusions[kind].push(object)
   pgChecks[kind] = null
 }
 function restorePGObject(kind: PGCheckKind, object: MigrationObjectRef) {
+  if (isPGMySQLSelection(kind)) return
   pgExclusions[kind] = pgExclusions[kind].filter(o => objectKey(o) !== objectKey(object)); pgChecks[kind] = null
 }
 for (const kind of ['data', 'views', 'objects'] as PGCheckKind[]) {

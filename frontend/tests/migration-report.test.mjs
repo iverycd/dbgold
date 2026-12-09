@@ -11,7 +11,7 @@ import { createCompatibilityPanel } from './helpers/compatibility-functions.mjs'
 import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 
-const { failureStage, describeFailure, categoryPresentation, compatibilityReportGroups, reportCategories, formatReportCategories, sourceIndexDefinition } = migrationReportUtils
+const { failureStage, describeFailure, categoryPresentation, compatibilityReportGroups, reportCategories, formatReportCategories, sourceIndexDefinition, migrationReportPreflightPanel, migrationPGPreflight, pgMySQLPreparationFailures } = migrationReportUtils
 const empty = () => ({ total: 0, success: 0, failed: 0, items: [] })
 const failure = overrides => ({ name: 'idx_orders', ddl: '', error: 'index error', ...overrides })
 
@@ -51,6 +51,48 @@ function report(indexes) {
   result.indexes = indexes
   return result
 }
+
+test('PG to MySQL preparation keeps unique plan-only blockers without changing outcome counts', () => {
+  const r = report(empty())
+  r.tables = { total: 3, success: 2, failed: 1, items: [failure({ name: 'Orders', table: 'Orders', error: 'unsupported index', stage: 'preflight' })] }
+  r.views = { total: 1, success: 0, failed: 1, items: [failure({ name: 'order_view', source_name: 'Order_View', object_kind: 'view', error: 'unsupported view' })] }
+  const issue = (object, reason, others) => ({ object, reason, severity: 'error', ...others })
+  const childBlock = issue({ kind: 'index', table: 'Returns', name: 'fast' }, 'unsupported index', { definition: 'CREATE INDEX fast' })
+  r.preflight = {
+    kind: 'pg_mysql', ready: false, can_start: true,
+    issues: [
+      issue({ kind: 'index', table: 'Orders', name: 'fast' }, 'unsupported index'),
+      issue({ kind: 'view', name: 'Order_View' }, 'unsupported view'),
+      childBlock,
+      { ...childBlock, reason: ' unsupported index ' },
+      issue({ kind: 'metadata', name: '目标 DDL' }, 'metadata failed'),
+      issue({ kind: 'table', name: 'Orders' }, 'identifier changed', { severity: 'warning' }),
+    ],
+  }
+  const rows = reportCategories(r)
+  const details = pgMySQLPreparationFailures(r, rows)
+  assert.deepEqual(Array.from(details, ({ name, item }) => [name, item.error]), [
+    ['Returns.fast', 'unsupported index'], ['目标 DDL', 'metadata failed'],
+  ])
+  assert.equal(details[0].item.source_ddl, 'CREATE INDEX fast')
+  assert.equal(rows.find(row => row.key === 'tables').failed, 1)
+  assert.equal(rows.find(row => row.key === 'tables').success, 2)
+})
+
+test('report display hides legacy MySQL plans while exports and other compatibility panels keep their saved plans', () => {
+  const mysql = { ready: false }
+  const oracle = { kind: 'pg_oracle', ready: true }
+  const cross = { kind: 'cross', ready: true }
+  for (const [savedReport, visible, exported] of [
+    [{ preflight: mysql }, null, mysql],
+    [{ pg_oracle_preflight: oracle }, oracle, oracle],
+    [{ cross_preflight: cross, preflight: mysql }, cross, cross],
+  ]) {
+    assert.equal(migrationReportPreflightPanel(savedReport), visible)
+    assert.equal(migrationPGPreflight(savedReport), exported)
+    assert.equal(pgMySQLPreparationFailures(savedReport, []).length, 0)
+  }
+})
 
 test('fully failed categories are red in the overview and keep their counts and failure stages in exports', () => {
   const r = report(empty())

@@ -152,20 +152,23 @@ func (w *MySQLWriter) OracleMySQLForeignKeys(ctx context.Context) ([]MySQLForeig
 		return nil, fmt.Errorf("读取目标 MySQL 外键依赖: %w", err)
 	}
 	for i := range result {
-		fk := &result[i]
-		quoted := make([]string, len(fk.Columns))
-		refQuoted := make([]string, len(fk.RefColumns))
-		for j := range fk.Columns {
-			quoted[j], refQuoted[j] = w.quoteIdent(fk.Columns[j]), w.quoteIdent(fk.RefColumns[j])
-		}
-		child := w.quoteIdent(fk.Schema) + "." + w.quoteIdent(fk.Table)
-		parent := w.quoteIdent(fk.RefSchema) + "." + w.quoteIdent(fk.RefTable)
-		fk.DropSQL = "ALTER TABLE " + child + " DROP FOREIGN KEY " + w.quoteIdent(fk.ConstraintName)
-		fk.RestoreSQL = "ALTER TABLE " + child + " ADD CONSTRAINT " + w.quoteIdent(fk.ConstraintName) +
-			" FOREIGN KEY (" + strings.Join(quoted, ", ") + ") REFERENCES " + parent +
-			" (" + strings.Join(refQuoted, ", ") + ") ON DELETE " + fk.OnDelete + " ON UPDATE " + fk.OnUpdate
+		w.buildMySQLForeignKeyDDL(&result[i])
 	}
 	return result, nil
+}
+
+func (w *MySQLWriter) buildMySQLForeignKeyDDL(fk *MySQLForeignKey) {
+	quoted := make([]string, len(fk.Columns))
+	refQuoted := make([]string, len(fk.RefColumns))
+	for j := range fk.Columns {
+		quoted[j], refQuoted[j] = w.quoteIdent(fk.Columns[j]), w.quoteIdent(fk.RefColumns[j])
+	}
+	child := w.quoteIdent(fk.Schema) + "." + w.quoteIdent(fk.Table)
+	parent := w.quoteIdent(fk.RefSchema) + "." + w.quoteIdent(fk.RefTable)
+	fk.DropSQL = "ALTER TABLE " + child + " DROP FOREIGN KEY " + w.quoteIdent(fk.ConstraintName)
+	fk.RestoreSQL = "ALTER TABLE " + child + " ADD CONSTRAINT " + w.quoteIdent(fk.ConstraintName) +
+		" FOREIGN KEY (" + strings.Join(quoted, ", ") + ") REFERENCES " + parent +
+		" (" + strings.Join(refQuoted, ", ") + ") ON DELETE " + fk.OnDelete + " ON UPDATE " + fk.OnUpdate
 }
 
 func oracleMySQLFKAction(raw string) (string, error) {

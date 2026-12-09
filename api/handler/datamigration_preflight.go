@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"dbgold/datamigrate"
@@ -12,6 +13,19 @@ import (
 	"dbgold/store"
 	"github.com/gin-gonic/gin"
 )
+
+func validatePGMySQLMigrationOptions(src, dst, content string, createMissingOnly, overwrite bool, overrides []datamigrate.PGMySQLNumericOverride) error {
+	if !createMissingOnly && len(overrides) == 0 {
+		return nil
+	}
+	if !source.IsPGFamily(src) || dst != "mysql" {
+		return errors.New("仅 PG 系 → MySQL 支持这些迁移选项")
+	}
+	if createMissingOnly && (overwrite || content == "data_only") {
+		return errors.New("仅创建缺失对象不能与覆盖或仅迁移数据同时使用")
+	}
+	return datamigrate.ValidatePGMySQLNumericOverrides(overrides)
+}
 
 func encodeExcludedObjects(objects []datamigrate.ObjectRef) string {
 	if len(objects) == 0 {
@@ -67,6 +81,14 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if err := validatePGMySQLMigrationOptions(src.DBType, dst.DBType, content, req.CreateMissingOnly, req.OverwriteExisting, req.PGMySQLNumericOverrides); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if req.CreateMissingOnly && len(req.MigrateObjects) > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "仅创建缺失对象适用于表或视图迁移"})
+		return
+	}
 	if dst.DBType == "xugu" && req.MigrateTriggers != nil && *req.MigrateTriggers {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "MySQL → 虚谷暂不支持触发器迁移"})
 		return
@@ -103,28 +125,30 @@ func PreflightDataMigration(c *gin.Context) {
 	}
 	defer writer.Close()
 	cfg := datamigrate.Config{
-		DamengWriteStrategy: req.DamengWriteStrategy,
-		MySQLReadStrategy:   req.MySQLReadStrategy,
-		MigrateTriggers:     resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
-		OverwriteExisting:   req.OverwriteExisting,
-		Mode:                req.MigrateMode,
-		Filter:              req.TableFilter,
-		Content:             req.MigrateContent,
-		TargetSchema:        req.TargetSchema,
-		TargetDBType:        dst.DBType,
-		LowerCaseNames:      req.LowerCaseNames,
-		CharInLength:        req.CharInLength,
-		UseNvarchar2:        req.UseNvarchar2,
-		ChangeOwner:         resolveChangeOwner(dst.DBType, req.ChangeOwner),
-		Distributed:         req.Distributed,
-		PageSize:            req.PageSize,
-		MaxParallel:         req.MaxParallel,
-		IntraTableParallel:  req.IntraTableParallel,
-		ValidateData:        req.ValidateData,
-		ExcludedObjects:     req.ExcludedObjects,
-		Objects:             req.MigrateObjects,
-		TableNames:          req.TableNames,
-		ViewNames:           req.ViewNames,
+		DamengWriteStrategy:     req.DamengWriteStrategy,
+		MySQLReadStrategy:       req.MySQLReadStrategy,
+		MigrateTriggers:         resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
+		OverwriteExisting:       req.OverwriteExisting,
+		Mode:                    req.MigrateMode,
+		Filter:                  req.TableFilter,
+		Content:                 req.MigrateContent,
+		TargetSchema:            req.TargetSchema,
+		TargetDBType:            dst.DBType,
+		LowerCaseNames:          req.LowerCaseNames,
+		CharInLength:            req.CharInLength,
+		UseNvarchar2:            req.UseNvarchar2,
+		ChangeOwner:             resolveChangeOwner(dst.DBType, req.ChangeOwner),
+		Distributed:             req.Distributed,
+		PageSize:                req.PageSize,
+		MaxParallel:             req.MaxParallel,
+		IntraTableParallel:      req.IntraTableParallel,
+		ValidateData:            req.ValidateData,
+		ExcludedObjects:         req.ExcludedObjects,
+		CreateMissingOnly:       req.CreateMissingOnly,
+		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
+		Objects:                 req.MigrateObjects,
+		TableNames:              req.TableNames,
+		ViewNames:               req.ViewNames,
 	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
 	m := datamigrate.NewMigrator(reader, writer, &datamigrate.Job{LogCh: make(chan string, 16)}, cfg)

@@ -5,6 +5,16 @@ import (
 	"strings"
 )
 
+// A copy diagnostic can include server fields and batch context in addition to
+// the error's ordinary text. Keep the underlying error for the report.
+type dataDiagnosticError struct {
+	message string
+	cause   error
+}
+
+func (e dataDiagnosticError) Error() string { return e.message }
+func (e dataDiagnosticError) Unwrap() error { return e.cause }
+
 // formatDataWriteError preserves the server diagnostics that pq's Error()
 // omits. lib/pq, openGauss and highgopq expose the same protocol-field accessor.
 func formatDataWriteError(err error) string {

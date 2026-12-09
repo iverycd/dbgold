@@ -50,6 +50,7 @@ type MigrationRepairAttempt struct {
 	SnapshotJSON     string     `gorm:"type:text" json:"-"`
 	UnitsJSON        string     `gorm:"type:text" json:"-"`
 	ResultJSON       string     `gorm:"type:text" json:"-"`
+	DriverErrorJSON  string     `gorm:"type:text" json:"-"`
 	VerificationJSON string     `gorm:"type:text" json:"-"`
 	Error            string     `gorm:"type:text" json:"error,omitempty"`
 	CancelRequested  bool       `json:"cancel_requested"`
@@ -104,6 +105,14 @@ func ListMigrationRepairObjects(jobID string) ([]MigrationRepairObject, error) {
 	return objects, err
 }
 func SaveMigrationRepairObject(jobID, objectID string, version int, payload string) error {
+	return saveMigrationRepairObject(jobID, objectID, version, 0, payload)
+}
+
+func SaveMigrationRepairObjectWithBinding(jobID, objectID string, version, bindingVersion int, payload string) error {
+	return saveMigrationRepairObject(jobID, objectID, version, bindingVersion, payload)
+}
+
+func saveMigrationRepairObject(jobID, objectID string, version, bindingVersion int, payload string) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var count int64
 		if err := tx.Model(&MigrationRepairAttempt{}).Where("job_id = ? AND status = ?", jobID, "running").Count(&count).Error; err != nil {
@@ -112,7 +121,11 @@ func SaveMigrationRepairObject(jobID, objectID string, version int, payload stri
 		if count > 0 {
 			return ErrRepairConflict
 		}
-		r := tx.Model(&MigrationRepairObject{}).Where("job_id = ? AND object_id = ? AND version = ?", jobID, objectID, version).Updates(map[string]any{"object_json": payload, "version": version + 1, "updated_at": time.Now()})
+		q := tx.Model(&MigrationRepairObject{}).Where("job_id = ? AND object_id = ? AND version = ?", jobID, objectID, version)
+		if bindingVersion != 0 {
+			q = q.Where("EXISTS (SELECT 1 FROM migration_repair_bindings WHERE job_id = ? AND version = ?)", jobID, bindingVersion)
+		}
+		r := q.Updates(map[string]any{"object_json": payload, "version": version + 1, "updated_at": time.Now()})
 		if r.Error != nil {
 			return r.Error
 		}
@@ -200,7 +213,10 @@ func ClaimRepairAttempt(a *MigrationRepairAttempt, version, bindingVersion int, 
 
 func FinishRepairAttempt(a *MigrationRepairAttempt, objectPayload string) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&MigrationRepairAttempt{}).Where("id = ? AND status = ?", a.ID, "running").Updates(map[string]any{"status": a.Status, "error": a.Error, "units_json": a.UnitsJSON, "result_json": a.ResultJSON, "verification_json": a.VerificationJSON, "finished_at": a.FinishedAt}).Error; err != nil {
+		if err := tx.Model(&MigrationRepairAttempt{}).Where("id = ? AND status = ?", a.ID, "running").Updates(map[string]any{
+			"status": a.Status, "error": a.Error, "units_json": a.UnitsJSON, "result_json": a.ResultJSON,
+			"driver_error_json": a.DriverErrorJSON, "verification_json": a.VerificationJSON, "finished_at": a.FinishedAt,
+		}).Error; err != nil {
 			return err
 		}
 		if objectPayload != "" {
@@ -230,7 +246,18 @@ func MarkInterruptedRepairsUnknown() error {
 			if err := json.Unmarshal([]byte(row.ObjectJSON), &obj); err != nil {
 				return err
 			}
-			if a.Kind == "recovery" {
+			if a.Kind == repair.TableAlterAttemptKind {
+				obj.MarkTableAlterUnknown("服务重启，修改列类型的执行结果未知")
+				if obj.TableAlterPlan != nil {
+					units, err := json.Marshal(obj.TableAlterPlan.Units)
+					if err != nil {
+						return err
+					}
+					if err = tx.Model(&a).Update("units_json", string(units)).Error; err != nil {
+						return err
+					}
+				}
+			} else if a.Kind == "recovery" {
 				var result repair.RecoveryResult
 				_ = json.Unmarshal([]byte(a.ResultJSON), &result)
 				if result.DataStatus == "succeeded" {

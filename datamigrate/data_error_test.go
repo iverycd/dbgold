@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/source"
 	highgopq "dbgold/internal/highgopq"
 	ogpq "gitee.com/opengauss/openGauss-connector-go-pq"
@@ -101,10 +102,10 @@ func TestDataWriteDiagnosticsReachReportForSerialAndParallelPages(t *testing.T) 
 					{1, "1.00"}, {2, "2.00"}, {3, "3.00"}, {4, "1000.00"}, {5, "5.00"}, {6, "6.00"},
 				}},
 			}}
-			writer := &diagnosticPagingWriter{mockWriter: &mockWriter{}, err: &pq.Error{
+			writer := &diagnosticPagingWriter{mockWriter: &mockWriter{}, err: failure.TargetDriver(&pq.Error{
 				Code: "22003", Message: "numeric field overflow", Where: where,
 				Detail: "A field with precision 5, scale 2 must round to an absolute value less than 10^3.",
-			}}
+			})}
 			m, job := newTestMigrator(reader, writer)
 			m.cfg.PageSize, m.cfg.IntraTableParallel, m.cfg.LowerCaseNames = 2, parallel, true
 			report := m.Run(context.Background())
@@ -115,6 +116,12 @@ func TestDataWriteDiagnosticsReachReportForSerialAndParallelPages(t *testing.T) 
 			require.Equal(t, "Orders", item.Name)
 			require.Contains(t, item.Error, "表 Orders 第 2 页写入失败")
 			require.Contains(t, item.Error, where)
+			require.NotNil(t, item.DriverError)
+			require.Equal(t, "numeric field overflow", item.DriverError.Message)
+			require.Equal(t, "22003", item.DriverError.SQLState)
+			require.Equal(t, where, item.DriverError.Context)
+			require.Len(t, report.DataIssues, 1)
+			require.Equal(t, item.DriverError, report.DataIssues[0].DriverError)
 			require.Contains(t, logs, item.Error)
 			if parallel == 1 {
 				require.NotContains(t, logs, "迁移 Orders: 第 3 页 (2 行) ... OK")
@@ -128,6 +135,7 @@ func TestDataWriteDiagnosticsReachReportForSerialAndParallelPages(t *testing.T) 
 			var restored MigrationReport
 			require.NoError(t, json.Unmarshal(encoded, &restored))
 			require.Equal(t, item.Error, restored.Data.Items[0].Error)
+			require.Equal(t, item.DriverError, restored.Data.Items[0].DriverError)
 		})
 	}
 }

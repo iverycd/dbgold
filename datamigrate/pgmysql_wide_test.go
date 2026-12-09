@@ -107,7 +107,10 @@ func TestVastbaseWideTablePlans(t *testing.T) {
 				if o.Stage != "table" {
 					continue
 				}
-				ddl := o.Statements[1].SQL
+				if len(o.Statements) != 1 {
+					t.Fatalf("empty target should need only CREATE TABLE: %+v", o.Statements)
+				}
+				ddl := o.Statements[0].SQL
 				if !strings.Contains(ddl, "`"+tc.mapped+"` LONGTEXT") || !strings.Contains(ddl, "CHECK (CHAR_LENGTH(`"+tc.mapped+"`) <= 4000)") {
 					t.Fatal(ddl)
 				}
@@ -187,7 +190,6 @@ func TestPGExistingLongTextLengthBounds(t *testing.T) {
 			p := &PGMySQLPreflight{Target: profile, tables: []source.PGTable{table}}
 			m := NewMigrator(&pgPlanReader{}, &pgPlanWriter{db: db}, &Job{}, Config{Content: "data_only"})
 			mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
-			mock.ExpectQuery(`SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"s", "t", "c", "rs", "rt"}))
 			mock.ExpectQuery(`SELECT ENGINE,TABLE_TYPE`).WillReturnRows(sqlmock.NewRows([]string{"e", "t", "r"}).AddRow("InnoDB", "BASE TABLE", "Dynamic"))
 			mock.ExpectQuery(`SELECT COLUMN_NAME,COLUMN_TYPE`).WillReturnRows(sqlmock.NewRows([]string{"n", "t", "null", "extra", "co", "def", "gen"}).AddRow("Body", "longtext", "YES", "", "utf8mb4_bin", nil, nil))
 			existingRows := sqlmock.NewRows([]string{"n"})
@@ -219,7 +221,7 @@ func TestPGExistingLongTextLengthBounds(t *testing.T) {
 				mock.ExpectQuery(`SELECT k.CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"n", "c", "rs", "rt", "rc", "d", "u"}))
 				mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE`).WillReturnRows(sqlmock.NewRows([]string{"t", "n"}))
 			}
-			err := m.inspectPGMySQLTarget(context.Background(), p, db, true)
+			err := m.inspectPGMySQLTarget(context.Background(), p, db, true, nil)
 			p.finish()
 			if (err == nil && p.Ready) != (state == "valid") {
 				t.Fatalf("err=%v issues=%+v", err, p.Issues)

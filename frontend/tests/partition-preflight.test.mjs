@@ -73,7 +73,7 @@ function page(preflight) {
     connections, dataMigrate, startDataMigration, partitionCheck, partitionCheckBusy,
     runPartitionCheck, resetDataMigration, pgChecks, dataPartitionCheck, partitionCheckIssues,
     partitionCheckError, dataMigrationChecking, dataMigrateResultTab, getLogClass,
-    canStartMigration, requestDataMigration, cancelDataMigration,
+    canStartMigration, requestDataMigration, cancelDataMigration, isPGMySQLData,
   };`, id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
@@ -345,11 +345,11 @@ test('generic malformed readiness cannot bypass missing partition evidence', asy
   } finally { scope.stop() }
 })
 
-for (const canStart of [true, false]) test(`PG/MySQL honors partition can_start=${canStart} while legacy ready is false`, async () => {
+for (const canStart of [true, false]) test(`PG/Oracle honors partition can_start=${canStart} while legacy ready is false`, async () => {
   const scope = Vue.effectScope()
   try {
     const { p, starts } = scope.run(() => page(async () => partitionPreflightResponse({ ready: false, can_start: canStart })))
-    p.connections.value[0].db_type = 'postgres'; p.connections.value[1].db_type = 'mysql'
+    p.connections.value[0].db_type = 'postgres'; p.connections.value[1].db_type = 'oracle'
     await Vue.nextTick()
     await p.startDataMigration()
     assert.equal(starts.length, canStart ? 1 : 0)

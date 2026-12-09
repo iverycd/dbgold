@@ -662,7 +662,7 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 		if err != nil {
 			return err
 		}
-		return defaults.restore(ctx)
+		return defaults.restore(ctx, true)
 	}
 	if table.CaptureRowID != (table.RowIDMapping != "") || table.RowIDMapping == table.Name || strings.ContainsRune(table.RowIDMapping, 0) {
 		return fmt.Errorf("原生 ROWID 映射计划不完整或目标表无效")
@@ -742,7 +742,7 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 				return
 			}
 		}
-		retErr = errors.Join(retErr, defaults.restore(ctx))
+		retErr = errors.Join(retErr, defaults.restore(ctx, retErr == nil))
 	}()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -764,7 +764,7 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 				retErr = errors.Join(retErr, fmt.Errorf("清理 IDENTITY_INSERT 失败: %w", e))
 			}
 		}()
-		if _, err = tx.ExecContext(ctx, "SET IDENTITY_INSERT "+qualified+" ON"); err != nil {
+		if _, err = executeTargetSQL(ctx, tx, "SET IDENTITY_INSERT "+qualified+" ON"); err != nil {
 			return err
 		}
 		identityEnabled = true
@@ -777,7 +777,7 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 	}()
 	var mappingStmt *sql.Stmt
 	if table.CaptureRowID {
-		mappingStmt, err = tx.PrepareContext(ctx, "INSERT INTO "+damengnative.Qualified(w.schema, table.RowIDMapping)+` ("SourceRID", "TargetRID") VALUES (?, ?)`)
+		mappingStmt, err = prepareTargetWrite(ctx, tx, "INSERT INTO "+damengnative.Qualified(w.schema, table.RowIDMapping)+` ("SourceRID", "TargetRID") VALUES (?, ?)`)
 		if err != nil {
 			return err
 		}
@@ -812,7 +812,7 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 					break
 				}
 			}
-			stmt, err = tx.PrepareContext(ctx, statement)
+			stmt, err = prepareTargetWrite(ctx, tx, statement)
 			if err != nil {
 				return err
 			}
@@ -822,25 +822,25 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 		if table.CaptureRowID {
 			bind = append(bind, sql.Out{Dest: &targetRowID})
 		}
-		if _, err = stmt.ExecContext(ctx, bind...); err != nil {
+		if _, err = executeTargetWrite(ctx, stmt, bind...); err != nil {
 			return err
 		}
 		if table.CaptureRowID {
 			if _, err = nativeCanonicalRowID(targetRowID); err != nil {
 				return fmt.Errorf("表 %s 未返回有效目标 ROWID: %w", table.Name, err)
 			}
-			if _, err = mappingStmt.ExecContext(ctx, sourceRowIDs[rowIndex], targetRowID); err != nil {
+			if _, err = executeTargetWrite(ctx, mappingStmt, sourceRowIDs[rowIndex], targetRowID); err != nil {
 				return fmt.Errorf("表 %s 的 ROWID 映射写入失败: %w", table.Name, err)
 			}
 		}
 	}
 	if hasIdentity {
-		if _, err = tx.ExecContext(ctx, "SET IDENTITY_INSERT "+qualified+" OFF"); err != nil {
+		if _, err = executeTargetSQL(ctx, tx, "SET IDENTITY_INSERT "+qualified+" OFF"); err != nil {
 			return err
 		}
 		identityEnabled = false
 	}
-	return tx.Commit()
+	return commitTargetWrite(tx)
 }
 
 func nativeCanonicalRowID(value any) (string, error) {

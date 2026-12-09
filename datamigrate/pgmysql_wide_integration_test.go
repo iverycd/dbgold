@@ -75,7 +75,7 @@ func TestPGMySQLWideTableIntegration(t *testing.T) {
 			// rediscover LONGTEXT and its actual enforced length CHECK.
 			p.tables = []source.PGTable{snap.Tables[0]}
 			p.tables[0].Info.Columns = append([]source.ColumnInfo(nil), snap.Tables[0].Info.Columns...)
-			if err := m.inspectPGMySQLTarget(ctx, p, db, true); err != nil {
+			if err := m.inspectPGMySQLTarget(ctx, p, db, true, nil); err != nil {
 				t.Fatal(err)
 			}
 			m.checkPGMySQLTextStructure(p)

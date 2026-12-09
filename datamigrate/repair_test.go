@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,6 +277,7 @@ type recoveryTestWriter struct {
 	count     int64
 	writes    int
 	failWrite int
+	failError error
 	columns   []string
 }
 
@@ -282,6 +285,9 @@ func (w *recoveryTestWriter) CountRows(context.Context, string) (int64, error) {
 func (w *recoveryTestWriter) CopyData(_ context.Context, _ string, cols, _ []string, rows [][]any) error {
 	w.writes++
 	if w.writes == w.failWrite {
+		if w.failError != nil {
+			return w.failError
+		}
 		return errors.New("batch failed")
 	}
 	w.columns = slices.Clone(cols)
@@ -326,10 +332,13 @@ func TestRecoveryPreviewKeepsSelectedManualSQL(t *testing.T) {
 func TestRecoveryPartialFailureStopsAndCannotAppend(t *testing.T) {
 	r, w, cfg, o, ops, _ := recoveryFixture(t)
 	w.failWrite = 2
+	server := &mysql.MySQLError{Number: 1048, Message: "Column 'renamed' cannot be null"}
+	w.failError = failure.TargetDriver(server)
 	p, e := previewRecovery(context.Background(), r, w, cfg, o, nil, nil, ops)
 	require.NoError(t, e)
 	res, e := runRecovery(context.Background(), r, w, cfg, p, false, nil, ops)
-	require.Error(t, e)
+	require.ErrorIs(t, e, server)
+	require.Equal(t, &failure.DriverError{Message: server.Message, Code: "1048"}, res.DriverError)
 	require.Equal(t, int64(2), res.CommittedRows)
 	require.Equal(t, 2, w.writes)
 	require.Equal(t, []int64{0, 2}, r.readOffsets)
@@ -344,6 +353,7 @@ func TestRecoveryPartialFailureStopsAndCannotAppend(t *testing.T) {
 	res, e = runRecovery(context.Background(), r, w, cfg, p, true, nil, ops)
 	require.NoError(t, e)
 	require.Equal(t, int64(5), res.TargetRows)
+	require.Nil(t, res.DriverError)
 }
 func TestRecoveryValidatesBeforeTruncatingAndBindsPreview(t *testing.T) {
 	r, w, cfg, o, ops, truncated := recoveryFixture(t)

@@ -78,7 +78,7 @@ test('structure and legacy report templates distinguish planned objects from che
 })
 
 test('export preserves optional structure scope and legacy rows without changing DDL', async () => {
-  for (const result of [legacy, { ...legacy, check_scope: 'structure', rows_checked: 0 }]) {
+  for (const result of [legacy, { ...legacy, check_scope: 'structure', rows_checked: 0, scope_note: '函数和存储过程留待手工迁移。' }]) {
     let blob, clicked = false, revoked = false
     const scope = Vue.effectScope()
     try {
@@ -92,6 +92,12 @@ test('export preserves optional structure scope and legacy rows without changing
       assert.deepEqual(JSON.parse(await blob.text()), result)
     } finally { scope.stop() }
   }
+})
+
+test('saved MySQL preflight shows its optional scope note', async () => {
+  const result = { ...legacy, check_scope: 'structure', scope_note: '函数和存储过程留待手工迁移。' }
+  assert.match(await render(result), /检查范围.*函数和存储过程留待手工迁移。/)
+  assert.doesNotMatch(await render(legacy), /检查范围/)
 })
 
 test('compact preview and report summaries show attribution and counts without duplicating full details', async () => {

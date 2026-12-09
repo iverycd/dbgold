@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/sqlsyntax"
 	"github.com/shopspring/decimal"
@@ -249,6 +251,19 @@ func Equivalent(expected, actual *source.PartitionSpec) error {
 		return fmt.Errorf("目标分区定义与冻结计划不一致（expected %s, actual %s）", e[:12], a[:12])
 	}
 	return nil
+}
+
+// WithStatements keeps the compiled partition metadata and fingerprints the
+// exact statements that will be previewed and executed.
+func (p *Plan) WithStatements(statements []dialect.Statement) (*Plan, error) {
+	updated := *p
+	updated.Statements = slices.Clone(statements)
+	var err error
+	updated.Fingerprint, err = planFingerprint(&updated)
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
 }
 
 func planFingerprint(p *Plan) (string, error) {

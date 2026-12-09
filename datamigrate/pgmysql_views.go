@@ -24,6 +24,7 @@ type pgViewParser struct {
 	resolved         map[string]source.ColumnInfo
 	dependencies     []string
 	name             func(string) string
+	preserveCase     bool
 }
 
 func (p *pgViewParser) take(s string) bool {
@@ -42,7 +43,7 @@ func (p *pgViewParser) ident() (string, error) {
 		return "", fmt.Errorf("无效对象名")
 	}
 	p.pos++
-	return t.Value, nil
+	return t.Identifier(p.preserveCase), nil
 }
 func (p *pgViewParser) resolve(parts []string) (string, error) {
 	col := parts[len(parts)-1]
@@ -81,8 +82,14 @@ func (p *pgViewParser) resolve(parts []string) (string, error) {
 
 func (p *pgViewParser) castReference(reference, target string) (string, error) {
 	c, ok := p.resolved[reference]
+	if ok && c.DataType == "bit" && c.Length == 1 && (target == "integer" || target == "int4") {
+		rendered := "CAST(" + reference + " AS UNSIGNED)"
+		c.DataType, c.Length = "int4", 0
+		p.resolved[rendered] = c
+		return rendered, nil
+	}
 	if !ok || target != "text" {
-		return "", fmt.Errorf("仅支持字符列到 text 的安全转换，当前目标类型 %s", target)
+		return "", fmt.Errorf("仅支持字符列转 text 或 BIT(1) 转 integer，当前目标类型 %s", target)
 	}
 	switch strings.ToLower(c.DataType) {
 	case "text", "varchar", "character varying", "uuid":
@@ -162,7 +169,7 @@ func (p *pgViewParser) coalesceProjection(ts []sqlsyntax.Token, result source.Co
 			continue
 		}
 		refs := 0
-		ex := sqlsyntax.Expr{Tokens: arg, TypedLiteral: true, CastReference: p.castReference, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
+		ex := sqlsyntax.Expr{Tokens: arg, PreserveIdentifierCase: p.preserveCase, TypedLiteral: true, CastReference: p.castReference, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
 		s, err := ex.Parse()
 		if err != nil {
 			return "", true, err
@@ -265,7 +272,7 @@ func (p *pgViewParser) integerOffset(tokens []sqlsyntax.Token, result source.Col
 		return fail()
 	}
 	refs := 0
-	ex := sqlsyntax.Expr{Tokens: column, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
+	ex := sqlsyntax.Expr{Tokens: column, PreserveIdentifierCase: p.preserveCase, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
 	s, err := ex.Parse()
 	if err != nil {
 		return "", true, err
@@ -394,7 +401,7 @@ func (p *pgViewParser) from() (string, error) {
 			}
 			p.pos++
 		}
-		ex := sqlsyntax.Expr{Tokens: p.tokens[start:p.pos], Resolve: p.resolve, CastReference: p.castReference, BitLiteral: p.bitLiteral, Compare: p.compare}
+		ex := sqlsyntax.Expr{Tokens: p.tokens[start:p.pos], PreserveIdentifierCase: p.preserveCase, Resolve: p.resolve, CastReference: p.castReference, BitLiteral: p.bitLiteral, Compare: p.compare}
 		on, e := ex.Parse()
 		if e != nil {
 			return "", e
@@ -403,7 +410,7 @@ func (p *pgViewParser) from() (string, error) {
 	}
 	return left, nil
 }
-func translatePGView(v source.ViewInfo, schema, database string, relations map[string][]source.ColumnInfo, name func(string) string) (string, []string, error) {
+func translatePGView(v source.ViewInfo, schema, database string, relations map[string][]source.ColumnInfo, name func(string) string, preserveCase bool) (string, []string, error) {
 	if v.Unsupported != "" {
 		return "", nil, fmt.Errorf("%s", v.Unsupported)
 	}
@@ -449,7 +456,7 @@ func translatePGView(v source.ViewInfo, schema, database string, relations map[s
 	var result string
 	var deps []string
 	for i, branch := range branches {
-		sql, refs, err := translatePGSelect(v, branch, schema, database, relations, name)
+		sql, refs, err := translatePGSelect(v, branch, schema, database, relations, name, preserveCase)
 		if err != nil {
 			return "", nil, err
 		}
@@ -462,7 +469,7 @@ func translatePGView(v source.ViewInfo, schema, database string, relations map[s
 	return result, deps, nil
 }
 
-func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database string, relations map[string][]source.ColumnInfo, name func(string) string) (string, []string, error) {
+func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database string, relations map[string][]source.ColumnInfo, name func(string) string, preserveCase bool) (string, []string, error) {
 	if len(ts) < 4 || !ts[0].Is("SELECT") {
 		return "", nil, fmt.Errorf("仅支持简单 SELECT 视图")
 	}
@@ -501,7 +508,7 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 	if where >= 0 {
 		end = where
 	}
-	p := pgViewParser{tokens: ts[from+1 : end], schema: schema, database: database, relations: relations, aliases: map[string]string{}, name: name}
+	p := pgViewParser{tokens: ts[from+1 : end], schema: schema, database: database, relations: relations, aliases: map[string]string{}, name: name, preserveCase: preserveCase}
 	fromSQL, e := p.from()
 	if e != nil {
 		return "", nil, e
@@ -561,7 +568,7 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 			continue
 		}
 		refs := 0
-		ex := sqlsyntax.Expr{Tokens: segment, TypedLiteral: true, CastReference: p.castReference, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
+		ex := sqlsyntax.Expr{Tokens: segment, PreserveIdentifierCase: p.preserveCase, TypedLiteral: true, CastReference: p.castReference, Resolve: func(parts []string) (string, error) { refs++; return p.resolve(parts) }}
 		s, e := ex.Parse()
 		if e != nil {
 			return "", nil, e
@@ -580,7 +587,7 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 	}
 	result := "SELECT " + modifier + strings.Join(projections, ", ") + " FROM " + fromSQL
 	if where >= 0 {
-		ex := sqlsyntax.Expr{Tokens: ts[where+1:], Resolve: p.resolve, CastReference: p.castReference, BitLiteral: p.bitLiteral, Compare: p.compare}
+		ex := sqlsyntax.Expr{Tokens: ts[where+1:], PreserveIdentifierCase: p.preserveCase, Resolve: p.resolve, CastReference: p.castReference, BitLiteral: p.bitLiteral, Compare: p.compare}
 		s, e := ex.Parse()
 		if e != nil {
 			return "", nil, e
@@ -628,7 +635,7 @@ func (m *Migrator) planPGViews(p *PGMySQLPreflight, selected map[string]bool, ex
 		}
 		ref := ObjectRef{Kind: "view", Name: v.ViewName}
 		register("relation", m.objName(v.ViewName), v.ViewName)
-		sql, deps, e := translatePGView(v, p.Source.Schema, p.Target.Database, relations, m.objName)
+		sql, deps, e := translatePGView(v, p.Source.Schema, p.Target.Database, relations, m.objName, p.Source.Product == "kingbase")
 		if e != nil {
 			p.add(ref, e.Error(), true)
 			if len(p.Issues) > 0 {
@@ -675,7 +682,11 @@ func (m *Migrator) planPGViews(p *PGMySQLPreflight, selected map[string]bool, ex
 			}
 		}
 		state[n] = 2
-		p.Objects = append(p.Objects, PlannedObject{ObjectRef{Kind: "view", Name: n}, m.objName(n), "view", []dialect.Statement{{SQL: "CREATE OR REPLACE VIEW " + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(m.objName(n)) + " AS " + c.sql}}})
+		create := "CREATE OR REPLACE VIEW "
+		if m.cfg.CreateMissingOnly {
+			create = "CREATE VIEW "
+		}
+		p.Objects = append(p.Objects, PlannedObject{ObjectRef{Kind: "view", Name: n}, m.objName(n), "view", []dialect.Statement{{SQL: create + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(m.objName(n)) + " AS " + c.sql}}})
 		return nil
 	}
 	for _, v := range p.snapshot.Views {

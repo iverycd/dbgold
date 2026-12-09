@@ -217,7 +217,7 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 	for attempt, native := range []bool{preferNative, !preferNative} {
 		item.DDL = buildDDL(native)
 		err = compatibilityProbe(ctx, tx, func() error {
-			_, createErr := tx.ExecContext(ctx, item.DDL)
+			_, createErr := executeTargetSQL(ctx, tx, item.DDL)
 			return createErr
 		})
 		if err == nil {
@@ -235,7 +235,7 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 		}
 		preferredErr = err
 	}
-	if err = tx.Commit(); err != nil {
+	if err = commitTargetWrite(tx); err != nil {
 		report.extensionCommitUnknown(err)
 		return report, fmt.Errorf("提交 %s 初始化事务失败，执行结果需核验: %w", item.Name, err)
 	}

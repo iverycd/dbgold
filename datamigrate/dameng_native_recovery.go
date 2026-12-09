@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
@@ -112,6 +113,20 @@ func previewDamengNativeRecovery(ctx context.Context, r source.Reader, w target.
 	if targetTable == nil {
 		return p, fmt.Errorf("目标表不存在，先恢复原生表结构")
 	}
+	for _, c := range table.Columns {
+		if targetName, ok := mapping[c.Name]; ok && targetName != c.Name {
+			return p, fmt.Errorf("原生补迁不允许改写列名")
+		}
+		p.ColumnMapping[c.Name] = c.Name
+	}
+	p.QualifiedTarget = damengnative.Qualified(dst.Profile.Schema, p.TargetTable)
+	p.TableTypePlan = recoveryTableTypes(obj, p.QualifiedTarget, p.ColumnMapping)
+	if p.TableTypePlan != nil {
+		obj.TableTypePlan = p.TableTypePlan
+		if e := target.VerifyRepairTableTypes(ctx, w, obj); e != nil {
+			return p, e
+		}
+	}
 	if len(table.Columns) != len(targetTable.Columns) {
 		return p, fmt.Errorf("源目标原生列数量不同")
 	}
@@ -121,18 +136,13 @@ func previewDamengNativeRecovery(ctx context.Context, r source.Reader, w target.
 		if e != nil {
 			return p, e
 		}
-		if c.Name != d.Name || c.Writable != d.Writable || !strings.EqualFold(strings.TrimSpace(mapped), strings.TrimSpace(d.SQLType)) {
+		if c.Name != d.Name || c.Writable != d.Writable || (p.TableTypePlan == nil || p.TableTypePlan.ColumnTypes[c.Name] == "") && !strings.EqualFold(strings.TrimSpace(mapped), strings.TrimSpace(d.SQLType)) {
 			return p, fmt.Errorf("源目标原生列定义不一致: %s", c.Name)
 		}
-		if targetName, ok := mapping[c.Name]; ok && targetName != c.Name {
-			return p, fmt.Errorf("原生补迁不允许改写列名")
-		}
-		p.ColumnMapping[c.Name] = c.Name
 		p.SourceColumns = append(p.SourceColumns, source.ColumnInfo{Name: c.Name, DataType: c.DataType, FormattedType: c.SQLType, Precision: c.Precision, Scale: c.Scale})
 		p.TargetColumns = append(p.TargetColumns, source.ColumnInfo{Name: d.Name, DataType: d.DataType, FormattedType: d.SQLType, Precision: d.Precision, Scale: d.Scale})
 	}
 	p.NativeTable = table
-	p.QualifiedTarget = damengnative.Qualified(dst.Profile.Schema, p.TargetTable)
 	p.SourceRows = table.Rows
 	p.TargetRows, err = w.CountRows(ctx, p.TargetTable)
 	if err != nil {
@@ -166,6 +176,7 @@ func runDamengNativeRecovery(ctx context.Context, r source.Reader, w target.Writ
 		if e != nil {
 			res.Status = "failed"
 			res.Error = e.Error()
+			res.DriverError = failure.DriverDiagnostic(e)
 			if ctx.Err() != nil {
 				res.Status = "unknown"
 			}
@@ -181,7 +192,7 @@ func runDamengNativeRecovery(ctx context.Context, r source.Reader, w target.Writ
 	if p.NativeTable == nil || p.Fingerprint != recoveryFingerprint(cfg, p) {
 		return finish(fmt.Errorf("原生接续预览签名无效"))
 	}
-	obj := repair.Object{ID: p.ObjectID, Kind: "table", SourceTable: p.SourceTable, Table: p.TargetTable, NativeTable: p.NativeTable, Native: p.NativeObject, Units: p.NativeUnits}
+	obj := repair.Object{ID: p.ObjectID, Kind: "table", AppliedTargetColumnTypes: recoveryPreviewTargetTypes(p), SourceTable: p.SourceTable, Table: p.TargetTable, NativeTable: p.NativeTable, Native: p.NativeObject, Units: p.NativeUnits}
 	if obj.Native != nil {
 		obj.Schema, obj.TargetName = obj.Native.Schema, obj.Native.Name
 		obj.NativeFingerprint = damengnative.Fingerprint(obj.Native)
@@ -205,6 +216,15 @@ func runDamengNativeRecovery(ctx context.Context, r source.Reader, w target.Writ
 	}
 	nr := r.(damengnative.Reader)
 	nw := w.(damengnative.Writer)
+	var revisedTypes map[string]source.ColumnInfo
+	if p.TableTypePlan != nil {
+		revisedTypes = map[string]source.ColumnInfo{}
+		for _, c := range fresh.TargetColumns {
+			if p.TableTypePlan.TargetTypes[c.Name] != "" {
+				revisedTypes[c.Name] = c
+			}
+		}
+	}
 	// Open the source before disabling constraints or clearing target data.
 	scan, e := nr.OpenDamengNativeScan(ctx, *p.NativeTable)
 	if e != nil {
@@ -231,6 +251,9 @@ func runDamengNativeRecovery(ctx context.Context, r source.Reader, w target.Writ
 			err = errors.Join(err, fmt.Errorf("恢复原始依赖状态失败: %w", cleanupErr))
 			res.Status = "failed"
 			res.Error = err.Error()
+			if res.DriverError == nil {
+				res.DriverError = failure.DriverDiagnostic(err)
+			}
 			if progress != nil {
 				_ = progress(res)
 			}
@@ -258,7 +281,7 @@ func runDamengNativeRecovery(ctx context.Context, r source.Reader, w target.Writ
 			return finish(e)
 		}
 	}
-	n, e := copyDamengNativeTable(ctx, nr, nw, *p.NativeTable, cfg.TargetSchema, cfg.PageSize, func(n int64) error {
+	n, e := copyDamengNativeTableWithTypes(ctx, nr, nw, *p.NativeTable, cfg.TargetSchema, cfg.PageSize, revisedTypes, func(n int64) error {
 		res.CommittedRows = n
 		if progress != nil {
 			return progress(res)

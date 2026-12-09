@@ -113,10 +113,10 @@ func (w *DaMengNativeWriter) RestoreDamengNativeMaterializedHistory(ctx context.
 	}
 	var targetCutoffs []string
 	for _, v := range p.Views {
-		if _, err = conn.ExecContext(ctx, "ALTER MATERIALIZED VIEW "+damengnative.Qualified(w.schema, v.Name)+" REFRESH COMPLETE ON DEMAND DISABLE QUERY REWRITE"); err != nil {
+		if _, err = executeTargetSQL(ctx, conn, "ALTER MATERIALIZED VIEW "+damengnative.Qualified(w.schema, v.Name)+" REFRESH COMPLETE ON DEMAND DISABLE QUERY REWRITE"); err != nil {
 			return err
 		}
-		if _, err = conn.ExecContext(ctx, damengnative.MaterializedBaselineSQL(w.schema, v.Name)); err != nil {
+		if _, err = executeTargetSQL(ctx, conn, damengnative.MaterializedBaselineSQL(w.schema, v.Name)); err != nil {
 			return err
 		}
 		var last string
@@ -136,7 +136,7 @@ func (w *DaMengNativeWriter) RestoreDamengNativeMaterializedHistory(ctx context.
 			}
 		}
 		for _, b := range historyViewBuffers(v) {
-			if _, err = conn.ExecContext(ctx, historyExchangeSQL(w.schema, b, v.Table)); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, historyExchangeSQL(w.schema, b, v.Table)); err != nil {
 				return fmt.Errorf("物化视图 %s 恢复原存储快照失败: %w", v.Name, err)
 			}
 		}
@@ -168,7 +168,7 @@ func (w *DaMengNativeWriter) RestoreDamengNativeMaterializedHistory(ctx context.
 		if err = historyBag(ctx, conn, w.schema, log.Buffer.Name, projection, log.Columns); err != nil {
 			return err
 		}
-		if _, err = conn.ExecContext(ctx, historyExchangeSQL(w.schema, log.Buffer, log.Table)); err != nil {
+		if _, err = executeTargetSQL(ctx, conn, historyExchangeSQL(w.schema, log.Buffer, log.Table)); err != nil {
 			return fmt.Errorf("物化日志 %s 原历史交换失败: %w", log.Table, err)
 		}
 		if err = historyBag(ctx, conn, w.schema, log.Table, projection, log.Columns); err != nil {
@@ -208,7 +208,7 @@ func historyRestoreUnusableState(ctx context.Context, conn *sql.Conn, schema str
 	if view.NativeStaleness != "NEEDS_FULL_REFRESH" {
 		return nil
 	}
-	_, err := conn.ExecContext(ctx, "ALTER MATERIALIZED VIEW "+damengnative.Qualified(schema, view.Name)+" NEVER REFRESH")
+	_, err := executeTargetSQL(ctx, conn, "ALTER MATERIALIZED VIEW "+damengnative.Qualified(schema, view.Name)+" NEVER REFRESH")
 	return err
 }
 
@@ -301,7 +301,7 @@ func historyFillBuffer(ctx context.Context, conn *sql.Conn, schema, name, projec
 	if len(writable) == 0 {
 		return fmt.Errorf("物化交换缓冲没有显式可写列")
 	}
-	if _, err := conn.ExecContext(ctx, "TRUNCATE TABLE "+q); err != nil {
+	if _, err := executeTargetSQL(ctx, conn, "TRUNCATE TABLE "+q); err != nil {
 		return err
 	}
 	if identity {
@@ -315,7 +315,7 @@ func historyFillBuffer(ctx context.Context, conn *sql.Conn, schema, name, projec
 			retErr = errors.Join(retErr, e)
 		}()
 	}
-	_, err := conn.ExecContext(ctx, "INSERT INTO "+q+" ("+strings.Join(writable, ",")+") SELECT "+strings.Join(writable, ",")+" FROM ("+projection+") AS \"DBGOLD_HISTORY_ROWS\" ("+strings.Join(historyColumnNames(columns), ",")+")")
+	_, err := executeTargetSQL(ctx, conn, "INSERT INTO "+q+" ("+strings.Join(writable, ",")+") SELECT "+strings.Join(writable, ",")+" FROM ("+projection+") AS \"DBGOLD_HISTORY_ROWS\" ("+strings.Join(historyColumnNames(columns), ",")+")")
 	return err
 }
 
@@ -499,7 +499,7 @@ func (w *DaMengNativeWriter) historyMissingRowIDs(ctx context.Context, conn *sql
 					if err = conn.QueryRowContext(ctx, "SELECT ROWIDTOCHAR(CHARTOROWID(?)) FROM DUAL", token).Scan(&roundtrip); err != nil || roundtrip != token {
 						return fmt.Errorf("已删除行的原生ROWID映射不可表示: %w", err)
 					}
-					if _, err = conn.ExecContext(ctx, "INSERT INTO "+mapping+" (\"SourceRID\",\"TargetRID\") VALUES(?,?)", source, token); err != nil {
+					if _, err = executeTargetSQL(ctx, conn, "INSERT INTO "+mapping+" (\"SourceRID\",\"TargetRID\") VALUES(?,?)", source, token); err != nil {
 						return err
 					}
 					break

@@ -13,6 +13,7 @@ import (
 
 	"dbgold/datamigrate/damengnative"
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/partition"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
@@ -189,6 +190,9 @@ func ValidatePGUniqueConstraintRepair(obj repair.Object, units []repair.Unit, db
 // object-specific execution and verification.
 // Source function names, when available, are used to prepare PG-family views.
 func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []repair.Unit, onStep func([]repair.Unit) error, sourceFunctionNames ...string) ([]repair.Unit, error) {
+	if oscar, ok := w.(*OscarWriter); ok && obj.TableTypePlan != nil {
+		return executeOscarTableTypeRepair(ctx, oscar, obj, units, onStep)
+	}
 	if obj.ManualSQL {
 		return executeManualRepairSQL(ctx, w, obj, units, onStep)
 	}
@@ -325,7 +329,7 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 		// needs no SQL session and must work with a single-connection pool.
 		exec = func(string) error { return fmt.Errorf("INTERVAL 物化标记不能作为原始 SQL 执行") }
 	} else if oscar, ok := w.(*OscarWriter); ok {
-		exec = func(q string) error { return oscar.bridge.Exec(ctx, oscar.session, q) }
+		exec = func(q string) error { return failure.TargetDriver(oscar.bridge.Exec(ctx, oscar.session, q)) }
 	} else {
 		var conn *sql.Conn
 		var close func()
@@ -403,11 +407,11 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 					return out, err
 				}
 			}
-			exec = func(q string) error { _, e := tx.ExecContext(ctx, q); return e }
+			exec = func(q string) error { _, e := executeTargetSQL(ctx, tx, q); return e }
 		} else if savedComment.Table != "" {
 			exec = func(q string) error { return executeDamengComment(ctx, conn, savedComment, q) }
 		} else {
-			exec = func(q string) error { _, e := conn.ExecContext(ctx, q); return e }
+			exec = func(q string) error { _, e := executeTargetSQL(ctx, conn, q); return e }
 		}
 	}
 	execute := func(i int) error {
@@ -519,7 +523,7 @@ func runRepairSteps(ctx context.Context, out []repair.Unit, selected []int, tx *
 			_ = persist()
 			return err
 		}
-		out[i].Status, out[i].Error = "running", ""
+		out[i].Status, out[i].Error, out[i].DriverError = "running", "", nil
 		if err = persist(); err != nil {
 			out[i].Status = "pending"
 			rollback()
@@ -528,6 +532,7 @@ func runRepairSteps(ctx context.Context, out []repair.Unit, selected []int, tx *
 		err = execute(i)
 		if err != nil {
 			out[i].Status, out[i].Error = repairErrorStatus(err), err.Error()
+			out[i].DriverError = failure.DriverDiagnostic(err)
 			rollback()
 			pe := persist()
 			return errors.Join(err, pe)
@@ -545,11 +550,13 @@ func runRepairSteps(ctx context.Context, out []repair.Unit, selected []int, tx *
 		}
 	}
 	if tx != nil {
-		err = tx.Commit()
+		err = commitTargetWrite(tx)
+		diagnostic := failure.DriverDiagnostic(err)
 		for _, i := range executed {
 			out[i].Status = "succeeded"
 			if err != nil {
 				out[i].Status, out[i].Error = "unknown", err.Error()
+				out[i].DriverError = diagnostic
 			}
 		}
 		if pe := persist(); err != nil || pe != nil {

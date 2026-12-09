@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 )
 
@@ -222,7 +223,7 @@ func executeManualTriggerCreate(ctx context.Context, w *DaMengWriter, o repair.O
 	if current.exists && !d.Replace {
 		return fmt.Errorf("目标触发器已存在，请使用 CREATE OR REPLACE TRIGGER")
 	}
-	if _, err = conn.ExecContext(ctx, d.CreateSQL(current.exists && d.Replace)); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, d.CreateSQL(current.exists && d.Replace)); err != nil {
 		return err
 	}
 	actual, err := readManualTriggerCatalog(ctx, conn, o.Schema, o.TargetName)
@@ -251,7 +252,7 @@ func executeManualNativeTriggerUnit(ctx context.Context, w *DaMengNativeWriter, 
 	if err != nil {
 		return err
 	}
-	if _, err = conn.ExecContext(ctx, unit.SQL); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, unit.SQL); err != nil {
 		return err
 	}
 	if unit.Phase == "compile" {
@@ -409,7 +410,7 @@ func executeManualTriggerRepair(ctx context.Context, w Writer, o repair.Object, 
 			if !out[create].Selected {
 				return out, fmt.Errorf("未选择手工触发器执行单元")
 			}
-			out[create].Status, out[create].Error = "running", ""
+			out[create].Status, out[create].Error, out[create].DriverError = "running", "", nil
 			if err = persist(); err != nil {
 				out[create].Status = "pending"
 				return out, fmt.Errorf("保存执行前状态失败，未提交 SQL: %w", err)
@@ -417,6 +418,7 @@ func executeManualTriggerRepair(ctx context.Context, w Writer, o repair.Object, 
 			err = executeManualTriggerCreate(ctx, dm, o)
 			if err != nil {
 				out[create].Status, out[create].Error = repairErrorStatus(err), err.Error()
+				out[create].DriverError = failure.DriverDiagnostic(err)
 				return out, errors.Join(err, persist())
 			}
 			out[create].Status, out[create].Error, out[create].Selected = "succeeded", "", false

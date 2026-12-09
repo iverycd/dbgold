@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 )
@@ -168,14 +169,15 @@ func (w *DaMengWriter) executeOracleDamengSequenceRepair(ctx context.Context, ob
 			}
 			continue
 		}
-		out[i].Status, out[i].Error = "running", ""
+		out[i].Status, out[i].Error, out[i].DriverError = "running", "", nil
 		if err = persist(); err != nil {
 			out[i].Status = "pending"
 			return out, fmt.Errorf("保存执行前状态失败，未执行该步骤: %w", err)
 		}
-		_, err = w.db.ExecContext(ctx, out[i].SQL)
+		_, err = executeTargetSQL(ctx, w.db, out[i].SQL)
 		if err != nil {
 			out[i].Status, out[i].Error = repairErrorStatus(err), err.Error()
+			out[i].DriverError = failure.DriverDiagnostic(err)
 			return out, errors.Join(err, persist())
 		}
 		out[i].Status, out[i].Selected = "succeeded", false

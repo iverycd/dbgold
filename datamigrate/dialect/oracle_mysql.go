@@ -22,9 +22,11 @@ import (
 var ErrOracleMySQLVersionRequired = errors.New("Oracle → MySQL 表计划需要目标版本")
 
 type OracleMySQLOptions struct {
-	Version          MySQLVersion
-	ProtectedColumns map[string]bool // Original source names, including incoming keys.
-	BlockPromotion   bool            // An opaque index/expression has unknown dependencies.
+	Version           MySQLVersion
+	ProtectedColumns  map[string]bool // Original source names, including incoming keys.
+	TargetColumnTypes map[string]string
+	TargetColumnNames map[string]string
+	BlockPromotion    bool // An opaque index/expression has unknown dependencies.
 }
 
 type OracleMySQLWarning struct {
@@ -58,6 +60,12 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 	if name == nil {
 		name = func(s string) string { return s }
 	}
+	columnName := func(column string) string {
+		if mapped := opt.TargetColumnNames[column]; mapped != "" {
+			return mapped
+		}
+		return name(column)
+	}
 	p := &OracleMySQLTablePlan{Columns: append([]source.ColumnInfo(nil), info.Columns...)}
 	defaults := make([]string, len(info.Columns))
 	effective := make([]bool, len(info.Columns))
@@ -82,8 +90,11 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 		if oracleMySQLVarchar(c) && strings.EqualFold(mapped, "text") {
 			mapped = fmt.Sprintf("varchar(%d)", max(c.Length, 1))
 		}
+		if override := opt.TargetColumnTypes[c.Name]; override != "" {
+			mapped = override
+		}
 		// MySQL column names are case-insensitive even when table names are not.
-		columnKey := strings.ToLower(name(c.Name))
+		columnKey := strings.ToLower(columnName(c.Name))
 		if names[columnKey] {
 			return nil, fmt.Errorf("表 %s 的目标列名 %s 冲突", info.TableName, name(c.Name))
 		}
@@ -108,7 +119,7 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 		var candidates []int
 		if !opt.BlockPromotion {
 			for i, c := range info.Columns {
-				if oracleMySQLVarchar(c) && !opt.ProtectedColumns[c.Name] && !effective[i] && c.Extra == "" && oracleMySQLColumnBytes(p.Columns[i]) > 20 {
+				if opt.TargetColumnTypes[c.Name] == "" && oracleMySQLVarchar(c) && !opt.ProtectedColumns[c.Name] && !effective[i] && c.Extra == "" && oracleMySQLColumnBytes(p.Columns[i]) > 20 {
 					candidates = append(candidates, i)
 				}
 			}
@@ -140,7 +151,7 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 	var definitions []string
 	auto := ""
 	for i, c := range p.Columns {
-		line := "  " + d.QuoteIdent(name(c.Name)) + " " + c.DataType
+		line := "  " + d.QuoteIdent(columnName(c.Name)) + " " + c.DataType
 		if !c.IsNullable {
 			line += " NOT NULL"
 		}
@@ -148,7 +159,7 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 			if auto != "" {
 				return nil, fmt.Errorf("MySQL 每表只支持一个自增列")
 			}
-			auto = name(c.Name)
+			auto = columnName(c.Name)
 			line += " AUTO_INCREMENT"
 		} else {
 			line += defaults[i]
@@ -160,7 +171,7 @@ func (d *MySQLDialect) PlanOracleMySQLTable(schema string, info *source.TableDDL
 		bound := max(info.Columns[i].Length, 1)
 		reason := fmt.Sprintf("VARCHAR(%d) 自动转换为 LONGTEXT；utf8mb4 声明行宽估算由 %d 降至 %d 字节", bound, before, p.DeclaredRowBytes)
 		if opt.Version.Checks() {
-			definitions = append(definitions, fmt.Sprintf("  CHECK (CHAR_LENGTH(%s) <= %d)", d.QuoteIdent(name(c.Name)), bound))
+			definitions = append(definitions, fmt.Sprintf("  CHECK (CHAR_LENGTH(%s) <= %d)", d.QuoteIdent(columnName(c.Name)), bound))
 			reason += fmt.Sprintf("，使用 CHECK 保留 %d 字符上限", bound)
 		} else {
 			reason += fmt.Sprintf("；目标版本不执行 CHECK，目标列放宽原 %d 字符上限，字段内容完整保留", bound)

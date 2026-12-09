@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { migrationDataIssueUtils as utils } from './helpers/migration-report.mjs'
+import { migrationDataIssueUtils as utils, migrationReportUtils } from './helpers/migration-report.mjs'
 
 const row = (table, src, dst, match = src === dst) => ({ table, src, dst, match })
 const issue = (kind, message, table = 'Orders', target_table = 'orders') => ({ table, target_table, kind, message })
@@ -46,6 +46,23 @@ test('an explicit copy or content failure remains visible alongside the row diff
   assert.equal(e.pureMismatch, false)
   const lines = utils.reportDataIssueLines(r, index).join('\n')
   for (const message of ['行数不一致', '数据复制失败 · 写入第 5 页失败', '数据内容有差异 · 字段值不同']) assert.ok(lines.includes(message))
+})
+
+test('one copy diagnostic survives both category and data-issue records and is exported once', () => {
+  const driver_error = { message: 'driver says "range failed"', sql_state: '22003', detail: 'line A\nline B' }
+  const error = '表 Orders 第 5 页写入失败'
+  const r = report([], {
+    data: { total: 1, success: 0, failed: 1, items: [{ name: 'Orders', source_name: 'Orders', target_table: 'orders', failed_page: 5, error, ddl: '' }] },
+    data_issues: [{ ...issue('copy_error', error), driver_error }],
+  })
+  const index = utils.indexMigrationDataIssues(r)
+  assert.equal(index.issues.length, 1)
+  assert.equal(utils.driverErrorForDataResult(index, r.data.items[0]), driver_error)
+  const text = [...migrationReportUtils.formatReportCategories(r), ...migrationReportUtils.formatReportRowCounts(r)].join('\n')
+  assert.equal(text.match(/数据库驱动异常/g)?.length, 1)
+  assert.match(text, /driver says "range failed"\nSQLSTATE：22003\nDETAIL：line A\nline B/)
+  const issueOnly = report([], { data_issues: [{ ...issue('copy_error', error), driver_error }] })
+  assert.match(utils.reportDataIssueLines(issueOnly).join('\n'), /数据库驱动异常：\ndriver says/)
 })
 
 test('a count error never contributes placeholder values to the row totals; a missing count still has an entry', () => {

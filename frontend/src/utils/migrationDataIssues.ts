@@ -1,4 +1,4 @@
-import type { MigrationDataIssue, MigrationReport, TableRowCount } from '@/api/migration'
+import type { MigrationDataIssue, MigrationDriverError, MigrationReport, ObjectResult, TableRowCount } from '@/api/migration'
 import type { RepairDisplayRow } from './migrationRepair'
 
 type IssueKind = MigrationDataIssue['kind'] | 'unknown'
@@ -13,10 +13,25 @@ export const issueLabels: Record<IssueKind, string> = {
 
 type TableIssue = Omit<MigrationDataIssue, 'kind' | 'message'> & { kind: IssueKind; message: string; recorded?: boolean }
 export interface MigrationTableEvidence {
-  issues: { kind: IssueKind; message: string }[]
+  issues: { kind: IssueKind; message: string; driver_error?: MigrationDriverError }[]
   rowCount?: TableRowCount
   pureMismatch: boolean
   originalMismatchErrors?: string[]
+}
+
+export function formatDriverError(error?: MigrationDriverError): string {
+  if (!error?.message?.trim()) return ''
+  const fields = [
+    ['错误码', error.code], ['SQLSTATE', error.sql_state], ['列', error.column],
+    ['DETAIL', error.detail], ['CONTEXT', error.context], ['HINT', error.hint],
+  ]
+  return [error.message, ...fields.flatMap(([label, value]) => value ? [`${label}：${value}`] : [])].join('\n')
+}
+
+export function sameMigrationError(first?: string, firstDriver?: MigrationDriverError, second?: string, secondDriver?: MigrationDriverError): boolean {
+  const firstOriginal = formatDriverError(firstDriver), secondOriginal = formatDriverError(secondDriver)
+  if (firstOriginal && secondOriginal) return firstOriginal === secondOriginal
+  return !!first && first === second
 }
 
 export interface MigrationDataIssueIndex {
@@ -40,9 +55,28 @@ function tableNames(source?: string, target?: string) {
 
 function addIssue(index: MigrationDataIssueIndex, issue: TableIssue) {
   const existing = index.byName.get(issue.table) || []
-  if (existing.some(item => item.table === issue.table && item.target_table === issue.target_table && item.kind === issue.kind && item.message === issue.message)) return
+  const same = existing.find(item => item.table === issue.table && item.target_table === issue.target_table && item.kind === issue.kind &&
+    (sameMigrationError(item.message, item.driver_error, issue.message, issue.driver_error) || (!item.message && !issue.message && !item.driver_error && !issue.driver_error)))
+  if (same) {
+    same.driver_error ??= issue.driver_error
+    return
+  }
   index.issues.push(issue)
   for (const name of tableNames(issue.table, issue.target_table)) append(index.byName, name, issue)
+}
+
+function relatedDataIssues(index: MigrationDataIssueIndex, item: ObjectResult) {
+  const source = item.source_name || item.table || item.name
+  const target = item.target_table || item.target_name
+  const all = [...new Set(tableNames(source, target).flatMap(name => index.byName.get(name) || []))]
+  return all.filter(issue => (!source || issue.table === source) && (!target || !issue.target_table || issue.target_table === target))
+}
+
+export function driverErrorForDataResult(index: MigrationDataIssueIndex, item: ObjectResult) {
+  if (item.driver_error) return item.driver_error
+  const matching = relatedDataIssues(index, item).filter(issue => issue.driver_error?.message &&
+    (sameMigrationError(issue.message, issue.driver_error, item.error) || item.error?.includes(issue.driver_error.message)))
+  return matching.length === 1 ? matching[0].driver_error : undefined
 }
 
 export function indexMigrationDataIssues(report?: MigrationReport | null, repairRows: RepairDisplayRow[] = []): MigrationDataIssueIndex {
@@ -63,12 +97,17 @@ export function indexMigrationDataIssues(report?: MigrationReport | null, repair
     const target = item.target_table || item.target_name
     if (!source) continue
     const names = tableNames(source, target)
+    const related = relatedDataIssues(index, item)
+    if (item.driver_error) {
+      const exact = related.filter(issue => sameMigrationError(issue.message, issue.driver_error, item.error, item.driver_error))
+      if (exact.length === 1) exact[0].driver_error ??= item.driver_error
+    }
     if (item.failed_page && item.failed_page > 0) {
       if (!names.some(name => index.byName.get(name)?.some(issue => issue.kind === 'copy_error'))) {
-        addIssue(index, { table: source, target_table: target, kind: 'copy_error', message: item.error || '' })
+        addIssue(index, { table: source, target_table: target, kind: 'copy_error', message: item.error || '', driver_error: item.driver_error })
       }
     } else if (!names.some(name => classifiedNames.has(name))) {
-      addIssue(index, { table: source, target_table: target, kind: 'unknown', message: item.error || '' })
+      addIssue(index, { table: source, target_table: target, kind: 'unknown', message: item.error || '', driver_error: item.driver_error })
     } else if (item.error && names.some(name => index.byName.get(name)?.some(issue => issue.kind === 'row_count_mismatch'))) {
       // Some writers include a committed-row prefix in the category error, even for a pure count mismatch.
       for (const name of names) append(index.originalMismatchErrors, name, item.error)
@@ -112,6 +151,7 @@ interface CountPresentation {
   detail: string
   comparable: boolean
   mismatch: boolean
+  driver_error?: MigrationDriverError
 }
 
 function presentCount(row: TableRowCount, issues: TableIssue[]): CountPresentation {
@@ -122,21 +162,21 @@ function presentCount(row: TableRowCount, issues: TableIssue[]): CountPresentati
   const valid = Number.isSafeInteger(row.src) && row.src >= 0 && Number.isSafeInteger(row.dst) && (confirmed || row.dst >= 0)
   if (valid && row.match && row.src === row.dst) {
     return error
-      ? { label: '整表行数一致，另有统计失败', color: 'red', detail: error.message, comparable: true, mismatch: false }
+      ? { label: '整表行数一致，另有统计失败', color: 'red', detail: error.message, comparable: true, mismatch: false, driver_error: error.driver_error }
       : { label: '一致', color: 'green', detail: '', comparable: true, mismatch: false }
   }
-  if (error && !confirmed) return { label: issueLabels.row_count_error, color: 'red', detail: error.message, comparable: false, mismatch: false }
+  if (error && !confirmed) return { label: issueLabels.row_count_error, color: 'red', detail: error.message, comparable: false, mismatch: false, driver_error: error.driver_error }
   const verification = issues.find(issue => issue.kind === 'verification_error')
   if (valid && !row.match && row.src === row.dst && verification?.recorded) {
-    return { label: '两端行数一致，数据校验未通过', color: 'red', detail: verification.message, comparable: true, mismatch: false }
+    return { label: '两端行数一致，数据校验未通过', color: 'red', detail: verification.message, comparable: true, mismatch: false, driver_error: verification.driver_error }
   }
   const ambiguousZero = (row.src === 0 || row.dst === 0) && issues.some(issue => issue.kind === 'copy_error' || issue.kind === 'unknown')
   if (valid && !row.match && row.src !== row.dst && (confirmed || !ambiguousZero)) {
-    if (error) return { label: '行数不一致，另有统计失败', color: 'red', detail: error.message, comparable: true, mismatch: true }
+    if (error) return { label: '行数不一致，另有统计失败', color: 'red', detail: error.message, comparable: true, mismatch: true, driver_error: error.driver_error }
     return { label: issueLabels.row_count_mismatch, color: 'orange', detail: formatRowCountDetail(row), comparable: true, mismatch: true }
   }
   const other = issues.find(issue => issue.kind === 'verification_error' || issue.kind === 'copy_error')
-  return { label: other ? issueLabels[other.kind] : '行数待核对', color: other ? 'red' : 'gray', detail: other?.message || '', comparable: false, mismatch: false }
+  return { label: other ? issueLabels[other.kind] : '行数待核对', color: other ? 'red' : 'gray', detail: other?.message || '', comparable: false, mismatch: false, driver_error: other?.driver_error }
 }
 
 export function rowCountPresentation(index: MigrationDataIssueIndex, row: TableRowCount): CountPresentation {
@@ -150,9 +190,10 @@ export function rowCountEntries(report?: MigrationReport | null, index = indexMi
   // A count may fail before any numeric result is saved.
   const presentNames = new Set(index.counts.keys())
   for (const issue of index.issues) {
-    if (issue.kind !== 'row_count_error' || tableNames(issue.table, issue.target_table).some(name => presentNames.has(name))) continue
+    if ((issue.kind !== 'row_count_error' && !issue.driver_error?.message) ||
+      tableNames(issue.table, issue.target_table).some(name => presentNames.has(name))) continue
     const table = issue.target_table || issue.table
-    entries.push({ table, label: issueLabels.row_count_error, color: 'red', detail: issue.message, comparable: false, mismatch: false })
+    entries.push({ table, label: issueLabels[issue.kind], color: 'red', detail: issue.message, comparable: false, mismatch: false, driver_error: issue.driver_error })
     presentNames.add(table)
   }
   return entries
@@ -169,7 +210,7 @@ export function issuesForRepairRow(index: MigrationDataIssueIndex, row: RepairDi
   const rowCount = counts.length === 1 ? counts[0] : undefined
   const recorded = [...new Set(names.flatMap(name => index.byName.get(name) || []))].filter(issue =>
     !issue.target_table || ((!source || source === issue.table) && (!target || target === issue.target_table)))
-  const issues: MigrationTableEvidence['issues'] = recorded.map(({ kind, message }) => ({ kind, message }))
+  const issues: MigrationTableEvidence['issues'] = recorded.map(({ kind, message, driver_error }) => ({ kind, message, ...(driver_error ? { driver_error } : {}) }))
   const result = rowCount && presentCount(rowCount, recorded)
   if (result?.mismatch && !issues.some(item => item.kind === 'row_count_mismatch')) issues.push({ kind: 'row_count_mismatch', message: result.detail })
   if (!rowCount && !issues.length) return
@@ -215,11 +256,23 @@ export function summarizeRowCounts(report?: MigrationReport | null, index = inde
 
 export function reportDataIssueLines(report?: MigrationReport | null, index = indexMigrationDataIssues(report)): string[] {
   const lines = new Set<string>()
+  const shownInCategories = new Set<TableIssue>()
+  if (report?.data?.failed) {
+    for (const item of report.data.items || []) {
+      const driver = formatDriverError(driverErrorForDataResult(index, item))
+      if (!driver) continue
+      for (const issue of relatedDataIssues(index, item)) {
+        if (formatDriverError(issue.driver_error) === driver) shownInCategories.add(issue)
+      }
+    }
+  }
   for (const issue of index.issues) {
     const counts = tableNames(issue.table, issue.target_table).flatMap(name => index.counts.get(name) || [])
     const detail = issue.kind === 'row_count_mismatch' && counts.length === 1 && rowCountPresentation(index, counts[0]!).mismatch
       ? formatRowCountDetail(counts[0]!) : issue.message
-    lines.add(`${issue.table} · ${issueLabels[issue.kind]}${detail ? ' · ' + detail : ''}`)
+    const driver = shownInCategories.has(issue) ? '' : formatDriverError(issue.driver_error)
+    const context = detail === issue.driver_error?.message ? '' : detail
+    lines.add(`${issue.table} · ${issueLabels[issue.kind]}${context ? ' · ' + context : ''}${driver ? '\n    数据库驱动异常：\n' + driver : ''}`)
   }
   for (const row of report?.rowCounts || []) {
     if (row.match || index.byName.get(row.table)?.some(issue => issue.kind === 'row_count_mismatch' || issue.kind === 'row_count_error')) continue

@@ -134,6 +134,12 @@ func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
 }
 
 func repairObjectResponse(j *store.DataMigrationJob, o repair.Object) repair.Object {
+	if o.Kind == "table" || o.Kind == "tables" {
+		o.TableTypeBlocker = tableTypeRepairBlocker(j, o)
+		o.TableTypeEditable = o.TableTypeBlocker == ""
+		o.TableAlterBlocker = tableAlterBlocker(j, o)
+		o.TableAlterEditable = o.TableAlterBlocker == ""
+	}
 	if j.DstDBType == "xugu" {
 		o.XuguManualDDLEditable = j.Status != "running" && canEditXuguManualDDL(j, o)
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 )
 
 type nativeCopyDefault struct{ column, expression string }
@@ -93,7 +94,7 @@ func prepareNativeCopyDefaults(ctx context.Context, conn *sql.Conn, schema strin
 	changed := false
 	defer func() {
 		if retErr != nil && changed {
-			retErr = errors.Join(retErr, g.restore(ctx))
+			retErr = errors.Join(retErr, g.restore(ctx, false))
 		}
 	}()
 	for _, d := range g.defaults {
@@ -103,14 +104,14 @@ func prepareNativeCopyDefaults(ctx context.Context, conn *sql.Conn, schema strin
 		}
 		// An uncertain DDL acknowledgement may still have removed the default.
 		changed = true
-		if _, err = conn.ExecContext(ctx, "ALTER TABLE "+damengnative.Qualified(schema, table.Name)+" ALTER COLUMN "+damengnative.Quote(d.column)+" DROP DEFAULT"); err != nil {
+		if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+damengnative.Qualified(schema, table.Name)+" ALTER COLUMN "+damengnative.Quote(d.column)+" DROP DEFAULT"); err != nil {
 			return nil, err
 		}
 	}
 	return g, nil
 }
 
-func (g *nativeCopyDefaults) restore(ctx context.Context) error {
+func (g *nativeCopyDefaults) restore(ctx context.Context, recordDriverError bool) error {
 	if g == nil {
 		return nil
 	}
@@ -125,6 +126,9 @@ func (g *nativeCopyDefaults) restore(ctx context.Context) error {
 	var result error
 	for _, d := range g.defaults {
 		_, err := g.conn.ExecContext(cleanup, "ALTER TABLE "+damengnative.Qualified(g.schema, g.table)+" ALTER COLUMN "+damengnative.Quote(d.column)+" SET DEFAULT ON NULL "+d.expression)
+		if recordDriverError {
+			err = failure.TargetDriver(err)
+		}
 		result = errors.Join(result, err)
 	}
 	if result != nil {

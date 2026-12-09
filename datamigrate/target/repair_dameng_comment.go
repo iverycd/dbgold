@@ -132,7 +132,7 @@ func executeDamengComment(ctx context.Context, conn *sql.Conn, saved damengnativ
 	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, raw); err != nil {
+	if _, err := executeTargetSQL(ctx, conn, raw); err != nil {
 		return err
 	}
 	result, err := inspectDamengComment(ctx, conn, cm)

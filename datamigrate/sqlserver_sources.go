@@ -513,7 +513,17 @@ func planSQLServerDecimals(ctx context.Context, r source.Reader, w target.Writer
 		return nil
 	}
 	for _, c := range columns {
-		if !typemap.IsSQLServerUnboundedDecimal(c, r.DBType()) {
+		sourceColumn := c
+		if existing {
+			base, _, _ := strings.Cut(c.RepairTargetType, "(")
+			switch base {
+			case "DECIMAL", "NUMERIC", "DEC":
+				// Reviewed decimals still need the exact source scan. The
+				// declaration changes only the verified target capacity.
+				sourceColumn.RepairTargetType = ""
+			}
+		}
+		if !typemap.IsSQLServerUnboundedDecimal(sourceColumn, r.DBType()) {
 			continue
 		}
 		names = append(names, c.Name)
@@ -562,7 +572,7 @@ func planSQLServerDecimals(ctx context.Context, r source.Reader, w target.Writer
 			if err != nil {
 				return nil, err
 			}
-			if i < len(frozen) && frozen[i].SQLServerPrecision != 0 && (precision != frozen[i].SQLServerPrecision || scale != frozen[i].SQLServerScale) {
+			if c.RepairTargetType == "" && i < len(frozen) && frozen[i].SQLServerPrecision != 0 && (precision != frozen[i].SQLServerPrecision || scale != frozen[i].SQLServerScale) {
 				return nil, fmt.Errorf("目标列 %s.%s 的 DECIMAL 精度已改变", targetTable, columnName(c.Name))
 			}
 		} else if precision == 0 {

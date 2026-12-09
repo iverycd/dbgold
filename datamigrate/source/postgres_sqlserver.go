@@ -25,7 +25,7 @@ type postgresSQLServerProjection struct {
 func NewPostgresProductForSQLServer(product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresSQLServerReader, error) {
 	// Missing privileges on secondary object catalogs must not block connecting
 	// to tables. Each object reader reports its own metadata errors.
-	r, err := newPostgresProduct(product, driverName, dsn, schema, pool, true)
+	r, err := newPostgresProduct(product, driverName, dsn, schema, pool, pgMetadataOptionalObjects)
 	if err != nil {
 		return nil, err
 	}

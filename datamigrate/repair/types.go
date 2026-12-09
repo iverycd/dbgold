@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/mysqldmtrigger"
 	"dbgold/datamigrate/mysqltrigger"
 	"dbgold/datamigrate/partition"
@@ -12,70 +13,148 @@ import (
 	"dbgold/datamigrate/source"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 )
 
 type Unit struct {
-	ID          string `json:"id"`
-	SQL         string `json:"sql"`
-	OriginalSQL string `json:"original_sql"`
-	Status      string `json:"status"`
-	Error       string `json:"error,omitempty"`
-	Selected    bool   `json:"selected"`
-	Destructive bool   `json:"destructive"`
+	ID          string               `json:"id"`
+	SQL         string               `json:"sql"`
+	OriginalSQL string               `json:"original_sql"`
+	Status      string               `json:"status"`
+	Error       string               `json:"error,omitempty"`
+	DriverError *failure.DriverError `json:"driver_error,omitempty"`
+	Selected    bool                 `json:"selected"`
+	Destructive bool                 `json:"destructive"`
+}
+
+// AttemptUnits keeps execution progress and clears diagnostics that belong
+// to an earlier attempt. The original and prior attempt records retain them.
+func AttemptUnits(units []Unit) []Unit {
+	out := slices.Clone(units)
+	for i := range out {
+		out[i].DriverError = nil
+	}
+	return out
 }
 
 type Object struct {
-	ManualSQL             bool                   `json:"manual_sql,omitempty"`               // Selected units are user-authored SQL for the bound target connection.
-	XuguManualDDLEditable bool                   `json:"xugu_manual_ddl_editable,omitempty"` // Response capability only.
-	PGOracleSequence      *pgoracle.SequencePlan `json:"pg_oracle_sequence,omitempty"`
-	GaussDBDistribution   []string               `json:"gaussdb_distribution,omitempty"`
-	PartitionPlan         *partition.Plan        `json:"partition_plan,omitempty"`
-	NativeViewDraft       *NativeViewDraft       `json:"native_view_draft,omitempty"`
-	NativeViewEditable    bool                   `json:"native_view_editable,omitempty"`
-	ManualTrigger         *ManualTriggerPlan     `json:"manual_trigger,omitempty"`
-	ManualTriggerEditable bool                   `json:"manual_trigger_editable,omitempty"` // Response capability only; never execution authority.
-	Native                *damengnative.Object   `json:"native,omitempty"`
-	NativeFingerprint     string                 `json:"native_fingerprint,omitempty"`
-	NativeTable           *damengnative.Table    `json:"native_table,omitempty"`
-	MySQLPGTrigger        *mysqltrigger.Plan     `json:"mysql_pg_trigger,omitempty"`
-	MySQLDamengTrigger    *mysqldmtrigger.Plan   `json:"mysql_dameng_trigger,omitempty"`
-	TriggerFailureStage   string                 `json:"trigger_failure_stage,omitempty"`
+	TableTypePlan            *TableTypePlan         `json:"table_type_plan,omitempty"`
+	TableTypeEditable        bool                   `json:"table_type_editable,omitempty"` // Response capability only.
+	TableTypeBlocker         string                 `json:"table_type_blocker,omitempty"`  // Response capability only.
+	TableAlterPlan           *TableAlterPlan        `json:"table_alter_plan,omitempty"`
+	TableAlterEditable       bool                   `json:"table_alter_editable,omitempty"` // Response capability only.
+	TableAlterBlocker        string                 `json:"table_alter_blocker,omitempty"`  // Response capability only.
+	AppliedTargetColumnTypes map[string]string      `json:"applied_target_column_types,omitempty"`
+	TableTypeManualDraft     *TableTypeManualDraft  `json:"table_type_manual_draft,omitempty"`
+	ManualSQL                bool                   `json:"manual_sql,omitempty"`               // Selected units are user-authored SQL for the bound target connection.
+	XuguManualDDLEditable    bool                   `json:"xugu_manual_ddl_editable,omitempty"` // Response capability only.
+	PGOracleSequence         *pgoracle.SequencePlan `json:"pg_oracle_sequence,omitempty"`
+	GaussDBDistribution      []string               `json:"gaussdb_distribution,omitempty"`
+	PartitionPlan            *partition.Plan        `json:"partition_plan,omitempty"`
+	NativeViewDraft          *NativeViewDraft       `json:"native_view_draft,omitempty"`
+	NativeViewEditable       bool                   `json:"native_view_editable,omitempty"`
+	ManualTrigger            *ManualTriggerPlan     `json:"manual_trigger,omitempty"`
+	ManualTriggerEditable    bool                   `json:"manual_trigger_editable,omitempty"` // Response capability only; never execution authority.
+	Native                   *damengnative.Object   `json:"native,omitempty"`
+	NativeFingerprint        string                 `json:"native_fingerprint,omitempty"`
+	NativeTable              *damengnative.Table    `json:"native_table,omitempty"`
+	MySQLPGTrigger           *mysqltrigger.Plan     `json:"mysql_pg_trigger,omitempty"`
+	MySQLDamengTrigger       *mysqldmtrigger.Plan   `json:"mysql_dameng_trigger,omitempty"`
+	TriggerFailureStage      string                 `json:"trigger_failure_stage,omitempty"`
 	// Deprecated metadata is retained only to read old records; it does not affect execution status.
-	Verification       *Verification        `json:"verification,omitempty"`
-	ManualVerification *ManualVerification  `json:"manual_verification,omitempty"`
-	OriginalStatus     string               `json:"original_status"`
-	OriginalError      string               `json:"original_error"`
-	ID                 string               `json:"id"`
-	Kind               string               `json:"kind"`
-	Name               string               `json:"name"`
-	Table              string               `json:"table,omitempty"`
-	SourceName         string               `json:"source_name,omitempty"`
-	SourceTable        string               `json:"source_table,omitempty"`
-	TargetName         string               `json:"target_name"`
-	TargetOwner        string               `json:"target_owner,omitempty"`
-	TargetOwnerID      int64                `json:"target_owner_id,omitempty"`
-	Schema             string               `json:"schema"`
-	DDL                string               `json:"ddl"`
-	SourceDDL          string               `json:"source_ddl,omitempty"` // Reference only; never an execution candidate.
-	DiagnosticOnly     bool                 `json:"diagnostic_only,omitempty"`
-	SuggestedDDL       string               `json:"suggested_ddl,omitempty"`
-	Error              string               `json:"error,omitempty"`
-	Status             string               `json:"status"`
-	Units              []Unit               `json:"units"`
-	Dependencies       []string             `json:"dependencies"`
-	ColumnMapping      map[string]string    `json:"column_mapping,omitempty"`
-	RefColumnMapping   map[string]string    `json:"ref_column_mapping,omitempty"`
-	Columns            []source.ColumnInfo  `json:"columns,omitempty"`
-	SourceColumns      []source.ColumnInfo  `json:"source_columns,omitempty"`
-	Index              *source.IndexInfo    `json:"index,omitempty"`
-	ForeignKey         *source.FKInfo       `json:"foreign_key,omitempty"`
-	Sequence           *source.SequenceInfo `json:"sequence,omitempty"`
-	Comment            *source.CommentInfo  `json:"comment,omitempty"`
-	Legacy             bool                 `json:"legacy"`
-	RequiresReview     bool                 `json:"requires_review"`
-	DataStatus         string               `json:"data_status,omitempty"`
+	Verification        *Verification        `json:"verification,omitempty"`
+	ManualVerification  *ManualVerification  `json:"manual_verification,omitempty"`
+	OriginalStatus      string               `json:"original_status"`
+	OriginalError       string               `json:"original_error"`
+	OriginalDriverError *failure.DriverError `json:"original_driver_error,omitempty"`
+	ID                  string               `json:"id"`
+	Kind                string               `json:"kind"`
+	Name                string               `json:"name"`
+	Table               string               `json:"table,omitempty"`
+	SourceName          string               `json:"source_name,omitempty"`
+	SourceTable         string               `json:"source_table,omitempty"`
+	TargetName          string               `json:"target_name"`
+	TargetOwner         string               `json:"target_owner,omitempty"`
+	TargetOwnerID       int64                `json:"target_owner_id,omitempty"`
+	Schema              string               `json:"schema"`
+	DDL                 string               `json:"ddl"`
+	SourceDDL           string               `json:"source_ddl,omitempty"` // Reference only; never an execution candidate.
+	DiagnosticOnly      bool                 `json:"diagnostic_only,omitempty"`
+	SuggestedDDL        string               `json:"suggested_ddl,omitempty"`
+	Error               string               `json:"error,omitempty"`
+	Status              string               `json:"status"`
+	Units               []Unit               `json:"units"`
+	Dependencies        []string             `json:"dependencies"`
+	ColumnMapping       map[string]string    `json:"column_mapping,omitempty"`
+	RefColumnMapping    map[string]string    `json:"ref_column_mapping,omitempty"`
+	Columns             []source.ColumnInfo  `json:"columns,omitempty"`
+	SourceColumns       []source.ColumnInfo  `json:"source_columns,omitempty"`
+	Index               *source.IndexInfo    `json:"index,omitempty"`
+	ForeignKey          *source.FKInfo       `json:"foreign_key,omitempty"`
+	Sequence            *source.SequenceInfo `json:"sequence,omitempty"`
+	Comment             *source.CommentInfo  `json:"comment,omitempty"`
+	Legacy              bool                 `json:"legacy"`
+	RequiresReview      bool                 `json:"requires_review"`
+	DataStatus          string               `json:"data_status,omitempty"`
+}
+
+// TableTypePlan records the reviewed target declaration and the source definition
+// it was generated from. Source types remain available for decoding source rows.
+type TableTypePlan struct {
+	ColumnTypes       map[string]string    `json:"column_types"`
+	TargetTypes       map[string]string    `json:"target_types"`
+	SourceFingerprint string               `json:"source_fingerprint"`
+	BindingVersion    int                  `json:"binding_version,omitempty"`
+	OriginalNative    *damengnative.Object `json:"original_native,omitempty"`
+	OriginalPartition *partition.Plan      `json:"original_partition,omitempty"`
+}
+
+type TableTypeColumn struct {
+	SourceName string `json:"source_name"`
+	SourceType string `json:"source_type"`
+	TargetName string `json:"target_name"`
+	TargetType string `json:"target_type"`
+}
+
+const TableAlterAttemptKind = "table_type_alter"
+
+// TableAlterTarget describes the live target, including a read-only inventory
+// when a table exists but structural repair cannot currently be executed.
+type TableAlterTarget struct {
+	Exists  bool
+	Columns []TableTypeColumn
+	Blocker string
+}
+
+// TableAlterPlan is independent of the original CREATE units. Its declarations
+// are keyed by live target column name and become effective only after readback.
+type TableAlterPlan struct {
+	ColumnTypes       map[string]string `json:"column_types"`
+	TargetFingerprint string            `json:"target_fingerprint"`
+	IdentityMode      string            `json:"identity_mode,omitempty"`
+	BindingVersion    int               `json:"binding_version"`
+	ObjectVersion     int               `json:"object_version"`
+	Status            string            `json:"status"`
+	Error             string            `json:"error,omitempty"`
+	Units             []Unit            `json:"units"`
+}
+
+func (o *Object) MarkTableAlterUnknown(message string) {
+	if plan := o.TableAlterPlan; plan != nil {
+		plan.Status, plan.Error = "unknown", message
+		for i := range plan.Units {
+			if plan.Units[i].Status == "running" {
+				plan.Units[i].Status, plan.Units[i].Error, plan.Units[i].Selected = "unknown", message, false
+			}
+		}
+	}
+}
+
+type TableTypeManualDraft struct {
+	Units         []Unit            `json:"units"`
+	ColumnMapping map[string]string `json:"column_mapping,omitempty"`
 }
 
 // ManualTriggerPlan records an explicitly authored target revision. Original is
@@ -250,6 +329,10 @@ func (o Object) TrustedNative() bool {
 }
 
 type RecoveryPreview struct {
+	TableTypePlan *TableTypePlan `json:"table_type_plan,omitempty"`
+	// Fresh conversion metadata for PG → MySQL. SourceColumns remains the raw
+	// catalog shape used to verify old jobs and bind the persisted preview.
+	PGMySQLColumns       []source.ColumnInfo     `json:"-"`
 	CrossOracleSequences []source.SequenceInfo   `json:"cross_oracle_sequences,omitempty"`
 	PGOracleSequences    []pgoracle.SequencePlan `json:"pg_oracle_sequences,omitempty"`
 	PartitionPlan        *partition.Plan         `json:"partition_plan,omitempty"`
@@ -276,12 +359,13 @@ type RecoveryPreview struct {
 }
 
 type RecoveryResult struct {
-	DataStatus    string `json:"data_status"`
-	Status        string `json:"status"`
-	CommittedRows int64  `json:"committed_rows"`
-	SourceRows    int64  `json:"source_rows"`
-	TargetRows    int64  `json:"target_rows"`
-	Error         string `json:"error,omitempty"`
+	DataStatus    string               `json:"data_status"`
+	Status        string               `json:"status"`
+	CommittedRows int64                `json:"committed_rows"`
+	SourceRows    int64                `json:"source_rows"`
+	TargetRows    int64                `json:"target_rows"`
+	Error         string               `json:"error,omitempty"`
+	DriverError   *failure.DriverError `json:"driver_error,omitempty"`
 }
 
 func Hash(v any) string {
@@ -293,9 +377,10 @@ func Hash(v any) string {
 // An observer sees SQL execution and read-only "reused" verification events;
 // display SQL is never split to infer physical execution units.
 type Event struct {
-	SQL    string
-	Status string
-	Error  string
+	SQL         string
+	Status      string
+	Error       string
+	DriverError *failure.DriverError
 }
 type observerKey struct{}
 
@@ -303,12 +388,18 @@ func WithObserver(ctx context.Context, fn func(Event) error) context.Context {
 	return context.WithValue(ctx, observerKey{}, fn)
 }
 func Observe(ctx context.Context, sql, status string, err error) error {
+	event := Event{SQL: sql, Status: status}
+	if err != nil {
+		event.Error = err.Error()
+		event.DriverError = failure.DriverDiagnostic(err)
+	}
+	return ObserveEvent(ctx, event)
+}
+
+// ObserveEvent forwards an existing execution observation intact.
+func ObserveEvent(ctx context.Context, event Event) error {
 	if fn, ok := ctx.Value(observerKey{}).(func(Event) error); ok {
-		e := Event{SQL: sql, Status: status}
-		if err != nil {
-			e.Error = err.Error()
-		}
-		return fn(e)
+		return fn(event)
 	}
 	return nil
 }

@@ -228,10 +228,14 @@ func (m *Migrator) initializeMySQLDamengTriggerReport(report *MigrationReport) {
 
 func (m *Migrator) recordMySQLDMTriggerFailure(report *MigrationReport, p preparedMySQLDamengTrigger, stage string, err error) {
 	report.Triggers.Failed++
-	report.Triggers.Items = append(report.Triggers.Items, ObjectResult{Name: strings.ToUpper(p.source.Name),
+	result := ObjectResult{Name: strings.ToUpper(p.source.Name),
 		SourceName: p.source.Name, TargetName: strings.ToUpper(p.source.Name), Table: p.source.TableName,
 		TargetTable: strings.ToUpper(p.source.TableName), TargetSchema: m.cfg.TargetSchema, Stage: stage,
-		DDL: p.plan.TriggerSQL, SourceDDL: triggerSourceDDL(p.source), Error: err.Error()})
+		DDL: p.plan.TriggerSQL, SourceDDL: triggerSourceDDL(p.source), Error: err.Error()}
+	if stage != "dependency" {
+		result = result.withDriverError(err)
+	}
+	report.Triggers.Items = append(report.Triggers.Items, result)
 	m.log.Errorf("触发器 [%s.%s] %s: %v", p.source.TableName, p.source.Name, stage, err)
 }
 

@@ -91,6 +91,25 @@ func pgPrimary(t source.PGTable) []string {
 	}
 	return nil
 }
+
+func readPGMySQLPage(ctx context.Context, r source.Reader, table string, keys []string, offset, limit int64, columns []source.ColumnInfo) ([]string, []string, [][]any, error) {
+	if projected, ok := r.(interface {
+		ReadPGMySQLPage(context.Context, string, []string, int64, int64, []source.ColumnInfo) ([]string, []string, [][]any, error)
+	}); ok {
+		return projected.ReadPGMySQLPage(ctx, table, keys, offset, limit, columns)
+	}
+	return r.ReadPage(ctx, table, keys, offset, limit)
+}
+
+func streamPGMySQLPartitionRows(ctx context.Context, r source.PartitionReader, table string, limit int, columns []source.ColumnInfo, consume func([]string, []string, [][]any) error) error {
+	if projected, ok := r.(interface {
+		StreamPGMySQLPartitionRows(context.Context, string, int, []source.ColumnInfo, func([]string, []string, [][]any) error) error
+	}); ok {
+		return projected.StreamPGMySQLPartitionRows(ctx, table, limit, columns, consume)
+	}
+	return r.StreamPartitionRows(ctx, table, limit, consume)
+}
+
 func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *sql.DB, fn func([]string, [][]any) error) error {
 	limit := m.cfg.PageSize
 	if limit <= 0 {
@@ -118,13 +137,14 @@ func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *s
 			if err != nil {
 				return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", err)}
 			}
-			err = m.reader.(source.PartitionReader).StreamPartitionRows(ctx, t.Info.TableName, limit, func(cols, _ []string, rows [][]any) error {
+			consume := func(cols, _ []string, rows [][]any) error {
 				converted, err := convertPGPage(t, cols, rows)
 				if err != nil {
 					return err
 				}
 				return fn(cols, converted)
-			})
+			}
+			err = streamPGMySQLPartitionRows(ctx, m.reader.(source.PartitionReader), t.Info.TableName, limit, t.Info.Columns, consume)
 			if err == nil {
 				p.dataExecuted = true
 			}
@@ -139,7 +159,7 @@ func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *s
 		var rows [][]any
 		var err error
 		if targetDB == nil {
-			cols, _, rows, err = m.reader.ReadPage(ctx, t.Info.TableName, pgPrimary(t), offset, int64(limit))
+			cols, _, rows, err = readPGMySQLPage(ctx, m.reader, t.Info.TableName, pgPrimary(t), offset, int64(limit), t.Info.Columns)
 		} else {
 			cols = make([]string, len(t.Info.Columns))
 			for i, c := range t.Info.Columns {

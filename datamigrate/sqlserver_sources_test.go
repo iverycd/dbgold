@@ -135,6 +135,27 @@ func TestSQLServerOraclePGExactDecimalPlanning(t *testing.T) {
 	}
 }
 
+func TestSQLServerRecoveryProfilesApprovedDecimalAtNewCatalogScale(t *testing.T) {
+	r, w := sqlServerCrossFixture("postgres")
+	r.profile = map[string][]string{"amount": {"1.250000"}}
+	w.precision, w.scale = 20, 6
+	frozen := []source.ColumnInfo{{Name: "amount", DataType: "numeric", SQLServerPrecision: 38, SQLServerScale: 1}}
+	cols := append([]source.ColumnInfo(nil), frozen...)
+	name := func(s string) string { return s }
+
+	_, err := planSQLServerDecimals(t.Context(), r, w, "Orders", "Orders", name, cols, true, frozen)
+	require.ErrorContains(t, err, "DECIMAL 精度已改变")
+	cols[0].RepairTargetType = "NUMERIC(20,6)"
+	_, err = planSQLServerDecimals(t.Context(), r, w, "Orders", "Orders", name, cols, true, frozen)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, cols[0].SQLServerPrecision)
+	require.EqualValues(t, 6, cols[0].SQLServerScale)
+
+	r.profile["amount"] = []string{"1.2500001"}
+	_, err = planSQLServerDecimals(t.Context(), r, w, "Orders", "Orders", name, cols, true, frozen)
+	require.ErrorContains(t, err, "无法无损写入 DECIMAL(20,6)")
+}
+
 func TestPostgresSQLServer2008PlansColumnIdentityAndReportsStandaloneSequence(t *testing.T) {
 	r, w := sqlServerCrossFixture("postgres")
 	r.sequences = []source.SequenceInfo{

@@ -12,7 +12,7 @@ func pgSnapshotIdentityRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"oid", "name", "kind", "inherits", "comment", "readable", "rowSecurity"})
 }
 
-func expectSelectedPGSnapshotMetadata(mock sqlmock.Sqlmock, schema, table string) {
+func expectPGSnapshotTableMetadata(mock sqlmock.Sqlmock, schema, table string) {
 	empty := func(pattern string) {
 		mock.ExpectQuery(pattern).WithArgs(schema).WillReturnRows(sqlmock.NewRows([]string{"unused"})).RowsWillBeClosed()
 	}
@@ -25,6 +25,13 @@ func expectSelectedPGSnapshotMetadata(mock sqlmock.Sqlmock, schema, table string
 	}
 	empty(`SELECT t.relname,c.conname,c.contype`)
 	empty(`SELECT t.relname,i.relname FROM`)
+}
+
+func expectSelectedPGSnapshotMetadata(mock sqlmock.Sqlmock, schema, table string) {
+	expectPGSnapshotTableMetadata(mock, schema, table)
+	empty := func(pattern string) {
+		mock.ExpectQuery(pattern).WithArgs(schema).WillReturnRows(sqlmock.NewRows([]string{"unused"})).RowsWillBeClosed()
+	}
 	empty(`SELECT t.relname,g.tgname`)
 	empty(`SELECT p.proname,oidvectortypes`)
 	empty(`SELECT c.relname,pg_get_viewdef`)

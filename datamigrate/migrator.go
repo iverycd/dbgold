@@ -21,8 +21,10 @@ import (
 // Config 迁移任务配置
 type Config struct {
 	// MigrationPurpose isolates CDC bootstrap from full partition migration.
-	MigrationPurpose  string `json:"MigrationPurpose,omitempty"`
-	OverwriteExisting bool   `json:"OverwriteExisting,omitempty"`
+	MigrationPurpose        string                   `json:"MigrationPurpose,omitempty"`
+	OverwriteExisting       bool                     `json:"OverwriteExisting,omitempty"`
+	CreateMissingOnly       bool                     `json:"create_missing_only,omitempty"`
+	PGMySQLNumericOverrides []PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides,omitempty"`
 	// ValidateData opts ordinary data jobs into full content validation.
 	ValidateData bool `json:"ValidateData,omitempty"`
 	// PreparationStartedAt includes connection setup in the preparation duration.
@@ -426,6 +428,9 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 		}
 	}
 	m.dmSequenceBoundsLogged = nil
+	if m.isPGMySQL() {
+		m.log.Info("正在生成迁移计划…")
+	}
 	if !(m.isOraclePGSQLServer() || m.isCrossOracle()) || len(m.cfg.ViewNames) == 0 {
 		if m.isMySQLXugu() && !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 {
 			if !m.checkMySQLXuguMigration(ctx) {
@@ -435,6 +440,18 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 				return newMigrationReport()
 			}
 		} else if p := m.preparePartitions(ctx); p.FatalError != "" || !p.CanStart && len(p.Tables) > 0 && !m.isOscarMySQL() && !m.isOscarDameng() && !m.isMySQLXugu() {
+			if m.isPGMySQL() {
+				if p.FatalError != "" {
+					m.log.Errorf("任务终止，无法完成分区检查：%s", p.FatalError)
+				} else {
+					m.log.Error("任务终止，分区检查后没有可执行的表")
+					for _, issue := range p.Issues {
+						if issue.Severity == "error" {
+							m.log.Errorf("分区检查阻止 [%s]：%s", issue.Object.Name, issue.Reason)
+						}
+					}
+				}
+			}
 			return newMigrationReport()
 		}
 	}
@@ -740,7 +757,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					m.dmBlocked[table] = true
 				}
 				report.Tables.Failed++
-				result := ObjectResult{Name: table, Stage: "execute", DDL: ddl, Error: err.Error()}
+				result := (ObjectResult{Name: table, Stage: "execute", DDL: ddl, Error: err.Error()}).withDriverError(err)
 				if m.isMySQLXugu() || m.isOscarDameng() {
 					result.SourceDDL = m.oscarSourceTableDDL(ctx, table)
 				}
@@ -818,7 +835,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				} else if !m.isOracleDameng() || ctx.Err() == nil {
 					firstErr := err.Error()
 					report.Data.Failed++
-					item := ObjectResult{Name: tbl, Error: firstErr}
+					item := objectResultForError(tbl, "", err)
 					if m.isMySQLXugu() {
 						item = m.xuguCopyFailure(ctx, tbl, err)
 					}
@@ -830,7 +847,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 						item.SuggestMySQLDamengLongRow(schema, m.objName(tbl), completed[tbl])
 					}
 					report.Data.Items = append(report.Data.Items, item)
-					report.addDataIssue(tbl, m.objName(tbl), copyIssueKind(err), firstErr)
+					report.addDataFailure(tbl, m.objName(tbl), copyIssueKind(err), err)
 					dataFailed[tbl] = true
 					m.blockMigrationTable(tbl, "data", fmt.Errorf("%s", firstErr))
 				}
@@ -1055,7 +1072,7 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 		}
 	}
 	if m.reader.DBType() == "mysql" && m.cfg.MigrationPurpose != "cdc" && m.cfg.MySQLReadStrategy != "" && m.cfg.MySQLReadStrategy != "offset" {
-		return copyResultError(m.migrateMySQLScan(ctx, table))
+		return m.migrateMySQLScan(ctx, table)
 	}
 	pks, err := m.reader.GetPrimaryKey(ctx, table)
 	if err != nil {
@@ -1064,7 +1081,7 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 		return err
 	}
 	if m.cfg.IntraTableParallel <= 1 {
-		return copyResultError(m.migrateTableDataSerial(ctx, table, pks))
+		return m.migrateTableDataSerial(ctx, table, pks)
 	}
 	totalRows, err := m.reader.CountRows(ctx, table)
 	if err != nil {
@@ -1072,14 +1089,7 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 		m.log.Errorf("获取行数失败 [%s]: %v", table, err)
 		return dataCheckError{rowCountError, countReadError(err, nil)}
 	}
-	return copyResultError(m.migrateTableDataParallel(ctx, table, pks, totalRows))
-}
-
-func copyResultError(ok bool, message string) error {
-	if !ok {
-		return errors.New(message)
-	}
-	return nil
+	return m.migrateTableDataParallel(ctx, table, pks, totalRows)
 }
 
 func (m *Migrator) hasPartitionPlan(table string) bool {
@@ -1105,27 +1115,22 @@ func (m *Migrator) copyTableBatch(ctx context.Context, table string, cols, types
 }
 
 // migrateTableDataSerial 串行分页迁移单张表
-func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks []string) (bool, string) {
+func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks []string) error {
 	pageSize := int64(m.copyPageSize())
 	var offset int64
-	firstErr := ""
-	hasError := false
 	for {
 		pageNum := offset/pageSize + 1
 		if ctx.Err() != nil {
-			if firstErr == "" {
-				firstErr = "任务已取消"
-			}
-			return false, firstErr
+			return errors.New("任务已取消")
 		}
 		cols, colTypes, rows, err := m.reader.ReadPage(ctx, table, pks, offset, pageSize)
 		if err != nil {
 			m.stopOracleDamengTask(ctx, err)
 			m.log.Errorf("读取数据失败 [%s] 第 %d 页: %v", table, pageNum, err)
 			if m.isOracle() || m.isSQLServer() || m.isOracleDameng() {
-				return false, fmt.Sprintf("表 %s 第 %d 页读取失败: %v", table, pageNum, err)
+				return fmt.Errorf("表 %s 第 %d 页读取失败: %w", table, pageNum, err)
 			}
-			return false, err.Error()
+			return err
 		}
 		if len(rows) == 0 {
 			if offset == 0 {
@@ -1142,7 +1147,7 @@ func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks
 			m.stopOracleDamengTask(ctx, err)
 			message := fmt.Sprintf("表 %s 第 %d 页写入失败: %s", table, pageNum, formatDataWriteError(err))
 			m.log.Errorf("%s", message)
-			return false, message
+			return dataDiagnosticError{message: message, cause: err}
 		}
 		m.log.Dataf("迁移 %s: 第 %d 页 (%d 行) ... OK", table, pageNum, len(rows))
 		if int64(len(rows)) < pageSize {
@@ -1150,17 +1155,14 @@ func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks
 		}
 		offset += pageSize
 	}
-	if hasError {
-		return false, firstErr
-	}
-	return true, ""
+	return nil
 }
 
 // migrateTableDataParallel 并发分页迁移单张表
-func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, pks []string, totalRows int64) (bool, string) {
+func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, pks []string, totalRows int64) error {
 	if totalRows == 0 {
 		m.log.Dataf("迁移 %s: 空表，跳过", table)
-		return true, ""
+		return nil
 	}
 
 	pageSize := int64(m.copyPageSize())
@@ -1173,9 +1175,9 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 		m.stopOracleDamengTask(ctx, err)
 		m.log.Errorf("读取数据失败 [%s] 第 1 页: %v", table, err)
 		if m.isOracle() {
-			return false, fmt.Sprintf("表 %s 第 1 页读取失败: %v", table, err)
+			return fmt.Errorf("表 %s 第 1 页读取失败: %w", table, err)
 		}
-		return false, err.Error()
+		return err
 	}
 	dstCols := make([]string, len(cols))
 	for i, c := range cols {
@@ -1183,8 +1185,7 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 	}
 
 	var mu sync.Mutex
-	firstErr := ""
-	hasError := false
+	var firstErr error
 
 	writePage := func(pageNum int, rows [][]interface{}) {
 		if err := m.copyTableBatch(ctx, dstTable, dstCols, colTypes, rows); err != nil {
@@ -1192,9 +1193,8 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 			message := fmt.Sprintf("表 %s 第 %d 页写入失败: %s", table, pageNum, formatDataWriteError(err))
 			m.log.Errorf("%s", message)
 			mu.Lock()
-			if !hasError {
-				firstErr = message
-				hasError = true
+			if firstErr == nil {
+				firstErr = dataDiagnosticError{message: message, cause: err}
 			}
 			mu.Unlock()
 		} else {
@@ -1240,12 +1240,11 @@ pageLoop:
 				m.stopOracleDamengTask(ctx, err)
 				m.log.Errorf("读取数据失败 [%s] 第 %d 页: %v", table, pn, err)
 				mu.Lock()
-				if !hasError {
-					firstErr = err.Error()
+				if firstErr == nil {
+					firstErr = err
 					if m.isOracle() {
-						firstErr = fmt.Sprintf("表 %s 第 %d 页读取失败: %v", table, pn, err)
+						firstErr = fmt.Errorf("表 %s 第 %d 页读取失败: %w", table, pn, err)
 					}
-					hasError = true
 				}
 				mu.Unlock()
 				return
@@ -1259,13 +1258,10 @@ pageLoop:
 
 	wg.Wait()
 
-	if ctx.Err() != nil && firstErr == "" {
-		return false, "任务已取消"
+	if ctx.Err() != nil && firstErr == nil {
+		return errors.New("任务已取消")
 	}
-	if hasError {
-		return false, firstErr
-	}
-	return true, ""
+	return firstErr
 }
 
 // createPostDDL 串行创建主键、序列、索引、外键、视图，并填充 report。
@@ -1378,7 +1374,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					m.log.Errorf("创建主键失败 [%s]: %v", pkName, err)
 					report.PrimaryKeys.Failed++
-					report.PrimaryKeys.Items = append(report.PrimaryKeys.Items, ObjectResult{Name: pkName, DDL: ddl, Error: err.Error()})
+					report.PrimaryKeys.Items = append(report.PrimaryKeys.Items, objectResultForError(pkName, ddl, err))
 				} else {
 					m.log.Indexf("创建主键 %s ... OK", pkName)
 					report.PrimaryKeys.Success++
@@ -1517,7 +1513,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					m.log.Errorf("迁移索引失败 [%s.%s]: %v", idx.TableName, idx.IndexName, err)
 					report.Indexes.Failed++
-					result := ObjectResult{
+					result := (ObjectResult{
 						Name:         indexName,
 						SourceName:   idx.IndexName,
 						TargetName:   indexName,
@@ -1527,7 +1523,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 						Stage:        stage,
 						DDL:          ddl,
 						Error:        err.Error(),
-					}
+					}).withDriverError(err)
 					// These dialects uppercase identifiers when quoting target SQL.
 					if name := m.writer.Dialect().Name(); name == "dameng" || name == "oracle" {
 						result.TargetTable = strings.ToUpper(result.TargetTable)
@@ -1669,11 +1665,11 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					m.log.Errorf("创建外键失败 [%s]: %v", fkCopy.ConstraintName, err)
 					report.Constraints.Failed++
-					report.Constraints.Items = append(report.Constraints.Items, ObjectResult{
+					report.Constraints.Items = append(report.Constraints.Items, (ObjectResult{
 						Name:  fkCopy.ConstraintName,
 						DDL:   ddl,
 						Error: err.Error(),
-					})
+					}).withDriverError(err))
 				} else {
 					m.log.Indexf("创建外键 %s ... OK", fkCopy.ConstraintName)
 					report.Constraints.Success++
@@ -1765,10 +1761,10 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					if preparationErr != nil {
 						stage = "preflight"
 					}
-					report.Comments.Items = append(report.Comments.Items, ObjectResult{
+					report.Comments.Items = append(report.Comments.Items, (ObjectResult{
 						Name: name, Table: cm.TableName, TargetTable: cmCopy.TableName,
 						Stage: stage, DDL: ddl, Error: err.Error(),
-					})
+					}).withDriverError(err))
 				} else {
 					m.log.DDLf("创建注释 %s ... OK", name)
 					report.Comments.Success++

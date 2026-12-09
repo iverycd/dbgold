@@ -532,7 +532,13 @@ func (m *Migrator) pgPartitionBaseStatements(ctx context.Context, table string) 
 		} else {
 			s.mySQLProfile, s.pgBaseError = w.InspectMySQL(ctx)
 			if s.pgBaseError == nil {
-				if scoped, ok := r.(pgScopedSnapshotReader); ok {
+				if scoped, ok := r.(pgMySQLSnapshotReader); ok {
+					s.pgSnapshot, s.pgBaseError = scoped.ReadPGMySQLSnapshot(ctx, source.PGMySQLSnapshotOptions{
+						Tables:          m.pgMySQLSnapshotTables(),
+						Strict:          true,
+						ViewDefinitions: []string{},
+					})
+				} else if scoped, ok := r.(pgScopedSnapshotReader); ok {
 					s.pgSnapshot, s.pgBaseError = scoped.ReadPGSnapshotForTables(ctx, m.pgMySQLSnapshotTables())
 				} else {
 					s.pgSnapshot, s.pgBaseError = r.ReadPGSnapshot(ctx)

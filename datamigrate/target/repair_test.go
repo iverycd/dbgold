@@ -304,3 +304,20 @@ func TestRecoverySQLServerUsesRepairedTypeForCast(t *testing.T) {
 	require.NoError(t, w.CopyData(context.Background(), "T", []string{"Name"}, nil, [][]interface{}{{"abc"}}))
 	require.NoError(t, m.ExpectationsWereMet())
 }
+
+func TestRecoverySQLServerUsesCatalogTypeForApprovedDecimalAlias(t *testing.T) {
+	w, m := sqlServerMock(t)
+	w.SetSourceType("postgres")
+	m.ExpectQuery("SELECT COUNT.*FROM sys.tables").WithArgs("dbo", "T").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	m.ExpectQuery("SELECT COUNT.*FROM sys.triggers").WithArgs("dbo", "T").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	m.ExpectQuery("SELECT c.name,t.name,CASE").WithArgs("dbo", "T").WillReturnRows(sqlmock.NewRows([]string{"name", "type", "length", "precision", "scale", "nullable", "default", "extra", "ordinal", "time_precision", "generated"}).AddRow("Amount", "numeric", 13, 20, 6, "YES", nil, "", 1, 0, ""))
+	cols := []source.ColumnInfo{{Name: "Amount", DataType: "numeric", IsNullable: true, RepairTargetType: "DEC(20,6)"}}
+	require.NoError(t, PrepareRecovery(t.Context(), w, "T", cols))
+	m.ExpectExec("SET ANSI_NULLS").WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectBegin()
+	m.ExpectExec(regexp.QuoteMeta("INSERT INTO [dbo].[T] ([Amount]) VALUES (CAST(@p1 AS NUMERIC(20,6)))")).WithArgs("1.250000").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectCommit()
+	m.ExpectClose()
+	require.NoError(t, w.CopyData(t.Context(), "T", []string{"Amount"}, nil, [][]any{{"1.25"}}))
+	require.NoError(t, m.ExpectationsWereMet())
+}

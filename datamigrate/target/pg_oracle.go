@@ -324,11 +324,19 @@ func (w *OracleWriter) pgOracleCompatibleColumn(c source.ColumnInfo, dst valueco
 		return err
 	}
 	base := strings.Join(strings.Fields(pgOracleTypeParameters.ReplaceAllString(mapped, "")), " ")
-	if base != dt {
-		return fmt.Errorf("类型 %s 不匹配 PG 映射 %s", dst.DataType, mapped)
-	}
 	if c.IsNullable && !dst.Nullable {
 		return fmt.Errorf("可空源列不能写入非空目标列")
+	}
+	if c.RepairTargetType != "" {
+		if base == dt || pgOracleRepairValueFamily(base, dt) {
+			// The reviewed type has been matched against the actual catalog.
+			// Conversion still validates every value against the actual column.
+			return nil
+		}
+		return fmt.Errorf("暂不支持将 PG 列 %s 从默认映射 %s 转换到 %s；请选择同类目标类型", c.Name, mapped, dst.DataType)
+	}
+	if base != dt {
+		return fmt.Errorf("类型 %s 不匹配 PG 映射 %s", dst.DataType, mapped)
 	}
 	src := typemap.PGOracleBaseType(c.DataType)
 	switch dt {
@@ -388,4 +396,18 @@ func (w *OracleWriter) pgOracleCompatibleColumn(c source.ColumnInfo, dst valueco
 		}
 	}
 	return nil
+}
+
+func pgOracleRepairValueFamily(original, target string) bool {
+	text := func(s string) bool {
+		switch s {
+		case "CHAR", "NCHAR", "VARCHAR2", "NVARCHAR2", "CLOB", "NCLOB":
+			return true
+		default:
+			return false
+		}
+	}
+	return text(original) && text(target) ||
+		(original == "BINARY_FLOAT" || original == "BINARY_DOUBLE") && (target == "BINARY_FLOAT" || target == "BINARY_DOUBLE") ||
+		(original == "DATE" || original == "TIMESTAMP") && (target == "DATE" || target == "TIMESTAMP")
 }

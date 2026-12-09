@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/partition"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
@@ -503,7 +504,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			}
 			add(repair.Object{Kind: "sequence", Name: name, Table: v.TableName, TargetName: name, Sequence: &v, Error: v.Unsupported, Dependencies: dependencies}, statements)
 		}
-	} else if want("sequences") && !m.isMySQLXugu() {
+	} else if want("sequences") && !m.isMySQLXugu() && !m.isPGMySQL() {
 		finishStage = startRepairPreparationStage(m.log, "收集序列")
 		if values, e := m.reader.GetSequences(ctx); e == nil {
 			scoped := m.selectedSequences(values, selected)
@@ -886,6 +887,7 @@ func (m *Migrator) captureRepairCall(ctx context.Context, o repair.Object, ss []
 			}
 		}
 		item.Units[unit].Error = e.Error
+		item.Units[unit].DriverError = e.DriverError
 		item.Units[unit].Selected = item.Units[unit].Status != "succeeded" && !item.Units[unit].Destructive
 		if deferSave {
 			return nil
@@ -921,9 +923,11 @@ func (m *Migrator) captureRepairCall(ctx context.Context, o repair.Object, ss []
 	}
 	item.Status = "succeeded"
 	item.Error = ""
+	item.OriginalDriverError = nil
 	if err != nil {
 		item.Status = "failed"
 		item.Error = err.Error()
+		item.OriginalDriverError = failure.DriverDiagnostic(err)
 	}
 	var indexPreflight dialect.SQLServerIndexPreflightError
 	var sqlServerPreflight sqlServerDDLNotExecuted
@@ -942,6 +946,9 @@ func (m *Migrator) captureRepairCall(ctx context.Context, o repair.Object, ss []
 		u.Selected = u.Status != "succeeded" && !u.Destructive
 		if u.Status == "unknown" {
 			item.Status = "unknown"
+		}
+		if item.OriginalDriverError == nil && (u.Status == "failed" || u.Status == "unknown") {
+			item.OriginalDriverError = u.DriverError
 		}
 	}
 	if compactStarted && item.Status == "unknown" && err == nil {
@@ -1157,13 +1164,60 @@ func (m *Migrator) repairDistributeStatements(t string, cols []string) []dialect
 func (m *Migrator) repairDistribute(ctx context.Context, t string, cols []string) error {
 	return m.captureRepairCall(ctx, repair.Object{Kind: "distribution", Name: t, Table: t, TargetName: t}, m.repairDistributeStatements(t, cols), func(c context.Context) error { return m.writer.AlterDistribute(c, t, cols) })
 }
-func (m *Migrator) repairPlanned(ctx context.Context, v PlannedObject) error {
+func (m *Migrator) plannedRepairObject(v PlannedObject) repair.Object {
 	table := m.objName(v.Object.Table)
 	if v.Object.Kind == "table" {
 		table = m.objName(v.Object.Name)
 	}
 	name := m.objName(v.Object.Name)
-	o := repair.Object{Kind: v.Object.Kind, Name: name, Table: table, TargetName: name, SourceName: v.Object.Name, SourceTable: v.Object.Table}
+	return repair.Object{Kind: v.Object.Kind, Name: name, Table: table, TargetName: name, SourceName: v.Object.Name, SourceTable: v.Object.Table}
+}
+
+// PG-to-MySQL plans bind auto-increment adjustments to source sequence names.
+// Seed that inventory from the plan so execution updates the same records.
+func (m *Migrator) recordPGMySQLSequencePlan(plan *PGMySQLPreflight) error {
+	if m.repairs == nil {
+		return nil
+	}
+	sequences := make(map[ObjectRef]source.SequenceInfo)
+	for _, table := range plan.tables {
+		for _, seq := range table.Sequences {
+			info := seq.SequenceInfo
+			info.TableName, info.ColumnName = m.objName(info.TableName), m.objName(info.ColumnName)
+			sequences[ObjectRef{Kind: "sequence", Table: seq.TableName, Name: seq.Name}] = info
+		}
+	}
+	r := m.repairs
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, planned := range plan.Objects {
+		if planned.Stage != "sequence" {
+			continue
+		}
+		o := m.plannedRepairObject(planned)
+		o.ID = repairID(o.Kind, o.Table, o.TargetName)
+		if r.objectPosition(o.ID) >= 0 {
+			continue
+		}
+		o.Schema, o.Status, o.RequiresReview = m.cfg.TargetSchema, "pending", true
+		o.DDL, o.Units = dialect.JoinSQL(planned.Statements), unitsFor(planned.Statements)
+		o.Dependencies = []string{repairID("table", o.Table, o.Table)}
+		if seq, ok := sequences[planned.Object]; ok {
+			o.Sequence = &seq
+		}
+		r.appendObject(o)
+		changed = true
+	}
+	if changed {
+		return m.flushRepairsLocked()
+	}
+	return nil
+}
+
+func (m *Migrator) repairPlanned(ctx context.Context, v PlannedObject, sequence *source.SequenceInfo) error {
+	o := m.plannedRepairObject(v)
+	o.Sequence = sequence
 	if v.Object.Kind == "table" {
 		if err := m.recheckPartitionSource(ctx, v.Object.Name); err != nil {
 			return err
@@ -1351,6 +1405,9 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 				o.Status = legacy.Status
 				o.Error = legacy.Error
 			}
+			if o.OriginalDriverError == nil {
+				o.OriginalDriverError = legacy.OriginalDriverError
+			}
 			if legacy.SuggestedDDL != "" {
 				o.SuggestedDDL = legacy.SuggestedDDL
 			}
@@ -1458,6 +1515,7 @@ func LegacyRepairObjects(report MigrationReport, schema string) []repair.Object 
 				continue
 			}
 			o := repair.Object{ID: repair.Hash([]any{c.kind, i, item.Name, item.DDL, item.Error})[:32], Kind: c.kind, Name: item.Name, SourceName: item.Name, TargetName: item.Name, Schema: schema, DDL: item.DDL, SuggestedDDL: item.SuggestedDDL, Error: item.Error, Status: "failed", Legacy: true, OriginalStatus: "failed", OriginalError: item.Error, RequiresReview: true, Dependencies: []string{}, Units: []repair.Unit{}}
+			o.OriginalDriverError = item.DriverError
 			if item.ObjectKind != "" && report.PGOraclePreflight != nil {
 				o.Kind = item.ObjectKind
 			}

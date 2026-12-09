@@ -11,7 +11,7 @@ import (
 
 	_ "dbgold/internal/highgopq"
 	_ "gitee.com/opengauss/openGauss-connector-go-pq"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 func (r *PostgresReader) MigrationSchema() string { return r.schema }
@@ -22,11 +22,19 @@ func (r *PostgresReader) MigrationSchema() string { return r.schema }
 // PostgreSQL 的迁移单元是「库内的 schema」：连接的 dbname 固定在 DSN 中，
 // schema 字段对应本次迁移的 pg schema（类比达梦/Oracle 的 OWNER）。
 type PostgresReader struct {
-	db             *sql.DB
-	schema         string // 本次迁移的 pg schema，空则默认 public
-	profile        PGProfile
-	oracleMetadata bool
+	db           *sql.DB
+	schema       string // 本次迁移的 pg schema，空则默认 public
+	profile      PGProfile
+	metadataMode pgMetadataMode
 }
+
+type pgMetadataMode uint8
+
+const (
+	pgMetadataLegacy pgMetadataMode = iota
+	pgMetadataOptionalObjects
+	pgMetadataMySQL
+)
 
 // NewPostgres 创建并连接 PostgreSQL Reader（使用标准 lib/pq 驱动）。
 // dsn 格式：host=... port=... user=... password=... dbname=... sslmode=disable
@@ -45,32 +53,66 @@ func NewPostgresCompatible(driverName, dsn, schema string, pool ConnPoolConfig) 
 }
 
 func NewPostgresProduct(product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
-	return newPostgresProduct(product, driverName, dsn, schema, pool, false)
+	return newPostgresProduct(product, driverName, dsn, schema, pool, pgMetadataLegacy)
+}
+
+// NewPostgresProductForMySQL requires the catalog functions used by table
+// planning. View definitions are read only when the migration requests them.
+func NewPostgresProductForMySQL(product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
+	return newPostgresProduct(product, driverName, dsn, schema, pool, pgMetadataMySQL)
+}
+
+// NewPostgresProductForMySQLContext uses the caller's context while connecting
+// and detecting the source catalog.
+func NewPostgresProductForMySQLContext(ctx context.Context, product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
+	if driverName != "postgres" {
+		return newPostgresProductContext(ctx, product, driverName, dsn, schema, pool, pgMetadataMySQL)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// lib/pq's legacy Driver.Open dials without the caller's context.
+	connector, err := pq.NewConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return initializePostgresReader(ctx, sql.OpenDB(connector), product, schema, pool, pgMetadataMySQL)
 }
 
 // NewPostgresProductForOracle keeps table-reading requirements strict while
 // leaving optional object metadata permissions to the per-object snapshot.
 func NewPostgresProductForOracle(product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
-	return newPostgresProduct(product, driverName, dsn, schema, pool, true)
+	return newPostgresProduct(product, driverName, dsn, schema, pool, pgMetadataOptionalObjects)
 }
 
-func newPostgresProduct(product, driverName, dsn, schema string, pool ConnPoolConfig, oracleMetadata bool) (*PostgresReader, error) {
+func newPostgresProduct(product, driverName, dsn, schema string, pool ConnPoolConfig, metadataMode pgMetadataMode) (*PostgresReader, error) {
+	return newPostgresProductContext(context.Background(), product, driverName, dsn, schema, pool, metadataMode)
+}
+
+func newPostgresProductContext(ctx context.Context, product, driverName, dsn, schema string, pool ConnPoolConfig, metadataMode pgMetadataMode) (*PostgresReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, err
 	}
+	return initializePostgresReader(ctx, db, product, schema, pool, metadataMode)
+}
+
+func initializePostgresReader(ctx context.Context, db *sql.DB, product, schema string, pool ConnPoolConfig, metadataMode pgMetadataMode) (*PostgresReader, error) {
 	pool.applyTo(db)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if schema == "" {
 		schema = "public"
 	}
-	r := &PostgresReader{db: db, schema: schema, oracleMetadata: oracleMetadata}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	r := &PostgresReader{db: db, schema: schema, metadataMode: metadataMode}
+	profileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := r.detectProfile(ctx, product); err != nil {
+	if err := r.detectProfile(profileCtx, product); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -267,6 +309,28 @@ func (r *PostgresReader) GetIndexes(ctx context.Context) ([]IndexInfo, error) {
 
 func (r *PostgresReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 	return r.pgForeignKeys(ctx)
+}
+
+// ListViewNames returns the accessible views in the current schema.
+func (r *PostgresReader) ListViewNames(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT table_name
+		 FROM information_schema.views
+		 WHERE table_schema = $1
+		 ORDER BY table_name`, r.schema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
 }
 
 func (r *PostgresReader) GetViews(ctx context.Context) ([]ViewInfo, error) {

@@ -62,7 +62,7 @@ func (d *MySQLDialect) MapType(col source.ColumnInfo, srcType string, opt TypeOp
 //   - 表选项 ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 func (d *MySQLDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, srcType string, opt TypeOpt, name NameFunc) ([]Statement, error) {
 	if srcType == "oscar" {
-		return d.oscarTableStatements(schema, info, name)
+		return d.oscarTableStatements(schema, info, opt, name)
 	}
 	if source.IsPGFamily(srcType) {
 		return nil, fmt.Errorf("PG → MySQL 必须使用经过版本探测和预检的 PGTableStatements")
@@ -70,7 +70,10 @@ func (d *MySQLDialect) CreateTableStatements(schema string, info *source.TableDD
 	var cols []string
 	auto := ""
 	for _, col := range info.Columns {
-		myType := d.MapType(col, srcType, opt)
+		myType := opt.TargetColumnTypes[col.Name]
+		if myType == "" {
+			myType = d.MapType(col, srcType, opt)
+		}
 		colDef := fmt.Sprintf("%s %s", d.QuoteIdent(name(col.Name)), myType)
 		if !col.IsNullable {
 			colDef += " NOT NULL"

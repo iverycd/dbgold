@@ -34,7 +34,7 @@ func sqlServerResult(c *CategoryReport, name, ddl string, err error) {
 		return
 	}
 	c.Failed++
-	c.Items = append(c.Items, ObjectResult{Name: name, DDL: ddl, Error: err.Error()})
+	c.Items = append(c.Items, objectResultForError(name, ddl, err))
 }
 func (m *Migrator) sqlServerOptions() error {
 	if m.reader.DBType() != "mysql" && !isOraclePGSQLServerSource(m.reader.DBType()) {
@@ -352,12 +352,12 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 					var pk []string
 					pk, r.err = m.reader.GetPrimaryKey(ctx, t)
 					if r.err == nil {
-						copyErr = copyResultError(m.migrateTableDataSerial(ctx, t, pk))
+						copyErr = m.migrateTableDataSerial(ctx, t, pk)
 					}
 				}
 				if copyErr != nil {
 					r.issueKind = copyIssueKind(copyErr)
-					r.err = fmt.Errorf("%s；已停止该表，之前提交的数据可能保留", copyErr)
+					r.err = fmt.Errorf("%w；已停止该表，之前提交的数据可能保留", copyErr)
 				}
 			}
 			if r.err == nil {
@@ -401,7 +401,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 					r.err = fmt.Errorf("表 %s 行数不一致，源 %d 行，目标写入 %d 行", r.table, r.src, r.dst-r.before)
 				}
 			} else {
-				report.addDataIssue(r.table, m.objName(r.table), r.issueKind, r.err.Error())
+				report.addDataFailure(r.table, m.objName(r.table), r.issueKind, r.err)
 			}
 			sqlServerResult(&report.Data, r.table, "", r.err)
 			if r.err != nil {

@@ -127,7 +127,7 @@ func (w *DaMengWriter) ValidateOracleDamengExisting(ctx context.Context, info *s
 				return fail("字符容量不足")
 			}
 		case "NUMBER":
-			if isFloat {
+			if isFloat || isDamengRepairDecimal(src.RepairTargetType, c) {
 				continue
 			}
 			p, s := src.Precision, src.Scale
@@ -175,6 +175,17 @@ func (w *DaMengWriter) ValidateOracleDamengExisting(ctx context.Context, info *s
 		}
 	}
 	return nil
+}
+
+// The recovery worker checks every source value against the reviewed finite
+// precision before reloading. Keep requiring full source capacity for ordinary
+// loads and for families without that exact-value check.
+func isDamengRepairDecimal(approved string, actual damengExistingColumn) bool {
+	if approved == "" || dmBaseType(actual.kind) != "NUMBER" || actual.precision < 1 || actual.precision > 38 || actual.scale < 0 || actual.scale > actual.precision {
+		return false
+	}
+	declaration := source.FormatColumnType(source.ColumnInfo{DataType: actual.kind, Precision: actual.precision, Scale: actual.scale})
+	return canonicalRepairColumnType("dameng", "", declaration) == canonicalRepairColumnType("dameng", "", approved)
 }
 
 func (w *DaMengWriter) createOracleDamengSequence(ctx context.Context, seq source.SequenceInfo, owner string) error {

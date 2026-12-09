@@ -174,12 +174,12 @@ func (w *DaMengNativeWriter) RestoreDamengNativeIntervalPartitions(ctx context.C
 		}
 		got := actual[match]
 		if got.name != want.Name {
-			if _, err = conn.ExecContext(ctx, "ALTER TABLE "+damengnative.Qualified(w.schema, object.Name)+" RENAME PARTITION "+damengnative.Quote(got.name)+" TO "+damengnative.Quote(want.Name)); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+damengnative.Qualified(w.schema, object.Name)+" RENAME PARTITION "+damengnative.Quote(got.name)+" TO "+damengnative.Quote(want.Name)); err != nil {
 				return err
 			}
 		}
 		if want.Tablespace != "" && got.space != want.Tablespace {
-			if _, err = conn.ExecContext(ctx, "ALTER TABLE "+damengnative.Qualified(w.schema, object.Name)+" MOVE PARTITION "+damengnative.Quote(want.Name)+" TABLESPACE "+damengnative.Quote(want.Tablespace)); err != nil {
+			if _, err = executeTargetSQL(ctx, conn, "ALTER TABLE "+damengnative.Qualified(w.schema, object.Name)+" MOVE PARTITION "+damengnative.Quote(want.Name)+" TABLESPACE "+damengnative.Quote(want.Tablespace)); err != nil {
 				return err
 			}
 		}

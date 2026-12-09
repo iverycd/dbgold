@@ -34,7 +34,7 @@ func (m *Migrator) recordOracleDamengTaskFailure(ctx context.Context, report *Mi
 	m.log.Errorf("任务级错误，停止后续迁移: %v", err)
 	report.Tables.Failed++
 	report.Tables.Total = max(report.Tables.Total, report.Tables.Failed+report.Tables.Success)
-	report.Tables.Items = append(report.Tables.Items, ObjectResult{
+	report.Tables.Items = append(report.Tables.Items, (ObjectResult{
 		Name: "任务级错误", Stage: "task", Error: fmt.Sprintf("迁移任务已终止: %v", err),
-	})
+	}).withDriverError(err))
 }

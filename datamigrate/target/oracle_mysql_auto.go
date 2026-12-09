@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	mysql "github.com/go-sql-driver/mysql"
@@ -193,7 +194,7 @@ func (w *MySQLWriter) ExecuteOracleMySQLAutoIncrement(ctx context.Context, s sou
 		}
 		callErr = errors.Join(callErr, repair.Observe(ctx, statement, status, callErr))
 	}()
-	if _, err := w.db.ExecContext(ctx, statement); err != nil {
+	if _, err := executeTargetSQL(ctx, w.db, statement); err != nil {
 		return err
 	}
 	n, err := w.oracleMySQLAutoCounter(ctx, schema, s.TableName)
@@ -221,6 +222,7 @@ func (w *MySQLWriter) executeOracleMySQLAutoRepair(ctx context.Context, obj repa
 	statements, start, err := w.PrepareOracleMySQLAutoIncrement(ctx, *obj.Sequence)
 	if err != nil {
 		out[0].Status, out[0].Error = "failed", err.Error()
+		out[0].DriverError = failure.DriverDiagnostic(err)
 		if onStep != nil {
 			if e := onStep(out); e != nil {
 				return out, e
@@ -229,7 +231,7 @@ func (w *MySQLWriter) executeOracleMySQLAutoRepair(ctx context.Context, obj repa
 		return out, err
 	}
 	out[0].SQL, out[0].OriginalSQL = statements[0].SQL, statements[0].SQL
-	out[0].Status, out[0].Error = "running", ""
+	out[0].Status, out[0].Error, out[0].DriverError = "running", "", nil
 	if onStep != nil {
 		if err = onStep(out); err != nil {
 			return out, err
@@ -238,6 +240,7 @@ func (w *MySQLWriter) executeOracleMySQLAutoRepair(ctx context.Context, obj repa
 	err = w.ExecuteOracleMySQLAutoIncrement(ctx, *obj.Sequence, statements, start)
 	if err != nil {
 		out[0].Status, out[0].Error = "failed", err.Error()
+		out[0].DriverError = failure.DriverDiagnostic(err)
 	} else {
 		out[0].Status, out[0].Selected = "succeeded", false
 	}

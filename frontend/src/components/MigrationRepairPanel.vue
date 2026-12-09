@@ -113,17 +113,21 @@
                 <a-tag :color="statusColor(state.status)">{{ state.text }}</a-tag>
               </div>
             </div>
+            <div v-if="record.object.table_alter_plan" class="repair-alter-status">
+              <span class="repair-status-label">列类型</span><a-tag :color="statusColor(record.object.table_alter_plan.status)">{{ unitCommitted(record.object.table_alter_plan.status) ? '已调整' : repairStatus(record.object.table_alter_plan.status) }}</a-tag>
+            </div>
             <div v-if="record.difference?.current" class="repair-count-detail">{{ record.difference.detail }}</div>
           </template>
         </a-table-column>
         <a-table-column title="操作" :width="290"><template #cell="{ record }"><div class="repair-row-actions">
           <a-button v-if="record.difference" type="text" size="mini" @click="emit('show-row-difference', record.difference.table)">查看行数差异</a-button>
-          <a-button v-if="canEditTargetDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
+          <a-button v-if="tableTypeEditorAvailable(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ tableTypeEntryLabel(record.object) }}</a-button>
+          <a-button v-else-if="canEditTargetDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
           <a-button v-else-if="record.object.manual_sql" type="text" size="mini" @click="openEditor(primaryRecord(record))">查看 SQL</a-button>
-          <a-button v-else-if="xuguLedger" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
+          <a-button v-else-if="xuguLedger && !record.object.table_type_blocker" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
           <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
           <a-button v-else type="text" size="mini" @click="openEditor(primaryRecord(record))">查看诊断</a-button>
-          <a-button v-if="!xuguLedger && isTableRepair(record.object) && !record.object.diagnostic_only" type="text" size="mini" :disabled="busy || !binding?.configured" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
+          <a-button v-if="!xuguLedger && isTableRepair(record.object) && (!record.object.diagnostic_only || Object.keys(record.object.applied_target_column_types || {}).length)" type="text" size="mini" :disabled="busy || !binding?.configured || recoveryBlockedByAlter(record.object)" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
           <a-button type="text" size="mini" @click="openHistory(record.object.id)">历史</a-button>
         </div></template></a-table-column>
       </template>
@@ -147,7 +151,8 @@
           </article>
           <article v-for="(detail, index) in repairDisplayErrors(errorDetailRecord)" :key="`${detail.label}:${detail.text}`" class="repair-error-detail">
             <h4>{{ index + 1 }}. {{ detail.label || '原始错误' }}</h4>
-            <pre>{{ detail.text }}</pre>
+            <MigrationOriginalError v-if="detail.driver" :error="detail.text" :driver-error="detail.driver" @copy="copyRepairError" />
+            <pre v-else>{{ detail.text }}</pre>
           </article>
         </div>
       </template>
@@ -182,23 +187,28 @@
       @close="closeEditor"
     >
       <template v-if="editing">
-        <p>目标数据库：{{ getDbTypeLabel(job?.dst_db_type || '') }} · Schema：{{ editing.object.schema || '—' }} · 对象：{{ editing.object.target_name }}<span v-if="editing.object.table"> · 所属表：{{ editing.object.table }}</span></p>
-        <a-alert v-if="xuguLedger && canEditTargetDDL(editing.object)" type="info">
+        <p v-if="tableTypeMode" class="table-type-route">{{ getDbTypeLabel(job?.src_db_type || '') }} 迁移至 {{ getDbTypeLabel(job?.dst_db_type || '') }}</p>
+        <p v-else>目标数据库：{{ getDbTypeLabel(job?.dst_db_type || '') }} · Schema：{{ editing.object.schema || '—' }} · 对象：{{ editing.object.target_name }}<span v-if="editing.object.table"> · 所属表：{{ editing.object.table }}</span></p>
+        <a-alert v-if="!tableTypeMode && xuguLedger && canEditTargetDDL(editing.object)" type="info">
           <span v-if="xuguViewDeclaration">修改查询部分时，可以保留原视图声明 <code>{{ xuguViewDeclaration }}</code>。</span>
           <span v-else>请填写一条针对当前目标对象的虚谷 DDL。</span>
         </a-alert>
-        <a-alert v-else-if="canEditTargetDDL(editing.object)" type="info">每个步骤填写目标数据库驱动可一次执行的 SQL。点击“保存并执行”后，系统按顺序原样提交勾选的步骤。表数据和关联对象可单独接续。</a-alert>
-        <a-alert v-else-if="editing.object.manual_sql" type="info">以下为已保存的手工 SQL。</a-alert>
-        <a-alert v-else-if="isManualPGTrigger(editing.object) && editing.object.status !== 'unknown'" type="info">以下为已保存的触发器函数和触发器 SQL。</a-alert>
-        <a-alert v-else-if="editing.object.manual_trigger && !isManualPGTrigger(editing.object)" type="info">当前已保存的触发器 SQL 为只读；执行结果未知时可核对目标状态后重试同一份 SQL。</a-alert>
-        <a-alert v-else-if="editing.object.native" type="info">达梦原生 SQL 为只读，仅重试原任务冻结的完整执行单元；已成功步骤不会再次执行。</a-alert>
-        <a-alert v-else-if="isMySQLDamengTrigger(editing.object)" type="info">触发器 SQL 为只读，按原生成的单个完整语句执行。达梦 DDL 可能自动提交；重试前会核对目标定义、编译状态和依赖，不会覆盖同名冲突对象。</a-alert>
-        <a-alert v-else-if="isMySQLPGTrigger(editing.object)" type="info">触发器 SQL 为只读。重试会在一个事务中一起执行原生成函数和触发器；不支持编辑 SQL 或单独勾选步骤。</a-alert>
-        <a-alert v-else-if="!isManualPGTrigger(editing.object)" type="info">此记录仅供诊断；请先处理连接、元数据或预检问题。数据失败可使用“接续迁移”。</a-alert>
+        <template v-else-if="!tableTypeMode">
+          <a-alert v-if="canEditTargetDDL(editing.object)" type="info">每个步骤填写目标数据库驱动可一次执行的 SQL。点击“保存并执行”后，系统按顺序原样提交勾选的步骤。表数据和关联对象可单独接续。</a-alert>
+          <a-alert v-else-if="editing.object.manual_sql" type="info">以下为已保存的手工 SQL。</a-alert>
+          <a-alert v-else-if="isManualPGTrigger(editing.object) && editing.object.status !== 'unknown'" type="info">以下为已保存的触发器函数和触发器 SQL。</a-alert>
+          <a-alert v-else-if="editing.object.manual_trigger && !isManualPGTrigger(editing.object)" type="info">当前已保存的触发器 SQL 为只读；执行结果未知时可核对目标状态后重试同一份 SQL。</a-alert>
+          <a-alert v-else-if="editing.object.native" type="info">达梦原生 SQL 为只读，仅重试原任务冻结的完整执行单元；已成功步骤不会再次执行。</a-alert>
+          <a-alert v-else-if="isMySQLDamengTrigger(editing.object)" type="info">触发器 SQL 为只读，按原生成的单个完整语句执行。达梦 DDL 可能自动提交；重试前会核对目标定义、编译状态和依赖，不会覆盖同名冲突对象。</a-alert>
+          <a-alert v-else-if="isMySQLPGTrigger(editing.object)" type="info">触发器 SQL 为只读。重试会在一个事务中一起执行原生成函数和触发器；不支持编辑 SQL 或单独勾选步骤。</a-alert>
+          <a-alert v-else-if="!isManualPGTrigger(editing.object)" type="info">此记录仅供诊断；请先处理连接、元数据或预检问题。数据失败可使用“接续迁移”。</a-alert>
+        </template>
         <a-alert v-if="editing.object.status === 'unknown'" type="warning">{{ unknownExecutionMessage(editing.object) }}</a-alert>
-        <a-alert v-if="editing.object.original_error ?? editing.object.error" type="error">原始错误：{{ editing.object.original_error ?? editing.object.error }}</a-alert>
-        <a-alert v-if="editing.object.original_error !== undefined && editing.object.error && editing.object.original_error !== editing.object.error" type="warning">当前错误：{{ editing.object.error }}</a-alert>
-        <a-alert v-if="!xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
+        <MigrationOriginalError v-if="editing.object.original_driver_error" :error="editing.object.original_error ?? editing.object.error" :driver-error="editing.object.original_driver_error" @copy="copyRepairError" />
+        <a-alert v-else-if="editing.object.original_error ?? editing.object.error" type="error" class="repair-original-error">原始错误：{{ editing.object.original_error ?? editing.object.error }}</a-alert>
+        <a-alert v-if="editing.object.original_error !== undefined && editing.object.error && editing.object.original_error !== editing.object.error" type="warning" class="repair-original-error">当前错误：{{ editing.object.error }}</a-alert>
+        <a-alert v-if="!tableTypeMode && editing.object.table_type_blocker" type="warning">{{ editing.object.table_type_blocker }}</a-alert>
+        <a-alert v-if="!tableTypeMode && !xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
         <a-alert v-if="indexPlanMessage" type="info">{{ indexPlanMessage }}</a-alert>
         <a-alert v-if="sequencePlanMessage" type="info">{{ sequencePlanMessage }}</a-alert>
         <p v-if="editing.object.dependencies?.length">依赖：{{ dependencyNames(editing.object).join('、') }}</p>
@@ -208,6 +218,84 @@
           <a-collapse-item v-if="editing.object.suggested_ddl" key="suggested" :header="editing.object.kind === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（需显式采用或整理到对应执行单元）'"><pre class="sql-preview">{{ editing.object.suggested_ddl }}</pre></a-collapse-item>
           <a-collapse-item key="original" header="原始目标 DDL（只读）"><pre class="sql-preview">{{ editing.object.ddl || (canEditTargetDDL(editing.object) ? '未生成目标 DDL，请根据源端定义手动编写。' : '该记录没有可执行的对象 DDL。') }}</pre></a-collapse-item>
         </a-collapse>
+        <div v-if="tableTypeEditorAvailable(editing.object) && canEditTargetDDL(editing.object) && !editing.object.partition_plan && !tableTypeOutcomeUnknown(editing.object)" class="repair-mode-picker" role="group" aria-label="表结构修复方式">
+          <a-button size="small" :type="tableTypeMode ? 'primary' : 'text'" :aria-pressed="tableTypeMode" :disabled="busy || saving" @click="selectTableTypeMode(true)">列类型</a-button>
+          <a-button size="small" :type="tableTypeMode ? 'text' : 'primary'" :aria-pressed="!tableTypeMode" :disabled="busy || saving" @click="selectTableTypeMode(false)">手工 SQL</a-button>
+        </div>
+        <template v-if="tableTypeMode">
+          <section class="table-type-editor" aria-labelledby="repair-table-type-title">
+            <header class="table-type-header">
+              <div>
+                <h3 id="repair-table-type-title">{{ alteringTable ? '调整已有目标表的列类型' : '目标列类型' }}</h3>
+                <p v-if="alteringTable" class="muted">当前类型来自目标数据库目录。填写新类型后可预览 ALTER TABLE。</p>
+                <p v-else class="muted">填写要修改的类型，例如 <code>DECIMAL(18,4)</code>。生成建表 SQL 后可核对所有步骤。</p>
+              </div>
+              <a-input v-if="tableTypeColumns.length" v-model="tableTypeSearch" size="small" allow-clear placeholder="搜索列名" :input-attrs="{ 'aria-label': '搜索列名' }" class="table-type-search" />
+            </header>
+            <a-alert v-if="tableTypeError || tableTypeMappingError || tableTypeReadOnlyReason" type="warning" class="table-type-feedback">{{ tableTypeError || tableTypeMappingError || tableTypeReadOnlyReason }}</a-alert>
+            <a-alert v-if="alteringTable && editing.object.table_alter_plan?.error" type="error" class="table-type-feedback">{{ editing.object.table_alter_plan.error }}</a-alert>
+            <div v-if="tableTypeError && !tableTypeCatalogFresh" class="table-type-feedback table-type-retry" role="group" aria-label="列类型读取失败后的操作">
+              <a-button size="small" :loading="tableTypeLoading" :disabled="busy || saving" @click="retryTableTypeCatalog">{{ tableTypeReloadObject ? '重新加载修复对象' : '重试读取列类型' }}</a-button>
+              <a-button v-if="!tableTypeReloadObject" size="small" type="text" :disabled="busy || saving || tableTypeLoading" @click="openBinding">核对连接</a-button>
+            </div>
+            <div v-else-if="tableTypeColumns.length && (!repairBindingReady || (!alteringTable && !binding?.src_conn_id && tableTypeError))" class="table-type-feedback">
+              <a-button size="small" @click="openBinding">核对连接</a-button>
+            </div>
+            <p v-if="tableTypeColumns.length && tableTypeLoading && !tableTypeCatalogFresh" class="muted table-type-feedback" role="status">正在重新读取列类型…</p>
+            <div v-if="!tableTypeColumns.length && (!tableTypeError || tableTypeLoading)" class="table-type-feedback table-type-empty">
+              <span class="muted" role="status">{{ tableTypeLoading ? '正在读取列类型…' : '暂无可用列定义' }}</span>
+              <a-button v-if="!tableTypeLoading" size="small" :disabled="busy || saving" @click="retryTableTypeCatalog">{{ alteringTable ? '读取目标列' : '读取列类型' }}</a-button>
+            </div>
+            <div v-if="tableTypeColumns.length" class="table-type-grid" tabindex="0" aria-label="列列表">
+              <table role="table" aria-label="源列与目标类型">
+                <thead><tr><th scope="col">{{ alteringTable ? '目标列' : '源列' }}</th><th scope="col">{{ alteringTable ? '当前类型' : '源类型' }}</th><th scope="col">{{ alteringTable ? '对应源列' : '目标列' }}</th><th scope="col">{{ alteringTable ? '新类型' : '目标类型' }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="column in tableTypePageColumns" :key="tableTypeColumnKey(column)" :class="{ 'type-changed': tableTypeValues[tableTypeColumnKey(column)]?.trim() }">
+                    <th scope="row" :data-label="alteringTable ? '目标列' : '源列'"><code>{{ tableTypeColumnKey(column) }}</code></th>
+                    <td :data-label="alteringTable ? '当前类型' : '源类型'">
+                      <code>{{ (alteringTable ? column.target_type : column.source_type) || '—' }}</code>
+                      <small v-if="alteringTable && editing.object.applied_target_column_types?.[column.target_name] === column.target_type" class="applied-table-type">已应用</small>
+                    </td>
+                    <td :data-label="alteringTable ? '对应源列' : '目标列'">
+                      <template v-if="alteringTable">
+                        <code>{{ column.source_name || '—' }}</code>
+                        <small v-if="column.source_type" class="muted table-type-source"><code>{{ column.source_type }}</code></small>
+                      </template>
+                      <a-input v-else-if="tableTypeMappingEditable" v-model="tableTypeMappings[column.source_name]" size="small" :disabled="tableTypeDisabled" :input-attrs="{ 'aria-label': column.source_name + ' 的目标列' }" />
+                      <code v-else>{{ column.target_name }}</code>
+                    </td>
+                    <td :data-label="alteringTable ? '新类型' : '目标类型'"><div class="table-type-control">
+                      <a-input v-model="tableTypeValues[tableTypeColumnKey(column)]" size="small" :disabled="tableTypeDisabled" :placeholder="alteringTable ? '输入新类型' : column.target_type || '输入目标类型'" :input-attrs="{ 'aria-label': tableTypeColumnKey(column) + (alteringTable ? ' 的新类型' : ' 的目标类型'), spellcheck: false }" />
+                      <a-button v-if="tableTypeValues[tableTypeColumnKey(column)]" type="text" size="mini" :disabled="tableTypeDisabled" :aria-label="`重置 ${tableTypeColumnKey(column)} 的目标类型`" @click="delete tableTypeValues[tableTypeColumnKey(column)]">重置</a-button>
+                    </div></td>
+                  </tr>
+                  <tr v-if="!tableTypePageColumns.length"><td colspan="4" class="table-type-empty muted">没有匹配的列</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <footer v-if="tableTypeColumns.length" class="table-type-footer">
+              <div class="table-type-counts"><span class="muted" role="status">共 {{ tableTypeFilteredColumns.length }} 列 · 已修改 {{ Object.keys(tableTypeChanges).length }} 列</span>
+                <a-pagination v-if="tableTypeFilteredColumns.length > tableTypePageSize" v-model:current="tableTypePage" :total="tableTypeFilteredColumns.length" :page-size="tableTypePageSize" simple size="small" aria-label="目标列分页" />
+              </div>
+              <a-space v-if="alteringTable || tableTypeEditAllowed" wrap>
+                <a-button v-if="alteringTable && tableTypeCatalogFresh" type="text" size="small" :disabled="busy || saving || tableTypeLoading" @click="retryTableTypeCatalog">刷新目标列</a-button>
+                <a-button v-if="tableTypeEditAllowed" size="small" :loading="tableTypeLoading" :disabled="!canGenerateTableTypePlan" @click="refreshTableTypePlan(true)">{{ alteringTable ? '生成调整 SQL' : '生成建表 SQL' }}</a-button>
+              </a-space>
+            </footer>
+          </section>
+          <section v-if="tableTypePreviewUnits.length" ref="tableTypePreviewSection" class="table-type-preview" :aria-label="alteringTable ? '列类型调整 SQL 预览' : '建表 SQL 预览'" tabindex="-1">
+            <header class="table-type-header">
+              <div><h3>{{ alteringTable ? '列类型调整 SQL' : '建表 SQL' }}</h3><p v-if="tableTypePreviewNotice" class="muted" role="status">{{ tableTypePreviewNotice }}</p></div>
+              <a-button size="small" type="text" @click="copyUnitSQL(tableTypePreviewUnits.map(unit => unit.sql).join('\n\n'))">复制 SQL</a-button>
+            </header>
+            <details v-for="(unit, index) in tableTypePreviewUnits" :key="unit.id" :open="index === 0" class="table-type-step">
+              <summary>执行步骤 {{ index + 1 }} <a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag></summary>
+              <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+              <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p>
+              <pre class="sql-preview">{{ unit.sql }}</pre>
+            </details>
+          </section>
+        </template>
         <div v-if="triggerPlanAvailable" class="editor-toolbar">
           <a-button size="small" :loading="refreshingTriggerPlan" :disabled="!canRefreshTriggerPlan" @click="refreshTriggerPlan">重新生成触发器方案</a-button>
           <span class="muted">读取当前源定义，核对后保存方案，再确认执行。</span>
@@ -220,22 +308,23 @@
             <pre class="sql-preview">{{ unit.sql }}</pre>
           </div>
         </template>
-        <a-form v-if="!xuguLedger && isTableRepair(editing.object) && canEditTargetDDL(editing.object)" :model="mappingForm" layout="vertical" class="editor-mapping">
+        <a-form v-if="!tableTypeMode && !xuguLedger && isTableRepair(editing.object) && canEditTargetDDL(editing.object)" :model="mappingForm" layout="vertical" class="editor-mapping">
           <a-form-item label="源列 → 目标列映射（修改建表列名时同时保存）">
             <div class="mapping-list"><div v-for="source in Object.keys(mappingForm.values)" :key="source" class="mapping-row editable-mapping"><code>{{ source }}</code><span>→</span><a-input v-model="mappingForm.values[source]" placeholder="修复 DDL 中的目标列名" /><a-button type="text" size="mini" :disabled="(editing.object.source_columns || editing.object.columns || []).some(column => column.Name === source)" @click="delete mappingForm.values[source]">移除</a-button></div><span v-if="!Object.keys(mappingForm.values).length" class="muted">旧报告没有列元数据时，可按源表与修复 DDL 显式补充映射；接续预检会核对实际列。</span></div>
           </a-form-item>
           <a-form-item label="补充列映射"><div class="mapping-row"><a-input v-model="mappingForm.source" placeholder="源列原始名称" /><span>→</span><a-input v-model="mappingForm.target" placeholder="目标列原始名称" /></div><a-button size="small" style="margin-left: 8px" :disabled="!mappingForm.source.trim() || !mappingForm.target.trim()" @click="addColumnMapping">添加</a-button></a-form-item>
           <a-alert v-if="mappingError(mappingForm.values)" type="error">{{ mappingError(mappingForm.values) }}</a-alert>
         </a-form>
-        <div v-if="canEditTargetDDL(editing.object)" class="editor-toolbar">
+        <div v-if="!tableTypeMode && canEditTargetDDL(editing.object)" class="editor-toolbar">
           <a-space wrap><a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button><a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button><a-button v-if="draftUnits.some(unit => unit.original_sql && (!xuguLedger || unit.selected))" size="small" :disabled="busy || saving" @click="restoreOriginal">恢复原文</a-button><a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button><a-button v-if="!xuguLedger" size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">添加执行单元</a-button></a-space>
           <span class="muted">草稿版本 {{ editing.version }} · Ctrl / ⌘ + Enter 保存并执行</span>
         </div>
-        <div v-for="(unit, index) in !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
+        <div v-for="(unit, index) in !tableTypeMode && !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
           <div class="unit-heading"><strong>{{ !editing.object.manual_sql && (isMySQLPGTrigger(editing.object) || isManualPGTrigger(editing.object)) ? pgTriggerUnitLabel(index) : `执行步骤 ${index + 1}` }}</strong><a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag><a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button></div>
-          <p v-if="unit.error" class="error-text">{{ unit.error }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
+          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+          <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
         </div>
-        <div v-for="(unit, index) in canEditTargetDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor">
+        <div v-for="(unit, index) in !tableTypeMode && canEditTargetDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor">
           <div class="unit-heading">
             <strong v-if="xuguLedger">{{ unitCommitted(unit.status) ? '已提交步骤' : '目标 DDL' }}</strong>
             <a-checkbox v-else v-model="unit.selected" :disabled="busy || saving || unitCommitted(unit.status) || unit.destructive">执行步骤 {{ index + 1 }}</a-checkbox>
@@ -244,43 +333,53 @@
             <span v-if="unit.destructive" class="error-text">破坏性步骤禁止重放</span>
             <a-button v-if="!xuguLedger && !unitCommitted(unit.status) && !unit.destructive" type="text" size="mini" :disabled="busy || saving" @click="draftUnits.splice(index, 1)">移除此单元</a-button>
           </div>
-          <p v-if="unit.error" class="error-text">{{ unit.error }}</p>
+          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+          <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p>
           <pre v-if="unitCommitted(unit.status) || unit.destructive" class="sql-preview">{{ unit.sql }}</pre>
           <SqlEditor v-else v-model="unit.sql" class="repair-sql-editor" auto-height :read-only="busy || saving || !!triggerPlanCandidate" :dialect="editorDialect" :format-db-type="job?.dst_db_type" :format-disabled="busy || saving || !!triggerPlanCandidate || editing.object.status === 'unknown'" execution-mode="document" @execute="prepareExecute()" />
         </div>
       </template>
       <template #footer>
         <div v-if="editing" class="repair-editor-footer">
+          <a-checkbox v-if="tableTypeMode && alteringTable && tableTypeEditAllowed && tableTypePreviewUnits.length" v-model="tableAlterReviewed" :disabled="tableTypeDisabled || tableTypePreviewStale || (!tableTypeCandidate && !savedTableTypeDraft)">已核对 SQL 和目标表数据，确认类型转换可能造成舍入或截断</a-checkbox>
           <a-checkbox v-if="triggerPlanCandidate" v-model="triggerPlanReviewed" :disabled="saving || refreshingTriggerPlan">我已核对当前源定义和完整触发器方案</a-checkbox>
           <a-button v-if="triggerPlanCandidate" type="primary" :loading="saving" :disabled="busy || saving || !triggerPlanReviewed || !binding?.configured" @click="saveTriggerPlan">核对并保存触发器方案</a-button>
           <div class="modal-actions">
             <a-button @click="editorVisible = false">关闭</a-button>
             <a-button v-if="triggerPlanCandidate" :disabled="saving" @click="clearTriggerPlan">取消预览</a-button>
             <a-button v-if="pgTriggerEditor && canRetryMySQLPGTrigger(editing.object)" :disabled="!canRetryOriginalPGTrigger" @click="prepareExecute(true)">重试原 SQL</a-button>
-            <a-button v-if="canEditTargetDDL(editing.object) && (draftUnits.length || Object.keys(mappingForm.values).length)" :loading="saving" :disabled="busy || !!triggerPlanCandidate || editing.object.status === 'unknown' || !!mappingError(mappingForm.values) || (xuguLedger && !xuguDraftReady)" @click="saveDraft()">保存草稿</a-button>
-            <a-button v-if="canExecuteTargetDDL(editing.object) && draftUnits.length" type="primary" :loading="submitting" :disabled="!canExecute" @click="prepareExecute()">{{ canEditTargetDDL(editing.object) ? '保存并执行' : editing.object.manual_trigger && editing.object.status === 'unknown' ? '核对并重试' : '重试原 SQL' }}</a-button>
+            <template v-if="tableTypeMode">
+              <template v-if="tableTypeEditAllowed">
+                <a-button :loading="saving" :disabled="!canSaveTableTypeDraft" @click="saveTableTypeDraft()">保存草稿</a-button>
+                <a-button type="primary" :loading="submitting" :disabled="!canExecute" @click="prepareExecute()">{{ alteringTable ? (savedTableTypeDraft && !tableTypeCandidate ? '执行类型调整' : '保存并调整列类型') : (savedTableTypeDraft && !tableTypeCandidate ? '执行建表' : '保存并执行') }}</a-button>
+              </template>
+            </template>
+            <template v-else>
+              <a-button v-if="canEditTargetDDL(editing.object) && (draftUnits.length || Object.keys(mappingForm.values).length)" :loading="saving" :disabled="busy || !!triggerPlanCandidate || editing.object.status === 'unknown' || !!mappingError(mappingForm.values) || (xuguLedger && !xuguDraftReady)" @click="saveDraft()">保存草稿</a-button>
+              <a-button v-if="canExecuteTargetDDL(editing.object) && draftUnits.length" type="primary" :loading="submitting" :disabled="!canExecute" @click="prepareExecute()">{{ canEditTargetDDL(editing.object) ? '保存并执行' : editing.object.manual_trigger && editing.object.status === 'unknown' ? '核对并重试' : '重试原 SQL' }}</a-button>
+            </template>
           </div>
         </div>
       </template>
     </a-modal>
 
-    <a-modal v-model:visible="bindingVisible" :mask-closable="false" :width="720" :title="xuguLedger ? '绑定原目标连接' : '修复连接与原迁移配置'" :footer="false">
+    <a-modal v-model:visible="bindingVisible" :mask-closable="false" :width="720" :title="xuguLedger && !xuguTableTypeBinding ? '绑定原目标连接' : '修复连接与原迁移配置'" :footer="false">
       <a-alert type="info">仅可绑定与原任务数据库及 schema 匹配的已保存连接。连接身份由后端核验。</a-alert>
       <a-form :model="bindingForm" layout="vertical">
-        <a-form-item v-if="!xuguLedger" label="源连接（接续数据需要）"><a-select v-model="bindingForm.src_conn_id" @change="selectSourceConnection" allow-search allow-clear placeholder="选择匹配的已保存源连接"><a-option v-for="conn in sourceConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
+        <a-form-item v-if="!xuguLedger || xuguTableTypeBinding" :label="xuguLedger ? '源连接（生成建表计划时使用）' : '源连接（接续数据需要）'"><a-select v-model="bindingForm.src_conn_id" @change="selectSourceConnection" allow-search allow-clear placeholder="选择匹配的已保存源连接"><a-option v-for="conn in sourceConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
         <a-form-item label="目标连接"><a-select v-model="bindingForm.dst_conn_id" allow-search placeholder="选择匹配的已保存目标连接"><a-option v-for="conn in targetConnections" :key="conn.id" :value="conn.id">{{ connectionLabel(conn) }}</a-option></a-select></a-form-item>
-        <template v-if="!xuguLedger && binding?.legacy && !binding.configured">
-          <a-alert type="warning">旧任务缺少完整配置。请核对数据库与 schema，PG 数据库名不能用 schema 代替。</a-alert>
-          <a-form-item label="源数据库"><a-input v-model="bindingForm.source_database" /></a-form-item>
-          <a-form-item label="源 schema / owner"><a-input v-model="bindingForm.source_schema" /></a-form-item>
-          <a-form-item label="目标 schema（与原任务相同）"><a-input v-model="bindingForm.config.TargetSchema" /></a-form-item>
+        <template v-if="needsBindingConfig">
+          <a-alert type="warning">{{ xuguLedger ? '旧任务缺少迁移配置，请核对原任务的迁移内容和命名设置。' : '旧任务缺少完整配置。请核对数据库与 schema，PG 数据库名不能用 schema 代替。' }}</a-alert>
+          <a-form-item v-if="!xuguLedger" label="源数据库"><a-input v-model="bindingForm.source_database" /></a-form-item>
+          <a-form-item v-if="!xuguLedger" label="源 schema / owner"><a-input v-model="bindingForm.source_schema" /></a-form-item>
+          <a-form-item v-if="!xuguLedger" label="目标 schema（与原任务相同）"><a-input v-model="bindingForm.config.TargetSchema" /></a-form-item>
           <a-form-item label="原迁移内容"><a-select v-model="bindingForm.config.Content" placeholder="请选择原任务的迁移内容"><a-option value="both">结构和数据</a-option><a-option value="schema_only">仅结构</a-option><a-option value="data_only">仅数据</a-option></a-select></a-form-item>
           <a-form-item label="仅对象模式（原任务不是仅对象时留空）"><a-select v-model="bindingForm.config.Objects" multiple><a-option value="primary_keys">主键</a-option><a-option value="indexes">索引</a-option><a-option value="sequences">序列</a-option><a-option value="foreign_keys">外键</a-option><a-option value="comments">注释</a-option><a-option v-if="job?.src_db_type === 'mysql' && ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase', 'dameng'].includes(job.dst_db_type)" value="triggers">触发器</a-option></a-select></a-form-item>
           <a-form-item label="每批行数"><a-input-number v-model="bindingForm.config.PageSize" :min="1" :max="100000" /></a-form-item>
           <a-form-item label="名称与类型设置"><a-space wrap><a-checkbox v-model="bindingForm.config.LowerCaseNames">名称转小写</a-checkbox><a-checkbox v-model="bindingForm.config.CharInLength">字符按长度</a-checkbox><a-checkbox v-model="bindingForm.config.UseNvarchar2">NVARCHAR2</a-checkbox><a-checkbox v-model="bindingForm.config.Distributed">分布属性</a-checkbox><a-checkbox v-model="bindingForm.config.ChangeOwner">修改 Owner</a-checkbox></a-space></a-form-item>
         </template>
       </a-form>
-      <div class="modal-actions"><a-button @click="bindingVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="busy || !bindingForm.dst_conn_id || !!(!xuguLedger && binding?.legacy && !binding.configured && !bindingForm.config.Content)" @click="saveBinding">核验并保存绑定</a-button></div>
+      <div class="modal-actions"><a-button @click="bindingVisible = false">取消</a-button><a-button type="primary" :loading="saving" :disabled="busy || !bindingForm.dst_conn_id || (needsBindingConfig && !bindingForm.config.Content)" @click="saveBinding">核验并保存绑定</a-button></div>
     </a-modal>
 
     <TableRecoveryModal v-if="recoveryObject" :key="recoveryObject.object.id" :visible="recoveryVisible"
@@ -295,11 +394,18 @@
       <article v-for="attempt in visibleAttempts" :key="attempt.id" class="history-attempt">
         <div class="unit-heading"><strong>{{ repairAttemptKind(attempt.kind) }}</strong><a-tag :color="statusColor(attempt.status)">{{ repairAttemptStatus(attempt) }}</a-tag><span>{{ attempt.created_at }}</span></div>
         <p class="muted">{{ objectName(attempt.object_id) }} · {{ attempt.id }}</p>
-        <a-alert v-if="attempt.error" type="error">{{ attempt.error }}</a-alert>
+        <template v-for="detail in repairAttemptErrors(attempt)" :key="detail.label">
+          <MigrationOriginalError v-if="detail.driver" :error="detail.text" :driver-error="detail.driver" :heading="detail.label" @copy="copyRepairError" />
+          <a-alert v-else type="error">{{ detail.text }}</a-alert>
+        </template>
         <a-alert v-if="attempt.verification" type="info">历史核验（旧版本）：{{ repairVerificationStatus(attempt.verification.status) }}：{{ attempt.verification.message }}</a-alert>
         <p v-if="attempt.kind === 'manual_verification'" class="muted">确认人：用户 #{{ attempt.owner_id }} · 确认时间：{{ attempt.finished_at || attempt.created_at }} · 核验依据：{{ attempt.verification?.message }}</p>
-        <p v-if="attempt.result">已提交 {{ attempt.result.committed_rows }} 行 · 源 {{ attempt.result.source_rows }} 行 / 目标 {{ attempt.result.target_rows }} 行<span v-if="attempt.result.error"> · {{ attempt.result.error }}</span></p>
-        <div v-for="(unit, index) in attempt.units" :key="unit.id"><p>步骤 {{ index + 1 }} · {{ repairExecutionStatus(unit.status) }}</p><pre class="sql-preview">{{ unit.sql }}</pre><p v-if="unit.error" class="error-text">{{ unit.error }}</p></div>
+        <p v-if="attempt.result">已提交 {{ attempt.result.committed_rows }} 行 · 源 {{ attempt.result.source_rows }} 行 / 目标 {{ attempt.result.target_rows }} 行</p>
+        <div v-for="(unit, index) in attempt.units" :key="unit.id">
+          <p>步骤 {{ index + 1 }} · {{ repairExecutionStatus(unit.status) }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
+          <MigrationOriginalError v-if="unit.driver_error" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+          <p v-else-if="unit.error" class="error-text">{{ unit.error }}</p>
+        </div>
       </article>
     </a-drawer>
   </section>
@@ -310,9 +416,10 @@ import { computed, defineAsyncComponent, nextTick, onUnmounted, reactive, ref, w
 import { Message } from '@arco-design/web-vue'
 import { getDataMigrationJob, type DataMigrationJob, type MigrationReport } from '@/api/migration'
 import { listConnections, type Connection } from '@/api/connections'
-import { bindRepairConnections, cancelRepairAttempt, executeRepair, getRepairAttempt, listRepairAttempts, listRepairs, previewRecovery, previewTriggerRepairPlan, saveTriggerRepairPlan, refreshSequenceRepairPlan, refreshIndexRepairPlan, saveRepairDraft, startRecovery, type TriggerRepairPlan, type RepairAttempt, type RepairBinding, type RepairConfig, type RepairObject, type RepairRecord, type RepairUnit, type RecoveryPlan } from '@/api/migrationRepair'
-import { attemptRunning, canEditRepairDDL, canExecuteRepairDDL, canRegenerateTriggerPlan, canRetryMySQLPGTrigger, canRetryMySQLDamengTrigger, canRetryManualTrigger, isMySQLPGTrigger, isMySQLDamengTrigger, isGeneratedMySQLTrigger, isManualPGTrigger, cloneRepairUnits, cloneRepairExecutionUnits, formatRepairHistory, firstRecoveryIssue, qualifiedRepairName as qualified, recoveryUnavailableReason, type RecoveryForm, presentRepairRecords, hasRepairDDL, isTableRepair, mappingError, matchesRepairDisplayFilter, matchingRepairRecords, needsRepairDisplayAttention, repairAttemptKind, repairAttemptStatus, repairCategories, repairCountDifference, repairDisplayErrors, repairDisplayStatuses, repairExecutionStatus, repairKind, repairStatus, repairVerificationStatus, unitCommitted, type RepairCategory, type RepairDisplayRow, type RepairFilter, type RepairFocusTarget, type RepairSummary } from '@/utils/migrationRepair'
+import { bindRepairConnections, cancelRepairAttempt, executeRepair, getRepairAttempt, listRepairAttempts, listRepairs, previewRecovery, previewTableTypeRepairPlan, previewTriggerRepairPlan, saveTriggerRepairPlan, refreshSequenceRepairPlan, refreshIndexRepairPlan, saveRepairDraft, startRecovery, type TableTypeColumn, type TableTypeOperation, type TableTypeRepairPlan, type TriggerRepairPlan, type RepairAttempt, type RepairBinding, type RepairConfig, type RepairObject, type RepairRecord, type RepairUnit, type RecoveryPlan } from '@/api/migrationRepair'
+import { attemptRunning, canEditRepairDDL, canExecuteRepairDDL, canRegenerateTriggerPlan, canRetryMySQLPGTrigger, canRetryMySQLDamengTrigger, canRetryManualTrigger, isMySQLPGTrigger, isMySQLDamengTrigger, isGeneratedMySQLTrigger, isManualPGTrigger, cloneRepairUnits, cloneRepairExecutionUnits, formatRepairHistory, firstRecoveryIssue, qualifiedRepairName as qualified, recoveryUnavailableReason, repairAttemptErrors, showRepairUnitError, type RecoveryForm, presentRepairRecords, hasRepairDDL, isTableRepair, mappingError, matchesRepairDisplayFilter, matchingRepairRecords, needsRepairDisplayAttention, repairAttemptKind, repairAttemptStatus, repairCategories, repairCountDifference, repairDisplayErrors, repairDisplayStatuses, repairExecutionStatus, repairKind, repairStatus, repairVerificationStatus, unitCommitted, type RepairCategory, type RepairDisplayRow, type RepairFilter, type RepairFocusTarget, type RepairSummary } from '@/utils/migrationRepair'
 import TableRecoveryModal from './TableRecoveryModal.vue'
+import MigrationOriginalError from './MigrationOriginalError.vue'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { copyText } from '@/utils/clipboard'
 import { batchIneligibleReason, batchBindingKey, buildRepairBatch, createRepairBatchQueue, type RepairBatchItem } from '@/utils/migrationRepairBatch'
@@ -341,6 +448,23 @@ const editorVisible = ref(false)
 const editing = ref<RepairRecord | null>(null)
 const draftUnits = ref<RepairUnit[]>([])
 const mappingForm = reactive({ values: {} as Record<string, string>, source: '', target: '' })
+const tableTypeMode = ref(false)
+const tableTypeOperation = ref<TableTypeOperation>('create')
+const tableTypeCatalogBlocker = ref('')
+const tableAlterReviewed = ref(false)
+const tableTypeColumns = ref<TableTypeColumn[]>([])
+const tableTypePreviewSection = ref<HTMLElement | null>(null)
+const tableTypeValues = ref<Record<string, string>>({})
+const tableTypeMappings = ref<Record<string, string>>({})
+const tableTypeSearch = ref('')
+const tableTypePage = ref(1)
+const tableTypePageSize = 10
+const tableTypeCandidate = ref<{ plan: TableTypeRepairPlan; signature: string } | null>(null)
+const tableTypeSavedSignature = ref('')
+const tableTypeLoading = ref(false)
+const tableTypeError = ref('')
+const tableTypeCatalogFresh = ref(false)
+const tableTypeReloadObject = ref(false)
 const refreshingIndexPlan = ref(false)
 const indexPlanPending = ref(false)
 const indexPlanMessage = ref('')
@@ -384,6 +508,7 @@ let epoch = 0
 let refreshSerial = 0
 let previewSerial = 0
 let editorSerial = 0
+let tableTypeRequestSerial = 0
 let draftRevision = 0
 let historySerial = 0
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -398,8 +523,66 @@ const xuguViewDeclaration = computed(() => {
   const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`
   return `CREATE OR REPLACE VIEW ${quoted(object.schema)}.${quoted(object.target_name)} AS`
 })
-const repairBindingReady = computed(() => xuguLedger.value ? !!(binding.value?.dst_conn_id && binding.value.target_schema) : !!binding.value?.configured)
+const alteringTable = computed(() => tableTypeOperation.value === 'alter')
+const targetOnlyBinding = computed(() => tableTypeMode.value && alteringTable.value)
+const repairBindingReady = computed(() => xuguLedger.value || targetOnlyBinding.value ? !!(binding.value?.dst_conn_id && binding.value.target_schema) : !!binding.value?.configured)
 const busy = computed(() => job.value?.status === 'running' || !!activeAttempt.value && attemptRunning(activeAttempt.value.status) || submitting.value || batchRunning.value || batchPreparing.value || refreshingSequencePlan.value || refreshingTriggerPlan.value || refreshingIndexPlan.value)
+const xuguTableTypeBinding = computed(() => xuguLedger.value && tableTypeMode.value && !alteringTable.value && job.value?.src_db_type === 'mysql')
+const needsBindingConfig = computed(() => !!binding.value?.legacy && !binding.value.configured &&
+  (!xuguLedger.value ? (!targetOnlyBinding.value || !binding.value.target_schema) : (xuguTableTypeBinding.value && !!bindingForm.src_conn_id)))
+const tableTypeMappingEditable = computed(() => {
+  const object = editing.value?.object
+  return !!object && !alteringTable.value && !xuguLedger.value && !object.native && !object.partition_plan
+})
+const tableTypeReadOnlyReason = computed(() => {
+  const object = editing.value?.object
+  if (object?.table_alter_plan?.status === 'unknown') return '上次类型调整的执行结果未知。请核对当前目标列和执行历史。'
+  return tableTypeCatalogBlocker.value || (alteringTable.value ? object?.table_alter_blocker : object?.table_type_blocker) || ''
+})
+const tableTypeEditAllowed = computed(() => {
+  const object = editing.value?.object
+  if (!object || tableTypeReadOnlyReason.value) return false
+  return alteringTable.value ? !!object.table_alter_editable && object.table_alter_plan?.status !== 'running' : !!object.table_type_editable
+})
+const tableTypeDisabled = computed(() => busy.value || saving.value || tableTypeLoading.value || !tableTypeCatalogFresh.value || !tableTypeEditAllowed.value)
+const tableTypeChanges = computed(() => Object.fromEntries(Object.entries(tableTypeValues.value).flatMap(([column, value]) => value.trim() ? [[column, value.trim()]] : [])))
+const tableTypeMapping = computed(() => tableTypeMappingEditable.value && Object.keys(tableTypeMappings.value).length ? tableTypeMappings.value : undefined)
+const tableTypeMappingError = computed(() => tableTypeMapping.value ? mappingError(tableTypeMapping.value) : '')
+const tableTypeSignature = computed(() => columnTypesSignature(tableTypeOperation.value, tableTypeChanges.value, tableTypeMapping.value))
+const tableTypeFilteredColumns = computed(() => {
+  const search = tableTypeSearch.value.trim().toLowerCase()
+  return tableTypeColumns.value.filter(column => [column.source_name, column.target_name, tableTypeMappings.value[column.source_name]].some(name => name?.toLowerCase().includes(search)))
+})
+const tableTypePageColumns = computed(() => tableTypeFilteredColumns.value.slice((tableTypePage.value - 1) * tableTypePageSize, tableTypePage.value * tableTypePageSize))
+const tableTypePreviewUnits = computed(() => {
+  if (tableTypeCandidate.value) return tableTypeCandidate.value.plan.units
+  const object = editing.value?.object
+  return alteringTable.value ? object?.table_alter_plan?.units || [] : object?.table_type_plan ? object.units : []
+})
+const savedTableTypeDraft = computed(() => alteringTable.value ? editing.value?.object.table_alter_plan?.status === 'draft' : !!editing.value?.object.table_type_plan)
+const tableTypePreviewSignature = computed(() => tableTypeCandidate.value?.signature || tableTypeSavedSignature.value)
+const tableTypeSavedBindingStale = computed(() => {
+  const object = editing.value?.object
+  const saved = (alteringTable.value ? object?.table_alter_plan : object?.table_type_plan)?.binding_version
+  const current = binding.value?.version
+  return savedTableTypeDraft.value && !!saved && !!current && saved !== current
+})
+const tableTypeSavedObjectStale = computed(() => {
+  const saved = editing.value?.object.table_alter_plan?.object_version
+  return alteringTable.value && savedTableTypeDraft.value && !!saved && saved !== editing.value?.version
+})
+const tableTypePreviewStale = computed(() => tableTypePreviewSignature.value !== tableTypeSignature.value || (!tableTypeCandidate.value && (tableTypeSavedBindingStale.value || tableTypeSavedObjectStale.value)))
+const tableTypePreviewNotice = computed(() => {
+  if (!tableTypeEditAllowed.value) return ''
+  const sqlLabel = alteringTable.value ? '调整 SQL' : '建表 SQL'
+  if (!tableTypeCandidate.value && tableTypeSavedBindingStale.value) return `连接绑定已更改，请重新生成${sqlLabel}。`
+  if (!tableTypeCandidate.value && tableTypeSavedObjectStale.value) return '对象修复记录已更新，请重新生成调整 SQL。'
+  if (tableTypePreviewStale.value) return `列设置已更改，请重新生成${sqlLabel}。`
+  if (!tableTypeCandidate.value && alteringTable.value && editing.value?.object.table_alter_plan?.status === 'failed') return '上次调整失败，请根据当前列类型重新生成调整 SQL。'
+  return ''
+})
+const canGenerateTableTypePlan = computed(() => !tableTypeDisabled.value && !!tableTypeColumns.value.length && !!Object.keys(tableTypeChanges.value).length && !tableTypeMappingError.value)
+const canSaveTableTypeDraft = computed(() => !tableTypeDisabled.value && repairBindingReady.value && !!tableTypeCandidate.value?.plan.fingerprint && !tableTypePreviewStale.value)
 const pgTriggerJob = computed(() => job.value?.src_db_type === 'mysql' && ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase'].includes(job.value.dst_db_type))
 const pgTriggerEditor = computed(() => !!editing.value && canEditPGTrigger(editing.value.object))
 const triggerPlanAvailable = computed(() => pgTriggerJob.value && !!editing.value && canRegenerateTriggerPlan(editing.value.object))
@@ -429,7 +612,12 @@ const xuguDraftReady = computed(() => {
 })
 const canExecute = computed(() => {
   const object = editing.value?.object
-  if (!object || busy.value || saving.value || triggerPlanCandidate.value || !repairBindingReady.value || !canExecuteTargetDDL(object)) return false
+  if (!object || busy.value || saving.value || triggerPlanCandidate.value || !repairBindingReady.value) return false
+  if (tableTypeMode.value) {
+    return !tableTypeDisabled.value && !tableTypePreviewStale.value && (savedTableTypeDraft.value || canSaveTableTypeDraft.value) && (!alteringTable.value || tableAlterReviewed.value) &&
+      tableTypePreviewUnits.value.some(unit => unit.selected && unit.sql.trim() && !unitCommitted(unit.status) && !unit.destructive)
+  }
+  if (!canExecuteTargetDDL(object)) return false
   if (xuguLedger.value) return xuguDraftReady.value
   if (mappingError(mappingForm.values)) return false
   if (object.status === 'unknown' && !canRetryManualTrigger(object) && !object.native && !isMySQLDamengTrigger(object)) return false
@@ -439,7 +627,7 @@ const canRetryOriginalPGTrigger = computed(() => pgTriggerEditor.value && canExe
 const historyAvailable = ref(false)
 const displayRecords = computed(() => presentRepairRecords(records.value, attempts.value, props.report, historyAvailable.value))
 const errorDetailRecord = computed(() => displayRecords.value.find(record => record.object.id === errorObjectID.value))
-const visibleRecords = computed(() => displayRecords.value.filter(record => matchesRepairDisplayFilter(record, filter.value, attempts.value) && record.members.some(({ object }) => `${object.schema || ''} ${object.name} ${object.source_name || ''} ${object.target_name} ${object.table || ''} ${object.source_table || ''} ${object.original_error || ''} ${object.error || ''}`.toLowerCase().includes(keyword.value.trim().toLowerCase()))).map(record => {
+const visibleRecords = computed(() => displayRecords.value.filter(record => matchesRepairDisplayFilter(record, filter.value, attempts.value) && record.members.some(({ object }) => `${object.schema || ''} ${object.name} ${object.source_name || ''} ${object.target_name} ${object.table || ''} ${object.source_table || ''} ${object.original_error || ''} ${Object.values(object.original_driver_error || {}).join(' ')} ${object.error || ''}`.toLowerCase().includes(keyword.value.trim().toLowerCase()))).map(record => {
   const batchReason = xuguLedger.value ? '' : batchIneligibleReason(record.object)
   return { ...record, key: record.object.id, errors: repairDisplayErrors(record), difference: repairCountDifference(record), batchReason, disabled: busy.value || loading.value || !!batchReason }
 }))
@@ -529,7 +717,7 @@ async function prepareBatch() {
 function receiveAttempt(attempt: RepairAttempt) {
   activeAttempt.value = attempt
   attempts.value = [attempt, ...attempts.value.filter(item => item.id !== attempt.id)]
-  if (unitCommitted(attempt.status) && editing.value?.object.id === attempt.object_id) editorVisible.value = false
+  if (attempt.kind !== 'table_type_alter' && unitCommitted(attempt.status) && editing.value?.object.id === attempt.object_id) editorVisible.value = false
   // A stopped queue may still have a server-side attempt. Refresh its result without resuming it.
   if (!batchRunning.value) batchItems.value = batchItems.value.map(item => {
     if (item.attemptID !== attempt.id) return item
@@ -556,7 +744,7 @@ async function confirmBatch() {
       return { list: data.data, jobRunning: detail.data.status === 'running' }
     },
     save: async (objectID, record) => {
-      if (record.object.manual_sql || record.object.manual_trigger && !record.object.requires_review) return record
+      if (record.object.table_type_plan || record.object.manual_sql || record.object.manual_trigger && !record.object.requires_review) return record
       if (!record.object.manual_trigger && (isGeneratedMySQLTrigger(record.object) || record.object.native)) return record
       const manual = record.object.manual_trigger
       const units = manual ? [{ id: record.object.units.find(unit => unit.sql === manual.sql)?.id || 'manual-trigger', sql: manual.sql, original_sql: '', status: 'pending', selected: true, destructive: false }] : cloneRepairUnits(record.object.units)
@@ -653,7 +841,15 @@ async function pollAttempt(attemptID: string, scope = epoch, id = props.jobID) {
       await refresh()
       if (current(scope, id) && editorVisible.value && editing.value?.object.id === attempt.object_id) {
         const saved = records.value.find(record => record.object.id === attempt.object_id)
-        if (saved) { editing.value = saved; draftUnits.value = editableDraftUnits(saved.object) }
+        if (saved) {
+          editing.value = saved
+          if (attempt.kind === 'table_type_alter' && tableTypeMode.value) {
+            resetTableTypeEditor(saved.object)
+            await refreshTableTypePlan()
+          } else {
+            draftUnits.value = editableDraftUnits(saved.object)
+          }
+        }
       }
     }
   } catch (e) { if (current(scope, id) && serial === pollSerial && !batchRunning.value) { error.value = `进度暂时无法获取：${errorText(e)}。不会重新提交执行。`; timer = setTimeout(() => void pollAttempt(attemptID, scope, id), 5000) } }
@@ -674,19 +870,238 @@ function openEditor(record: RepairRecord) {
   sequencePlanPending.value = false; sequencePlanMessage.value = ''; refreshingSequencePlan.value = false
   indexPlanPending.value = false; indexPlanMessage.value = ''; refreshingIndexPlan.value = false
   clearTriggerPlan()
-  draftUnits.value = editableDraftUnits(record.object)
+  resetTableTypeEditor(record.object)
+  const manualDraft = record.object.table_type_manual_draft
+  draftUnits.value = editableDraftUnits(manualDraft ? { ...record.object, units: manualDraft.units, manual_sql: true } : record.object)
   if (!xuguLedger.value && canEditTargetDDL(record.object) && !draftUnits.value.length && !hasRepairDDL(record.object) && !unitCommitted(record.object.status) && record.object.status !== 'unknown') addUnit()
   mappingForm.values = {}
   if (!xuguLedger.value) {
-    mappingForm.values = { ...(record.object.column_mapping || {}) }
+    mappingForm.values = { ...(manualDraft?.column_mapping || record.object.column_mapping || {}) }
     for (const column of record.object.source_columns || record.object.columns || []) {
       if (!mappingForm.values[column.Name]) mappingForm.values[column.Name] = job.value?.lower_case_names ? column.Name.toLowerCase() : column.Name
     }
   }
   mappingForm.source = ''; mappingForm.target = ''
   editorVisible.value = true
+  if (tableTypeMode.value) void refreshTableTypePlan()
+}
+function resetTableTypeEditor(object?: RepairObject) {
+  tableTypeRequestSerial++
+  tableTypeMode.value = !!object && tableTypeEditorAvailable(object) && (!object.manual_sql || !!(object.table_type_plan || object.table_alter_plan) || tableTypeOutcomeUnknown(object))
+  tableTypeOperation.value = object && (object.table_alter_plan || !object.table_type_editable) ? 'alter' : 'create'
+  tableTypeCatalogBlocker.value = ''
+  tableTypeColumns.value = []
+  tableTypeValues.value = Object.assign(Object.create(null), savedColumnTypes(object, tableTypeOperation.value))
+  tableTypeMappings.value = { ...object?.column_mapping }
+  tableTypeSearch.value = ''
+  tableTypePage.value = 1
+  tableTypeSavedSignature.value = ''
+  tableTypeLoading.value = false
+  tableTypeError.value = ''
+  invalidateTableTypeCatalog()
+}
+function invalidateTableTypeCatalog(reloadObject = false) {
+  tableTypeCatalogFresh.value = false
+  tableTypeReloadObject.value = reloadObject
+  tableTypeCandidate.value = null
+  tableAlterReviewed.value = false
+}
+function tableTypeEditorAvailable(object: RepairObject) {
+  return !!(object.table_type_editable || object.table_alter_editable || object.table_alter_plan || tableTypeOutcomeUnknown(object))
+}
+function tableTypeOutcomeUnknown(object: RepairObject) {
+  if (object.table_alter_plan?.status === 'unknown') return true
+  return !!object.table_alter_blocker && [object.status, ...(object.units || []).map(unit => unit.status)]
+    .some(status => ['unknown', 'unverified', 'needs_verification'].includes(status))
+}
+function recoveryBlockedByAlter(object: RepairObject) {
+  return object.table_alter_plan?.status === 'running' || object.table_alter_plan?.status === 'unknown'
+}
+function tableTypeEntryLabel(object: RepairObject) {
+  if (tableTypeOutcomeUnknown(object)) return '查看目标列'
+  if (object.table_alter_plan) return '调整列类型'
+  if (object.table_type_editable) return object.table_alter_editable ? '修复列类型' : '修复建表'
+  return '调整列类型'
+}
+function tableTypeColumnKey(column: TableTypeColumn) {
+  return alteringTable.value ? column.target_name : column.source_name
+}
+function savedColumnTypes(object: RepairObject | undefined, operation: TableTypeOperation) {
+  return operation === 'alter'
+    ? (object?.table_alter_plan?.status !== 'succeeded' ? object?.table_alter_plan?.column_types : undefined)
+    : object?.table_type_plan?.column_types
+}
+function columnTypesSignature(operation: TableTypeOperation, types?: Record<string, string>, mapping?: Record<string, string>) {
+  return JSON.stringify([operation, Object.entries(types || {}).sort(), Object.entries(mapping || {}).sort()])
+}
+function selectTableTypeMode(enabled: boolean) {
+  if (!editing.value || !tableTypeEditorAvailable(editing.value.object) || busy.value || saving.value || tableTypeMode.value === enabled ||
+    (!enabled && tableTypeOutcomeUnknown(editing.value.object))) return
+  tableTypeRequestSerial++
+  tableTypeLoading.value = false
+  tableTypeMode.value = enabled
+  if (enabled && !tableTypeCatalogFresh.value) void retryTableTypeCatalog()
+}
+async function retryTableTypeCatalog() {
+  if (!tableTypeReloadObject.value) return refreshTableTypePlan()
+  const record = editing.value
+  if (!record || tableTypeLoading.value || saving.value || busy.value) return
+  const scope = epoch, id = props.jobID, editor = editorSerial, serial = ++tableTypeRequestSerial
+  const active = () => current(scope, id) && editor === editorSerial && serial === tableTypeRequestSerial
+  tableTypeLoading.value = true
+  try {
+    const { data } = await listRepairs(id)
+    if (!active()) return
+    const saved = data.objects?.find(item => item.object.id === record.object.id)
+    if (!saved) {
+      tableTypeError.value = '此修复对象已不存在。请关闭弹窗并刷新对象修复列表。'
+      return
+    }
+    binding.value = data.binding
+    replaceRecord(saved)
+    openEditor(saved)
+    if (!tableTypeMode.value && tableTypeEditorAvailable(saved.object)) selectTableTypeMode(true)
+  } catch (e) {
+    if (active()) showTableTypeRequestError(e, 'catalog')
+  } finally {
+    if (active()) tableTypeLoading.value = false
+  }
+}
+function showTableTypeRequestError(e: unknown, action: 'catalog' | 'generate' | 'save' | 'execute') {
+  const request = e as { code?: string; message?: string; response?: { status?: number; data?: { error?: string } } }
+  const status = request?.response?.status
+  if (status === 409 || status === 404) {
+    invalidateTableTypeCatalog(true)
+    tableTypeError.value = '修复对象或连接版本已变化。请重新加载修复对象并核对草稿。'
+    return
+  }
+  const timedOut = request?.code === 'ECONNABORTED' || request?.code === 'ETIMEDOUT' ||
+    status === 408 || status === 504 || /^timeout of \d+ms exceeded$/i.test(request?.message || '')
+  if (timedOut) {
+    if (action === 'save') invalidateTableTypeCatalog(true)
+    const stageError = status === 504 && typeof request.response?.data?.error === 'string' ? request.response.data.error.trim() : ''
+    tableTypeError.value = {
+      catalog: `${stageError || '读取列类型超时。请重试。'} 若仍超时，请核对迁移连接和数据库响应。`,
+      generate: stageError || '生成 SQL 超时。请重试生成，或核对迁移连接和数据库响应。',
+      save: '保存草稿超时。请重新加载修复对象，核对草稿是否已保存。',
+      execute: '执行请求超时。请查看执行历史核对提交结果。',
+    }[action]
+    return
+  }
+  if (/请重新读取列定义|目标表不存在/.test(request?.response?.data?.error || '')) invalidateTableTypeCatalog()
+  tableTypeError.value = errorText(e)
+}
+async function refreshTableTypePlan(generate = false) {
+  const record = editing.value
+  if (!record || !tableTypeEditorAvailable(record.object) || !tableTypeMode.value || tableTypeLoading.value || saving.value || job.value?.status === 'running' ||
+    (generate && !canGenerateTableTypePlan.value)) return
+  const scope = epoch, id = props.jobID, serial = ++tableTypeRequestSerial, editor = editorSerial, signature = tableTypeSignature.value
+  const version = record.version
+  const active = () => current(scope, id) && serial === tableTypeRequestSerial && editor === editorSerial
+  const mapping = tableTypeMapping.value
+  tableTypeError.value = ''
+  tableTypeLoading.value = true
+  if (!generate) invalidateTableTypeCatalog()
+  try {
+    const { data: plan } = await previewTableTypeRepairPlan(id, record.object.id, {
+      version,
+      ...(generate ? {
+        ...(alteringTable.value ? { operation: 'alter' as const } : {}),
+        ...(mapping ? { column_mapping: { ...mapping } } : {}),
+        column_types: { ...tableTypeChanges.value },
+      } : {}),
+    })
+    if (!active()) return
+    if (editing.value?.version !== version || plan.version !== version) {
+      showTableTypeRequestError({ response: { status: 409 } }, 'catalog')
+      return
+    }
+    if (generate && signature !== tableTypeSignature.value) return
+    if (generate) {
+      if (plan.operation && plan.operation !== tableTypeOperation.value) {
+        invalidateTableTypeCatalog()
+        tableTypeError.value = '目标表状态已变化。请重新读取列类型。'
+        return
+      }
+      if (!plan.fingerprint || !plan.units?.length) {
+        tableTypeError.value = plan.blocker || (alteringTable.value ? '没有生成可执行的调整 SQL。' : '没有生成可执行的建表 SQL。')
+        return
+      }
+      tableAlterReviewed.value = false
+      tableTypeCandidate.value = { plan, signature }
+      await nextTick()
+      if (active()) {
+        tableTypePreviewSection.value?.focus({ preventScroll: true })
+        tableTypePreviewSection.value?.scrollIntoView({ block: 'start' })
+      }
+    } else {
+      const operation = plan.operation || tableTypeOperation.value
+      const previous = operation === tableTypeOperation.value ? tableTypeColumns.value : []
+      if (operation !== tableTypeOperation.value) {
+        tableTypeOperation.value = operation
+        tableTypeValues.value = Object.assign(Object.create(null), savedColumnTypes(record.object, operation))
+      }
+      tableTypeCatalogBlocker.value = plan.blocker || ''
+      tableTypeColumns.value = plan.columns || []
+      let savedMapping: Record<string, string> | undefined
+      if (tableTypeMappingEditable.value) {
+        const previousMapping = new Map(previous.map(column => [column.source_name, column.target_name]))
+        const current = tableTypeMappings.value
+        savedMapping = Object.fromEntries(tableTypeColumns.value.map(column => [column.source_name, column.target_name]))
+        tableTypeMappings.value = Object.fromEntries(Object.entries(savedMapping).map(([name, target]) =>
+          [name, previousMapping.has(name) && current[name] !== previousMapping.get(name) ? current[name] : target]))
+      }
+      if (tableTypeColumns.value.length) {
+        const names = new Set(tableTypeColumns.value.map(tableTypeColumnKey))
+        let removed = false
+        for (const name of Object.keys(tableTypeValues.value)) {
+          if (names.has(name)) continue
+          removed ||= !!tableTypeValues.value[name].trim()
+          delete tableTypeValues.value[name]
+        }
+        if (removed) tableTypeError.value = '部分列已不存在。请核对当前列类型和剩余修改。'
+      }
+      tableTypeCatalogFresh.value = !!tableTypeColumns.value.length
+      tableTypeSavedSignature.value = columnTypesSignature(operation, savedColumnTypes(record.object, operation), savedMapping)
+    }
+  } catch (e) {
+    if (active()) showTableTypeRequestError(e, generate ? 'generate' : 'catalog')
+  } finally {
+    if (active()) tableTypeLoading.value = false
+  }
+}
+async function saveTableTypeDraft(options: { silent?: boolean } = {}) {
+  const record = editing.value, candidate = tableTypeCandidate.value
+  if (batchRunning.value || batchPreparing.value || saving.value || (!options.silent && !canSaveTableTypeDraft.value) || !tableTypeMode.value || !repairBindingReady.value ||
+    !record || !tableTypeEditAllowed.value || !tableTypeCatalogFresh.value || !candidate?.plan.fingerprint || tableTypePreviewStale.value) return false
+  const scope = epoch, id = props.jobID, serial = editorSerial
+  const signature = tableTypeSignature.value, mapping = tableTypeMapping.value
+  saving.value = true
+  tableTypeError.value = ''
+  try {
+    const { data: saved } = await saveRepairDraft(id, record.object.id, {
+      mode: 'table_types', version: record.version, reviewed: true,
+      ...(alteringTable.value ? { operation: 'alter' as const } : {}),
+      ...(mapping ? { column_mapping: { ...mapping } } : {}),
+      column_types: { ...tableTypeChanges.value }, plan_fingerprint: candidate.plan.fingerprint,
+    })
+    if (!current(scope, id) || serial !== editorSerial) return false
+    replaceRecord(saved)
+    editing.value = saved
+    tableTypeCandidate.value = null
+    tableTypeSavedSignature.value = signature
+    if (signature !== tableTypeSignature.value) return false
+    if (!options.silent) Message.success(alteringTable.value ? '列类型调整草稿已保存' : '建表草稿已保存')
+    return true
+  } catch (e) {
+    if (current(scope, id) && serial === editorSerial) showTableTypeRequestError(e, 'save')
+    return false
+  } finally {
+    if (current(scope, id)) saving.value = false
+  }
 }
 function canEditTargetDDL(object: RepairObject): boolean {
+  if (object.table_type_plan && (object.native || object.partition_plan)) return false
   if (!xuguLedger.value) return canEditRepairDDL(object)
   const uncertain = (status: string) => ['unknown', 'unverified', 'needs_verification', 'running', 'queued', 'cancelling'].includes(status)
   return object.xugu_manual_ddl_editable === true && !unitCommitted(object.status) && !uncertain(object.status) && !object.units?.some(unit => uncertain(unit.status))
@@ -734,8 +1149,13 @@ async function copyUnitSQL(sql: string) {
     Message.error('复制 SQL 失败')
   }
 }
+async function copyRepairError(text: string) {
+  try { await copyText(text); Message.success('报错已复制') }
+  catch { Message.error('复制报错失败') }
+}
 function closeEditor() {
   editorSerial++; editing.value = null; draftUnits.value = []
+  resetTableTypeEditor()
   sequencePlanPending.value = false; sequencePlanMessage.value = ''; refreshingSequencePlan.value = false
   indexPlanPending.value = false; indexPlanMessage.value = ''; refreshingIndexPlan.value = false
   clearTriggerPlan()
@@ -780,6 +1200,8 @@ async function saveDraft(options: { silent?: boolean } = {}): Promise<boolean> {
     replaceRecord(saved); editing.value = saved
     if (draftRevision !== revision) { Message.info('已保存提交时的草稿，当前新修改仍保留，请再次保存'); return false }
     draftUnits.value = editableDraftUnits(saved.object)
+    tableTypeCandidate.value = null
+    tableTypeSavedSignature.value = ''
     sequencePlanPending.value = false; sequencePlanMessage.value = ''
     indexPlanPending.value = false; indexPlanMessage.value = ''
     mappingForm.values = xuguLedger.value ? {} : { ...(saved.object.column_mapping || {}) }
@@ -848,13 +1270,16 @@ async function saveTriggerPlan(): Promise<boolean> {
 }
 async function prepareExecute(retryOriginal = false) {
   if (!canExecute.value || !editing.value || retryOriginal && !canRetryOriginalPGTrigger.value) return
-  if (draftUnits.value.some(unit => unit.selected && !unit.sql.trim())) { Message.error('选中的执行单元不能为空'); return }
+  const structured = tableTypeMode.value
+  if (!structured && draftUnits.value.some(unit => unit.selected && !unit.sql.trim())) { Message.error('选中的执行单元不能为空'); return }
   const scope = epoch, id = props.jobID, serial = editorSerial, objectID = editing.value.object.id
-  const signature = () => JSON.stringify([draftUnits.value.map(unit => [unit.id, unit.sql, unit.selected]), mappingForm.values])
+  const signature = () => structured ? JSON.stringify(['table_types', tableTypeSignature.value]) : JSON.stringify([draftUnits.value.map(unit => [unit.id, unit.sql, unit.selected]), mappingForm.values])
   const samePending = pendingExecution?.jobID === id && pendingExecution.objectID === objectID && pendingExecution.version === editing.value.version && pendingExecution.signature === signature() && pendingExecution.retryOriginal === retryOriginal
   submitting.value = true
   try {
-    if (retryOriginal) {
+    if (structured) {
+      if (!samePending && tableTypeCandidate.value && !await saveTableTypeDraft({ silent: true })) return
+    } else if (retryOriginal) {
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
     } else if (canEditTargetDDL(editing.value.object)) {
       if (!samePending && !await saveDraft({ silent: true })) return
@@ -871,7 +1296,7 @@ async function prepareExecute(retryOriginal = false) {
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
     }
     if (!current(scope, id) || serial !== editorSerial || !editing.value || editing.value.object.id !== objectID) return
-    executionSnapshot.value = draftUnits.value.filter(unit => unit.selected && !unitCommitted(unit.status) && !unit.destructive).map(unit => ({ ...unit }))
+    executionSnapshot.value = (structured ? tableTypePreviewUnits.value : draftUnits.value).filter(unit => unit.selected && !unitCommitted(unit.status) && !unit.destructive).map(unit => ({ ...unit }))
     executeVersion.value = editing.value.version
     if (!samePending) pendingExecution = { jobID: id, objectID, version: executeVersion.value, signature: signature(), key: newKey(), retryOriginal }
     executionKey.value = pendingExecution!.key
@@ -880,14 +1305,20 @@ async function prepareExecute(retryOriginal = false) {
 }
 async function confirmExecute() {
   if (batchRunning.value || batchPreparing.value || !editing.value || !submitting.value || !executionKey.value) return
-  if (xuguLedger.value && (!canEditTargetDDL(editing.value.object) || !xuguDraftReady.value)) return
-  const scope = epoch, id = props.jobID, objectID = editing.value.object.id
+  if (xuguLedger.value && !tableTypeMode.value && (!canEditTargetDDL(editing.value.object) || !xuguDraftReady.value)) return
+  const scope = epoch, id = props.jobID, objectID = editing.value.object.id, editor = editorSerial
+  const alter = tableTypeMode.value && alteringTable.value
+  if (alter && !tableAlterReviewed.value) return
   try {
-    const attempt = (await executeRepair(id, objectID, { version: executeVersion.value, request_id: executionKey.value, confirmed: true })).data
+    const attempt = (await executeRepair(id, objectID, { version: executeVersion.value, request_id: executionKey.value, confirmed: true, ...(alter ? { operation: 'alter' as const } : {}) })).data
     if (!current(scope, id)) return
     pendingExecution = null; receiveAttempt(attempt)
     await pollAttempt(attempt.id, scope, id)
-  } catch (e) { if (current(scope, id)) showError(e) }
+  } catch (e) {
+    if (!current(scope, id)) return
+    if (tableTypeMode.value && editor === editorSerial) showTableTypeRequestError(e, 'execute')
+    else showError(e)
+  }
 }
 async function openBinding() {
   if (busy.value || batchPreviewVisible.value) return
@@ -913,16 +1344,37 @@ function selectSourceConnection(value: unknown) {
 }
 async function saveBinding() {
   if (busy.value || saving.value || batchPreviewVisible.value) return
-  const needsConfig = !xuguLedger.value && binding.value?.legacy && !binding.value.configured
+  const needsConfig = needsBindingConfig.value
   if (needsConfig && !bindingForm.config.Content) { Message.error('请选择原任务的迁移内容'); return }
   const scope = epoch, id = props.jobID
+  let reloadTableType = false
   saving.value = true
   try {
-    await bindRepairConnections(id, { src_conn_id: xuguLedger.value ? 0 : bindingForm.src_conn_id || 0, dst_conn_id: bindingForm.dst_conn_id || 0, ...(needsConfig ? { source_database: bindingForm.source_database, source_schema: bindingForm.source_schema, config: bindingForm.config } : {}) })
+    await bindRepairConnections(id, {
+      src_conn_id: !xuguLedger.value || xuguTableTypeBinding.value ? bindingForm.src_conn_id || 0 : 0,
+      dst_conn_id: bindingForm.dst_conn_id || 0,
+      ...(needsConfig ? { config: bindingForm.config, ...(!xuguLedger.value ? { source_database: bindingForm.source_database, source_schema: bindingForm.source_schema } : {}) } : {}),
+    })
     if (!current(scope, id)) return
-    bindingVisible.value = false; invalidatePreview(); await refresh(); Message.success(xuguLedger.value ? '原目标连接已核验' : '连接与配置已核验')
+    bindingVisible.value = false; invalidatePreview(); await refresh()
+    if (!current(scope, id)) return
+    if (tableTypeMode.value && editing.value) {
+      const fresh = records.value.find(record => record.object.id === editing.value?.object.id)
+      if (fresh) editing.value = fresh
+      tableTypeRequestSerial++
+      tableTypeLoading.value = false
+      tableTypeCandidate.value = null
+      tableTypeSavedSignature.value = ''
+      reloadTableType = true
+    }
+    Message.success(xuguLedger.value && !xuguTableTypeBinding.value ? '原目标连接已核验' : '连接与配置已核验')
   } catch (e) { if (current(scope, id)) showError(e) }
-  finally { if (current(scope, id)) saving.value = false }
+  finally {
+    if (current(scope, id)) {
+      saving.value = false
+      if (reloadTableType) void refreshTableTypePlan()
+    }
+  }
 }
 function invalidatePreview() {
   previewSerial++
@@ -939,7 +1391,7 @@ function closeRecovery() {
   invalidatePreview()
 }
 function openRecovery(record: RepairRecord) {
-  if (xuguLedger.value || batchRunning.value || batchPreparing.value || batchPreviewVisible.value) return
+  if (xuguLedger.value || batchRunning.value || batchPreparing.value || batchPreviewVisible.value || recoveryBlockedByAlter(record.object)) return
   returnToRecovery.value = false
   invalidatePreview(); recoveryObject.value = record
   recoveryForm.mapping = { ...(record.object.column_mapping || {}) }
@@ -1029,6 +1481,14 @@ watch(() => visibleRecords.value.length, length => { page.value = Math.min(page.
 watch([draftUnits, () => mappingForm.values], () => {
   draftRevision++
 }, { deep: true, flush: 'sync' })
+watch(tableTypeSearch, () => { tableTypePage.value = 1 })
+watch(() => tableTypeFilteredColumns.value.length, length => {
+  tableTypePage.value = Math.min(tableTypePage.value, Math.max(1, Math.ceil(length / tableTypePageSize)))
+})
+watch(tableTypeSignature, () => {
+  tableAlterReviewed.value = false
+  if (!tableTypeLoading.value && !saving.value) tableTypeError.value = ''
+}, { flush: 'sync' })
 watch(() => props.jobID, () => {
   disposeBatch(); stopAttemptPolling()
   epoch++; refreshSerial++; previewSerial++; editorSerial++; historySerial++
@@ -1042,6 +1502,7 @@ watch(() => props.jobID, () => {
   sequencePlanPending.value = false; sequencePlanMessage.value = ''; refreshingSequencePlan.value = false
   indexPlanPending.value = false; indexPlanMessage.value = ''; refreshingIndexPlan.value = false
   clearTriggerPlan()
+  resetTableTypeEditor()
   mappingForm.values = {}; mappingForm.source = ''; mappingForm.target = ''
   returnToRecovery.value = false; editing.value = null; recoveryObject.value = null; draftUnits.value = []; recoveryPlan.value = null
   void refresh()
@@ -1101,6 +1562,7 @@ onUnmounted(() => {
 .repair-statuses { display: flex; align-items: center; flex-wrap: nowrap; gap: 12px; white-space: nowrap; }
 .repair-status-line { display: flex; align-items: center; flex-shrink: 0; gap: 4px; white-space: nowrap; }
 .repair-status-label { flex-shrink: 0; font-size: 12px; color: var(--color-text-3); }
+.repair-alter-status { display: flex; gap: 5px; align-items: center; margin-top: 4px; }
 .repair-status-line :deep(.arco-tag) { height: auto; min-height: 20px; padding: 0 6px; font-size: 12px; line-height: 20px; white-space: nowrap; overflow-wrap: normal; }
 .error-text { color: var(--color-danger-6); overflow-wrap: anywhere; white-space: pre-wrap; }
 .repair-error-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -1143,6 +1605,49 @@ onUnmounted(() => {
 .modal-actions { justify-content: flex-end; margin-top: 18px; }
 .repair-editor-footer { display: flex; flex-direction: column; gap: 12px; text-align: left; }
 .repair-editor-footer .modal-actions { margin-top: 0; }
+.repair-original-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+.table-type-route { color: var(--color-text-2); }
+.table-type-preview:focus-visible { outline: 2px solid rgb(var(--primary-6)); outline-offset: -2px; }
+.repair-mode-picker { display: flex; gap: 4px; width: fit-content; margin-top: 16px; padding: 3px; border-radius: 6px; background: var(--color-fill-2); }
+.table-type-editor, .table-type-preview { margin: 16px 0; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-2); overflow: hidden; }
+.table-type-header, .table-type-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
+.table-type-header h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.table-type-header p { margin: 4px 0 0; line-height: 1.5; }
+.table-type-search { width: min(180px, 100%); }
+.table-type-feedback { margin: 0 14px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.table-type-retry { display: flex; flex-wrap: wrap; gap: 8px; }
+.table-type-empty { padding: 12px 14px; text-align: center; }
+.table-type-feedback.table-type-empty { margin-bottom: 0; display: flex; justify-content: center; align-items: center; gap: 8px; flex-wrap: wrap; }
+.table-type-grid { max-height: min(390px, 43dvh); overflow: auto; }
+.table-type-grid:focus-visible { outline: 2px solid rgb(var(--primary-6)); outline-offset: -2px; }
+.table-type-grid table { width: 100%; min-width: 560px; border-spacing: 0; table-layout: fixed; font-size: 13px; }
+.table-type-grid th, .table-type-grid td { padding: 6px 12px; text-align: left; overflow-wrap: anywhere; }
+.table-type-grid thead th { position: sticky; top: 0; z-index: 1; padding: 8px 12px; background: var(--color-fill-1); color: var(--color-text-2); font-size: 12px; font-weight: 500; }
+.table-type-grid thead th:last-child { width: 32%; }
+.table-type-grid tbody th { font-weight: 500; }
+.table-type-grid tbody :is(th, td) { border-bottom: 1px solid var(--color-border-1); }
+.table-type-grid tbody tr.type-changed { background: var(--color-primary-light-1); }
+.table-type-source { display: block; margin-top: 2px; }
+.applied-table-type { display: inline-block; margin-left: 6px; font: 11px/18px var(--font-sans, sans-serif); color: rgb(var(--green-7)); }
+.table-type-control, .table-type-counts { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; }
+.table-type-control :deep(.arco-input-wrapper) { min-width: 0; }
+.table-type-control :deep(.arco-input) { font-family: var(--font-mono, monospace); }
+.table-type-control :deep(.arco-btn) { flex: 0 0 auto; }
+.table-type-step { border-top: 1px solid var(--color-border-1); }
+.table-type-step summary { padding: 8px 14px; cursor: pointer; }
+.table-type-step summary :deep(.arco-tag) { margin-left: 6px; }
+.table-type-step pre { margin: 0 12px 12px; }
+.table-type-step p { padding: 0 14px; }
+@media (max-width: 680px) {
+  .table-type-grid { max-height: none; }
+  .table-type-grid table, .table-type-grid tbody { display: block; min-width: 0; }
+  .table-type-grid thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .table-type-grid tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px 12px; padding: 10px 14px; border-bottom: 1px solid var(--color-border-1); }
+  .table-type-grid tbody :is(th, td) { min-width: 0; padding: 0; border: 0; }
+  .table-type-grid [data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; color: var(--color-text-3); font-size: 11px; font-weight: 400; }
+  .table-type-grid .table-type-empty { grid-column: 1 / -1; padding: 6px 0; }
+  .table-type-control { flex-wrap: wrap; gap: 2px; }
+}
 .editor-mapping { margin-top: 16px; }
 .mapping-list { width: 100%; display: grid; gap: 8px; }
 .mapping-row { display: grid; grid-template-columns: minmax(100px, 1fr) 20px minmax(120px, 1fr); gap: 8px; align-items: center; }

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/typemap"
 )
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -86,6 +87,30 @@ func PGMySQLValue(v any, c source.ColumnInfo) (any, error) {
 		rat, ok := new(big.Rat).SetString(s)
 		if !ok {
 			return nil, fmt.Errorf("非有限或非法 NUMERIC")
+		}
+		if integer := typemap.PGMySQLNumericInteger(c); integer != "" {
+			if !rat.IsInt() {
+				return nil, fmt.Errorf("不能将含小数的 NUMERIC 写入 %s", integer)
+			}
+			bits := 64
+			if integer == "INT" {
+				bits = 32
+			}
+			text := rat.Num().String()
+			n, err := strconv.ParseInt(text, 10, bits)
+			if err != nil {
+				return nil, fmt.Errorf("数值超出有符号 %s 范围", integer)
+			}
+			if c.Precision > 0 && c.Scale <= 0 {
+				digits := strings.TrimPrefix(text, "-")
+				if int64(len(digits)) > c.Precision-c.Scale {
+					return nil, fmt.Errorf("数值超出源 NUMERIC(%d,%d) 声明范围", c.Precision, c.Scale)
+				}
+				if n != 0 && int64(len(digits)-len(strings.TrimRight(digits, "0"))) < -c.Scale {
+					return nil, fmt.Errorf("源 NUMERIC(%d,%d) 需要舍入，无法保留该原始数值", c.Precision, c.Scale)
+				}
+			}
+			return n, nil
 		}
 		factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(c.Scale), nil)
 		scaled := new(big.Rat).Mul(rat, new(big.Rat).SetInt(factor))

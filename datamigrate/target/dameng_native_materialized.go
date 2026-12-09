@@ -37,7 +37,7 @@ func (w *DaMengNativeWriter) RebaseDamengNativeMaterialized(ctx context.Context,
 		err = fmt.Errorf("物化视图 %s 初始化前快照核验失败，未执行 REFRESH: %w", object.Name, err)
 		return errors.Join(err, repair.Observe(ctx, statement, "failed", err))
 	}
-	if _, err = conn.ExecContext(ctx, statement); err != nil {
+	if _, err = executeTargetSQL(ctx, conn, statement); err != nil {
 		return errors.Join(err, repair.Observe(ctx, statement, repairErrorStatus(err), err))
 	}
 	// A successful Exec does not complete the ledger step until the postcondition
