@@ -15,11 +15,16 @@ import (
 // MySQL migration plan. Nil Tables or ViewDefinitions select all of that kind.
 // ViewIdentities also includes the named views for validating saved exclusions.
 type PGMySQLSnapshotOptions struct {
-	Tables          []string
-	Strict          bool
-	ReadTriggers    bool
-	ViewDefinitions []string
-	ViewIdentities  []string
+	Tables                []string
+	Strict                bool
+	ReadTriggers          bool
+	ViewDefinitions       []string
+	ViewIdentities        []string
+	ScopeTableMetadata    bool
+	DataOnly              bool
+	ReadSecondaryIndexes  bool
+	ReadChecks            bool
+	TriggerIdentityTables []string
 }
 
 func (r *PostgresReader) ReadPGMySQLSnapshot(ctx context.Context, options PGMySQLSnapshotOptions) (*PGSnapshot, error) {
@@ -44,16 +49,25 @@ func (r *PostgresReader) ReadPGMySQLSnapshot(ctx context.Context, options PGMySQ
 
 func (r *PostgresReader) readPGMySQLSnapshotObjects(ctx context.Context, snap *PGSnapshot, options PGMySQLSnapshotOptions) error {
 	if options.ReadTriggers {
-		if err := r.readPGMySQLTriggerIdentities(ctx, snap); err != nil {
+		var tables []string
+		if options.ScopeTableMetadata && options.Tables != nil {
+			tables = slices.Clone(options.Tables)
+			if options.DataOnly {
+				tables = tables[:0]
+			}
+			tables = append(tables, options.TriggerIdentityTables...)
+		}
+		if err := r.readPGMySQLTriggerIdentities(ctx, snap, tables); err != nil {
 			return fmt.Errorf("读取源库触发器名称: %w", err)
 		}
 	}
 	return r.readPGMySQLViews(ctx, snap, options)
 }
 
-func (r *PostgresReader) readPGMySQLTriggerIdentities(ctx context.Context, snap *PGSnapshot) error {
+func (r *PostgresReader) readPGMySQLTriggerIdentities(ctx context.Context, snap *PGSnapshot, tables []string) error {
 	query := `SELECT t.relname,g.tgname FROM ` + r.qcat("pg_trigger") + ` g JOIN ` + r.qcat("pg_class") + ` t ON t.oid=g.tgrelid JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND NOT g.tgisinternal ORDER BY t.relname,g.tgname`
-	rows, err := r.db.QueryContext(ctx, query, r.schema)
+	query, args := r.pgTableMetadataQuery(query, "t.relname", tables)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

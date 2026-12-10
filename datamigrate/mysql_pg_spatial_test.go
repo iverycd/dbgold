@@ -89,6 +89,8 @@ func TestMySQLSpatialDataOnlyChecksBeforeCopy(t *testing.T) {
 	require.Equal(t, 2, r.Data.Success)
 	require.Equal(t, 1, r.Data.Failed)
 	require.Equal(t, "preflight", r.Data.Items[0].Stage)
+	require.Zero(t, w.prepares)
+	require.Equal(t, 1, w.inspections)
 }
 
 func TestMySQLSpatialGISTFailureDoesNotBlockData(t *testing.T) {

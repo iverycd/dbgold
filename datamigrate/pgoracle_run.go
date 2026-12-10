@@ -30,7 +30,7 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		}
 	}()
 	m.log.Info("=== PG 内核 → Oracle：只读结构预检；复制阶段逐值严格校验 ===")
-	p := m.PreflightPGOracle(ctx)
+	p := m.planPGOracle(ctx, true)
 	report.PGOraclePreflight = p
 	for _, o := range p.Objects {
 		if o.Object.Kind == "trigger" {
@@ -46,6 +46,8 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		if issue.Severity == "warning" {
 			m.log.Warnf("%s: %s", issue.Object.Name, issue.Reason)
 			report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: issue.Object.Table, Reason: issue.Reason, Count: 1})
+		} else if issue.Severity == "error" && !p.CanStart {
+			m.log.Errorf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
 		}
 	}
 	if m.cfg.CaptureRepair {
@@ -56,6 +58,9 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 			m.stopMigrationTask(ctx, err)
 			return report
 		}
+	}
+	if !p.CanStart && len(p.tables) == 0 && len(p.Objects) == 0 {
+		return report
 	}
 	m.logPreparationComplete(ctx)
 	columns := map[string][]source.ColumnInfo{}
@@ -77,7 +82,25 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 	objects := slices.Clone(p.Objects)
 	p.createdTables = map[string]bool{}
 	order := map[string]int{"table": 0, "index": 1, "check": 1, "sequence": 2, "foreign_key": 3, "view": 4, "comment": 5, "trigger": 6}
-	sort.SliceStable(objects, func(i, j int) bool { return order[objects[i].Stage] < order[objects[j].Stage] })
+	tableOrder := map[string]int{}
+	if m.cfg.skipTargetConstraintChecks() && !p.dataOnly {
+		var foreignKeys []source.FKInfo
+		for _, table := range p.tables {
+			foreignKeys = append(foreignKeys, table.ForeignKeys...)
+		}
+		for i, table := range orderSelectedTableDrops(validationTables, foreignKeys) {
+			tableOrder[table] = i
+		}
+	}
+	sort.SliceStable(objects, func(i, j int) bool {
+		if objects[i].Stage == "table" || objects[j].Stage == "table" {
+			if objects[i].Stage != objects[j].Stage {
+				return objects[i].Stage == "table"
+			}
+			return tableOrder[objects[i].Object.Name] < tableOrder[objects[j].Object.Name]
+		}
+		return order[objects[i].Stage] < order[objects[j].Stage]
+	})
 	failObject := func(o PlannedObject, stage string, e error) error {
 		c := pgCategory(&report, o.Object.Kind)
 		c.Total++
@@ -176,6 +199,9 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 				return report
 			}
 			baseline, e := m.writer.CountRows(ctx, m.objName(ref.Name))
+			if e == nil {
+				e = m.checkPartitionAppendBaseline(ref.Name, baseline)
+			}
 			if e != nil {
 				report.addDataIssue(ref.Name, m.objName(ref.Name), rowCountError, countReadError(nil, e).Error())
 				report.Data.Failed++
@@ -201,19 +227,26 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 				return nil
 			})
 			if err == nil {
-				src, se := m.reader.CountRows(ctx, ref.Name)
-				dst, de := m.writer.CountRows(ctx, m.objName(ref.Name))
-				rc := TableRowCount{Table: m.objName(ref.Name), Src: src, Dst: dst - baseline, Match: se == nil && de == nil && src == copied && dst-baseline == copied}
-				detail := ""
-				if se != nil {
-					err = se
-				} else if de != nil {
-					err = de
-				} else if !rc.Match {
-					err = fmt.Errorf("行数校验失败：源=%d 已提交=%d 目标新增=%d", src, copied, dst-baseline)
-					detail = err.Error()
+				var rc TableRowCount
+				var readErr error
+				var detail string
+				if check := m.partitionCheckForTable(ctx, ref.Name); check != nil {
+					rc, readErr, detail = check.count, check.readErr, check.mismatch
+				} else {
+					src, se := m.reader.CountRows(ctx, ref.Name)
+					dst, de := m.writer.CountRows(ctx, m.objName(ref.Name))
+					readErr = countReadError(se, de)
+					rc = TableRowCount{Table: m.objName(ref.Name), Src: src, Dst: dst - baseline, Match: readErr == nil && src == dst-baseline}
 				}
-				report.addRowCount(ref.Name, rc.Table, rc, countReadError(se, de), detail)
+				rc.Match = rc.Match && rc.Src == copied
+				err = readErr
+				if err == nil && !rc.Match {
+					if detail == "" {
+						detail = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", rc.Src, copied, rc.Dst)
+					}
+					err = fmt.Errorf("%s", detail)
+				}
+				report.addRowCount(ref.Name, rc.Table, rc, readErr, detail)
 			} else {
 				report.addDataFailure(ref.Name, m.objName(ref.Name), copyIssueKind(err), err)
 			}

@@ -13,6 +13,7 @@ import (
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
 	"dbgold/driver/pgroutines"
+	"github.com/stretchr/testify/require"
 )
 
 // Explicit DSNs opt into disposable schemas/databases created by this fixture.
@@ -224,4 +225,68 @@ func TestPGMySQLIntegration(t *testing.T) {
 	if len(routines) != 1 || !strings.Contains(routines[0].Body, "Keep::Case") || !strings.HasSuffix(strings.TrimSpace(routines[0].Body), ";") {
 		t.Fatal(routines)
 	}
+
+	t.Run("selected tables use native constraints", func(t *testing.T) {
+		pgExec := func(statement string) {
+			t.Helper()
+			_, err := pg.ExecContext(ctx, statement)
+			require.NoError(t, err)
+		}
+		myExec := func(statement string) {
+			t.Helper()
+			_, err := my.ExecContext(ctx, statement)
+			require.NoError(t, err)
+		}
+		pgExec(`CREATE TABLE ` + qn + `."SelectedParent" ("Id" integer PRIMARY KEY)`)
+		pgExec(`CREATE TABLE ` + qn + `."SelectedChild" ("Id" integer PRIMARY KEY, "ParentId" integer REFERENCES ` + qn + `."SelectedParent"("Id"))`)
+		pgExec(`CREATE TABLE ` + qn + `."SelectedFree" ("Id" integer PRIMARY KEY)`)
+		pgExec(`CREATE VIEW ` + qn + `."UnselectedView" AS SELECT "Id" FROM ` + qn + `."SelectedFree"`)
+		pgExec(`INSERT INTO ` + qn + `."SelectedParent" VALUES (1)`)
+		pgExec(`INSERT INTO ` + qn + `."SelectedChild" VALUES (1,1)`)
+
+		db := "`" + ns + "`."
+		myExec("CREATE TABLE " + db + "selectedparent (id INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=DYNAMIC")
+		myExec("CREATE TABLE " + db + "selectedchild (id INT PRIMARY KEY, parentid INT NOT NULL, FOREIGN KEY (parentid) REFERENCES " + db + "selectedparent(id)) ENGINE=InnoDB ROW_FORMAT=DYNAMIC")
+		myExec("INSERT INTO " + db + "selectedparent VALUES (1)")
+
+		selected := cfg
+		selected.Mode, selected.Filter, selected.Content = "include", "SelectedChild", "data_only"
+		selected.ExcludedObjects = nil
+		preview := NewMigrator(r, w, job, selected).PreflightPGMySQL(ctx)
+		require.True(t, preview.Ready, "%+v", preview.Issues)
+		report := NewMigrator(r, w, job, selected).Run(ctx)
+		require.False(t, report.HasFailures(), "preflight=%+v data=%+v", report.Preflight, report.Data)
+		require.Equal(t, 1, report.Data.Success)
+
+		myExec("DELETE FROM " + db + "selectedchild")
+		myExec("UPDATE " + db + "selectedparent SET id=2")
+		report = NewMigrator(r, w, job, selected).Run(ctx)
+		require.True(t, report.Preflight.CanStart)
+		require.Len(t, report.Data.Items, 1)
+		require.NotNil(t, report.Data.Items[0].DriverError)
+		require.Equal(t, "1452", report.Data.Items[0].DriverError.Code)
+
+		selected.Filter, selected.Content = "SelectedParent,SelectedFree", "schema_only"
+		report = NewMigrator(r, w, job, selected).Run(ctx)
+		require.Equal(t, 1, report.Tables.Success)
+		require.Len(t, report.Tables.Items, 1)
+		require.Equal(t, "SelectedParent", report.Tables.Items[0].Name)
+		require.Equal(t, "execute", report.Tables.Items[0].Stage)
+		require.NotNil(t, report.Tables.Items[0].DriverError)
+		require.Contains(t, []string{"1217", "3730"}, report.Tables.Items[0].DriverError.Code)
+		require.Zero(t, report.Views.Total)
+		var parentID int
+		require.NoError(t, my.QueryRowContext(ctx, "SELECT id FROM "+db+"selectedparent").Scan(&parentID))
+		require.Equal(t, 2, parentID)
+		_, err := my.ExecContext(ctx, "INSERT INTO "+db+"selectedchild VALUES (1,1)")
+		require.Error(t, err)
+
+		selected.Filter, selected.Content = "SelectedParent,SelectedChild", "both"
+		report = NewMigrator(r, w, job, selected).Run(ctx)
+		require.False(t, report.HasFailures(), "preflight=%+v tables=%+v data=%+v constraints=%+v", report.Preflight, report.Tables, report.Data, report.Constraints)
+		require.Equal(t, 2, report.Tables.Success)
+		require.Equal(t, 1, report.Constraints.Success)
+		_, err = my.ExecContext(ctx, "INSERT INTO "+db+"selectedchild VALUES (2,2)")
+		require.Error(t, err)
+	})
 }

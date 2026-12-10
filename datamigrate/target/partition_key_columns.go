@@ -76,7 +76,7 @@ AND BINARY COLUMN_NAME=BINARY ?`, schema, table, schema, table, key.Column)
 			typ = fmt.Sprintf("datetime(%d)", precision.Int64)
 		}
 		columnType, extra = strings.ToLower(columnType), strings.ToLower(extra)
-		if typ != strings.TrimSuffix(key.DataType, "(0)") || nullable != "NO" || key.Nullable || strings.Contains(columnType, "unsigned") || strings.Contains(extra, "virtual generated") || strings.Contains(extra, "stored generated") {
+		if typ != strings.TrimSuffix(key.DataType, "(0)") || !ConstraintChecksDeferred(ctx) && nullable != "NO" || key.Nullable || strings.Contains(columnType, "unsigned") || strings.Contains(extra, "virtual generated") || strings.Contains(extra, "stored generated") {
 			return fmt.Errorf("目标表 %s 分区键 %s 的实际类型 %s 或可空性偏离冻结值域 %s", table, key.Column, columnType, key.DataType)
 		}
 	}
@@ -106,6 +106,8 @@ func partitionConvertedKeyNeedsColumns(src, dst *source.PartitionSpec) bool {
 // LEFT JOIN retains a row for missing/dropped columns. Native type OID equality
 // excludes domains over int4; information_schema's base-type names do not.
 // JSON access handles pre-12 catalogs, which cannot contain generated columns.
+const pgPartitionKeyHasChecks = `EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=t.oid AND k.contype='c')`
+
 const pgPartitionKeyColumnsSQL = `WITH RECURSIVE tree(oid,parent_oid) AS (
  SELECT c.oid,0::oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2
  UNION ALL SELECT i.inhrelid,i.inhparent FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent=t.oid
@@ -113,7 +115,7 @@ const pgPartitionKeyColumnsSQL = `WITH RECURSIVE tree(oid,parent_oid) AS (
 SELECT t.oid,t.parent_oid,n.nspname,c.relname,c.relkind,c.relispartition,a.attname,a.atttypid,a.attnotnull,
  COALESCE(pg_catalog.to_jsonb(a)->>'attidentity',''),COALESCE(pg_catalog.to_jsonb(a)->>'attgenerated',''),
  a.atttypid='pg_catalog.int4'::pg_catalog.regtype,
- EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=t.oid AND k.contype='c')
+ ` + pgPartitionKeyHasChecks + `
 FROM tree t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attname=$3 AND a.attnum>0 AND NOT a.attisdropped
 ORDER BY t.oid`
@@ -172,12 +174,17 @@ func (w *PostgresWriter) VerifyPartitionKeyColumns(ctx context.Context, table st
 		return err
 	}
 	seenColumns := map[string]bool{}
+	query := pgPartitionKeyColumnsSQL
+	deferConstraints := ConstraintChecksDeferred(ctx)
+	if deferConstraints {
+		query = strings.Replace(query, pgPartitionKeyHasChecks, "FALSE", 1)
+	}
 	for _, key := range plan.KeyColumns {
 		if key.Column == "" || key.DataType != "integer" || seenColumns[key.Column] {
 			return fmt.Errorf("KEY 目标列域快照含未知类型、空名或重复列")
 		}
 		seenColumns[key.Column] = true
-		rows, err := w.db.QueryContext(ctx, pgPartitionKeyColumnsSQL, schema, table, key.Column)
+		rows, err := w.db.QueryContext(ctx, query, schema, table, key.Column)
 		if err != nil {
 			return fmt.Errorf("读取 KEY 根表及物理分区列域: %w", err)
 		}
@@ -199,7 +206,7 @@ func (w *PostgresWriter) VerifyPartitionKeyColumns(ctx context.Context, table st
 				err = fmt.Errorf("KEY 目标根表/物理分区 %s.%s 的完整身份或层级与冻结计划不同", owner, name)
 				break
 			}
-			if !column.Valid || column.String != key.Column || !typeOID.Valid || !nativeInt.Valid || !nativeInt.Bool || !notNull.Valid || notNull.Bool == key.Nullable || identity != "" || generated != "" {
+			if !column.Valid || column.String != key.Column || !typeOID.Valid || !nativeInt.Valid || !nativeInt.Bool || !deferConstraints && (!notNull.Valid || notNull.Bool == key.Nullable) || identity != "" || generated != "" {
 				err = fmt.Errorf("KEY 目标列 %s.%s.%s 的原生 integer 类型、可空性或生成属性已偏离冻结计划", owner, name, key.Column)
 				break
 			}

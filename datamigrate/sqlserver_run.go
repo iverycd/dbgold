@@ -169,6 +169,11 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		report.Triggers.Total = count
 	}
 	rebuild := !m.cfg.objectMode() && m.cfg.Content != "data_only"
+	deferConstraints := m.cfg.skipTargetConstraintChecks()
+	inspectionCtx := ctx
+	if deferConstraints {
+		inspectionCtx = target.WithDeferredConstraintChecks(ctx)
+	}
 	schemaReady := map[string]bool{}
 	ddl := map[string][]dialect.Statement{}
 	sourceInfo := map[string]*source.TableDDLInfo{}
@@ -216,7 +221,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			if err == nil {
 				dia.Tables[targetTable.TableName] = targetTable
 				if !rebuild {
-					err = inspector.ValidateExisting(ctx, targetTable)
+					err = inspector.ValidateExisting(inspectionCtx, targetTable)
 					schemaReady[t] = err == nil
 				}
 			}
@@ -232,9 +237,11 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 	}
 	if rebuild {
 		selected := map[string]bool{}
-		for _, t := range tables {
-			if !failed[t] {
-				selected[m.objName(t)] = true
+		if !deferConstraints {
+			for _, t := range tables {
+				if !failed[t] {
+					selected[m.objName(t)] = true
+				}
 			}
 		}
 		var drops []dialect.Statement
@@ -261,13 +268,23 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			}
 			return failGlobal(e)
 		}
+		schemaOrder := tables
+		if deferConstraints && len(tables) > 1 {
+			fks, err := m.readSourceForeignKeys(ctx)
+			if m.stopMigrationTask(ctx, err) {
+				return report
+			}
+			if err == nil {
+				schemaOrder = orderSelectedTableDrops(tables, fks)
+			}
+		}
 		m.logPreparationComplete(ctx)
 		if len(selected) > 0 {
 			if e = inspector.DropDependencies(ctx, drops); e != nil {
 				return failGlobal(e)
 			}
 		}
-		for _, t := range tables {
+		for _, t := range schemaOrder {
 			if ctx.Err() != nil {
 				return report
 			}
@@ -305,6 +322,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			before, src, dst int64
 			err              error
 			issueKind        string
+			partition        *partitionRowCheck
 		}
 		out := make(chan result, len(tables))
 		sem := make(chan struct{}, max(1, m.cfg.MaxParallel))
@@ -335,6 +353,9 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 				r.before, r.err = m.writer.CountRows(ctx, m.objName(t))
 				if r.err == nil {
 					r.err = m.sqlServerAppendValidationError(t, r.before)
+					if r.err == nil {
+						r.err = m.checkPartitionAppendBaseline(t, r.before)
+					}
 					if r.err != nil {
 						r.issueKind = verificationError
 					}
@@ -363,10 +384,15 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			if r.err == nil {
 				m.markDataValidationCopied(t)
 				r.issueKind = rowCountError
-				r.src, r.err = m.reader.CountRows(ctx, t)
-			}
-			if r.err == nil {
-				r.dst, r.err = m.writer.CountRows(ctx, m.objName(t))
+				r.partition = m.partitionCheckForTable(ctx, t)
+				if r.partition != nil {
+					r.err = r.partition.readErr
+				} else {
+					r.src, r.err = m.reader.CountRows(ctx, t)
+					if r.err == nil {
+						r.dst, r.err = m.writer.CountRows(ctx, m.objName(t))
+					}
+				}
 			}
 			m.stopMigrationTask(ctx, r.err)
 			out <- r
@@ -394,7 +420,13 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		wg.Wait()
 		close(out)
 		for r := range out {
-			if r.err == nil {
+			if r.partition != nil {
+				check := r.partition
+				report.addRowCount(r.table, check.count.Table, check.count, check.readErr, check.mismatch)
+				if r.err == nil && !check.count.Match {
+					r.err = fmt.Errorf("%s", check.mismatch)
+				}
+			} else if r.err == nil {
 				count := TableRowCount{Table: r.table, Src: r.src, Dst: r.dst - r.before, Match: r.src == r.dst-r.before}
 				report.addRowCount(r.table, m.objName(r.table), count, nil, "")
 				if m.isOraclePGSQLServer() && !count.Match {

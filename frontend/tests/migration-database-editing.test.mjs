@@ -18,7 +18,7 @@ export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, can
   handleMigrateViews, startObjectMigration, handleExportRoutines, dataExecutionRoute,
   clearMigrationResults, resetDataMigration, resetObjectMigration, migrationContextLocked,
   dataMigrateResultTab, objMigrateResultTab, onPGReportLoaded, connectSSE, omConnectSSE,
-  dataMigrationStarting, dataMigrationChecking, pgBusy, nativeCheckBusy, partitionCheckBusy,
+  dataMigrationStarting, dataMigrationChecking, pgBusy, nativeCheckBusy,
   srcEnvFilter, dstEnvFilter };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
@@ -604,7 +604,7 @@ test('execution and preflight lock each workflow context and shared connection d
     const cases = [
       ...['data', 'views', 'objects'].map(kind => ({ kind, set: value => { workflowState(p, kind).running = value } })),
       ...['data', 'views', 'objects'].map(kind => ({ kind, set: value => { p.pgBusy[kind] = value } })),
-      ...['dataMigrationStarting', 'dataMigrationChecking', 'nativeCheckBusy', 'partitionCheckBusy'].map(ref => ({ kind: 'data', set: value => { p[ref].value = value } })),
+      ...['dataMigrationStarting', 'dataMigrationChecking', 'nativeCheckBusy'].map(ref => ({ kind: 'data', set: value => { p[ref].value = value } })),
     ]
     for (const { kind, set } of cases) {
       set(true)

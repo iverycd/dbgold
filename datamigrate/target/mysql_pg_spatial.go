@@ -272,38 +272,40 @@ func checkPGSpatialColumn(ctx context.Context, db PGSpatialQueryer, schema, tabl
 			targetSRID = &v
 		}
 	}
-	rows, err := db.QueryContext(ctx, pgSpatialChecksSQL, schema, table, col.Name)
-	if err != nil {
-		return err
-	}
-	var checks []string
-	for rows.Next() {
-		var check string
-		if err := rows.Scan(&check); err != nil {
-			rows.Close()
+	if !ConstraintChecksDeferred(ctx) {
+		rows, err := db.QueryContext(ctx, pgSpatialChecksSQL, schema, table, col.Name)
+		if err != nil {
 			return err
 		}
-		checks = append(checks, check)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, check := range checks {
-		lower := strings.ToLower(check)
-		if strings.Contains(lower, "geometrytype") || strings.Contains(lower, "st_ndims") {
-			return fmt.Errorf("目标空间列含额外子类型或维度 CHECK，需要核验后再补迁: %s", check)
-		}
-		if strings.Contains(lower, "st_srid") {
-			v, err := pgSpatialCheckSRID(check, col.Name)
-			if err != nil {
+		var checks []string
+		for rows.Next() {
+			var check string
+			if err := rows.Scan(&check); err != nil {
+				rows.Close()
 				return err
 			}
-			if targetSRID != nil && *targetSRID != v {
-				return fmt.Errorf("目标空间列具有冲突的 SRID 约束")
+			checks = append(checks, check)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, check := range checks {
+			lower := strings.ToLower(check)
+			if strings.Contains(lower, "geometrytype") || strings.Contains(lower, "st_ndims") {
+				return fmt.Errorf("目标空间列含额外子类型或维度 CHECK，需要核验后再补迁: %s", check)
 			}
-			targetSRID = &v
+			if strings.Contains(lower, "st_srid") {
+				v, err := pgSpatialCheckSRID(check, col.Name)
+				if err != nil {
+					return err
+				}
+				if targetSRID != nil && *targetSRID != v {
+					return fmt.Errorf("目标空间列具有冲突的 SRID 约束")
+				}
+				targetSRID = &v
+			}
 		}
 	}
 	if targetKind != "GEOMETRY" && targetKind != kind {

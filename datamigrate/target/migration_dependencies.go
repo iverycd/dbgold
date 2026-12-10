@@ -6,6 +6,19 @@ import (
 	"fmt"
 )
 
+type deferredConstraintChecksKey struct{}
+
+// WithDeferredConstraintChecks leaves existing target constraint checks to SQL
+// execution for the migration operations that receive the derived context.
+func WithDeferredConstraintChecks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredConstraintChecksKey{}, true)
+}
+
+func ConstraintChecksDeferred(ctx context.Context) bool {
+	deferred, _ := ctx.Value(deferredConstraintChecksKey{}).(bool)
+	return deferred
+}
+
 // MigrationDependency describes a physical target reference. Identifiers retain
 // the catalog's exact spelling; this capability performs no DDL.
 type MigrationDependency struct {

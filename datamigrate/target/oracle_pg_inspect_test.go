@@ -118,7 +118,7 @@ func TestPGOracleExistingColumnNeverNarrowsSourceDomain(t *testing.T) {
 		{source.ColumnInfo{DataType: "timestamptz", DateTimePrecision: 6}, valueconv.OracleColumn{DataType: "TIMESTAMP(6)", Scale: 6}, false},
 		{source.ColumnInfo{DataType: "int4", IsNullable: true}, valueconv.OracleColumn{DataType: "NUMBER", Precision: 10}, false},
 	} {
-		err := w.pgOracleCompatibleColumn(tc.src, tc.dst)
+		err := w.pgOracleCompatibleColumn(tc.src, tc.dst, false)
 		if tc.good {
 			require.NoError(t, err)
 		} else {

@@ -2,19 +2,28 @@ package datamigrate
 
 import (
 	"context"
-	"dbgold/datamigrate/target"
 	"fmt"
 	"strings"
+
+	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
 )
 
 type migrationDependencyInspector interface {
 	InspectMigrationDependencies(context.Context) (target.MigrationDependencies, error)
 }
 
+func (m *Migrator) targetConstraintContext(ctx context.Context) context.Context {
+	if m.cfg.skipTargetConstraintChecks() {
+		return target.WithDeferredConstraintChecks(ctx)
+	}
+	return ctx
+}
+
 // protectRetainedMigrationTables protects physical target children retained by
 // local preflight failures. Normal tasks do not acquire additional catalog reads.
 func (m *Migrator) protectRetainedMigrationTables(ctx context.Context, tables []string, report *MigrationReport, completed ...map[string]bool) bool {
-	if m.cfg.Content == "data_only" || m.cfg.objectMode() {
+	if m.cfg.Content == "data_only" || m.cfg.objectMode() || m.cfg.skipTargetConstraintChecks() {
 		return true
 	}
 	retained := map[string]bool{}
@@ -137,4 +146,40 @@ func (m *Migrator) protectRetainedMigrationTables(ctx context.Context, tables []
 		}
 	}
 	return true
+}
+
+// Drop selected children before their parents using source relationships.
+// When the target has a different dependency graph, its restrictive DROP is
+// authoritative. Do not try to break cycles by dropping foreign keys.
+func orderSelectedTableDrops(tables []string, fks []source.FKInfo) []string {
+	if len(tables) < 2 || len(fks) == 0 {
+		return tables
+	}
+	selected := make(map[string]bool, len(tables))
+	for _, table := range tables {
+		selected[table] = true
+	}
+	children := make(map[string][]string)
+	for _, fk := range fks {
+		if fk.TableName != fk.RefTable && selected[fk.RefTable] && selected[fk.TableName] {
+			children[fk.RefTable] = append(children[fk.RefTable], fk.TableName)
+		}
+	}
+	result := make([]string, 0, len(tables))
+	visited := make(map[string]bool, len(tables))
+	var visit func(string)
+	visit = func(table string) {
+		if visited[table] {
+			return
+		}
+		visited[table] = true
+		for _, child := range children[table] {
+			visit(child)
+		}
+		result = append(result, table)
+	}
+	for _, table := range tables {
+		visit(table)
+	}
+	return result
 }

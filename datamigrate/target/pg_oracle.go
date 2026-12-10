@@ -70,6 +70,7 @@ func (w *OracleWriter) PGOracleRelationExists(ctx context.Context, name string) 
 // ValidatePGOracleDataTable is observational and also used before recovery.
 // Only exact, frozen tool trigger programs may run during a data-only load.
 func (w *OracleWriter) ValidatePGOracleDataTable(ctx context.Context, table string, columns []source.ColumnInfo, allowedTriggers map[string]string) error {
+	deferConstraints := ConstraintChecksDeferred(ctx)
 	if err := w.ValidatePGOracleName(table); err != nil {
 		return err
 	}
@@ -105,7 +106,7 @@ func (w *OracleWriter) ValidatePGOracleDataTable(ctx context.Context, table stri
 		if !ok {
 			return fmt.Errorf("目标表 %s 缺少列 %s", table, name)
 		}
-		if err := w.pgOracleCompatibleColumn(c, dst); err != nil {
+		if err := w.pgOracleCompatibleColumn(c, dst, deferConstraints); err != nil {
 			return fmt.Errorf("目标表 %s.%s: %w", table, name, err)
 		}
 	}
@@ -126,7 +127,7 @@ func (w *OracleWriter) ValidatePGOracleDataTable(ctx context.Context, table stri
 			rows.Close()
 			return fmt.Errorf("目标列 %s.%s 是虚拟列", table, name)
 		}
-		if !wanted[name] && nullable == "N" && (!length.Valid || length.Int64 == 0) && virtual != "YES" {
+		if !deferConstraints && !wanted[name] && nullable == "N" && (!length.Valid || length.Int64 == 0) && virtual != "YES" {
 			rows.Close()
 			return fmt.Errorf("目标必填列 %s.%s 未映射且无默认值", table, name)
 		}
@@ -313,9 +314,9 @@ func (w *OracleWriter) ExecutePGOracleStatements(ctx context.Context, kind, name
 
 var pgOracleTypeParameters = regexp.MustCompile(`\([^)]*\)`)
 
-func (w *OracleWriter) pgOracleCompatibleColumn(c source.ColumnInfo, dst valueconv.OracleColumn) error {
+func (w *OracleWriter) pgOracleCompatibleColumn(c source.ColumnInfo, dst valueconv.OracleColumn, deferConstraints bool) error {
 	if w.crossSource != "" {
-		return w.crossOracleCompatibleColumn(c, dst)
+		return w.crossOracleCompatibleColumn(c, dst, deferConstraints)
 	}
 	dt := strings.Join(strings.Fields(pgOracleTypeParameters.ReplaceAllString(strings.ToUpper(dst.DataType), "")), " ")
 	national := dt == "NCHAR" || dt == "NVARCHAR2" || dt == "NCLOB"
@@ -324,7 +325,7 @@ func (w *OracleWriter) pgOracleCompatibleColumn(c source.ColumnInfo, dst valueco
 		return err
 	}
 	base := strings.Join(strings.Fields(pgOracleTypeParameters.ReplaceAllString(mapped, "")), " ")
-	if c.IsNullable && !dst.Nullable {
+	if !deferConstraints && c.IsNullable && !dst.Nullable {
 		return fmt.Errorf("可空源列不能写入非空目标列")
 	}
 	if c.RepairTargetType != "" {

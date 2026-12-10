@@ -30,6 +30,7 @@ func normalizedMySQLType(s string) string {
 	return strings.ReplaceAll(s, "(0)", "")
 }
 func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, existing bool, stageLog *Logger) error {
+	skipConstraints := m.cfg.skipTargetConstraintChecks()
 	var exists int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?`, p.Target.Database).Scan(&exists); err != nil {
 		return err
@@ -66,12 +67,12 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 	}
 
 	targets := map[string]string{}
+	var triggerTables []string
 	for _, t := range p.tables {
 		if p.objectBlocked(tableRef(t.Info.TableName)) {
 			continue
 		}
 		name := m.objName(t.Info.TableName)
-		targets[key(name)] = t.Info.TableName
 		ref := tableRef(t.Info.TableName)
 		var engine sql.NullString
 		var kind string
@@ -90,6 +91,7 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		}
 		if !strings.EqualFold(rowFormat.String, "Dynamic") {
 			p.add(ref, "已有目标行格式必须是 DYNAMIC，才能按计划验证行宽和索引限制", false)
+			continue
 		}
 		cols, e := loadMySQLColumns(ctx, db, p.Target.Database, name)
 		if e != nil {
@@ -117,13 +119,28 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 				c.PGMySQLLongText = true
 				t.Info.Columns[i] = c
 				typ = "LONGTEXT"
-				p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT；必须保留 %d 字符长度约束", c.Name, c.Length))
+				if skipConstraints {
+					p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT", c.Name))
+				} else {
+					p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT；必须保留 %d 字符长度约束", c.Name, c.Length))
+				}
 			}
-			if actual.name != m.objName(c.Name) || normalizedMySQLType(actual.typ) != normalizedMySQLType(typ) || strings.EqualFold(actual.nullable, "YES") != c.IsNullable {
-				p.add(ref, "目标列 "+actual.name+" 的名称、类型、顺序或可空性不匹配", false)
+			nullabilityMismatch := !skipConstraints && strings.EqualFold(actual.nullable, "YES") != c.IsNullable
+			if actual.name != m.objName(c.Name) || normalizedMySQLType(actual.typ) != normalizedMySQLType(typ) || nullabilityMismatch {
+				details := "的名称、类型或顺序不匹配"
+				if !skipConstraints {
+					details = "的名称、类型、顺序或可空性不匹配"
+				}
+				p.add(ref, "目标列 "+actual.name+details, false)
+				break
 			}
 			if actual.generated.Valid && actual.generated.String != "" {
 				p.add(ref, "目标生成列不允许显式复制", false)
+				break
+			}
+			if strings.Contains(actual.extra, "auto_increment") != (c.Extra == "auto_increment") {
+				p.add(ref, "目标自增属性不匹配", false)
+				break
 			}
 			if pgTextColumn(c) {
 				if !actual.collation.Valid {
@@ -139,9 +156,9 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 				}
 				p.textRules[t.Info.TableName][c.Name] = rules
 			}
-			if strings.Contains(actual.extra, "auto_increment") != (c.Extra == "auto_increment") {
-				p.add(ref, "目标自增属性不匹配", false)
-			}
+		}
+		if p.objectBlocked(ref) {
+			continue
 		}
 		// Ordinary data-only tables retain their empty-target requirement.
 		// Partition plans freeze every target leaf's row count for append checks.
@@ -169,9 +186,19 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 				}
 			}
 		}
-		if e = m.checkExistingPGObjects(ctx, p, db, t); e != nil {
-			return e
+		if p.objectBlocked(ref) {
+			continue
 		}
+		if !skipConstraints {
+			if e = m.checkExistingPGObjects(ctx, p, db, t); e != nil {
+				return e
+			}
+		}
+		if p.objectBlocked(ref) {
+			continue
+		}
+		targets[key(name)] = t.Info.TableName
+		triggerTables = append(triggerTables, name)
 		if m.cfg.objectMode() && m.wantPGObject("comment") {
 			var shown, ddl string
 			e = db.QueryRowContext(ctx, `SHOW CREATE TABLE `+sqlsyntax.QuoteIdent(p.Target.Database)+`.`+sqlsyntax.QuoteIdent(name)).Scan(&shown, &ddl)
@@ -202,8 +229,14 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 	if m.cfg.Content != "data_only" {
 		return m.inspectPGTargetNamesAndViews(ctx, p, db, targets, true)
 	}
+	if len(targets) == 0 {
+		return nil
+	}
 	// Existing triggers can mutate copied rows even when the source has none.
-	rows, err := db.QueryContext(ctx, `SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=?`, p.Target.Database)
+	filter, tableArgs := pgMySQLTargetTableFilter(triggerTables)
+	query := `SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE IN ` + filter
+	args := append([]any{p.Target.Database}, tableArgs...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -218,6 +251,14 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		}
 	}
 	return rows.Err()
+}
+
+func pgMySQLTargetTableFilter(names []string) (string, []any) {
+	args := make([]any, len(names))
+	for i, name := range names {
+		args[i] = name
+	}
+	return "(" + strings.Repeat("?,", len(names)-1) + "?)", args
 }
 
 func pgMySQLDropTableSQL(database, name string) string {
@@ -260,7 +301,20 @@ func (m *Migrator) inspectPGMySQLReplacements(ctx context.Context, p *PGMySQLPre
 	}
 	key := func(name string) string { return oracleMySQLTargetKey(name, p.Target.LowerCaseTableNames) }
 	database := key(p.Target.Database)
-	rows, err := db.QueryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=?`, p.Target.Database)
+	query := `SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=?`
+	args := []any{p.Target.Database}
+	if m.cfg.skipTargetConstraintChecks() {
+		var names []string
+		for _, obj := range p.Objects {
+			if obj.Stage == "table" && !p.objectBlocked(obj.Object) {
+				names = append(names, obj.Target)
+			}
+		}
+		filter, tableArgs := pgMySQLTargetTableFilter(names)
+		query += " AND TABLE_NAME IN " + filter
+		args = append(args, tableArgs...)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("读取目标 MySQL 表清单: %w", err)
 	}
@@ -309,7 +363,7 @@ func (m *Migrator) inspectPGMySQLReplacements(ctx context.Context, p *PGMySQLPre
 			allInnoDB = allInnoDB && table.engine.Valid && strings.EqualFold(table.engine.String, "InnoDB")
 		}
 	}
-	if len(replacing) == 0 {
+	if len(replacing) == 0 || m.cfg.skipTargetConstraintChecks() {
 		return replacing, nil
 	}
 	slices.Sort(replacementNames)
@@ -501,6 +555,9 @@ func (m *Migrator) checkExistingPGObjects(ctx context.Context, p *PGMySQLPreflig
 				p.add(obj.Object, "目标索引已存在，请排除该对象或先调整目标", true)
 			}
 		}
+	}
+	if p.objectBlocked(tableRef(t.Info.TableName)) {
+		return nil
 	}
 	if m.cfg.Content == "data_only" {
 		return m.compareExistingPGConstraints(ctx, p, db, t, false)
@@ -734,6 +791,9 @@ func (m *Migrator) compareExistingPGConstraints(ctx context.Context, p *PGMySQLP
 			p.add(pgRef(c), "目标缺少源表 CHECK；请创建约束或明确排除后重新预检", true)
 		}
 	}
+	if p.objectBlocked(tableRef(t.Info.TableName)) {
+		return nil
+	}
 	rows, e := db.QueryContext(ctx, `SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.DELETE_RULE,r.UPDATE_RULE FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND r.TABLE_NAME=k.TABLE_NAME WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME,k.ORDINAL_POSITION`, p.Target.Database, m.objName(t.Info.TableName))
 	if e != nil {
 		return e
@@ -808,7 +868,7 @@ func (m *Migrator) inspectPGTargetNamesAndViews(ctx context.Context, p *PGMySQLP
 			views[o.Target] = o.Object
 		}
 	}
-	if len(planned) > 0 {
+	if len(planned) > 0 && !m.cfg.skipTargetConstraintChecks() {
 		rows, e := db.QueryContext(ctx, `SELECT TABLE_NAME,CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=? AND CONSTRAINT_TYPE IN ('FOREIGN KEY','CHECK')`, p.Target.Database)
 		if e != nil {
 			return e

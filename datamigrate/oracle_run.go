@@ -30,16 +30,17 @@ type oracleViewPlan struct {
 	stage      string
 }
 type oraclePlan struct {
-	tables       []string
-	tableErrors  map[string]error
-	info         map[string]*source.TableDDLInfo
-	ddl          map[string][]dialect.Statement
-	pks, indexes []source.IndexInfo
-	sequences    []source.SequenceInfo
-	fks          []source.FKInfo
-	comments     []source.CommentInfo
-	views        []oracleViewPlan
-	warnings     []valueconv.MigrationWarning
+	tables         []string
+	tableDropOrder []string
+	tableErrors    map[string]error
+	info           map[string]*source.TableDDLInfo
+	ddl            map[string][]dialect.Statement
+	pks, indexes   []source.IndexInfo
+	sequences      []source.SequenceInfo
+	fks            []source.FKInfo
+	comments       []source.CommentInfo
+	views          []oracleViewPlan
+	warnings       []valueconv.MigrationWarning
 }
 type oracleInspector interface {
 	PreflightOracle(context.Context, map[string]*source.TableDDLInfo, []target.OracleObject, []source.SequenceInfo, bool, bool) error
@@ -68,14 +69,6 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 	if !ok {
 		return nil, fmt.Errorf("Oracle 目标缺少 Oracle 方言")
 	}
-	var crossSequences []source.SequenceInfo
-	if m.isCrossOracle() {
-		var e error
-		crossSequences, e = m.reader.GetSequences(ctx)
-		if e != nil {
-			return nil, e
-		}
-	}
 	all, err := m.migrationTables(ctx)
 	if err != nil {
 		return nil, err
@@ -90,9 +83,19 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 		}
 	}
 	tables = m.crossTables(tables)
+	if len(tables) == 0 && m.cfg.requiresMatchingTables() {
+		return nil, fmt.Errorf("所选范围没有可迁移的源表")
+	}
+	var crossSequences []source.SequenceInfo
+	if m.isCrossOracle() {
+		crossSequences, err = m.reader.GetSequences(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	sort.Strings(tables)
 	m.freezeDataValidation(ctx, tables)
-	p := &oraclePlan{tableErrors: map[string]error{}, tables: tables, info: map[string]*source.TableDDLInfo{}, ddl: map[string][]dialect.Statement{}}
+	p := &oraclePlan{tableErrors: map[string]error{}, tables: tables, tableDropOrder: tables, info: map[string]*source.TableDDLInfo{}, ddl: map[string][]dialect.Statement{}}
 	rejectTarget := func(targetName string, e error) {
 		for _, t := range tables {
 			if m.objName(t) == targetName {
@@ -144,6 +147,7 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 		return nil
 	}
 	rebuild := !m.cfg.objectMode() && m.cfg.Content != "data_only"
+	deferConstraints := m.cfg.skipTargetConstraintChecks()
 	for _, table := range tables {
 		if err = ctx.Err(); err != nil {
 			return nil, err
@@ -204,7 +208,9 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 				}
 			}
 			if rebuild {
-				stmts, e := d.CreateTableStatements(m.cfg.TargetSchema, info, m.reader.DBType(), dialect.TypeOpt{CharInLength: true, UseNvarchar2: m.cfg.UseNvarchar2}, m.objName)
+				stmts, e := d.CreateTableStatements(m.cfg.TargetSchema, info, m.reader.DBType(), dialect.TypeOpt{
+					CharInLength: true, UseNvarchar2: m.cfg.UseNvarchar2, RestrictTableDrop: deferConstraints,
+				}, m.objName)
 				if e != nil {
 					return e
 				}
@@ -336,6 +342,9 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 		fks, e := m.readSourceForeignKeys(ctx)
 		if e != nil {
 			return nil, e
+		}
+		if rebuild && deferConstraints {
+			p.tableDropOrder = orderSelectedTableDrops(tables, fks)
 		}
 		for _, f := range fks {
 			if !selected[f.TableName] || m.isCrossOracle() && m.crossExcluded("foreign_key", f.TableName, f.ConstraintName) {
@@ -473,6 +482,10 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 	if !ok {
 		return nil, fmt.Errorf("Oracle Writer 缺少目标预检能力")
 	}
+	inspectionCtx := ctx
+	if deferConstraints {
+		inspectionCtx = target.WithDeferredConstraintChecks(ctx)
+	}
 	for {
 		healthyInfo := map[string]*source.TableDDLInfo{}
 		for name, info := range p.info {
@@ -489,7 +502,7 @@ func (m *Migrator) prepareOracle(ctx context.Context) (*oraclePlan, error) {
 		if len(healthyInfo) == 0 && len(healthyObjects) == 0 {
 			break
 		}
-		err = inspector.PreflightOracle(ctx, healthyInfo, healthyObjects, healthySequences, rebuild, m.cfg.Content == "data_only")
+		err = inspector.PreflightOracle(inspectionCtx, healthyInfo, healthyObjects, healthySequences, rebuild, m.cfg.Content == "data_only")
 		if err == nil {
 			break
 		}
@@ -600,14 +613,18 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 		}
 		report.Triggers.Total = -1
 	}
-	p, err := m.prepareOracle(ctx)
-	if err != nil {
-		m.stopMigrationTask(ctx, migrationTaskFailure{err: err})
-		m.log.Errorf("Oracle 迁移预检失败，未执行目标 DDL: %v", err)
-		report.Tables.Total = 1
-		report.Tables.Failed = 1
-		report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: "Oracle 迁移预检", Stage: "task", Error: err.Error()})
-		return report
+	p := m.crossOracleRunPlan
+	if p == nil {
+		var err error
+		p, err = m.prepareOracle(ctx)
+		if err != nil {
+			m.stopMigrationTask(ctx, migrationTaskFailure{err: err})
+			m.log.Errorf("Oracle 迁移预检失败，未执行目标 DDL: %v", err)
+			report.Tables.Total = 1
+			report.Tables.Failed = 1
+			report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: "Oracle 迁移预检", Stage: "task", Error: err.Error()})
+			return report
+		}
 	}
 	if ctx.Err() != nil {
 		return report
@@ -634,7 +651,7 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 	schemaReady := map[string]bool{}
 	if !m.cfg.objectMode() && m.cfg.Content != "data_only" {
 		m.log.Info("=== 创建 Oracle 表结构 ===")
-		for _, t := range p.tables {
+		for _, t := range p.tableDropOrder {
 			if failed[m.objName(t)] {
 				continue
 			}
@@ -885,6 +902,19 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 	}
 	for _, t := range p.tables {
 		if !dataOK[t] || ctx.Err() != nil {
+			continue
+		}
+		if check := m.partitionCheckForTable(ctx, t); check != nil {
+			report.addRowCount(t, check.count.Table, check.count, check.readErr, check.mismatch)
+			if m.stopMigrationTask(ctx, check.readErr) {
+				return report
+			}
+			if check.readErr != nil {
+				report.Data.Success--
+				report.Data.Failed++
+				report.Data.Items = append(report.Data.Items, ObjectResult{Name: check.count.Table, Error: check.readErr.Error()})
+				m.blockMigrationTable(t, "validation", check.readErr)
+			}
 			continue
 		}
 		src, e1 := m.reader.CountRows(ctx, t)

@@ -14,6 +14,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/stretchr/testify/require"
 )
 
 // Recover source-equivalent metadata from the user's complete planned MySQL
@@ -197,6 +198,14 @@ func TestPGExistingLongTextLengthBounds(t *testing.T) {
 				existingRows.AddRow(1)
 			}
 			mock.ExpectQuery("SELECT 1 FROM .* LIMIT 1").WillReturnRows(existingRows)
+			if state == "nonempty" {
+				require.NoError(t, m.inspectPGMySQLTarget(context.Background(), p, db, true, nil))
+				p.finish()
+				require.False(t, p.Ready)
+				require.Contains(t, p.Issues[len(p.Issues)-1].Reason, "要求空目标表")
+				require.NoError(t, mock.ExpectationsWereMet())
+				return
+			}
 			mock.ExpectQuery(`SELECT INDEX_NAME`).WillReturnRows(sqlmock.NewRows([]string{"n", "c", "u", "p", "t"}))
 			checks := sqlmock.NewRows([]string{"n", "expr", "enforced"})
 			expr, enforced := "(char_length(`Body`) <= 4000)", "YES"
@@ -216,10 +225,9 @@ func TestPGExistingLongTextLengthBounds(t *testing.T) {
 				checks.AddRow("T_chk_1", expr, enforced)
 			}
 			mock.ExpectQuery(`SELECT tc.CONSTRAINT_NAME`).WillReturnRows(checks)
-			// Unsupported CHECK expressions fail closed before later queries.
-			if state == "valid" || state == "nonempty" || state == "missing" {
+			if state == "valid" {
 				mock.ExpectQuery(`SELECT k.CONSTRAINT_NAME`).WillReturnRows(sqlmock.NewRows([]string{"n", "c", "rs", "rt", "rc", "d", "u"}))
-				mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE`).WillReturnRows(sqlmock.NewRows([]string{"t", "n"}))
+				mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE.*EVENT_OBJECT_TABLE IN`).WithArgs("target", "T").WillReturnRows(sqlmock.NewRows([]string{"t", "n"}))
 			}
 			err := m.inspectPGMySQLTarget(context.Background(), p, db, true, nil)
 			p.finish()

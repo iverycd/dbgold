@@ -37,7 +37,7 @@ func TestKingbaseMySQLVerifiedDomains(t *testing.T) {
 	require.Equal(t, "d", cols[2].TypeKind)
 	require.Equal(t, "d", cols[3].TypeKind)
 	require.Equal(t, "text", snapshot.Views[0].Columns[0].DataType)
-	require.Equal(t, `"Icon"::pg_catalog.bytea AS "Icon", "When"::pg_catalog.timestamp AS "When", "OtherBlob", "Unverified"`, pgMySQLCopyProjection(cols))
+	require.Equal(t, `"Icon"::pg_catalog.bytea AS "Icon", "When"::pg_catalog.timestamp AS "When", "OtherBlob", "Unverified"`, pgMySQLCopyProjection(cols, false))
 
 	data := []byte{0, 0xff, '\\'}
 	mock.ExpectQuery(`SELECT "Icon"::pg_catalog.bytea AS "Icon" FROM "App"."T" ORDER BY ctid LIMIT 9 OFFSET 0`).

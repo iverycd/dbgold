@@ -87,8 +87,12 @@ func (d *OscarDialect) CreateTableStatements(schema string, info *source.TableDD
 		columns = append(columns, "  "+definition)
 	}
 	qualified := d.QualifyTable(schema, name(info.TableName))
+	drop := "DROP TABLE IF EXISTS " + qualified
+	if !opt.RestrictTableDrop {
+		drop += " CASCADE"
+	}
 	return []Statement{
-		{SQL: "DROP TABLE IF EXISTS " + qualified + " CASCADE"},
+		{SQL: drop},
 		{SQL: fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qualified, strings.Join(columns, ",\n"))},
 	}, nil
 }

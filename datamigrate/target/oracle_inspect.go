@@ -51,6 +51,7 @@ func oracleTablePreflightError(table string, err error) error {
 // PreflightOracle only observes target state. A same-name sequence is reusable
 // only when the corresponding trigger proves its table/column provenance.
 func (w *OracleWriter) PreflightOracle(ctx context.Context, tables map[string]*source.TableDDLInfo, objects []OracleObject, sequences []source.SequenceInfo, rebuild, dataOnly bool) error {
+	deferConstraints := ConstraintChecksDeferred(ctx)
 	if w.crossSource != "" && dataOnly {
 		if err := w.preflightCrossOracleData(ctx, tables, sequences); err != nil {
 			return err
@@ -161,7 +162,7 @@ func (w *OracleWriter) PreflightOracle(ctx context.Context, tables map[string]*s
 		}
 	}
 	for _, o := range objects {
-		if o.Kind == "SEQUENCE" || o.Kind == "TRIGGER" {
+		if o.Kind == "SEQUENCE" || o.Kind == "TRIGGER" || deferConstraints && (o.Kind == "CONSTRAINT" || o.Kind == "INDEX") {
 			continue
 		}
 		if o.Kind == "CONSTRAINT" {
@@ -194,7 +195,7 @@ func (w *OracleWriter) PreflightOracle(ctx context.Context, tables map[string]*s
 		if err == nil && (kind != o.Kind || o.Kind == "TABLE" && !rebuild) {
 			return objectError(o, fmt.Errorf("Oracle 名称 %s 已被 %s 占用", o.Name, kind))
 		}
-		if o.Kind == "TABLE" && err == nil && rebuild {
+		if o.Kind == "TABLE" && err == nil && rebuild && !deferConstraints {
 			rows, e := w.db.QueryContext(ctx, `SELECT c.OWNER,c.TABLE_NAME,c.CONSTRAINT_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONSTRAINTS p ON c.R_OWNER=p.OWNER AND c.R_CONSTRAINT_NAME=p.CONSTRAINT_NAME WHERE p.OWNER=:1 AND p.TABLE_NAME=:2 AND c.CONSTRAINT_TYPE='R'`, w.schema, o.Name)
 			if e != nil {
 				return e

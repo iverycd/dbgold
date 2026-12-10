@@ -574,7 +574,7 @@ func TestPartitionsCancellationAfterFinalLeafCountCannotSucceed(t *testing.T) {
 	require.True(t, report.HasFailures())
 }
 
-func TestPartitionCountErrorDoesNotInvalidateIndependentRootCount(t *testing.T) {
+func TestPartitionCountErrorFailsCombinedRowCount(t *testing.T) {
 	for _, mode := range []string{"both", "data_only"} {
 		t.Run(mode, func(t *testing.T) {
 			m, r, w := newPartitionFlow(t, "Root")
@@ -586,7 +586,7 @@ func TestPartitionCountErrorDoesNotInvalidateIndependentRootCount(t *testing.T) 
 			require.Equal(t, rowCountError, report.DataIssues[0].Kind)
 			require.Contains(t, report.DataIssues[0].Message, w.leafCountErr.Error())
 			if mode == "both" {
-				require.Equal(t, []TableRowCount{{Table: "Root", Src: 2, Dst: 2, Match: true}}, report.RowCounts)
+				require.Equal(t, []TableRowCount{{Table: "Root", Match: false}}, report.RowCounts)
 			} else {
 				require.Empty(t, report.RowCounts, "pre-copy baseline failed")
 				require.Empty(t, w.copied)

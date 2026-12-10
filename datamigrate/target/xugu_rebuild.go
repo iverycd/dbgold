@@ -73,13 +73,17 @@ func (w *XuguWriter) readXuguRebuild(ctx context.Context, prefix string) (XuguRe
 	if err := w.readXuguRebuildObjects(ctx, objectSQL, &result); err != nil {
 		return result, err
 	}
-	fkSQL := strings.ReplaceAll(xuguRebuildForeignKeysSQL, "DBA_", prefix+"_")
-	foreignKeys, err := w.readXuguRebuildForeignKeys(ctx, fkSQL)
-	if err != nil {
-		return result, err
-	}
-	result.Dependencies = foreignKeys
 	dependencySQL := strings.ReplaceAll(xuguRebuildDependenciesSQL, "DBA_", prefix+"_")
+	if ConstraintChecksDeferred(ctx) {
+		dependencySQL = strings.Replace(dependencySQL, " ORDER BY", " AND NOT (d.OBJ_TYPE1=5 AND d.OBJ_TYPE2=5) ORDER BY", 1)
+	} else {
+		fkSQL := strings.ReplaceAll(xuguRebuildForeignKeysSQL, "DBA_", prefix+"_")
+		foreignKeys, err := w.readXuguRebuildForeignKeys(ctx, fkSQL)
+		if err != nil {
+			return result, err
+		}
+		result.Dependencies = foreignKeys
+	}
 	if err := w.readXuguRebuildDependencies(ctx, dependencySQL, &result); err != nil {
 		return result, err
 	}

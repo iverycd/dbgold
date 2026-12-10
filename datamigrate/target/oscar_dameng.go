@@ -53,7 +53,7 @@ func (w *DaMengWriter) validateOscarDamengColumn(ctx context.Context, table stri
 	if err != nil {
 		return err
 	}
-	if src.IsNullable && !strings.EqualFold(c.nullable, "Y") {
+	if !ConstraintChecksDeferred(ctx) && src.IsNullable && !strings.EqualFold(c.nullable, "Y") {
 		return fmt.Errorf("不允许源端 NULL 值")
 	}
 	if (src.Extra == "auto_increment") != (c.identity == 1) {

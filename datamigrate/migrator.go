@@ -75,6 +75,14 @@ func (c Config) objectMode() bool {
 	return len(c.Objects) > 0
 }
 
+func (c Config) skipTargetConstraintChecks() bool {
+	return c.Mode == "include" && c.MigrationPurpose != "cdc" && !c.objectMode() && len(c.ViewNames) == 0
+}
+
+func (c Config) requiresMatchingTables() bool {
+	return !c.objectMode() && len(c.ViewNames) == 0 && (c.Mode == "include" || c.Mode == "exclude" || c.Content == "data_only")
+}
+
 // Migrator 串联三阶段迁移：DDL → 数据 → Post-DDL
 type Migrator struct {
 	gaussKeysRead  bool
@@ -90,6 +98,7 @@ type Migrator struct {
 	tableState             migrationTableState
 	oracleMySQL            *oracleMySQLRunState
 	oracleMySQLIndexes     *oracleMySQLIndexRunState
+	crossOracleRunPlan     *oraclePlan
 	partitionState         *partitionRunState
 	validationTables       []frozenValidationTable
 	validationScopeFrozen  bool
@@ -327,7 +336,7 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	m.gaussKeysRead, m.gaussKeys, m.gaussKeysErr = false, nil, nil
 	m.gaussTableKeys = nil
 	m.mainMigrationFinished = false
-	m.mysqlPGSpatial = mysqlPGSpatialState{}
+	m.mysqlPGSpatial = mysqlPGSpatialState{readOnly: m.cfg.Content == "data_only"}
 	m.mysqlPGIndexCatalog = nil
 	defer func() { m.mysqlPGIndexCatalog = nil }()
 	m.oracleMySQLAuto = nil
@@ -363,13 +372,18 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	}
 	var cross *CrossPreflight
 	if m.isCrossMigration() {
-		cross = m.PreflightCrossMigration(ctx)
+		cross, m.crossOracleRunPlan = m.planCrossMigration(ctx, true)
+		defer func() { m.crossOracleRunPlan = nil }()
 	}
 	var report MigrationReport
 	if cross != nil && !cross.CanStart {
 		report = newMigrationReport()
 		for _, issue := range cross.Issues {
-			if issue.Severity != "error" || issue.Object.Kind != "view" {
+			if issue.Severity != "error" {
+				continue
+			}
+			m.log.Errorf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
+			if issue.Object.Kind != "view" {
 				continue
 			}
 			name := m.objName(issue.Object.Name)
@@ -439,18 +453,11 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 			if !m.prepareMySQLXuguPageSize(ctx) {
 				return newMigrationReport()
 			}
-		} else if p := m.preparePartitions(ctx); p.FatalError != "" || !p.CanStart && len(p.Tables) > 0 && !m.isOscarMySQL() && !m.isOscarDameng() && !m.isMySQLXugu() {
-			if m.isPGMySQL() {
-				if p.FatalError != "" {
-					m.log.Errorf("任务终止，无法完成分区检查：%s", p.FatalError)
-				} else {
-					m.log.Error("任务终止，分区检查后没有可执行的表")
-					for _, issue := range p.Issues {
-						if issue.Severity == "error" {
-							m.log.Errorf("分区检查阻止 [%s]：%s", issue.Object.Name, issue.Reason)
-						}
-					}
-				}
+		} else if p := m.preparePartitionsForRun(ctx); p.FatalError != "" || !p.CanStart && len(p.Tables) > 0 && !m.isOscarMySQL() && !m.isOscarDameng() {
+			if p.FatalError != "" {
+				m.log.Errorf("任务终止，迁移预检失败：%s", p.FatalError)
+			} else {
+				m.log.Error("任务终止，迁移预检后没有可执行的表")
 			}
 			return newMigrationReport()
 		}
@@ -463,7 +470,7 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 	m.mysqlDMTriggers, m.mysqlDMTriggerError = nil, nil
 	m.prepareMySQLDamengTriggers(ctx)
 	if !m.cfg.CaptureRepair {
-		report := m.runPrepared(ctx)
+		report := m.run(ctx)
 		report.CompatibilityFunctions = m.compatibilityFunctions
 		return report
 	}
@@ -479,18 +486,9 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 		report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: "修复记录持久化", Error: m.repairs.sinkErr.Error()})
 		return report
 	}
-	report := m.runPrepared(ctx)
+	report := m.run(ctx)
 	report.CompatibilityFunctions = m.compatibilityFunctions
 	return report
-}
-
-func (m *Migrator) runPrepared(ctx context.Context) MigrationReport {
-	if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
-		report := newMigrationReport()
-		report.CompatibilityFunctions = m.compatibilityFunctions
-		return report
-	}
-	return m.run(ctx)
 }
 
 func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
@@ -554,13 +552,13 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 	} else {
 		tables = FilterTables(allTables, m.cfg.Mode, m.cfg.Filter)
 	}
-	if m.cfg.Content == "data_only" && len(tables) > 0 && m.reader.DBType() == "mysql" && source.IsPGFamily(m.writer.DBType()) {
-		if err := target.CheckMySQLPGLoadTriggers(ctx, m.writer, m.mysqlPGTargetTables(tables)); err != nil {
-			report.Data.Total, report.Data.Failed = 1, 1
-			report.Data.Items = append(report.Data.Items, ObjectResult{Name: "目标触发器检查", Stage: "preflight", Error: err.Error()})
-			m.log.Errorf("目标触发器检查失败，未复制数据: %v", err)
-			return report
-		}
+	if len(tables) == 0 && m.cfg.requiresMatchingTables() {
+		m.freezeDataValidation(ctx, nil)
+		const reason = "迁移范围内没有可执行的表"
+		report.Tables.Total, report.Tables.Failed = 1, 1
+		report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: "迁移范围", Stage: "preflight", Error: reason})
+		m.log.Error(reason)
+		return report
 	}
 	m.initializeOracleMySQLAuto(ctx, tables)
 	m.preflightMigrationNames(tables)
@@ -654,11 +652,40 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		if !m.preflightMySQLPGSpatialData(ctx, tables, &report, tablesFailed) {
 			return report
 		}
+		if m.reader.DBType() == "mysql" && source.IsPGFamily(m.writer.DBType()) {
+			ready := slices.DeleteFunc(slices.Clone(tables), func(table string) bool {
+				return tablesFailed[table] || m.migrationTableBlocked(table)
+			})
+			names := m.mysqlPGTargetTables(ready)
+			if err := target.CheckMySQLPGLoadTriggers(ctx, m.writer, names); err != nil {
+				var conflicts *target.MySQLPGLoadTriggerConflicts
+				if !errors.As(err, &conflicts) {
+					report.Data.Total, report.Data.Failed = 1, 1
+					report.Data.Items = append(report.Data.Items, ObjectResult{Name: "目标触发器检查", Stage: "preflight", Error: err.Error()})
+					m.log.Errorf("目标触发器检查失败，未复制数据: %v", err)
+					return report
+				}
+				for _, table := range ready {
+					name := m.objName(table)
+					if _, found := conflicts.Tables[name]; found {
+						err := conflicts.TableError(name)
+						tablesFailed[table] = true
+						m.blockMigrationTable(table, "preflight", err)
+						report.Data.Failed++
+						report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "preflight", Error: err.Error()})
+						m.log.Errorf("目标触发器检查 [%s]，未复制该表数据: %v", table, err)
+					}
+				}
+			}
+		}
 	}
 	m.freezeDataValidation(ctx, tables)
 
 	// 仅对象迁移模式:跳过建表、数据迁移、行数对比,只执行 Post-DDL
 	if m.cfg.objectMode() {
+		if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+			return report
+		}
 		m.log.Infof("开始对象迁移任务,共 %d 张表,对象类型: %s", len(tables), strings.Join(m.cfg.Objects, ", "))
 		report.Tables.Total = len(tables)
 		m.logPreparationComplete(ctx)
@@ -715,12 +742,30 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 			}
 			preparedDDL[table], preparedText[table] = stmts, ddl
 		}
+		if m.cfg.skipTargetConstraintChecks() && len(tables) > 1 {
+			fks, err := m.readSourceForeignKeys(ctx)
+			if m.stopMigrationTask(ctx, err) {
+				return report
+			}
+			if err == nil {
+				schemaOrder = orderSelectedTableDrops(tables, fks)
+			}
+		}
 		if m.isMySQLXugu() {
-			schemaOrder = m.prepareMySQLXuguRebuild(ctx, tables, preparedText, &report)
+			schemaOrder = m.prepareMySQLXuguRebuild(ctx, schemaOrder, preparedText, &report)
 			defer func() { m.restoreMySQLXuguViews(ctx, &report) }()
 		} else if !m.protectRetainedMigrationTables(ctx, tables, &report) {
 			return report
 		}
+	}
+	if len(tables) > 0 && !slices.ContainsFunc(tables, func(table string) bool {
+		return !tablesFailed[table] && !m.migrationTableBlocked(table)
+	}) {
+		m.log.Error("迁移预检后没有可执行的表")
+		return report
+	}
+	if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+		return report
 	}
 	m.logPreparationComplete(ctx)
 	if skipSchema {
@@ -902,8 +947,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 			}
 		}
 		type countResult struct {
-			count TableRowCount
-			err   error
+			count  TableRowCount
+			err    error
+			detail string
 		}
 		rowCounts := make([]countResult, len(successTables))
 		var rcWg sync.WaitGroup
@@ -925,6 +971,11 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				defer func() { <-rcSem }()
 				dstTable := m.objName(tbl)
 				m.log.Infof("开始行数校验 [%s]", tbl)
+				if check := m.partitionCheckForTable(ctx, tbl); check != nil {
+					m.stopOracleDamengTask(ctx, check.readErr)
+					rowCounts[idx] = countResult{count: check.count, err: check.readErr, detail: check.mismatch}
+					return
+				}
 				srcCount, srcErr := m.reader.CountRows(ctx, tbl)
 				if m.stopOracleDamengTask(ctx, srcErr) {
 					rowCounts[idx].err = countReadError(srcErr, nil)
@@ -939,11 +990,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				if srcErr == nil && dstErr == nil {
 					rc.Src = srcCount
 					rc.Dst = dstCount
-					if (m.isOscarMySQL() || m.isMySQLXugu()) && skipSchema && m.hasPartitionPlan(tbl) {
-						for _, count := range m.partitionState.tables[tbl].Baseline {
-							rc.Dst -= count
-						}
-					} else if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
+					if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
 						rc.Dst -= m.oscarAppendCounts[tbl]
 					} else if m.isMySQLXugu() && skipSchema {
 						rc.Dst -= m.xuguAppendCounts[tbl]
@@ -965,7 +1012,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		rcWg.Wait()
 		for i, result := range rowCounts {
 			if result.count.Table != "" {
-				report.addRowCount(successTables[i], result.count.Table, result.count, result.err, "")
+				report.addRowCount(successTables[i], result.count.Table, result.count, result.err, result.detail)
 			} else if result.err != nil {
 				report.addDataIssue(successTables[i], m.objName(successTables[i]), rowCountError, result.err.Error())
 			}

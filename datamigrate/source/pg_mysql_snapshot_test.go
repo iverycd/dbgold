@@ -116,6 +116,37 @@ func TestPGMySQLSnapshotReportsScopedViewStreamError(t *testing.T) {
 	require.ErrorContains(t, err, "读取源库视图元数据")
 }
 
+func TestPGMySQLSelectedDataSnapshotReadsOnlyCopyKeys(t *testing.T) {
+	db, mock := partitionCatalogMock(t)
+	r := &PostgresReader{db: db, schema: "App", profile: PGProfile{Catalog: "pg_catalog"}}
+	const selected = `{"Child"}`
+	tablePredicate := regexp.QuoteMeta(`t.relname::text=ANY($2::text[])`)
+	relationPredicate := regexp.QuoteMeta(`c.relname::text=ANY($2::text[])`)
+	mock.ExpectQuery(`SELECT c.oid,c.relname,c.relkind.+`+relationPredicate).WithArgs("App", selected).
+		WillReturnRows(pgSnapshotIdentityRows().AddRow(1, "Child", "r", false, nil, true, false))
+	mock.ExpectQuery(`SELECT t.relname,i.relname,ix.indkey.+ AND ix.indisprimary AND `+tablePredicate).WithArgs("App", selected).
+		WillReturnRows(sqlmock.NewRows([]string{"table", "index", "keys", "unique", "primary", "method", "expr", "partial", "nkeys", "total", "nulls", "valid", "immediate", "options", "definition"}).
+			AddRow("Child", "child_pk", "1", true, true, "btree", false, false, 1, 1, false, true, true, "0", ""))
+	mock.ExpectQuery(`SELECT c.relname,a.attnum,a.attname.+`+relationPredicate).WithArgs("App", selected).
+		WillReturnRows(sqlmock.NewRows([]string{"table", "ordinal", "name"}).AddRow("Child", 1, "id"))
+	mock.ExpectQuery(`SELECT c.conname,t.relname,rn.nspname,rt.relname FROM .+`+tablePredicate).WithArgs("App", selected).
+		WillReturnRows(sqlmock.NewRows([]string{"fk", "table", "parent_schema", "parent"}).AddRow("fk_parent", "Child", "App", "Parent"))
+	mock.ExpectQuery(`SELECT a.attnum,a.attname,t.typname`).WithArgs("App", "Child").
+		WillReturnRows(sqlmock.NewRows([]string{"ordinal", "name", "type", "typeKind", "typeSchema", "mod", "nullable", "default", "identity", "generated", "comment", "formatted"}).
+			AddRow(1, "id", "int8", "b", "pg_catalog", -1, false, nil, "", "", nil, "bigint"))
+	mock.ExpectQuery(`SELECT c.oid,n.nspname,c.relname`).WithArgs("App").
+		WillReturnRows(sqlmock.NewRows([]string{"oid", "schema", "name"}))
+
+	snapshot, err := r.ReadPGMySQLSnapshot(t.Context(), PGMySQLSnapshotOptions{
+		Tables: []string{"Child"}, ScopeTableMetadata: true, DataOnly: true, ViewDefinitions: []string{},
+	})
+
+	require.NoError(t, err)
+	require.Len(t, snapshot.Tables, 1)
+	require.Equal(t, []string{"id"}, snapshot.Tables[0].Indexes[0].Columns)
+	require.Equal(t, []FKInfo{{TableName: "Child", RefTable: "Parent", RefSchema: "App", ConstraintName: "fk_parent"}}, snapshot.Tables[0].ForeignKeys)
+}
+
 func TestPGMySQLProfileDoesNotRequireUnusedMetadataFormatters(t *testing.T) {
 	db, mock := partitionCatalogMock(t)
 	r := &PostgresReader{db: db, schema: "App", metadataMode: pgMetadataMySQL}

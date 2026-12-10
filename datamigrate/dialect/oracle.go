@@ -121,7 +121,15 @@ func (d *OracleDialect) CreateTableStatements(schema string, info *source.TableD
 		return nil, fmt.Errorf("表 %s 无列", info.TableName)
 	}
 	qn := d.QualifyTable(schema, name(info.TableName))
-	return []Statement{{SQL: "DROP TABLE " + qn + " CASCADE CONSTRAINTS"}, {SQL: "CREATE TABLE " + qn + " (\n  " + strings.Join(cols, ",\n  ") + "\n)"}}, nil
+	return []Statement{{SQL: oracleDropTable(qn, opt)}, {SQL: "CREATE TABLE " + qn + " (\n  " + strings.Join(cols, ",\n  ") + "\n)"}}, nil
+}
+
+func oracleDropTable(qualified string, opt TypeOpt) string {
+	drop := "DROP TABLE " + qualified
+	if !opt.RestrictTableDrop {
+		drop += " CASCADE CONSTRAINTS"
+	}
+	return drop
 }
 
 var oracleNumericLiteral = regexp.MustCompile(`^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)

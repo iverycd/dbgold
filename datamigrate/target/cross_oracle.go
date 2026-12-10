@@ -78,7 +78,7 @@ func (w *OracleWriter) createCrossOracleSequence(ctx context.Context, s source.S
 	return nil
 }
 
-func (w *OracleWriter) crossOracleCompatibleColumn(c source.ColumnInfo, dst valueconv.OracleColumn) error {
+func (w *OracleWriter) crossOracleCompatibleColumn(c source.ColumnInfo, dst valueconv.OracleColumn, deferConstraints bool) error {
 	mapped, err := typemap.OracleTypeForSource(c, w.crossSource, strings.HasPrefix(dst.DataType, "N"), w.dia.CharBytes, w.dia.NCharBytes)
 	if err != nil {
 		return err
@@ -89,7 +89,7 @@ func (w *OracleWriter) crossOracleCompatibleColumn(c source.ColumnInfo, dst valu
 	if base(mapped) != base(dst.DataType) {
 		return fmt.Errorf("目标 %s 不匹配源类型映射 %s", dst.DataType, mapped)
 	}
-	if c.IsNullable && !dst.Nullable {
+	if !deferConstraints && c.IsNullable && !dst.Nullable {
 		return fmt.Errorf("目标列不允许源 NULL")
 	}
 	if c.RepairTargetType != "" {

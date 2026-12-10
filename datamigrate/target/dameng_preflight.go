@@ -84,7 +84,7 @@ func (w *DaMengWriter) ValidateSQLServerDamengExisting(ctx context.Context, info
 		if dmBaseType(c.typ) != dmBaseType(want) {
 			return fmt.Errorf("目标列 %s.%s 类型 %s 与所需 %s 不匹配", info.TableName, src.Name, c.typ, want)
 		}
-		if src.IsNullable && c.nullable != "Y" {
+		if !ConstraintChecksDeferred(ctx) && src.IsNullable && c.nullable != "Y" {
 			return fmt.Errorf("目标列 %s.%s 不允许 NULL", info.TableName, src.Name)
 		}
 		if (src.Extra == "auto_increment") != (c.identity == 1) {

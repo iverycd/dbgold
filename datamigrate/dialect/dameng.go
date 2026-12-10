@@ -162,9 +162,11 @@ func (d *DaMengDialect) createTableStatements(schema string, info *source.TableD
 		cols = append(cols, "  "+colDef)
 	}
 	qn := d.QualifyTable(schema, name(info.TableName))
-	// 达梦 DROP 不支持 IF EXISTS,且需 CASCADE CONSTRAINTS 清除外键依赖,
-	// 否则被其他表外键引用的表无法 DROP(残留旧表导致重建报"已存在")。
-	dropSQL := fmt.Sprintf(`DROP TABLE %s CASCADE CONSTRAINTS`, qn)
+	// The writer tolerates missing tables because this DROP has no IF EXISTS.
+	dropSQL := "DROP TABLE " + qn
+	if !opt.RestrictTableDrop {
+		dropSQL += " CASCADE CONSTRAINTS"
+	}
 	createSQL := fmt.Sprintf("CREATE TABLE %s (\n%s\n)", qn, strings.Join(cols, ",\n"))
 	if longRow {
 		createSQL += " " + DamengLongRowStorage

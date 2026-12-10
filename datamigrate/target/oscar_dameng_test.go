@@ -36,6 +36,17 @@ func TestOscarDamengDropOnlyIgnoresMissingTable(t *testing.T) {
 	}
 }
 
+func TestDamengRestrictiveDropPreservesDependencyError(t *testing.T) {
+	w, mock := mockDM(t)
+	w.SetSourceType("mysql")
+	const drop = `DROP TABLE "APP"."T"`
+	const create = `CREATE TABLE "APP"."T" ("ID" INT)`
+	const failure = "DROP blocked by foreign key"
+	mock.ExpectExec(regexp.QuoteMeta(drop)).WillReturnError(errors.New(failure))
+	require.ErrorContains(t, w.CreateTable(t.Context(), []dialect.Statement{{SQL: drop}, {SQL: create}}), failure)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestOscarDamengWriterBindsExactDataAndRollsBackInvalidPage(t *testing.T) {
 	for _, bad := range []bool{false, true} {
 		name := "mapped values"

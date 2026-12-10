@@ -244,8 +244,9 @@ func TestOracleMySQLWidePlanPreservesSourceAndManifest(t *testing.T) {
 	}
 }
 
-func TestOracleMySQLForeignKeysCleanupCyclesAndInclude(t *testing.T) {
+func TestOracleMySQLForeignKeysCleanupCycles(t *testing.T) {
 	m, r, w := oracleMySQLFixture(t, "P", "C", "S")
+	m.cfg.Mode = "all"
 	w.fks = []target.MySQLForeignKey{
 		testOracleMySQLTargetFK("dst", "C", "dst", "P", "old_cp"),
 		testOracleMySQLTargetFK("dst", "P", "dst", "C", "old_pc"),
@@ -275,10 +276,28 @@ func TestOracleMySQLForeignKeysCleanupCyclesAndInclude(t *testing.T) {
 	}
 }
 
+func TestOracleMySQLSelectedTablesUseRestrictiveDropsWithoutTargetCatalog(t *testing.T) {
+	m, r, w := oracleMySQLFixture(t, "P", "C")
+	r.fks = []source.FKInfo{{
+		TableName: "C", RefTable: "P", RefSchema: "APP", ConstraintName: "cp",
+		Columns: []string{"ID"}, RefColumns: []string{"ID"},
+	}}
+	w.inspectError = errors.New("catalog denied")
+	report := m.Run(t.Context())
+	require.False(t, report.HasFailures(), "%+v", report)
+	require.Zero(t, w.inspectCalls)
+	require.Empty(t, report.TargetDependencies)
+	require.Len(t, w.created, 2)
+	require.Contains(t, w.created[0], "DROP TABLE IF EXISTS `dst`.`C`")
+	require.Contains(t, w.created[1], "DROP TABLE IF EXISTS `dst`.`P`")
+	require.Len(t, w.foreignKeys, 1)
+}
+
 func TestOracleMySQLExternalAndBlockedChildrenProtectParents(t *testing.T) {
 	for _, external := range []bool{false, true} {
 		t.Run(fmt.Sprintf("external=%v", external), func(t *testing.T) {
 			m, r, w := oracleMySQLFixture(t, "P", "C", "I")
+			m.cfg.Mode = "all"
 			if external {
 				w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("other", "retained", "dst", "C", "external"), testOracleMySQLTargetFK("dst", "C", "dst", "P", "cp")}
 			} else {
@@ -300,6 +319,7 @@ func TestOracleMySQLExternalAndBlockedChildrenProtectParents(t *testing.T) {
 
 func TestOracleMySQLCleanupFailureRestoresBeforeAnyTableDrop(t *testing.T) {
 	m, _, w := oracleMySQLFixture(t, "P", "C", "S")
+	m.cfg.Mode = "all"
 	w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("dst", "C", "dst", "P", "first"), testOracleMySQLTargetFK("dst", "S", "dst", "S", "second")}
 	w.dependencyFail = w.fks[1].DropSQL
 	m.cfg.CaptureRepair = true
@@ -313,6 +333,7 @@ func TestOracleMySQLCleanupFailureRestoresBeforeAnyTableDrop(t *testing.T) {
 
 func TestOracleMySQLCreateFailureContinuesHealthyEndpoints(t *testing.T) {
 	m, _, w := oracleMySQLFixture(t, "P", "C", "S")
+	m.cfg.Mode = "all"
 	w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("dst", "C", "dst", "P", "cp"), testOracleMySQLTargetFK("dst", "S", "dst", "S", "self")}
 	w.createFail = "P"
 	report := m.Run(context.Background())
@@ -352,6 +373,7 @@ func TestOracleMySQLForeignKeysWaitForDataAndKeys(t *testing.T) {
 
 func TestOracleMySQLCancellationDuringPostDDLRecordsUnrestoredConstraints(t *testing.T) {
 	m, _, w := oracleMySQLFixture(t, "P", "C")
+	m.cfg.Mode = "all"
 	w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("dst", "C", "dst", "P", "cp")}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -376,6 +398,7 @@ func TestOracleMySQLTargetDriftAndPersistenceBlockAllDDL(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			m, _, w := oracleMySQLFixture(t, "P", "C")
 			w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("dst", "C", "dst", "P", "cp")}
+			m.cfg.Mode = "all"
 			switch failure {
 			case "drift":
 				w.drift = true
@@ -396,6 +419,7 @@ func TestOracleMySQLTargetDriftAndPersistenceBlockAllDDL(t *testing.T) {
 func TestOracleMySQLTargetCaseRules(t *testing.T) {
 	t.Run("catalog lowercase matches uppercase source", func(t *testing.T) {
 		m, _, w := oracleMySQLFixture(t, "P", "C")
+		m.cfg.Mode = "all"
 		w.caseMode = 1
 		w.fks = []target.MySQLForeignKey{testOracleMySQLTargetFK("dst", "c", "dst", "p", "cp")}
 		report := m.Run(context.Background())

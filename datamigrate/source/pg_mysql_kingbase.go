@@ -106,7 +106,7 @@ func (r *PostgresReader) PGMySQLRecoveryColumns(ctx context.Context, columns []C
 	return cols, nil
 }
 
-func pgMySQLCopyProjection(columns []ColumnInfo) string {
+func pgMySQLCopyProjection(columns []ColumnInfo, projected bool) string {
 	projections := make([]string, 0, len(columns))
 	hasDomain := false
 	for _, col := range columns {
@@ -118,16 +118,27 @@ func pgMySQLCopyProjection(columns []ColumnInfo) string {
 		}
 		projections = append(projections, expr)
 	}
-	if !hasDomain {
+	if !hasDomain && !projected {
 		return "*"
 	}
 	return strings.Join(projections, ", ")
 }
 
 func (r *PostgresReader) ReadPGMySQLPage(ctx context.Context, table string, pkCols []string, offset, limit int64, columns []ColumnInfo) ([]string, []string, [][]any, error) {
-	return r.readPageWithProjection(ctx, table, pkCols, offset, limit, pgMySQLCopyProjection(columns))
+	return r.readPageWithProjection(ctx, table, pkCols, offset, limit, pgMySQLCopyProjection(columns, false))
 }
 
 func (r *PostgresReader) StreamPGMySQLPartitionRows(ctx context.Context, table string, batchSize int, columns []ColumnInfo, consume func([]string, []string, [][]any) error) error {
-	return r.streamPGPartitionWithProjection(ctx, table, batchSize, pgMySQLCopyProjection(columns), consume)
+	return r.streamPGPartitionWithProjection(ctx, table, batchSize, pgMySQLCopyProjection(columns, false), consume)
+}
+
+// StreamPGMySQLUniqueKeys reads the projected keys covered by the supported
+// partial unique predicate without loading any unrelated source columns.
+func (r *PostgresReader) StreamPGMySQLUniqueKeys(ctx context.Context, table string, columns []ColumnInfo, batchSize int, consume func([]string, []string, [][]any) error) error {
+	if len(columns) == 0 {
+		return fmt.Errorf("唯一键校验需要至少一列")
+	}
+	query := "SELECT " + pgMySQLCopyProjection(columns, true) + " FROM " + QuotePGIdent(r.schema) + "." + QuotePGIdent(table) +
+		" WHERE " + QuotePGIdent(columns[0].Name) + " IS NOT NULL"
+	return streamPartitionQuery(ctx, r.db, query, batchSize, nil, nil, consume)
 }

@@ -192,11 +192,9 @@ func (r *oracleMySQLLiveReader) ReadPage(ctx context.Context, table string, _ []
 
 func oracleMySQLLiveRun(t *testing.T, ctx context.Context, w *target.MySQLWriter, schema string, r *oracleMySQLLiveReader, content string) MigrationReport {
 	t.Helper()
-	names, err := r.ListTables(ctx)
-	require.NoError(t, err)
 	job := &Job{LogCh: make(chan string, 4096)}
 	m := NewMigrator(r, w, job, Config{
-		TargetDBType: "mysql", TargetSchema: schema, Mode: "include", Filter: strings.Join(names, ","),
+		TargetDBType: "mysql", TargetSchema: schema, Mode: "all",
 		Content: content, CaptureRepair: true, PageSize: 1, MaxParallel: 2,
 	})
 	report := m.Run(ctx)
@@ -244,7 +242,7 @@ func TestOracleMySQLLiveForeignKeyRebuild(t *testing.T) {
 			}
 			report := oracleMySQLLiveRun(t, ctx, w, schema, r, "schema_only")
 			require.Equal(t, len(names), report.Tables.Success)
-			require.Equal(t, len(edges), report.Constraints.Success, "include mode must recreate source foreign keys")
+			require.Equal(t, len(edges), report.Constraints.Success)
 			require.Len(t, report.TargetDependencies, len(edges))
 			for _, result := range report.TargetDependencies {
 				require.Equal(t, "succeeded", result.DropStatus)

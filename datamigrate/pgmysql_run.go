@@ -374,41 +374,38 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 			if plan.objectBlocked(tableRef(t.Info.TableName)) {
 				continue
 			}
-			src, e1 := m.reader.CountRows(ctx, t.Info.TableName)
-			if m.stopMigrationTask(ctx, e1) {
-				report.addDataIssue(t.Info.TableName, m.objName(t.Info.TableName), rowCountError, countReadError(e1, nil).Error())
-				return report
-			}
-			dst, e2 := m.writer.CountRows(ctx, m.objName(t.Info.TableName))
-			if m.stopMigrationTask(ctx, e2) {
-				report.addDataIssue(t.Info.TableName, m.objName(t.Info.TableName), rowCountError, countReadError(e1, e2).Error())
-				return report
-			}
-			copied := copiedCounts[t.Info.TableName]
-			// Partition data-only runs append to the frozen target. Compare the
-			// committed increment here; finishPartitions also proves every leaf.
-			increment := dst
-			if s := m.partitionState; m.cfg.Content == "data_only" && s != nil {
-				if p := s.tables[t.Info.TableName]; p != nil && p.Plan != nil {
-					for _, mapping := range p.Plan.Mapping {
-						baseline, ok := partitionRowCount(p.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-						if !ok && e2 == nil {
-							e2 = fmt.Errorf("缺少目标分区 %s 的追加基线", mapping.TargetName)
-						}
-						increment -= baseline
-					}
+			table := t.Info.TableName
+			copied := copiedCounts[table]
+			rc := TableRowCount{Table: m.objName(table)}
+			var readErr error
+			var detail string
+			if check := m.partitionCheckForTable(ctx, table); check != nil {
+				rc, readErr, detail = check.count, check.readErr, check.mismatch
+			} else {
+				src, srcErr := m.reader.CountRows(ctx, table)
+				if m.stopMigrationTask(ctx, srcErr) {
+					report.addDataIssue(table, rc.Table, rowCountError, countReadError(srcErr, nil).Error())
+					return report
 				}
+				dst, dstErr := m.writer.CountRows(ctx, rc.Table)
+				readErr = countReadError(srcErr, dstErr)
+				rc.Src, rc.Dst, rc.Match = src, dst, readErr == nil && src == dst
 			}
-			rc := TableRowCount{Table: m.objName(t.Info.TableName), Src: src, Dst: increment, Match: e1 == nil && e2 == nil && src == increment && src == copied}
-			detail := ""
+			if m.stopMigrationTask(ctx, readErr) {
+				report.addDataIssue(table, rc.Table, rowCountError, readErr.Error())
+				return report
+			}
+			rc.Match = rc.Match && rc.Src == copied
 			if !rc.Match {
-				detail = fmt.Sprintf("行数校验失败：源=%d 目标本次行数=%d 已提交=%d 源错误=%v 目标错误=%v", src, increment, copied, e1, e2)
+				if detail == "" {
+					detail = fmt.Sprintf("行数校验失败：源=%d 目标本次行数=%d 已提交=%d 读取错误=%v", rc.Src, rc.Dst, copied, readErr)
+				}
 				report.Data.Success--
 				report.Data.Failed++
-				report.Data.Items = append(report.Data.Items, ObjectResult{Name: t.Info.TableName, Error: detail})
-				m.log.Errorf("行数校验失败 [%s]: %s", t.Info.TableName, detail)
+				report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Error: detail})
+				m.log.Errorf("行数校验失败 [%s]: %s", table, detail)
 			}
-			report.addRowCount(t.Info.TableName, rc.Table, rc, countReadError(e1, e2), detail)
+			report.addRowCount(table, rc.Table, rc, readErr, detail)
 		}
 	}
 	if dependencyTarget != nil {

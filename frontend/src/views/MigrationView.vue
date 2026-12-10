@@ -339,13 +339,13 @@
           <DamengNativePreflightPanel v-if="isDamengNative" :result="nativeCheck" :busy="nativeCheckBusy" :disabled="dataMigrate.running || databaseSelectionBlocked('data')" @check="runNativeCheck" />
           <PGPreflightPanel v-if="isPGPreflightSelection('data')" :target-type="pgTargetType('data')"
             :result="pgTaskSummaries.data ? (pgTaskSummaries.data.preflight ?? pgTaskSummaries.data.preview) : pgChecks.data"
-            :compact="!!pgTaskSummaries.data" :summary-source="pgTaskSummaries.data?.preflight ? 'report' : 'page'"
+            :compact="!!pgTaskSummaries.data && (!pgTaskSummaries.data.preflight || preflightCanStart(pgTaskSummaries.data.preflight))"
+            :summary-source="pgTaskSummaries.data?.preflight ? 'report' : 'page'"
             :excluded="pgExclusions.data" :busy="pgBusy.data" :disabled="dataMigrate.running || databaseSelectionBlocked('data')"
             @view-report="showPGTaskResult('data', 'report')" @view-logs="showPGTaskResult('data', 'logs')"
             @check="runPGCheck('data')" @exclude="excludePGObject('data', $event)" @restore="restorePGObject('data', $event)" />
-          <section ref="dataResultsSection" tabindex="-1" v-if="dataMigrate.running || dataMigrate.logs.length || dataMigrate.currentJobId || partitionCheckIssues || partitionCheckError" class="migration-surface migration-results">
+          <section ref="dataResultsSection" tabindex="-1" v-if="dataMigrate.running || dataMigrate.logs.length || dataMigrate.currentJobId || partitionCheckIssues" class="migration-surface migration-results">
             <div class="migration-section-heading"><h3>执行结果</h3><span>{{ dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '迁移进行中' : '查看日志与迁移报告' }}</span></div>
-            <a-alert v-if="partitionCheckError" type="error">{{ partitionCheckError }}。处理后再次点击开始迁移。</a-alert>
             <PartitionPreflightPanel v-if="partitionCheckIssues" :result="partitionCheckIssues" />
             <a-tabs v-model:active-key="dataMigrateResultTab" :destroy-on-hide="false" :lazy-load="false">
               <a-tab-pane key="logs" title="执行日志">
@@ -409,7 +409,7 @@
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
-          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative || isPGMySQLData ? '配置完成后可开始迁移' : isMySQLXugu ? '任务启动后可在执行日志中查看预检进度。' : '开始迁移后将自动检查分区兼容性。'" :busy="dataMigrate.running">
+          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
               type="primary"
               :disabled="!canStartMigration"
@@ -1057,9 +1057,6 @@ import {
   type DamengNativePreflight,
   type PGPreflight,
   type PGPreflightRequest,
-  type PartitionPreflight,
-  type PartitionPreflightResponse,
-  type PartitionCheckProgress,
   type MigrationObjectRef,
   type MigrationReport,
   type CompatibilityFunctionsReport,
@@ -1340,7 +1337,7 @@ async function startDataMigration() {
     Message.error('请选择目标 Schema')
     return
   }
-  const checkBeforeSubmit = !isMySQLXugu.value && !isPGMySQLData.value
+  const checkBeforeSubmit = isDamengNative.value
   dataMigrate.running = true
   dataMigrate.finished = false
   dataMigrationChecking.value = checkBeforeSubmit
@@ -1352,37 +1349,14 @@ async function startDataMigration() {
   try {
     if (checkBeforeSubmit) {
       phaseStartedAt = performance.now()
-      const usesPGCheck = isPGPreflightSelection('data')
-      if (usesPGCheck) {
-        dataMigrate.logs.push('[INFO] 正在执行迁移预检…')
-        if (!preflightCanStart(await ensurePGCheck('data'))) {
-          dataMigrate.logs.push(`[WARN] 迁移预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
-          dataMigrate.running = false
-          return
-        }
-      }
-      if (!isDamengNative.value && !usesPGCheck) {
-        if (!preflightCanStart(await ensurePartitionCheck())) {
-          const reason = partitionCheckError.value ? `[ERROR] ${partitionCheckError.value}` : '[WARN] 分区兼容性检查未通过'
-          dataMigrate.logs.push(`${reason}，尚未启动任务。处理后再次点击开始迁移。此次检查${elapsedLogTime(phaseStartedAt)}`)
-          dataMigrate.running = false
-          return
-        }
-      }
-      if (isDamengNative.value && !preflightCanStart(await runNativeCheck())) {
+      if (!preflightCanStart(await runNativeCheck())) {
         dataMigrate.logs.push(`[WARN] 达梦全对象预检未通过，尚未启动任务，${elapsedLogTime(phaseStartedAt)}`)
         dataMigrate.running = false
         return
       }
       dataMigrate.logs.push(`[INFO] 迁移条件检查完成，${elapsedLogTime(phaseStartedAt)}`)
       phaseStartedAt = undefined
-      const blockedTables = dataPartitionCheck.value?.tables.filter(table => table.status === 'blocked') ?? []
-      if (blockedTables.length) {
-        dataMigrate.logs.push(`[WARN] 分区兼容性检查阻止 ${blockedTables.length} 张表：${blockedTables.map(table => table.source_table).join('、')}；将跳过这些表及其依赖对象，其余表继续迁移。`)
-      }
       dataMigrationChecking.value = false
-    } else {
-      clearPartitionCheck()
     }
     const submitted = preparePGSubmission('data')
     if (selectedSrc.value && selectedDst.value) {
@@ -1456,7 +1430,6 @@ function resetDataMigration() {
   if (dataMigrate.running || dataMigrationStarting.value) return
   clearMigrationResults('data')
   clearPGCheck('data', true)
-  clearPartitionCheck()
   nativeCheckAbort?.abort()
   nativeCheckAbort = null
   nativeCheckBusy.value = false
@@ -1532,7 +1505,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   nativeCheckAbort?.abort()
-  partitionCheckAbort?.abort()
   window.removeEventListener('beforeunload', handleBeforeUnload)
   currentEventSource?.close()
   currentEventSource = null
@@ -1955,7 +1927,7 @@ function migrationState(kind: PGCheckKind) {
 }
 function migrationContextLocked(kind: PGCheckKind): boolean {
   return migrationState(kind).running || pgBusy[kind] || (kind === 'data' && (
-    dataMigrationStarting.value || dataMigrationChecking.value || nativeCheckBusy.value || partitionCheckBusy.value
+    dataMigrationStarting.value || dataMigrationChecking.value || nativeCheckBusy.value
   ))
 }
 function clearMigrationResults(kind: PGCheckKind) {
@@ -2113,7 +2085,7 @@ type PGTaskKind = 'data' | 'objects'
 interface PGSubmission {
   jobID: string
   requestKey: string
-  preview: PGPreflight
+  preview: PGPreflight | null
   preflight: PGPreflight | null
 }
 const pgSubmissions = reactive<Record<PGTaskKind, PGSubmission | null>>({ data: null, objects: null })
@@ -2126,16 +2098,22 @@ function matchingPGSubmission(kind: PGTaskKind) {
   const submitted = pgSubmissions[kind]
   return submitted && submitted.jobID === state.currentJobId && submitted.requestKey === JSON.stringify(pgRequest(kind)) ? submitted : null
 }
-const pgTaskSummaries = computed(() => ({ data: matchingPGSubmission('data'), objects: matchingPGSubmission('objects') }))
+function visiblePGTaskSummary(kind: PGTaskKind) {
+  const submitted = matchingPGSubmission(kind)
+  return submitted?.preflight || submitted?.preview ? submitted : null
+}
+const pgTaskSummaries = computed(() => ({ data: visiblePGTaskSummary('data'), objects: visiblePGTaskSummary('objects') }))
 function preparePGSubmission(kind: PGTaskKind): Omit<PGSubmission, 'jobID'> | null {
+  if (!isPGPreflightSelection(kind)) return null
   const preview = pgChecks[kind]
   const requestKey = JSON.stringify(pgRequest(kind))
-  return isPGPreflightSelection(kind) && preview && preflightCanStart(preview) && pgCheckRequests.get(kind) === requestKey
-    ? { requestKey, preview, preflight: null } : null
+  const matchingPreview = preview && preflightCanStart(preview) && pgCheckRequests.get(kind) === requestKey ? preview : null
+  return { requestKey, preview: matchingPreview, preflight: null }
 }
 function savePGSubmission(kind: PGTaskKind, jobID: string, submitted: Omit<PGSubmission, 'jobID'> | null) {
   // A configuration change while the start request was in flight invalidates its preview.
-  if (submitted && submitted.requestKey === JSON.stringify(pgRequest(kind)) && pgCheckRequests.get(kind) === submitted.requestKey) {
+  if (submitted && submitted.requestKey === JSON.stringify(pgRequest(kind)) &&
+      (!submitted.preview || pgCheckRequests.get(kind) === submitted.requestKey)) {
     pgSubmissions[kind] = { ...submitted, jobID }
   }
 }
@@ -2216,80 +2194,11 @@ return {
 const nativeCheck = ref<DamengNativePreflight | null>(null)
 const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
-const partitionCheck = ref<PartitionPreflight | null>(null)
-const partitionCheckBusy = ref(false)
-const partitionCheckError = ref('')
-const dataPartitionCheck = computed(() => isDamengNative.value || isPGMySQLData.value ? null
-  : isPGPreflightSelection('data') ? pgChecks.data?.partition_preflight ?? null : partitionCheck.value)
 const partitionCheckIssues = computed(() => {
-  const result = dataPartitionCheck.value
+  const result = pgChecks.data?.partition_preflight
   return result && (result.fatal_error || !result.ready || result.issues?.length || result.tables.some(table => table.error)) ? result : null
 })
-let partitionCheckAbort: AbortController | null = null
-let partitionCheckRequest = ''
-function clearPartitionCheck() {
-  partitionCheckAbort?.abort()
-  partitionCheckAbort = null
-  partitionCheck.value = null
-  partitionCheckBusy.value = false
-  partitionCheckError.value = ''
-  partitionCheckRequest = ''
-}
-async function ensurePartitionCheck() {
-  await nextTick()
-  if (preflightCanStart(partitionCheck.value) && partitionCheckRequest === JSON.stringify(dataMigrationRequest())) return partitionCheck.value
-  return runPartitionCheck()
-}
-async function runPartitionCheck() {
-  clearPartitionCheck()
-  if (isDamengNative.value || isPGMySQLData.value || isPGPreflightSelection('data') || databaseSelectionBlocked('data') || !dataMigrate.srcConnId || !dataMigrate.dstConnId) return
-  const controller = new AbortController()
-  partitionCheckAbort = controller
-  partitionCheckBusy.value = true
-  const request = dataMigrationRequest()
-  const key = JSON.stringify(request)
-  const context = databaseContextKey('data')
-  const current = () => !controller.signal.aborted && !databaseSelectionBlocked('data') &&
-    context === databaseContextKey('data') && key === JSON.stringify(dataMigrationRequest())
-  let currentBatch = -1
-  let batchLine = -1
-  function showProgress(p: PartitionCheckProgress) {
-    if (!current()) return
-    if (p.stage === 'listing') dataMigrate.logs.push('[INFO] 正在读取源表清单…')
-    else if (p.stage === 'target') dataMigrate.logs.push('[INFO] 正在校验目标分区兼容性和约束…')
-    else if (p.stage === 'source') {
-      if (currentBatch !== p.batch) {
-        currentBatch = p.batch
-        batchLine = dataMigrate.logs.length
-      }
-      dataMigrate.logs[batchLine] = p.total === 0 ? '[INFO] 源表分区检查：所选范围内共 0 张表'
-        : `[INFO] 源表分区检查：第 ${p.batch}/${p.batches} 批，已检查 ${p.checked}/${p.total} 张表`
-    }
-    nextTick(() => {
-      if (current() && logContainer.value) logContainer.value.scrollTop = logContainer.value.scrollHeight
-    })
-  }
-  try {
-    const result = selectedSrc.value?.db_type === 'mysql' && isPostgresDatabase(selectedDst.value?.db_type ?? '')
-      ? await preflightDataMigration(request, controller.signal, showProgress)
-      : await preflightDataMigration<PartitionPreflightResponse>(request, controller.signal)
-    if (!current()) return
-    if (!result.data.partition_preflight) throw new Error('服务端未返回分区兼容性检查结果')
-    partitionCheck.value = result.data.partition_preflight
-    partitionCheckRequest = key
-    return partitionCheck.value
-  } catch (error: any) {
-    if (!controller.signal.aborted) {
-      partitionCheckError.value = `分区兼容性检查失败：${error?.response?.data?.error ?? error?.message ?? '请检查连接后重试'}`
-      Message.error(partitionCheckError.value)
-    }
-  } finally {
-    if (partitionCheckAbort === controller) { partitionCheckAbort = null; partitionCheckBusy.value = false }
-  }
-}
-watch([() => databaseContextKey('data'), () => databaseSelectionBlocked('data')], clearPartitionCheck, { flush: 'sync' })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
-  clearPartitionCheck()
   nativeCheckAbort?.abort()
   nativeCheckAbort = null
   nativeCheckBusy.value = false

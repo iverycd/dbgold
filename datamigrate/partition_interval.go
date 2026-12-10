@@ -25,7 +25,7 @@ func (m *Migrator) createPartitionTable(ctx context.Context, table string, state
 		if err := m.writer.CreateTable(ctx, statements); err != nil {
 			return err
 		}
-		return target.VerifyPartitionKeyColumns(ctx, m.writer, m.objName(table), plan)
+		return target.VerifyPartitionKeyColumns(m.targetConstraintContext(ctx), m.writer, m.objName(table), plan)
 	}
 	materializer, ok := m.writer.(target.PartitionIntervalMaterializer)
 	if !ok {

@@ -58,7 +58,7 @@ func (w *XuguWriter) VerifyPartitionKeyColumns(ctx context.Context, table string
 		if got == "INT" {
 			got = "INTEGER"
 		}
-		if got != want || col.IsNullable != key.Nullable || col.Generated != "" || col.replaceNull {
+		if got != want || !ConstraintChecksDeferred(ctx) && col.IsNullable != key.Nullable || col.Generated != "" || col.replaceNull {
 			return fmt.Errorf("虚谷分区键列 %s 的类型或可空性漂移，期望 %s (nullable=%t)，实际 %s (nullable=%t)", key.Column, want, key.Nullable, got, col.IsNullable)
 		}
 	}

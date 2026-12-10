@@ -263,6 +263,20 @@ func TestOraclePreflightIncomingForeignKeysUseWholeRemainingBatch(t *testing.T) 
 	}
 }
 
+func TestOracleSelectedTablesDeferConstraintCatalogChecks(t *testing.T) {
+	w, mock := oracleMockWriter(t)
+	mock.ExpectQuery("SELECT PRIVILEGE FROM SESSION_PRIVS").WillReturnRows(sqlmock.NewRows([]string{"PRIVILEGE"}).AddRow("CREATE ANY TABLE"))
+	mock.ExpectQuery("SELECT OBJECT_TYPE FROM ALL_OBJECTS").WithArgs("APP", "P").WillReturnRows(sqlmock.NewRows([]string{"OBJECT_TYPE"}).AddRow("TABLE"))
+	objects := []OracleObject{
+		{Kind: "TABLE", Name: "P", Table: "P"},
+		{Kind: "CONSTRAINT", Name: "PK_P", Table: "P"},
+		{Kind: "INDEX", Name: "IDX_P", Table: "P"},
+	}
+	ctx := WithDeferredConstraintChecks(t.Context())
+	require.NoError(t, w.PreflightOracle(ctx, map[string]*source.TableDDLInfo{"P": {}}, objects, nil, true, false))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestOracleAllNullArrayKeepsTargetTypes(t *testing.T) {
 	w, m := oracleMockWriter(t)
 	cols := []string{"N", "D", "C", "NC", "B", "NV"}

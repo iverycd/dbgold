@@ -335,6 +335,7 @@ func (m *Migrator) planOracleMySQLTableWithTypes(ctx context.Context, table stri
 // All ordinary/partition base DDL uses this entry point. The source cache is
 // never overwritten by the target plan's mapped types or normalized defaults.
 func (m *Migrator) baseCreateTableStatements(ctx context.Context, table string, info *source.TableDDLInfo, opt dialect.TypeOpt) ([]dialect.Statement, error) {
+	opt.RestrictTableDrop = m.cfg.skipTargetConstraintChecks()
 	var err error
 	info, err = m.sqlServerTable(ctx, info)
 	if err != nil {
@@ -430,6 +431,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		report.Triggers.Total = count
 	}
 	s := m.oracleMySQLState()
+	deferConstraints := m.cfg.skipTargetConstraintChecks()
 	defer func() {
 		if err := ctx.Err(); err != nil {
 			m.markOracleMySQLUnrestored()
@@ -467,8 +469,12 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		fatal("目标表名大小写规则", err)
 		return
 	}
-	m.log.Info("=== Oracle → MySQL 表结构与外键预检 ===")
-	m.preparePartitions(ctx)
+	if deferConstraints {
+		m.log.Info("=== Oracle → MySQL 表结构预检 ===")
+	} else {
+		m.log.Info("=== Oracle → MySQL 表结构与外键预检 ===")
+	}
+	m.preparePartitionsForRun(ctx)
 	tables, all, err := m.oracleMySQLTables(ctx)
 	if err != nil {
 		// finishPartitions owns its fatal errors and category counts.
@@ -540,7 +546,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 	}
 	m.validateOracleMySQLAutoForeignKeys(ctx)
 	report.Tables.Total = len(activeTables)
-	if len(activeTables) > 0 {
+	if len(activeTables) > 0 && !deferConstraints {
 		s.targetSnapshot, err = target.OracleMySQLForeignKeys(ctx)
 		if err != nil {
 			for _, table := range activeTables {
@@ -576,21 +582,25 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 			fatal("修复记录持久化", m.repairs.sinkErr)
 			return
 		}
-		if e := m.registerOracleMySQLDependencies(); e != nil {
-			fatal("目标外键清理计划持久化", e)
-			return
+		if !deferConstraints {
+			if e := m.registerOracleMySQLDependencies(); e != nil {
+				fatal("目标外键清理计划持久化", e)
+				return
+			}
 		}
 	}
 	if ctx.Err() != nil || !slices.ContainsFunc(activeTables, func(t string) bool { return ready[m.oracleMySQLTargetKey(m.objName(t))] }) {
 		return
 	}
-	fresh, err := target.OracleMySQLForeignKeys(ctx)
-	if err != nil || repair.Hash(relevantOracleMySQLForeignKeys(schema, ready, fresh, s.lowerCaseNames)) != repair.Hash(relevantOracleMySQLForeignKeys(schema, ready, s.targetSnapshot, s.lowerCaseNames)) {
-		if err == nil {
-			err = fmt.Errorf("目标外键依赖已偏离冻结计划，请重新创建任务")
+	if !deferConstraints {
+		fresh, err := target.OracleMySQLForeignKeys(ctx)
+		if err != nil || repair.Hash(relevantOracleMySQLForeignKeys(schema, ready, fresh, s.lowerCaseNames)) != repair.Hash(relevantOracleMySQLForeignKeys(schema, ready, s.targetSnapshot, s.lowerCaseNames)) {
+			if err == nil {
+				err = fmt.Errorf("目标外键依赖已偏离冻结计划，请重新创建任务")
+			}
+			fatal("执行前目标外键复核", err)
+			return
 		}
-		fatal("执行前目标外键复核", err)
-		return
 	}
 	for _, table := range activeTables {
 		if ready[m.oracleMySQLTargetKey(m.objName(table))] {
@@ -615,7 +625,11 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		}
 	}
 	m.log.Info("=== Phase 1: 创建表结构 ===")
-	for _, table := range activeTables {
+	schemaOrder := activeTables
+	if deferConstraints {
+		schemaOrder = orderSelectedTableDrops(activeTables, s.foreignKeys)
+	}
+	for _, table := range schemaOrder {
 		if !ready[m.oracleMySQLTargetKey(m.objName(table))] {
 			continue
 		}
@@ -722,6 +736,23 @@ func (m *Migrator) copyOracleMySQLTables(ctx context.Context, tables []string, r
 		}
 		report.Data.Success++
 		m.markDataValidationCopied(table)
+		if check := m.partitionCheckForTable(ctx, table); check != nil {
+			report.addRowCount(table, check.count.Table, check.count, check.readErr, check.mismatch)
+			if m.stopMigrationTask(ctx, check.readErr) {
+				return
+			}
+			if !check.count.Match {
+				s.postEligible[table] = false
+				report.Data.Success--
+				report.Data.Failed++
+				detail := check.mismatch
+				if check.readErr != nil {
+					detail = check.readErr.Error()
+				}
+				report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "validation", Error: detail})
+			}
+			continue
+		}
 		src, se := m.reader.CountRows(ctx, table)
 		if m.stopMigrationTask(ctx, se) {
 			report.addDataIssue(table, m.objName(table), rowCountError, countReadError(se, nil).Error())

@@ -235,14 +235,17 @@ func TestMySQLPGLoadTriggersRespectsSelectedNames(t *testing.T) {
 	for _, blocked := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unselected", true: "selected"}[blocked], func(t *testing.T) {
 			w, m := triggerWriterFixture(t)
-			rows := sqlmock.NewRows([]string{"table", "trigger"}).AddRow("Unrelated", "audit")
+			rows := sqlmock.NewRows([]string{"table", "trigger"})
 			if blocked {
-				rows.AddRow("Orders", "audit_orders")
+				rows.AddRow("Items", "audit_items").AddRow("Orders", "audit_orders").AddRow("Orders", "second_audit_orders")
 			}
-			m.ExpectQuery("SELECT t.relname,g.tgname").WithArgs("Target").WillReturnRows(rows)
-			err := CheckMySQLPGLoadTriggers(context.Background(), w, []string{"Orders"})
+			m.ExpectQuery(regexp.QuoteMeta(mysqlPGLoadTriggerSQL)).WithArgs("Target", `{"Orders","Items"}`).WillReturnRows(rows)
+			err := CheckMySQLPGLoadTriggers(context.Background(), w, []string{"Orders", "Items"})
 			if blocked {
-				require.Error(t, err)
+				var conflicts *MySQLPGLoadTriggerConflicts
+				require.ErrorAs(t, err, &conflicts)
+				require.Equal(t, map[string]string{"Items": "audit_items", "Orders": "audit_orders"}, conflicts.Tables)
+				require.ErrorContains(t, conflicts.TableError("Orders"), "Target.Orders")
 			} else {
 				require.NoError(t, err)
 			}

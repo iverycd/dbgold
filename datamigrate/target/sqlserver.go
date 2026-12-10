@@ -322,6 +322,7 @@ func (w *SQLServerWriter) CheckNames(ctx context.Context, names []string) error 
 // ValidateExisting is required for append/object modes. Exact types and
 // capacities avoid implicit narrowing casts against user-created targets.
 func (w *SQLServerWriter) ValidateExisting(ctx context.Context, info *source.TableDDLInfo) error {
+	deferConstraints := ConstraintChecksDeferred(ctx)
 	rows, e := w.db.QueryContext(ctx, `SELECT c.name,t.name,c.max_length,c.precision,c.scale,c.is_nullable,c.is_identity,c.is_computed FROM sys.columns c JOIN sys.types t ON c.user_type_id=t.user_type_id WHERE c.object_id=OBJECT_ID(@p1) ORDER BY c.column_id`, w.dia.QualifyTable(w.schema, info.TableName))
 	if e != nil {
 		return e
@@ -379,7 +380,8 @@ func (w *SQLServerWriter) ValidateExisting(ctx context.Context, info *source.Tab
 		case "FLOAT":
 			got = fmt.Sprintf("FLOAT(%d)", actual.precision)
 		}
-		if got != want || actual.computed || actual.nullable != c.IsNullable || actual.identity != dialect.SQLServerHasIdentity(c, w.dia.SourceType()) {
+		nullabilityMismatch := !deferConstraints && actual.nullable != c.IsNullable
+		if got != want || actual.computed || nullabilityMismatch || actual.identity != dialect.SQLServerHasIdentity(c, w.dia.SourceType()) {
 			return fmt.Errorf("目标列 %s.%s 类型/可空/自增不匹配: %s，预期 %s", info.TableName, c.Name, got, want)
 		}
 		if e := w.validateSQLServerIdentityIncrement(ctx, info.TableName, c); e != nil {

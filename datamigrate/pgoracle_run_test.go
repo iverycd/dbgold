@@ -267,6 +267,16 @@ func TestPGOracleRunMissingSnapshotTableRemainsInReport(t *testing.T) {
 	require.Zero(t, w.copyAttempts["MISSING"])
 }
 
+func TestPGOracleRunWithoutMatchingTablesRecordsFailure(t *testing.T) {
+	_, w, m := pgOracleFixture("Orders")
+	m.cfg.Mode, m.cfg.Filter = "include", "missing"
+	report := m.Run(context.Background())
+	require.True(t, report.HasFailures())
+	require.False(t, report.PGOraclePreflight.CanStart)
+	require.Contains(t, report.PGOraclePreflight.Issues[0].Reason, "所选范围没有可迁移的源表")
+	require.Empty(t, w.statements)
+}
+
 func TestPGOracleRunGeneratedTriggerFailureVisibleAsMigrationFailure(t *testing.T) {
 	r, w, m := pgOracleFixture("Orders")
 	r.snapshot.Sequences = []source.PGSequence{{Name: "OrderSequence", Schema: "MixedSchema", Increment: 1, Min: 1, Max: 10000, LastValue: 1, Cache: 1, Bindings: []source.PGSequenceBinding{{Schema: "MixedSchema", TableName: "Orders", ColumnName: "Id", Identity: "a", Owned: true}}}}

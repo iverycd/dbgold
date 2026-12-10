@@ -107,14 +107,14 @@ func (w *XuguWriter) checkXuguColumns(ctx context.Context, table string, cols ma
 		if !ok {
 			return fmt.Errorf("虚谷表 %s 存在未匹配列 %s", table, dst.Name)
 		}
-		if err := xuguColumnCompatible(src, dst); err != nil {
+		if err := xuguColumnCompatible(src, dst, ConstraintChecksDeferred(ctx)); err != nil {
 			return fmt.Errorf("虚谷表 %s 列 %s: %w", table, dst.Name, err)
 		}
 	}
 	return nil
 }
-func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn) error {
-	if dst.Generated != "" || dst.replaceNull || (src.source.IsNullable && !dst.IsNullable) {
+func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn, deferConstraints bool) error {
+	if dst.Generated != "" || dst.replaceNull || !deferConstraints && src.source.IsNullable && !dst.IsNullable {
 		return fmt.Errorf("目标列可写性、NULL 或默认值替换属性不兼容")
 	}
 	identity := strings.Contains(strings.ToLower(src.source.Extra), "auto_increment")

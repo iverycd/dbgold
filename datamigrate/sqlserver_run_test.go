@@ -37,6 +37,7 @@ type sqlServerRecordingWriter struct {
 	nameCheck            func([]string) error
 	createErrors         map[string]error
 	createAttempts       []string
+	dependencyCalls      int
 }
 
 func (w *sqlServerRecordingWriter) Dialect() dialect.Dialect { return w.dia }
@@ -65,6 +66,7 @@ func (w *sqlServerRecordingWriter) ValidateExisting(context.Context, *source.Tab
 	return nil
 }
 func (w *sqlServerRecordingWriter) RebuildDependencies(_ context.Context, tables map[string]bool) ([]dialect.Statement, error) {
+	w.dependencyCalls++
 	if tables[w.blocked] {
 		return nil, &target.SQLServerDependencyError{Table: w.blocked, Reason: "范围外依赖"}
 	}
@@ -176,6 +178,21 @@ func TestSQLServerExternalDependencyDoesNotStopIndependentTable(t *testing.T) {
 	require.Equal(t, 1, report.Tables.Failed)
 	require.Equal(t, 1, report.Tables.Success)
 	require.NotContains(t, strings.Join(w.sql, "\n"), "DROP TABLE [dbo].[Orders]")
+}
+
+func TestSQLServerSelectedTablesRelyOnRestrictiveDrop(t *testing.T) {
+	_, w, m := sqlServerFixture()
+	m.cfg.Mode, m.cfg.Filter, m.cfg.Content = "include", "Orders,Items", "schema_only"
+	w.createErrors = map[string]error{"Orders": fmt.Errorf("DROP failed because a FOREIGN KEY references the table")}
+	report := m.Run(t.Context())
+	require.Zero(t, w.dependencyCalls)
+	require.Equal(t, 1, report.Tables.Success)
+	require.Equal(t, 1, report.Tables.Failed)
+	require.Equal(t, "execute", report.Tables.Items[0].Stage)
+	require.Contains(t, report.Tables.Items[0].Error, "FOREIGN KEY")
+	require.Len(t, w.createAttempts, 2)
+	require.Contains(t, w.createAttempts[0], "DROP TABLE [dbo].[Items]")
+	require.Contains(t, w.createAttempts[1], "DROP TABLE [dbo].[Orders]")
 }
 func TestSQLServerTargetCollationConflictsBlockBothSourcesOnly(t *testing.T) {
 	r, w, m := sqlServerFixture()

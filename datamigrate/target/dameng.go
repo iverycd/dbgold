@@ -91,10 +91,11 @@ func (w *DaMengWriter) CreateTable(ctx context.Context, stmts []dialect.Statemen
 	w.identMu.Unlock()
 	for _, stmt := range stmts {
 		_, err := execObservedAllow(ctx, w.db, stmt.SQL, func(err error) bool {
-			if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.SQL)), "DROP") {
+			sql := strings.ToUpper(strings.TrimSpace(stmt.SQL))
+			if !strings.HasPrefix(sql, "DROP") {
 				return false
 			}
-			if w.srcType != "sqlserver" && w.srcType != "oracle" && w.srcType != "oscar" {
+			if strings.HasSuffix(sql, " CASCADE CONSTRAINTS") && w.srcType != "sqlserver" && w.srcType != "oracle" && w.srcType != "oscar" {
 				return true
 			}
 			var dmErr *dm.DmError

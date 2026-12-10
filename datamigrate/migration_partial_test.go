@@ -5,12 +5,14 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,6 +143,46 @@ func partialMigrationFixture(sourceType, targetType, failure string, first bool)
 	m, _ := newTestMigrator(r, w)
 	m.cfg.LowerCaseNames, m.cfg.TargetDBType, m.cfg.Content, m.cfg.MaxParallel = true, targetType, "both", 1
 	return r, w, m
+}
+
+type partialTriggerConflictWriter struct {
+	*partialMigrationWriter
+	checked       []string
+	compatibility int
+}
+
+func (w *partialTriggerConflictWriter) CheckMySQLPGLoadTriggers(_ context.Context, tables []string) error {
+	w.checked = slices.Clone(tables)
+	return &target.MySQLPGLoadTriggerConflicts{Schema: "Dst", Tables: map[string]string{"broken": "audit"}}
+}
+
+func (w *partialTriggerConflictWriter) EnsureCompatibilityFunctions(context.Context, target.CompatibilityRoutineNames) (*target.CompatibilityFunctionsReport, error) {
+	w.compatibility++
+	return &target.CompatibilityFunctionsReport{}, nil
+}
+
+func TestDataOnlyTriggerConflictBlocksOnlyAffectedTable(t *testing.T) {
+	for _, filter := range []string{"A,Broken", "Broken"} {
+		t.Run(filter, func(t *testing.T) {
+			_, base, m := partialMigrationFixture("mysql", "postgres", "", false)
+			w := &partialTriggerConflictWriter{partialMigrationWriter: base}
+			m.writer = w
+			m.cfg.Mode, m.cfg.Filter, m.cfg.Content = "include", filter, "data_only"
+
+			report := m.Run(t.Context())
+			require.Equal(t, 1, report.Data.Failed)
+			require.Contains(t, report.Data.Items[0].Error, "audit")
+			if filter == "Broken" {
+				require.Equal(t, []string{"broken"}, w.checked)
+				require.Zero(t, w.compatibility)
+				require.Empty(t, w.copied)
+			} else {
+				require.Equal(t, []string{"a", "broken"}, w.checked)
+				require.Equal(t, 1, report.Data.Success)
+				require.Equal(t, []string{"a"}, w.copied)
+			}
+		})
+	}
 }
 
 func TestGenericMigrationContinuesAcrossSourceAndPGTargetFamilies(t *testing.T) {

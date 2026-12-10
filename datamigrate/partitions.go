@@ -31,6 +31,7 @@ type PartitionTableResult struct {
 	schemaExecuted      bool
 	dataExecuted        bool
 	baselineCountFailed bool
+	rowCheck            *partitionRowCheck
 	SourceTable         string                `json:"source_table"`
 	TargetTable         string                `json:"target_table"`
 	Status              string                `json:"status"`
@@ -40,6 +41,12 @@ type PartitionTableResult struct {
 	SourceRows          map[string]int64      `json:"source_rows,omitempty"`
 	TargetRows          map[string]int64      `json:"target_rows,omitempty"`
 	Baseline            map[string]int64      `json:"baseline,omitempty"`
+}
+
+type partitionRowCheck struct {
+	count    TableRowCount
+	readErr  error
+	mismatch string
 }
 
 type partitionRunState struct {
@@ -109,6 +116,28 @@ func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress
 
 func (m *Migrator) preparePartitions(ctx context.Context) *PartitionPreflight {
 	return m.preparePartitionsWithProgress(ctx, nil)
+}
+
+func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPreflight {
+	if m.partitionState != nil {
+		return m.partitionState.preflight
+	}
+	result := m.preparePartitionsWithProgress(ctx, func(progress PartitionCheckProgress) {
+		switch progress.Stage {
+		case "listing":
+			m.log.Info("正在读取源表清单…")
+		case "source":
+			m.log.Infof("检查源表分区：%d/%d 张表", progress.Checked, progress.Total)
+		case "target":
+			m.log.Info("正在检查目标分区兼容性…")
+		}
+	})
+	for _, issue := range result.Issues {
+		if issue.Severity == "error" {
+			m.log.Warnf("分区检查 [%s]：%s", issue.Object.Name, issue.Reason)
+		}
+	}
+	return result
 }
 
 func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
@@ -194,6 +223,15 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			p.Tables = append(p.Tables, entry)
 			m.blockPartitionTable(entry, fmt.Errorf("%s 是物理分区，请选择逻辑根表 %s", name, root))
 		}
+	}
+	if len(selected) == 0 && len(p.Tables) == 0 && m.cfg.requiresMatchingTables() {
+		if progress != nil {
+			progress(PartitionCheckProgress{Stage: "source"})
+		}
+		if !m.preparationStartedAt.IsZero() {
+			m.freezeDataValidation(ctx, nil)
+		}
+		return fatal(fmt.Errorf("所选范围没有可迁移的源表"))
 	}
 	if m.isOscarMySQL() || m.isMySQLXugu() {
 		m.preflightMigrationNames(selected)
@@ -303,12 +341,9 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		m.sourceDDLCache.tables[table] = cloneSourceTableDDLInfo(info)
 		m.sourceDDLCache.mu.Unlock()
 	}
-	inspectTargetPartitions := s.hasPartitions
-	if inspectTargetPartitions && m.isMySQLXugu() {
-		inspectTargetPartitions = slices.ContainsFunc(p.Tables, func(t *PartitionTableResult) bool {
-			return t.Source != nil && !s.blocked[t.SourceTable]
-		})
-	}
+	inspectTargetPartitions := s.hasPartitions && slices.ContainsFunc(p.Tables, func(t *PartitionTableResult) bool {
+		return t.Source != nil && !s.blocked[t.SourceTable]
+	})
 	if progress != nil {
 		if err := ctx.Err(); err != nil {
 			return fatal(err)
@@ -489,10 +524,10 @@ func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableR
 		if e = partition.Equivalent(t.Plan.Target, actual); e != nil {
 			return fmt.Errorf("已有目标分区结构不兼容: %w", e)
 		}
-		if e = target.VerifyPartitionKeyColumns(ctx, m.writer, t.TargetTable, t.Plan); e != nil {
+		if e = target.VerifyPartitionKeyColumns(m.targetConstraintContext(ctx), m.writer, t.TargetTable, t.Plan); e != nil {
 			return e
 		}
-		if m.isMySQLXugu() && m.cfg.objectMode() {
+		if m.cfg.objectMode() {
 			return nil
 		}
 		t.Baseline, e = inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
@@ -534,9 +569,10 @@ func (m *Migrator) pgPartitionBaseStatements(ctx context.Context, table string) 
 			if s.pgBaseError == nil {
 				if scoped, ok := r.(pgMySQLSnapshotReader); ok {
 					s.pgSnapshot, s.pgBaseError = scoped.ReadPGMySQLSnapshot(ctx, source.PGMySQLSnapshotOptions{
-						Tables:          m.pgMySQLSnapshotTables(),
-						Strict:          true,
-						ViewDefinitions: []string{},
+						Tables:             m.pgMySQLSnapshotTables(),
+						Strict:             true,
+						ScopeTableMetadata: m.cfg.Mode == "include" || m.cfg.Mode == "exclude",
+						ViewDefinitions:    []string{},
 					})
 				} else if scoped, ok := r.(pgScopedSnapshotReader); ok {
 					s.pgSnapshot, s.pgBaseError = scoped.ReadPGSnapshotForTables(ctx, m.pgMySQLSnapshotTables())
@@ -618,7 +654,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 		return nil
 	}
 	isXugu := m.isMySQLXugu()
-	if isXugu && !slices.ContainsFunc(s.preflight.Tables, func(t *PartitionTableResult) bool {
+	if !slices.ContainsFunc(s.preflight.Tables, func(t *PartitionTableResult) bool {
 		return t.Plan != nil && !s.blocked[t.SourceTable]
 	}) {
 		return nil
@@ -785,6 +821,9 @@ func (m *Migrator) migrationTables(ctx context.Context) ([]string, error) {
 			}), nil
 		}
 	}
+	if !m.preparationStartedAt.IsZero() {
+		m.log.Info("正在读取迁移表列表…")
+	}
 	return m.reader.ListTables(ctx)
 }
 
@@ -922,7 +961,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		e = partition.Equivalent(t.Plan.Target, actual)
 	}
 	if e == nil {
-		e = target.VerifyPartitionKeyColumns(ctx, m.writer, t.TargetTable, t.Plan)
+		e = target.VerifyPartitionKeyColumns(m.targetConstraintContext(ctx), m.writer, t.TargetTable, t.Plan)
 	}
 	if e != nil {
 		m.stopMigrationTask(ctx, e)
@@ -968,6 +1007,90 @@ func partitionRowCount(rows map[string]int64, schema, name string, ordinal int) 
 		}
 	}
 	return 0, false
+}
+
+// The first post-copy verification owns the leaf counts for this run. Later
+// verification still checks routing and uses the same row observations.
+func (m *Migrator) partitionCheckForTable(ctx context.Context, table string) *partitionRowCheck {
+	if m.hasPartitionPlan(table) {
+		return m.readPartitionRowCounts(ctx, m.partitionState.tables[table])
+	}
+	return nil
+}
+
+func (m *Migrator) checkPartitionAppendBaseline(table string, current int64) error {
+	if !m.hasPartitionPlan(table) || m.cfg.Content != "data_only" {
+		return nil
+	}
+	t := m.partitionState.tables[table]
+	var baseline int64
+	for _, mapping := range t.Plan.Mapping {
+		n, ok := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+		if !ok {
+			return fmt.Errorf("分区 %s 缺少追加前基线", mapping.TargetName)
+		}
+		baseline += n
+	}
+	if baseline != current {
+		return fmt.Errorf("目标表 %s 的行数在冻结分区基线后变化，冻结=%d 当前=%d", t.TargetTable, baseline, current)
+	}
+	return nil
+}
+
+func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTableResult) *partitionRowCheck {
+	if t.rowCheck != nil {
+		return t.rowCheck
+	}
+	check := &partitionRowCheck{count: TableRowCount{Table: t.TargetTable}}
+	t.rowCheck = check
+	if err := ctx.Err(); err != nil {
+		check.readErr = err
+		return check
+	}
+	counter, ok := partitionSourceReader(m.reader).(interface {
+		CountPartitionRows(context.Context, string, *source.PartitionSpec) (map[string]int64, error)
+	})
+	if !ok {
+		check.readErr = fmt.Errorf("源库缺少逐分区计数能力")
+		return check
+	}
+	var err error
+	t.SourceRows, err = counter.CountPartitionRows(ctx, t.SourceTable, t.Source)
+	if err != nil {
+		check.readErr = fmt.Errorf("读取源表分区行数失败: %w", err)
+		return check
+	}
+	if err = ctx.Err(); err != nil {
+		check.readErr = err
+		return check
+	}
+	inspector := m.writer.(target.PartitionInspector)
+	t.TargetRows, err = inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
+	if err != nil {
+		check.readErr = fmt.Errorf("读取目标表分区行数失败: %w", err)
+		return check
+	}
+	if err = ctx.Err(); err != nil {
+		check.readErr = err
+		return check
+	}
+	for _, mapping := range t.Plan.Mapping {
+		src, sourceKnown := partitionRowCount(t.SourceRows, mapping.SourceSchema, mapping.SourceName, 0)
+		dst, targetKnown := partitionRowCount(t.TargetRows, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+		base, baselineKnown := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+		if !sourceKnown || !targetKnown || m.cfg.Content == "data_only" && !baselineKnown {
+			check.readErr = fmt.Errorf("分区 %s 缺少源或目标行数或追加前基线", mapping.SourceName)
+			return check
+		}
+		increment := dst - base
+		check.count.Src += src
+		check.count.Dst += increment
+		if src != increment && check.mismatch == "" {
+			check.mismatch = fmt.Sprintf("分区 %s 行数不一致: 源=%d 目标增量=%d", mapping.SourceName, src, increment)
+		}
+	}
+	check.count.Match = check.mismatch == ""
+	return check
 }
 
 func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport) {
@@ -1055,44 +1178,21 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 				e = partition.Equivalent(t.Plan.Target, actual)
 			}
 			if e == nil {
-				e = target.VerifyPartitionKeyColumns(ctx, m.writer, t.TargetTable, t.Plan)
+				e = target.VerifyPartitionKeyColumns(m.targetConstraintContext(ctx), m.writer, t.TargetTable, t.Plan)
 			}
 		}
 		if e == nil && m.cfg.Content != "schema_only" && !m.cfg.objectMode() {
-			counter, ok := partitionSourceReader(m.reader).(interface {
-				CountPartitionRows(context.Context, string, *source.PartitionSpec) (map[string]int64, error)
-			})
-			if !ok {
-				e = fmt.Errorf("源库缺少逐分区计数能力")
-			} else {
-				t.SourceRows, e = counter.CountPartitionRows(ctx, t.SourceTable, t.Source)
-				if e != nil {
-					e = fmt.Errorf("读取源表分区行数失败: %w", e)
-				}
-			}
-			if e == nil {
-				t.TargetRows, e = inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
-				if e != nil {
-					e = fmt.Errorf("读取目标表分区行数失败: %w", e)
-				}
-			}
+			check := m.readPartitionRowCounts(ctx, t)
+			e = check.readErr
 			if e != nil {
 				issueKind = rowCountError
-			} else {
-				for _, mapping := range t.Plan.Mapping {
-					a, aok := partitionRowCount(t.SourceRows, mapping.SourceSchema, mapping.SourceName, 0)
-					b, bok := partitionRowCount(t.TargetRows, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-					base, _ := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-					if !aok || !bok {
-						issueKind = rowCountError
-						e = fmt.Errorf("分区 %s 缺少源或目标行数", mapping.SourceName)
-						break
-					}
-					if a != b-base {
-						e = fmt.Errorf("分区 %s 行数不一致: 源=%d 目标增量=%d", mapping.SourceName, a, b-base)
-						break
-					}
-				}
+			} else if check.mismatch != "" {
+				e = fmt.Errorf("%s", check.mismatch)
+			}
+			if !slices.ContainsFunc(report.RowCounts, func(count TableRowCount) bool {
+				return count.Table == t.TargetTable || count.Table == t.SourceTable
+			}) {
+				report.addRowCount(t.SourceTable, t.TargetTable, check.count, check.readErr, check.mismatch)
 			}
 		}
 		if e == nil {
@@ -1106,40 +1206,16 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 			t.Error = e.Error()
 			report.Tables.Failed++
 			report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: t.SourceTable, Stage: "verification", Error: e.Error()})
-			if t.dataExecuted {
+			if t.dataExecuted && (t.rowCheck == nil || t.rowCheck.count.Match) {
 				report.addDataIssue(t.SourceTable, t.TargetTable, issueKind, e.Error())
+			}
+			for i := range report.RowCounts {
+				if report.RowCounts[i].Table == t.TargetTable || report.RowCounts[i].Table == t.SourceTable {
+					report.RowCounts[i].Match = false
+				}
 			}
 		} else {
 			t.Status = "succeeded"
-			if m.cfg.Content != "schema_only" && !m.cfg.objectMode() {
-				// Existing data_only tables append rows. The ordinary row-count
-				// phase sees total target rows, while this proof compares only the
-				// committed increment against the source's mapped physical leaves.
-				var sourceTotal, targetIncrement int64
-				for _, mapping := range t.Plan.Mapping {
-					a, _ := partitionRowCount(t.SourceRows, mapping.SourceSchema, mapping.SourceName, 0)
-					b, _ := partitionRowCount(t.TargetRows, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-					baseline, _ := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-					sourceTotal += a
-					targetIncrement += b - baseline
-				}
-				count := TableRowCount{Table: t.TargetTable, Src: sourceTotal, Dst: targetIncrement, Match: sourceTotal == targetIncrement}
-				found := false
-				for i := range report.RowCounts {
-					if report.RowCounts[i].Table == t.TargetTable || report.RowCounts[i].Table == t.SourceTable {
-						report.RowCounts[i] = count
-						// The partition proof supersedes the ordinary count, which may
-						// have included rows already present before an append run.
-						report.DataIssues = slices.DeleteFunc(report.DataIssues, func(issue DataIssue) bool {
-							return issue.Table == t.SourceTable && (issue.Kind == rowCountMismatch || issue.Kind == rowCountError)
-						})
-						found = true
-					}
-				}
-				if !found {
-					report.RowCounts = append(report.RowCounts, count)
-				}
-			}
 		}
 	}
 }

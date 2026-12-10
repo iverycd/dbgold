@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -191,6 +192,8 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		}
 	}
 	schemaRun := !p.objectOnly && !p.viewOnly && m.cfg.Content != "data_only"
+	selectedTables := m.cfg.skipTargetConstraintChecks()
+	selectedData := selectedTables && m.cfg.Content == "data_only"
 	if schemaRun {
 		p.ScopeNote = "源库的函数和存储过程需单独导出并按 MySQL 语法适配。"
 	}
@@ -213,6 +216,18 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 	var chosenTables []string
 	if p.PartitionPreflight != nil {
 		chosenTables = m.pgMySQLSnapshotTables()
+	} else if selectedTables || m.cfg.Mode == "exclude" && !p.viewOnly && !p.objectOnly {
+		if _, ok := r.(pgMySQLSnapshotReader); ok {
+			if m.cfg.TableNames != nil {
+				chosenTables = slices.Clone(m.cfg.TableNames)
+			} else {
+				names, listErr := m.reader.ListTables(ctx)
+				if listErr != nil {
+					return fail(fmt.Errorf("读取源表列表: %w", listErr))
+				}
+				chosenTables = FilterTables(names, m.cfg.Mode, m.cfg.Filter)
+			}
+		}
 	}
 	finishSource := startPGMySQLPreparationStage(ctx, stageLog, "读取源库元数据")
 	var snap *source.PGSnapshot
@@ -427,6 +442,9 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		}
 		registerName("relation", m.objName(t.Info.TableName), t.Info.TableName)
 		for _, u := range t.Unsupported {
+			if selectedData && (u.Kind == "check" || u.Kind == "constraint") {
+				continue
+			}
 			if !excluded[pgRef(u)] {
 				issueRef := ref
 				if u.Kind != "table" {
@@ -444,7 +462,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 				idx.PGMySQLNullFilteredUnique = true
 				idx.Unsupported = ""
 			}
-			if idx.Unsupported != "" && m.wantPGObject(idxRef(idx).Kind) {
+			if !selectedData && idx.Unsupported != "" && m.wantPGObject(idxRef(idx).Kind) {
 				p.add(idxRef(idx), idx.Unsupported, true)
 				p.Issues[len(p.Issues)-1].Definition = idx.Definition
 			}
@@ -485,7 +503,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		if utf8.RuneCountInString(t.Info.Comment) > 2048 {
 			p.add(ref, "表注释超过 MySQL 长度限制", true)
 		}
-		if len(auto) > 0 {
+		if len(auto) > 0 && !selectedData {
 			for _, idx := range t.Indexes {
 				if strings.EqualFold(m.objName(idx.IndexName), "__migration_auto") {
 					p.add(idxRef(idx), "索引名称与自增支持索引保留名冲突", true)
@@ -540,42 +558,45 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		if len(auto) > 0 && p.Target.Parsed.Major == 5 {
 			p.warn(ref, "MySQL 5.7 重启可按表内最大值重建自增计数器，不能保持 PG 序列空洞语义")
 		}
-		secondary := 0
-		var indexColumns [][]string
-		for _, idx := range t.Indexes {
-			indexColumns = append(indexColumns, idx.Columns)
-			if !idx.IsPrimary {
-				secondary++
-			}
-		}
-		hasPrefix := func(columns []string) bool {
-			for _, key := range indexColumns {
-				if len(key) >= len(columns) && strings.Join(key[:len(columns)], "\x00") == strings.Join(columns, "\x00") {
-					return true
-				}
-			}
-			return false
-		}
-		if len(auto) > 0 && !hasPrefix([]string{auto[0].Name}) {
-			secondary++
-			indexColumns = append(indexColumns, []string{auto[0].Name})
-		}
-		if m.wantPGObject("foreign_key") {
-			for _, fk := range t.ForeignKeys {
-				if !excluded[ObjectRef{"foreign_key", fk.TableName, fk.ConstraintName}] && !skippedForeignKeys[ObjectRef{"foreign_key", fk.TableName, fk.ConstraintName}] && !hasPrefix(fk.Columns) {
+		if !selectedData {
+			secondary := 0
+			var indexColumns [][]string
+			for _, idx := range t.Indexes {
+				indexColumns = append(indexColumns, idx.Columns)
+				if !idx.IsPrimary {
 					secondary++
-					indexColumns = append(indexColumns, fk.Columns)
 				}
 			}
-		}
-		if secondary > 64 {
-			p.add(ref, "二级索引数量超过 InnoDB 的 64 个限制", true)
-		}
-		for _, idx := range t.Indexes {
-			if !m.wantPGObject(idxRef(idx).Kind) && m.cfg.objectMode() {
-				continue
+			hasPrefix := func(columns []string) bool {
+				for _, key := range indexColumns {
+					if len(key) >= len(columns) && slices.Equal(key[:len(columns)], columns) {
+						return true
+					}
+				}
+				return false
 			}
-			registerName("index:"+t.Info.TableName, m.objName(idx.IndexName), t.Info.TableName+"."+idx.IndexName)
+			if len(auto) > 0 && !hasPrefix([]string{auto[0].Name}) {
+				secondary++
+				indexColumns = append(indexColumns, []string{auto[0].Name})
+			}
+			if m.wantPGObject("foreign_key") {
+				for _, fk := range t.ForeignKeys {
+					ref := ObjectRef{"foreign_key", fk.TableName, fk.ConstraintName}
+					if !excluded[ref] && !skippedForeignKeys[ref] && !hasPrefix(fk.Columns) {
+						secondary++
+						indexColumns = append(indexColumns, fk.Columns)
+					}
+				}
+			}
+			if secondary > 64 {
+				p.add(ref, "二级索引数量超过 InnoDB 的 64 个限制", true)
+			}
+			for _, idx := range t.Indexes {
+				if !m.wantPGObject(idxRef(idx).Kind) && m.cfg.objectMode() {
+					continue
+				}
+				registerName("index:"+t.Info.TableName, m.objName(idx.IndexName), t.Info.TableName+"."+idx.IndexName)
+			}
 		}
 		// Preserve selected objects for cached-plan execution; exclusions do not
 		// change the immutable source snapshot used for diagnostics.
@@ -649,6 +670,12 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 			if excluded[ref] || skippedForeignKeys[ref] {
 				continue
 			}
+			if selectedData {
+				if (fk.RefSchema == snap.Profile.Schema || fk.RefSchema == "") && selected[fk.RefTable] {
+					p.validationFKs = append(p.validationFKs, fk)
+				}
+				continue
+			}
 			if p.objectBlocked(tableRef(fk.TableName)) || p.objectBlocked(tableRef(fk.RefTable)) {
 				p.dependencies[ref] = append(p.dependencies[ref], tableRef(fk.TableName), tableRef(fk.RefTable))
 				if m.cfg.Content != "data_only" {
@@ -707,7 +734,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 			}
 		}
 	}
-	if m.wantPGObject("view") && m.cfg.Content != "data_only" {
+	if !selectedTables && m.wantPGObject("view") && m.cfg.Content != "data_only" {
 		m.planPGViews(p, selected, excluded, registerName)
 	}
 	if viewOnly {
@@ -722,7 +749,9 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		p.add(ObjectRef{Kind: "target", Name: p.Target.Database}, targetErr.Error(), false)
 	}
 	m.checkPGMySQLTextStructure(p)
-	if m.cfg.Content == "data_only" {
+	if selectedData {
+		orderPGSelectedDataTables(p)
+	} else if m.cfg.Content == "data_only" {
 		orderPGDataTables(p)
 	}
 	p.finish()
@@ -773,20 +802,55 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 
 	// Stable execution order; dependency order among views is already topological.
 	order := map[string]int{"drop_dependency": 0, "table": 1, "index": 2, "sequence": 3, "check": 4, "foreign_key": 5, "comment": 6, "view": 7}
-	sort.SliceStable(p.Objects, func(i, j int) bool { return order[p.Objects[i].Stage] < order[p.Objects[j].Stage] })
+	tableOrder := map[string]int{}
+	if selectedTables && schemaRun {
+		var tableNames []string
+		var foreignKeys []source.FKInfo
+		for _, t := range p.tables {
+			tableNames = append(tableNames, t.Info.TableName)
+			for _, fk := range t.ForeignKeys {
+				if fk.RefSchema == "" || fk.RefSchema == p.Source.Schema {
+					foreignKeys = append(foreignKeys, fk)
+				}
+			}
+		}
+		for i, name := range orderSelectedTableDrops(tableNames, foreignKeys) {
+			tableOrder[name] = i
+		}
+	}
+	sort.SliceStable(p.Objects, func(i, j int) bool {
+		a, b := p.Objects[i], p.Objects[j]
+		if a.Stage == "table" && b.Stage == "table" && len(tableOrder) > 0 {
+			return tableOrder[a.Object.Name] < tableOrder[b.Object.Name]
+		}
+		return order[a.Stage] < order[b.Stage]
+	})
 	p.finish()
 	return p
 }
 
 func (m *Migrator) pgMySQLSnapshotOptions(tables []string, schemaRun bool) source.PGMySQLSnapshotOptions {
-	options := source.PGMySQLSnapshotOptions{Tables: tables, ReadTriggers: schemaRun}
-	if schemaRun {
+	selected := m.cfg.skipTargetConstraintChecks()
+	scoped := selected || m.cfg.Mode == "exclude" && len(m.cfg.ViewNames) == 0 && !m.cfg.objectMode()
+	options := source.PGMySQLSnapshotOptions{Tables: tables, ReadTriggers: schemaRun, ScopeTableMetadata: scoped, DataOnly: selected && !schemaRun}
+	if scoped {
+		for _, ref := range m.cfg.ExcludedObjects {
+			if ref.Kind == "trigger" {
+				options.TriggerIdentityTables = append(options.TriggerIdentityTables, ref.Table)
+			}
+		}
+	}
+	if schemaRun && !selected {
 		return options
 	}
 	options.ViewDefinitions = []string{}
 	excludedViews := map[string]bool{}
 	for _, ref := range m.cfg.ExcludedObjects {
 		switch ref.Kind {
+		case "index":
+			options.ReadSecondaryIndexes = options.DataOnly
+		case "check", "constraint":
+			options.ReadChecks = options.DataOnly
 		case "trigger":
 			options.ReadTriggers = true
 		case "view":
@@ -1007,4 +1071,23 @@ func orderPGDataTables(p *PGMySQLPreflight) {
 		}
 	}
 	p.tables = out
+}
+
+func orderPGSelectedDataTables(p *PGMySQLPreflight) {
+	names := make([]string, 0, len(p.tables))
+	tables := make(map[string]source.PGTable, len(p.tables))
+	for _, table := range p.tables {
+		name := table.Info.TableName
+		names = append(names, name)
+		tables[name] = table
+	}
+	// Prefer known source parent tables first and leave actual constraint
+	// enforcement, including cycles and self references, to target inserts.
+	deps := make([]source.FKInfo, 0, len(p.validationFKs))
+	for _, fk := range p.validationFKs {
+		deps = append(deps, source.FKInfo{TableName: fk.RefTable, RefTable: fk.TableName})
+	}
+	for i, name := range orderSelectedTableDrops(names, deps) {
+		p.tables[i] = tables[name]
+	}
 }

@@ -127,7 +127,7 @@ func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) erro
 		err = fmt.Errorf("表 %s 缺少列元数据", table)
 	}
 	if err == nil {
-		err = w.PrepareMySQLXugu(ctx, info, m.objName, m.cfg.Content == "data_only")
+		err = w.PrepareMySQLXugu(m.targetConstraintContext(ctx), info, m.objName, m.cfg.Content == "data_only")
 	}
 	if err == nil && m.cfg.Content != "schema_only" {
 		err = m.validateMySQLXuguData(ctx, info)

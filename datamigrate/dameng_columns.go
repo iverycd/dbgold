@@ -124,7 +124,7 @@ func (m *Migrator) prepareDamengColumns(ctx context.Context, tables []string, re
 			if m.isOscarDameng() {
 				info := *p.target
 				info.TableName = m.objName(table)
-				err = validateOscarDamengExisting(ctx, m.writer, &info)
+				err = validateOscarDamengExisting(m.targetConstraintContext(ctx), m.writer, &info)
 			} else {
 				err = m.validateDamengMapping(ctx, p)
 			}

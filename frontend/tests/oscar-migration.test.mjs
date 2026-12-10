@@ -132,8 +132,7 @@ test('Oscar uses an explicit source schema for MySQL data, view and object migra
     }
     assert.equal(payloads.length, 3)
     assert.deepEqual(schemaRequests, [1, 1, 1, 1])
-    assert.equal(preflightRequests.length, 1)
-    assert.equal(preflightRequests[0].src_database, 'MixedSchema')
+    assert.equal(preflightRequests.length, 0)
   } finally {
     scope.stop()
   }
@@ -179,8 +178,7 @@ test('Oscar to Dameng submits data and table objects while disabling standalone 
       assert.equal(payloads.at(-1).change_owner, false)
       assert.equal(payloads.at(-1).distributed, false)
     }
-    assert.equal(preflightRequests.length, 1)
-    assert.equal(preflightRequests[0].src_database, 'MixedSchema')
+    assert.equal(preflightRequests.length, 0)
     page.viewMigrate.srcConnId = 1
     page.viewMigrate.dstConnId = 2
     page.viewMigrate.srcDatabase = 'MixedSchema'

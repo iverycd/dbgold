@@ -12,6 +12,10 @@ import (
 )
 
 func (m *Migrator) preflightCrossSQLServer(ctx context.Context, p *CrossPreflight) {
+	inspectionCtx := ctx
+	if m.cfg.skipTargetConstraintChecks() {
+		inspectionCtx = target.WithDeferredConstraintChecks(ctx)
+	}
 	d := m.writer.Dialect().(*dialect.SQLServerDialect)
 	d.SetSourceType(m.reader.DBType())
 	inspector, ok := m.writer.(sqlServerInspector)
@@ -71,7 +75,7 @@ func (m *Migrator) preflightCrossSQLServer(ctx context.Context, p *CrossPrefligh
 					ss, e = m.partitionStatements(t, ss)
 				}
 			} else {
-				e = inspector.ValidateExisting(ctx, m.sqlServerTargetTable(info))
+				e = inspector.ValidateExisting(inspectionCtx, m.sqlServerTargetTable(info))
 			}
 		}
 		if e != nil {
@@ -96,7 +100,7 @@ func (m *Migrator) preflightCrossSQLServer(ctx context.Context, p *CrossPrefligh
 			names = append(names, m.objName(name))
 		}
 		e := inspector.CheckNames(ctx, names)
-		if e == nil && rebuild {
+		if e == nil && rebuild && !m.cfg.skipTargetConstraintChecks() {
 			_, e = inspector.RebuildDependencies(ctx, scope)
 		}
 		if e == nil {

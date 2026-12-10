@@ -18,7 +18,7 @@ function page(preflight, starts, errors, options = {}) {
   const helpers = load(readFileSync(new URL('../src/utils/migrationOptions.ts', import.meta.url), 'utf8'), () => {})
   const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
   return load(`${descriptor.scriptSetup.content}
-    export { connections, supportedPairs, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, isPGPreflightSelection, runPGCheck, runPartitionCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
+    export { connections, supportedPairs, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, isPGPreflightSelection, runPGCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
     switch (id) {
       case 'vue': return { ...Vue, provide() {}, onMounted() {}, onUnmounted() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -73,7 +73,6 @@ for (const source of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'sea
         await Vue.nextTick()
         assert.equal(p.isPGPreflightSelection(kind), false)
         await p.runPGCheck(kind)
-        if (kind === 'data') await p.runPartitionCheck()
         p.excludePGObject(kind, { kind: 'table', name: 'MixedTable' })
         assert.equal(p.pgExclusions[kind].length, 0)
         const before = starts.length
@@ -96,7 +95,7 @@ for (const source of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'sea
     } finally { scope.stop() }
   })
 
-  test(`${source} → Oracle: all three entries require the shared preflight and preserve selected scope`, async () => {
+  test(`${source} → Oracle: data jobs preflight after submission and all entries preserve selected scope`, async () => {
     const scope = Vue.effectScope()
     try {
       const checks = [], starts = []
@@ -111,11 +110,12 @@ for (const source of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'sea
         if (kind === 'objects') state.objects = ['check_constraints']
         await Vue.nextTick()
         const before = starts.length
+        const checked = checks.length
         await p[launchKey]()
         assert.equal(starts.length, before + 1)
-        assert.equal(checks.length, before + 1, 'Oracle must use PG structural preflight, not partition-only checking')
-        assert.equal(checks.at(-1).src_database, 'MixedSchema')
-        assert.equal(checks.at(-1).target_schema, 'APP')
+        assert.equal(checks.length, checked + (kind === 'data' ? 0 : 1))
+        assert.equal(starts.at(-1).src_database, 'MixedSchema')
+        assert.equal(starts.at(-1).target_schema, 'APP')
         assert.equal(starts.at(-1).lower_case_names, false)
         assert.equal(starts.at(-1).change_owner, false)
         if (kind === 'objects') assert.deepEqual([...starts.at(-1).migrate_objects], ['check_constraints'])
@@ -146,29 +146,36 @@ test('CHECK object selection follows the advertised capability and is removed on
   } finally { scope.stop() }
 })
 
-test('PG/Oracle launch blocks on preflight and carries explicit exclusions into a fresh check and launch', async () => {
+test('PG/Oracle carries manual preview exclusions and displays the job error without a preview for that request', async () => {
   const scope = Vue.effectScope()
   try {
-    let ready = false
     const checks = [], starts = []
-    const p = scope.run(() => page(async request => { checks.push(request); return { data: { ready, issues: [] } } }, starts))
+    const object = { kind: 'index', table: 'Mixed', name: 'PartialIndex' }
+    const issue = { object, severity: 'error', excludable: true, reason: '需要人工处理' }
+    const p = scope.run(() => page(async request => {
+      checks.push(request)
+      return { data: { ready: false, can_start: false, issues: [issue] } }
+    }, starts))
     await select(p)
-    await p.startDataMigration()
+    await p.runPGCheck('data')
     assert.equal(checks.length, 1)
     assert.equal(starts.length, 0)
-    const object = { kind: 'index', table: 'Mixed', name: 'PartialIndex' }
     p.excludePGObject('data', object)
     await Vue.nextTick()
     assert.equal(p.pgChecks.data, null)
-    ready = true
     await p.startDataMigration()
-    assert.equal(checks.length, 2)
+    assert.equal(checks.length, 1)
     assert.equal(starts.length, 1)
     assert.equal(starts[0].excluded_objects[0].name, 'PartialIndex')
+    assert.equal(p.pgTaskSummaries.value.data, null)
+    p.onPGReportLoaded('data', 'job', { pg_oracle_preflight: { ready: false, can_start: false, issues: [issue] } })
+    assert.equal(p.pgTaskSummaries.value.data.preview, null)
+    assert.equal(p.pgTaskSummaries.value.data.preflight.issues[0].reason, '需要人工处理')
     p.dataMigrate.srcDatabase = 'different_schema'
     await Vue.nextTick()
     assert.equal(p.pgExclusions.data.length, 0)
     assert.equal(p.pgChecks.data, null)
+    assert.equal(p.pgTaskSummaries.value.data, null)
   } finally { scope.stop() }
 })
 
@@ -193,7 +200,7 @@ for (const [kind, stateKey, launchKey] of [
   ['views', 'viewMigrate', 'handleMigrateViews'],
   ['objects', 'objMigrate', 'startObjectMigration'],
 ]) {
-  test(`${kind}: partial checks are reusable while an explicit task refusal overrides partition permission`, async () => {
+  test(`${kind}: manual partial checks and launch behavior respect workflow scope`, async () => {
     const scope = Vue.effectScope()
     try {
       let allowed = true
@@ -214,7 +221,7 @@ for (const [kind, stateKey, launchKey] of [
       allowed = false
       await p.runPGCheck(kind)
       await p[launchKey]()
-      assert.equal(starts.length, 1, 'top-level refusal must block every launch entry')
+      assert.equal(starts.length, kind === 'data' ? 2 : 1)
     } finally { scope.stop() }
   })
 
@@ -236,12 +243,13 @@ for (const [kind, stateKey, launchKey] of [
       // Change options and launch in the same tick, before watchers have run.
       state.lowerCaseNames = !state.lowerCaseNames
       await p[launchKey]()
-      assert.equal(checks.length, 2, 'changed options require a fresh preview')
+      const changedOptionChecks = kind === 'data' ? 1 : 2
+      assert.equal(checks.length, changedOptionChecks)
       assert.equal(starts.length, 2)
       await p.runPGCheck(kind)
-      assert.equal(checks.length, 3, 'manual recheck always sends a request')
+      assert.equal(checks.length, changedOptionChecks + 1, 'manual recheck always sends a request')
       await p[launchKey]()
-      assert.equal(checks.length, 3)
+      assert.equal(checks.length, changedOptionChecks + 1)
       assert.equal(starts.length, 3)
     } finally { scope.stop() }
   })
@@ -257,12 +265,12 @@ test('excluding and restoring an object invalidates a previously successful prev
     const object = { kind: 'index', table: 'Mixed', name: 'PartialIndex' }
     p.excludePGObject('data', object)
     await p.startDataMigration()
-    assert.equal(checks.length, 2)
-    assert.equal(checks[1].excluded_objects.length, 1)
+    assert.equal(checks.length, 1)
+    assert.equal(starts[0].excluded_objects.length, 1)
     p.restorePGObject('data', object)
     await p.startDataMigration()
-    assert.equal(checks.length, 3)
-    assert.equal(checks[2].excluded_objects.length, 0)
+    assert.equal(checks.length, 1)
+    assert.equal(starts[1].excluded_objects.length, 0)
   } finally { scope.stop() }
 })
 
@@ -281,9 +289,9 @@ test('a failed manual recheck cannot leave a previous successful result reusable
     await p.runPGCheck('data')
     assert.equal(p.pgChecks.data, null)
     await p.startDataMigration()
-    assert.equal(count, 3)
-    assert.equal(starts.length, 0)
-    assert.equal(errors.length, 2)
+    assert.equal(count, 2)
+    assert.equal(starts.length, 1)
+    assert.equal(errors.length, 1)
   } finally { scope.stop() }
 })
 
@@ -353,6 +361,7 @@ for (const [kind, stateKey, launchKey, resetKey, tabKey, panelKey] of [
       Object.assign(state, { srcConnId: 1, dstConnId: 2, srcDatabase: 'public', dstSchema: 'target' })
       if (kind === 'objects') Object.assign(state, { selected: ['Orders'], objects: ['indexes'] })
       await Vue.nextTick()
+      await p.runPGCheck(kind)
       const start = p[launchKey]()
       while (!resolveStart) await Vue.nextTick()
       assert.equal(p.pgTaskSummaries.value[kind], null, 'pending start keeps the full preview')
@@ -386,6 +395,7 @@ for (const [kind, stateKey, launchKey, resetKey, tabKey, panelKey] of [
       await Vue.nextTick()
       assert.equal(p.pgTaskSummaries.value[kind], null, 'restoring options does not revive the old summary')
       resolveStart = null
+      await p.runPGCheck(kind)
       const second = p[launchKey]()
       while (!resolveStart) await Vue.nextTick()
       resolveStart({ data: { job_id: 'second-job' } })
@@ -456,12 +466,12 @@ for (const [kind, stateKey, launchKey, resetKey] of [
       assert.equal(state.dstSchema, 'target')
       assert.equal(state.lowerCaseNames, false)
       await p[launchKey]()
-      assert.equal(checks, 2)
+      assert.equal(checks, kind === 'data' ? 0 : 2)
       // Reset again without exclusions: a matching request key must not reuse success.
       Object.assign(state, { running: false, finished: true })
       p[resetKey]()
       await p[launchKey]()
-      assert.equal(checks, 3)
+      assert.equal(checks, kind === 'data' ? 0 : 3)
     } finally { scope.stop() }
   })
 
@@ -573,7 +583,7 @@ test('view migration shows procedure failures separately while preserving view r
 })
 
 for (const [source, target] of [['dameng', 'oracle'], ['dameng', 'sqlserver'], ['sqlserver', 'oracle']]) {
-  test(`${source} → ${target}: shared preflight applies to data, object and view entry points`, async () => {
+  test(`${source} → ${target}: data preflights in its job and object and view entry points use shared preview`, async () => {
     const scope = Vue.effectScope()
     try {
       const checks = [], starts = []
@@ -589,9 +599,10 @@ for (const [source, target] of [['dameng', 'oracle'], ['dameng', 'sqlserver'], [
         if (kind === 'objects') p[stateKey].objects = ['indexes', 'sequences']
         await Vue.nextTick()
         const before = starts.length
+        const checked = checks.length
         await p[launchKey]()
         assert.equal(starts.length, before + 1)
-        assert.equal(checks.length, before + 1)
+        assert.equal(checks.length, checked + (kind === 'data' ? 0 : 1))
         assert.equal(starts.at(-1).src_database, 'MixedDB')
         if (target === 'oracle') assert.equal(starts.at(-1).lower_case_names, false)
         if (kind !== 'views') {

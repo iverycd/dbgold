@@ -123,7 +123,10 @@ func (d *PostgresDialect) CreateTableStatements(schema string, info *source.Tabl
 	}
 	tblName := name(info.TableName)
 	qualifiedName := d.QualifyTable(schema, tblName)
-	dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", qualifiedName)
+	dropSQL := "DROP TABLE IF EXISTS " + qualifiedName
+	if !opt.RestrictTableDrop {
+		dropSQL += " CASCADE"
+	}
 	suffix := ""
 	if d.name == "gaussdb" && len(opt.GaussDBDistribution) > 0 {
 		keys := make([]string, len(opt.GaussDBDistribution))

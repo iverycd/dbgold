@@ -83,7 +83,7 @@ func (m *Migrator) prepareMySQLXuguRebuild(ctx context.Context, tables []string,
 	if !ok || len(ddl) == 0 {
 		return tables
 	}
-	catalog, err := w.InspectXuguRebuild(ctx)
+	catalog, err := w.InspectXuguRebuild(m.targetConstraintContext(ctx))
 	if err != nil {
 		if !m.stopMigrationTask(ctx, err) {
 			m.log.Warnf("无法读取虚谷目标依赖目录，使用限制性删表：%v", err)
@@ -436,6 +436,9 @@ func (m *Migrator) mappedMigrationForeignKey(fk source.FKInfo) source.FKInfo {
 }
 
 func (m *Migrator) explainMySQLXuguDropFailure(ctx context.Context, table string, err error) error {
+	if m.cfg.skipTargetConstraintChecks() {
+		return err
+	}
 	w, ok := m.writer.(xuguRebuildWriter)
 	var server *xg.ServerError
 	if !ok || !errors.As(err, &server) || server.Code != "E5025" || ctx.Err() != nil {

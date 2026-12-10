@@ -4,6 +4,7 @@ import (
 	"context"
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
 	"errors"
 	"github.com/stretchr/testify/require"
 	"strings"
@@ -109,6 +110,63 @@ func TestCrossOraclePreflightReadOnlyAndExcluded(t *testing.T) {
 		require.NotEqual(t, "A", o.Object.Name)
 	}
 }
+
+func TestCrossOracleRunUsesOneFreshTargetPreflight(t *testing.T) {
+	r := crossFixture("dameng")
+	w := &oracleRecordingWriter{dia: dialect.NewOracle()}
+	m := NewMigrator(r, w, &Job{LogCh: make(chan string, 512)}, Config{
+		TargetDBType: "oracle", TargetSchema: "APP", Mode: "include", Filter: "A", Content: "schema_only", CaptureRepair: true,
+	})
+	var checks int
+	w.preflight = func(tables map[string]*source.TableDDLInfo, _ []target.OracleObject) error {
+		require.Contains(t, tables, "A")
+		checks++
+		return nil
+	}
+
+	require.True(t, m.PreflightCrossMigration(context.Background()).CanStart)
+	require.Equal(t, 1, checks)
+	require.Empty(t, w.ddlAttempts)
+
+	report := m.Run(context.Background())
+	require.False(t, report.HasFailures())
+	require.Equal(t, 1, report.Tables.Success)
+	require.Equal(t, 2, checks, "the run must build a fresh plan and reuse it for execution")
+	require.NotEmpty(t, w.ddlAttempts)
+
+	w.ddlAttempts = nil
+	w.preflight = func(_ map[string]*source.TableDDLInfo, _ []target.OracleObject) error {
+		checks++
+		return errors.New("target catalog no longer available")
+	}
+	report = m.Run(context.Background())
+	require.Equal(t, 3, checks)
+	require.True(t, report.HasFailures())
+	require.False(t, report.CrossPreflight.CanStart)
+	require.Contains(t, report.CrossPreflight.Issues[0].Reason, "target catalog no longer available")
+	require.Empty(t, w.ddlAttempts)
+}
+
+func TestCrossOrdinaryRunWithoutMatchingTablesRecordsFailure(t *testing.T) {
+	for _, dst := range []string{"oracle", "sqlserver"} {
+		t.Run(dst, func(t *testing.T) {
+			r := crossFixture("dameng")
+			var w target.Writer = &oracleRecordingWriter{dia: dialect.NewOracle()}
+			if dst == "sqlserver" {
+				w = &sqlServerRecordingWriter{dia: dialect.NewSQLServer()}
+			}
+			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 512)}, Config{
+				TargetDBType: dst, Mode: "include", Filter: "missing", Content: "data_only",
+			})
+			report := m.Run(context.Background())
+			require.True(t, report.HasFailures())
+			require.False(t, report.CrossPreflight.CanStart)
+			require.Contains(t, report.CrossPreflight.Issues[0].Reason, "所选范围没有可迁移的源表")
+			require.Empty(t, report.CrossPreflight.Objects)
+		})
+	}
+}
+
 func TestCrossOracleSequencePlanPreservesProgression(t *testing.T) {
 	r := crossFixture("sqlserver")
 	w := &oracleRecordingWriter{dia: dialect.NewOracle()}

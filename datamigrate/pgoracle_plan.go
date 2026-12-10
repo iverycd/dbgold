@@ -166,6 +166,10 @@ func (m *Migrator) wantPGOracle(p *PGOraclePreflight, kind string) bool {
 // PreflightPGOracle performs only metadata reads. Runtime rebuilds this plan;
 // no client-provided SQL or old preview can authorize target changes.
 func (m *Migrator) PreflightPGOracle(ctx context.Context) *PGOraclePreflight {
+	return m.planPGOracle(ctx, false)
+}
+
+func (m *Migrator) planPGOracle(ctx context.Context, running bool) *PGOraclePreflight {
 	p := &PGOraclePreflight{Kind: "pg_oracle", CheckScope: "structure", Issues: []CompatibilityIssue{}, Excluded: append([]ObjectRef{}, m.cfg.ExcludedObjects...), Objects: []PlannedObject{}, blocked: map[ObjectRef]error{}, dependencies: map[ObjectRef][]ObjectRef{}, sourceDDL: map[ObjectRef]string{}, sequences: map[ObjectRef]*pgoracle.SequencePlan{}, indexes: map[ObjectRef]source.IndexInfo{}, foreignKeys: map[ObjectRef]source.FKInfo{}, names: map[string]ObjectRef{}, dataOnly: m.cfg.Content == "data_only", objectOnly: m.cfg.objectMode(), viewOnly: len(m.cfg.ViewNames) > 0}
 	defer p.finish()
 	p.inlineConstraints = map[string][]string{}
@@ -197,6 +201,8 @@ func (m *Migrator) PreflightPGOracle(ctx context.Context) *PGOraclePreflight {
 	m.cfg.TargetSchema = p.Target.Schema
 	if p.viewOnly {
 		p.PartitionPreflight = &PartitionPreflight{Ready: true, CanStart: true, SourceType: m.reader.DBType(), TargetType: "oracle", Tables: []*PartitionTableResult{}, Issues: []CompatibilityIssue{}}
+	} else if running {
+		p.PartitionPreflight = m.preparePartitionsForRun(ctx)
 	} else {
 		p.PartitionPreflight = m.preparePartitions(ctx)
 	}
@@ -213,6 +219,9 @@ func (m *Migrator) PreflightPGOracle(ctx context.Context) *PGOraclePreflight {
 	}
 	if p.objectOnly && len(m.cfg.TableNames) > 0 {
 		chosen = slices.Clone(m.cfg.TableNames)
+	}
+	if len(chosen) == 0 && m.cfg.requiresMatchingTables() {
+		return fatal(fmt.Errorf("所选范围没有可迁移的源表"))
 	}
 	sort.Strings(chosen)
 	queryTables := chosen
@@ -300,7 +309,9 @@ func (m *Migrator) PreflightPGOracle(ctx context.Context) *PGOraclePreflight {
 			}
 		}
 		if !p.objectOnly && !p.dataOnly {
-			ss, e := d.CreateTableStatements(p.Target.Schema, &t.Info, "postgres", dialect.TypeOpt{CharInLength: true, UseNvarchar2: m.cfg.UseNvarchar2}, m.objName)
+			ss, e := d.CreateTableStatements(p.Target.Schema, &t.Info, "postgres", dialect.TypeOpt{
+				CharInLength: true, UseNvarchar2: m.cfg.UseNvarchar2, RestrictTableDrop: m.cfg.skipTargetConstraintChecks(),
+			}, m.objName)
 			if e == nil {
 				ss, e = m.partitionStatements(ref.Name, ss)
 			}
@@ -391,6 +402,11 @@ func (m *Migrator) PreflightPGOracle(ctx context.Context) *PGOraclePreflight {
 }
 
 func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight, w pgOracleInspector) error {
+	deferConstraints := m.cfg.skipTargetConstraintChecks()
+	inspectionCtx := ctx
+	if deferConstraints {
+		inspectionCtx = target.WithDeferredConstraintChecks(ctx)
+	}
 	// SQL encoding/name failures can retain an old target table. Resolve them
 	// before calculating which target tables may safely be dropped together.
 	for _, o := range p.Objects {
@@ -432,7 +448,7 @@ func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight
 			}
 		}
 		sort.Slice(objs, func(i, j int) bool { return objs[i].Name < objs[j].Name })
-		err := w.PreflightOracle(ctx, active, objs, nil, !p.objectOnly && !p.dataOnly, p.dataOnly)
+		err := w.PreflightOracle(inspectionCtx, active, objs, nil, !p.objectOnly && !p.dataOnly, p.dataOnly)
 		if err == nil {
 			break
 		}
@@ -475,7 +491,7 @@ func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight
 						}
 					}
 				}
-				if e := w.ValidatePGOracleDataTable(ctx, m.objName(ref.Name), t.Info.Columns, allowed); e != nil {
+				if e := w.ValidatePGOracleDataTable(inspectionCtx, m.objName(ref.Name), t.Info.Columns, allowed); e != nil {
 					if m.stopMigrationTask(ctx, e) {
 						return e
 					}
@@ -500,8 +516,8 @@ func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight
 		if idx, ok := p.indexes[o.Object]; ok && idx.PG != nil && idx.PG.ConstraintType == "u" {
 			kind = "CONSTRAINT"
 		}
-		if kind != "" {
-			err := w.PreflightOracle(ctx, nil, []target.OracleObject{{Kind: kind, Name: o.Target, Table: m.objName(o.Object.Table)}}, nil, !p.objectOnly && !p.dataOnly, false)
+		if kind != "" && !(deferConstraints && kind == "CONSTRAINT") {
+			err := w.PreflightOracle(inspectionCtx, nil, []target.OracleObject{{Kind: kind, Name: o.Target, Table: m.objName(o.Object.Table)}}, nil, !p.objectOnly && !p.dataOnly, false)
 			if err != nil {
 				if m.stopMigrationTask(ctx, err) {
 					return err

@@ -103,7 +103,7 @@ func (m *Migrator) checkMySQLPGSpatialExisting(ctx context.Context, info *source
 		return err
 	}
 	mapped := m.mappedMySQLSpatialTable(info)
-	return m.writer.(mysqlPGSpatialWriter).CheckMySQLPGSpatialTable(ctx, mapped.TableName, mapped, cap)
+	return m.writer.(mysqlPGSpatialWriter).CheckMySQLPGSpatialTable(m.targetConstraintContext(ctx), mapped.TableName, mapped, cap)
 }
 
 func (m *Migrator) preflightMySQLPGSpatialData(ctx context.Context, tables []string, report *MigrationReport, failed map[string]bool) bool {

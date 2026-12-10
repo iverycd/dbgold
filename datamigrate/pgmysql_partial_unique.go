@@ -52,7 +52,8 @@ func (m *Migrator) planPGMySQLIndex(idx source.IndexInfo, database string, dia *
 }
 
 func (m *Migrator) validatePGMySQLPartialUniqueRows(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, log *Logger) {
-	if !p.CanStart || p.globalError || m.cfg.Content == "schema_only" || p.viewOnly || p.objectOnly {
+	if !p.CanStart || p.globalError || m.cfg.Content == "schema_only" || p.viewOnly || p.objectOnly ||
+		m.cfg.Content == "data_only" && m.cfg.skipTargetConstraintChecks() {
 		return
 	}
 	var finish func(error, []CompatibilityIssue)
@@ -109,27 +110,8 @@ func (m *Migrator) checkPGMySQLPartialUniqueRows(ctx context.Context, p *PGMySQL
 		}
 	}
 	seen := map[[32]byte]bool{}
-	checkPage := func(cols []string, _ []string, rows [][]any) error {
-		for i, pos := range positions {
-			if pos >= len(cols) || cols[pos] != idx.Columns[i] {
-				return fmt.Errorf("索引键列在预检后变化")
-			}
-		}
-		values := make([][]any, 0, len(rows))
-		for _, row := range rows {
-			if len(row) != len(cols) {
-				return fmt.Errorf("源行与索引列数量不匹配")
-			}
-			if row[positions[0]] == nil {
-				continue
-			}
-			key := make([]any, len(positions))
-			for j, pos := range positions {
-				key[j] = row[pos]
-			}
-			values = append(values, key)
-		}
-		converted, err := convertPGPage(keyTable, idx.Columns, values)
+	checkKeys := func(cols []string, _ []string, rows [][]any) error {
+		converted, err := convertPGPage(keyTable, cols, rows)
 		if err != nil {
 			return err
 		}
@@ -156,6 +138,33 @@ func (m *Migrator) checkPGMySQLPartialUniqueRows(ctx context.Context, p *PGMySQL
 		pageSize = 2000
 	}
 	pageSize = min(pageSize, 20000)
+	if r, ok := m.reader.(interface {
+		StreamPGMySQLUniqueKeys(context.Context, string, []source.ColumnInfo, int, func([]string, []string, [][]any) error) error
+	}); ok {
+		return r.StreamPGMySQLUniqueKeys(ctx, table.Info.TableName, keyTable.Info.Columns, pageSize, checkKeys)
+	}
+	checkPage := func(cols []string, _ []string, rows [][]any) error {
+		for i, pos := range positions {
+			if pos >= len(cols) || cols[pos] != idx.Columns[i] {
+				return fmt.Errorf("索引键列在预检后变化")
+			}
+		}
+		values := make([][]any, 0, len(rows))
+		for _, row := range rows {
+			if len(row) != len(cols) {
+				return fmt.Errorf("源行与索引列数量不匹配")
+			}
+			if row[positions[0]] == nil {
+				continue
+			}
+			key := make([]any, len(positions))
+			for j, pos := range positions {
+				key[j] = row[pos]
+			}
+			values = append(values, key)
+		}
+		return checkKeys(idx.Columns, nil, values)
+	}
 	if table.Info.Partition != nil {
 		if r, ok := m.reader.(source.PartitionReader); ok {
 			return r.StreamPartitionRows(ctx, table.Info.TableName, pageSize, checkPage)

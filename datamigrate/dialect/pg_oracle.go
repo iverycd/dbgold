@@ -386,7 +386,7 @@ func (d *OracleDialect) pgCreateTableStatements(schema string, info *source.Tabl
 		defs = append(defs, line)
 	}
 	qn := d.QualifyTable(schema, name(info.TableName))
-	return []Statement{{SQL: "DROP TABLE " + qn + " CASCADE CONSTRAINTS"}, {SQL: "CREATE TABLE " + qn + " (\n  " + strings.Join(defs, ",\n  ") + "\n)"}}, nil
+	return []Statement{{SQL: oracleDropTable(qn, opt)}, {SQL: "CREATE TABLE " + qn + " (\n  " + strings.Join(defs, ",\n  ") + "\n)"}}, nil
 }
 
 func PGOracleLengthCheckName(table, column string) string {

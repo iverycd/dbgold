@@ -128,7 +128,7 @@ test('invalid configuration is rejected before showing confirmation', () => {
   } finally { scope.stop() }
 })
 
-test('MySQL single scan is opt-in for ordinary GaussDB data copies and submitted to preflight and start', async () => {
+test('MySQL single scan is opt-in for ordinary GaussDB data copies and submitted with the job', async () => {
   for (const strategy of ['offset', 'stream']) {
     const scope = Vue.effectScope()
     try {
@@ -142,11 +142,9 @@ test('MySQL single scan is opt-in for ordinary GaussDB data copies and submitted
       p.dataMigrate.content = 'data_only'
       p.requestDataMigration()
       await p.confirmDataMigration()
-      assert.equal(checks.length, 1)
+      assert.equal(checks.length, 0)
       assert.equal(starts.length, 1)
-      for (const req of [checks[0], starts[0]]) {
-        assert.equal(req.mysql_read_strategy, strategy === 'stream' ? 'stream' : undefined)
-      }
+      assert.equal(starts[0].mysql_read_strategy, strategy === 'stream' ? 'stream' : undefined)
     } finally { scope.stop() }
   }
 })
@@ -166,10 +164,8 @@ test('MySQL to DM data requests default to batch, send explicit row, and reset o
       p.requestDataMigration()
       await p.confirmDataMigration()
       assert.equal(starts.length, 1)
-      assert.equal(checks.length, 1)
-      for (const req of [checks[0], starts[0]]) {
-        assert.equal(req.dameng_write_strategy, policy)
-      }
+      assert.equal(checks.length, 0)
+      assert.equal(starts[0].dameng_write_strategy, policy)
       p.dataMigrate.content = 'schema_only'
       assert.equal(p.dataMigrate.damengWriteStrategy, 'batch')
       assert.equal(p.canSelectDamengWriteStrategy.value, false)
@@ -289,7 +285,6 @@ test('confirmation submits once and blocks repeated clicks while the request or 
     const reachedStart = new Promise(resolve => { notifyStart = resolve })
     const { p, starts, checks } = scope.run(() => page({
       clock: { now: () => now },
-      preflight: async () => { now += 127.6; return partitionPreflightResponse() },
       start: () => { notifyStart(); return new Promise(resolve => { resolveStart = resolve }) },
       copyText: async text => { copied = text },
     }))
@@ -297,10 +292,10 @@ test('confirmation submits once and blocks repeated clicks while the request or 
     const pending = p.confirmDataMigration()
     assert.equal(p.dataMigrationConfirmVisible.value, false)
     assert.equal(p.dataMigrationStarting.value, true)
-    assert.deepEqual([...p.dataMigrate.logs], ['[INFO] 正在检查迁移条件…'])
+    assert.deepEqual([...p.dataMigrate.logs], ['[INFO] 正在提交迁移任务…'])
     assert.equal(p.dataMigrate.currentJobId, '', 'submission feedback precedes the task ID and log stream')
     await reachedStart
-    assert.deepEqual([...p.dataMigrate.logs].slice(1), ['[INFO] 迁移条件检查完成，耗时 128ms', '[INFO] 正在提交迁移任务…'])
+    assert.deepEqual([...p.dataMigrate.logs], ['[INFO] 正在提交迁移任务…'])
     p.requestDataMigration()
     await p.confirmDataMigration()
     assert.equal(starts.length, 1)
@@ -315,7 +310,7 @@ test('confirmation submits once and blocks repeated clicks while the request or 
     p.requestDataMigration()
     await p.confirmDataMigration()
     assert.equal(starts.length, 1)
-    assert.equal(checks.length, 1)
+    assert.equal(checks.length, 0)
     assert.equal(p.canStartMigration.value, false)
   } finally { scope.stop() }
 })
@@ -410,13 +405,15 @@ test('object migration shows submission feedback while awaiting the task ID', as
   } finally { scope.stop() }
 })
 
-test('PG/Oracle preflight runs only after confirmation and a blocked check allows another attempt', async () => {
+test('PG/Oracle submits after confirmation and a blocked job allows another attempt', async () => {
   const scope = Vue.effectScope()
   try {
-    let ready = false, now = 0
+    let receiveLog
     const { p, starts, checks } = scope.run(() => page({
-      clock: { now: () => now },
-      preflight: async () => { now += 65; return { data: { ready } } },
+      createEventSource: () => ({
+        addEventListener(_, listener) { receiveLog = data => listener({ data }) },
+        close() {},
+      }),
     }))
     p.connections.value[0].db_type = 'postgres'
     p.connections.value[1].db_type = 'oracle'
@@ -424,16 +421,16 @@ test('PG/Oracle preflight runs only after confirmation and a blocked check allow
     p.requestDataMigration()
     assert.equal(checks.length, 0)
     await p.confirmDataMigration()
-    assert.equal(checks.length, 1)
-    assert.equal(starts.length, 0)
+    assert.equal(checks.length, 0)
+    assert.equal(starts.length, 1)
+    receiveLog('[ERROR] 迁移预检未通过')
+    receiveLog('[STREAM_END]')
     assert.equal(p.canStartMigration.value, true)
-    assert.equal(p.dataMigrate.logs.at(-1), '[WARN] 迁移预检未通过，尚未启动任务，耗时 65ms')
-    assert.ok(!p.dataMigrate.logs.some(line => line.includes('正在提交迁移任务')))
-    ready = true
+    assert.equal(p.dataMigrate.logs.at(-1), '[ERROR] 迁移预检未通过')
     p.requestDataMigration()
     await p.confirmDataMigration()
-    assert.equal(checks.length, 2)
-    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 0)
+    assert.equal(starts.length, 2)
   } finally { scope.stop() }
 })
 
@@ -470,7 +467,6 @@ test('a failed start releases the submission guard and can be retried with confi
     let fail = true, now = 0
     const { p, starts } = scope.run(() => page({
       clock: { now: () => now },
-      preflight: async () => { now += 80; return partitionPreflightResponse() },
       start: async () => {
         now += fail ? 41 : 12
         if (fail) throw new Error('connection unavailable')
@@ -488,7 +484,7 @@ test('a failed start releases the submission guard and can be retried with confi
     await p.confirmDataMigration()
     assert.equal(starts.length, 2)
     assert.equal(p.dataMigrate.currentJobId, 'retried-job')
-    assert.equal(p.dataMigrate.logs[1], '[INFO] 迁移条件检查完成，耗时 0ms')
+    assert.equal(p.dataMigrate.logs[0], '[INFO] 正在提交迁移任务…')
     assert.equal(p.dataMigrate.logs.at(-1), '[INFO] 迁移任务已创建，耗时 12ms，正在连接日志流…')
   } finally { scope.stop() }
 })

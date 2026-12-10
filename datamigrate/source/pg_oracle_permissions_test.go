@@ -50,9 +50,9 @@ func TestPGOracleProfileOptionalPermissionsDoNotBlockTables(t *testing.T) {
 func TestPGOracleSnapshotMissingOptionalMetadataStillReadsColumns(t *testing.T) {
 	db, mock := partitionCatalogMock(t)
 	r := &PostgresReader{db: db, schema: "MiXeD", metadataMode: pgMetadataOptionalObjects, profile: PGProfile{Catalog: "pg_catalog", Functions: map[string]bool{"pg_get_expr": true, "format_type": true, "has_table_privilege": true}}}
-	mock.ExpectQuery(`SELECT c.oid,c.relname,c.relkind,.*NULL::text,has_table_privilege`).WithArgs("MiXeD").WillReturnRows(pgSnapshotIdentityRows().AddRow(1, "Orders", "r", false, nil, true, false))
+	mock.ExpectQuery(`SELECT c.oid,c.relname,c.relkind,.*NULL::text,has_table_privilege`).WithArgs("MiXeD", `{"Orders"}`).WillReturnRows(pgSnapshotIdentityRows().AddRow(1, "Orders", "r", false, nil, true, false))
 	mock.ExpectQuery(`SELECT a.attnum,a.attname,t.typname,.*NULL::text,format_type`).WithArgs("MiXeD", "Orders").WillReturnRows(sqlmock.NewRows([]string{"ordinal", "name", "type", "kind", "type_schema", "mod", "nullable", "default", "identity", "generated", "comment", "formatted"}).AddRow(1, "MiXeDColumn", "int8", "b", "pg_catalog", -1, false, nil, "", "", nil, "bigint"))
-	mock.ExpectQuery(`SELECT t.relname,i.relname FROM`).WithArgs("MiXeD").WillReturnRows(sqlmock.NewRows([]string{"table", "index"}))
+	mock.ExpectQuery(`SELECT t.relname,i.relname FROM`).WithArgs("MiXeD", `{"Orders"}`).WillReturnRows(sqlmock.NewRows([]string{"table", "index"}))
 	mock.ExpectQuery(`SELECT c.oid,n.nspname,c.relname`).WithArgs("MiXeD").WillReturnError(fmt.Errorf("permission denied for pg_class sequence inventory"))
 	snap, err := r.ReadPGOracleSnapshot(context.Background(), []string{"Orders"})
 	require.NoError(t, err)

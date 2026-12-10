@@ -26,6 +26,8 @@ type TypeOpt struct {
 	SpatialSchema string
 	// TargetColumnTypes carries validated repair declarations keyed by column name.
 	TargetColumnTypes map[string]string
+	// RestrictTableDrop lets the database reject dependent objects during replacement.
+	RestrictTableDrop bool
 }
 
 // Statement is one independently executable SQL statement. A Writer executes

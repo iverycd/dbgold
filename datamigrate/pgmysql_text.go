@@ -160,6 +160,7 @@ func (m *Migrator) fitPGMySQLRow(p *PGMySQLPreflight, t *source.PGTable) {
 }
 
 func (m *Migrator) checkPGMySQLTextStructure(p *PGMySQLPreflight) {
+	skipConstraints := m.cfg.skipTargetConstraintChecks() && m.cfg.Content == "data_only"
 	for _, t := range p.tables {
 		if p.objectBlocked(tableRef(t.Info.TableName)) {
 			continue
@@ -217,6 +218,9 @@ func (m *Migrator) checkPGMySQLTextStructure(p *PGMySQLPreflight) {
 			p.add(tableRef(t.Info.TableName), reason, true)
 			p.Issues[len(p.Issues)-1].Suggestion = "核对列定义及索引；可按业务缩减 VARCHAR/CHAR 长度，或将合适的非索引长字段映射为 TEXT。现有数据较短不能消除建表行宽限制"
 		}
+		if skipConstraints {
+			continue
+		}
 		for _, idx := range t.Indexes {
 			if !m.wantPGObject(idxRef(idx).Kind) && m.cfg.objectMode() {
 				continue
@@ -225,6 +229,9 @@ func (m *Migrator) checkPGMySQLTextStructure(p *PGMySQLPreflight) {
 				p.add(idxRef(idx), err.Error(), true)
 			}
 		}
+	}
+	if skipConstraints {
+		return
 	}
 	for _, fk := range p.validationFKs {
 		if p.objectBlocked(tableRef(fk.TableName)) || p.objectBlocked(tableRef(fk.RefTable)) {

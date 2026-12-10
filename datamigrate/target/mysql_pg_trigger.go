@@ -13,13 +13,38 @@ import (
 	"dbgold/datamigrate/mysqltrigger"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
+	"github.com/lib/pq"
 )
 
-const mysqlPGLoadTriggerSQL = `SELECT t.relname,g.tgname FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND NOT g.tgisinternal AND g.tgenabled<>'D' ORDER BY t.relname,g.tgname`
+const mysqlPGLoadTriggerSQL = `SELECT t.relname,g.tgname FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relname::text=ANY($2::text[]) AND NOT g.tgisinternal AND g.tgenabled<>'D' ORDER BY t.relname,g.tgname`
 
 func quoteTriggerIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 func qualifiedTriggerIdent(schema, name string) string {
 	return quoteTriggerIdent(schema) + "." + quoteTriggerIdent(name)
+}
+
+// MySQLPGLoadTriggerConflicts identifies target tables whose business triggers
+// would run again if their already-materialized source rows were copied.
+type MySQLPGLoadTriggerConflicts struct {
+	Schema string
+	Tables map[string]string
+}
+
+func (e *MySQLPGLoadTriggerConflicts) TableError(table string) error {
+	return fmt.Errorf("目标表 %s.%s 存在启用的业务触发器 %s，禁止复制数据以免重复执行副作用；请先停用触发器", e.Schema, table, e.Tables[table])
+}
+
+func (e *MySQLPGLoadTriggerConflicts) Error() string {
+	names := make([]string, 0, len(e.Tables))
+	for table := range e.Tables {
+		names = append(names, table)
+	}
+	slices.Sort(names)
+	messages := make([]string, 0, len(names))
+	for _, table := range names {
+		messages = append(messages, e.TableError(table).Error())
+	}
+	return strings.Join(messages, "；")
 }
 
 // CheckMySQLPGLoadTriggers prevents copying already-materialized source rows
@@ -28,6 +53,9 @@ func qualifiedTriggerIdent(schema, name string) string {
 func CheckMySQLPGLoadTriggers(ctx context.Context, w Writer, tables []string) error {
 	if !source.IsPGFamily(w.DBType()) {
 		return fmt.Errorf("目标 %s 不支持 MySQL 触发器迁移", w.DBType())
+	}
+	if len(tables) == 0 {
+		return nil
 	}
 	if checker, ok := w.(interface {
 		CheckMySQLPGLoadTriggers(context.Context, []string) error
@@ -42,25 +70,28 @@ func CheckMySQLPGLoadTriggers(ctx context.Context, w Writer, tables []string) er
 	if err != nil {
 		return err
 	}
-	rows, err := a.db.QueryContext(ctx, mysqlPGLoadTriggerSQL, schema)
+	rows, err := a.db.QueryContext(ctx, mysqlPGLoadTriggerSQL, schema, pq.Array(tables))
 	if err != nil {
 		return fmt.Errorf("检查目标业务触发器: %w", err)
 	}
 	defer rows.Close()
-	selected := map[string]bool{}
-	for _, t := range tables {
-		selected[t] = true
-	}
+	conflicts := &MySQLPGLoadTriggerConflicts{Schema: schema, Tables: map[string]string{}}
 	for rows.Next() {
 		var table, name string
 		if err := rows.Scan(&table, &name); err != nil {
 			return err
 		}
-		if selected[table] {
-			return fmt.Errorf("目标表 %s.%s 存在启用的业务触发器 %s，禁止复制数据以免重复执行副作用；请先停用触发器", schema, table, name)
+		if _, found := conflicts.Tables[table]; !found {
+			conflicts.Tables[table] = name
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(conflicts.Tables) > 0 {
+		return conflicts
+	}
+	return nil
 }
 
 // ValidateMySQLPGTriggerRepair accepts only the complete frozen conversion.

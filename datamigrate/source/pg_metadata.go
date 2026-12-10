@@ -6,8 +6,11 @@ import (
 	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/sqlsyntax"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/lib/pq"
 )
 
 // PGProfile records observed capabilities, not a claim of vendor certification.
@@ -311,6 +314,10 @@ func (r *PostgresReader) pgIndexes(ctx context.Context) ([]IndexInfo, error) {
 }
 
 func (r *PostgresReader) pgIndexesForTarget(ctx context.Context, neutral bool) ([]IndexInfo, error) {
+	return r.pgIndexesForTables(ctx, neutral, nil, false)
+}
+
+func (r *PostgresReader) pgIndexesForTables(ctx context.Context, neutral bool, tables []string, primaryOnly bool) ([]IndexInfo, error) {
 	if neutral && !r.pgMetadataFunction("pg_get_indexdef") {
 		return nil, fmt.Errorf("缺少元数据函数 pg_get_indexdef 或 EXECUTE 权限")
 	}
@@ -323,7 +330,11 @@ func (r *PostgresReader) pgIndexesForTarget(ctx context.Context, neutral bool) (
 		q = strings.Replace(q, "\n FROM ", extra+"\n FROM ", 1)
 		q = strings.Replace(q, " WHERE n.nspname=$1 ORDER BY", ` LEFT JOIN `+r.qcat("pg_constraint")+` con ON con.conindid=ix.indexrelid AND con.contype IN ('p','u') WHERE n.nspname=$1 ORDER BY`, 1)
 	}
-	rows, err := r.db.QueryContext(ctx, q, r.schema)
+	if primaryOnly {
+		q = strings.Replace(q, " ORDER BY ", " AND ix.indisprimary ORDER BY ", 1)
+	}
+	q, args := r.pgTableMetadataQuery(q, "t.relname", tables)
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +432,10 @@ func (r *PostgresReader) pgIndexesForTarget(ctx context.Context, neutral bool) (
 	if err != nil {
 		return nil, err
 	}
-	cols, err := r.pgAttributeNames(ctx)
+	if tables != nil && len(indexes) == 0 {
+		return indexes, nil
+	}
+	cols, err := r.pgAttributeNames(ctx, tables)
 	if err != nil {
 		return nil, err
 	}
@@ -450,8 +464,22 @@ func (r *PostgresReader) pgIndexesForTarget(ctx context.Context, neutral bool) (
 	}
 	return indexes, nil
 }
-func (r *PostgresReader) pgAttributeNames(ctx context.Context) (map[string]map[int]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT c.relname,a.attnum,a.attname FROM `+r.qcat("pg_attribute")+` a JOIN `+r.qcat("pg_class")+` c ON c.oid=a.attrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped`, r.schema)
+func (r *PostgresReader) pgTableMetadataQuery(query, nameColumn string, tables []string) (string, []any) {
+	args := []any{r.schema}
+	if tables == nil {
+		return query, args
+	}
+	predicate, order, hasOrder := strings.Cut(query, " ORDER BY ")
+	predicate += " AND " + nameColumn + "::text=ANY($2::text[])"
+	if hasOrder {
+		predicate += " ORDER BY " + order
+	}
+	return predicate, append(args, pq.Array(tables))
+}
+
+func (r *PostgresReader) pgAttributeNames(ctx context.Context, tables []string) (map[string]map[int]string, error) {
+	query, args := r.pgTableMetadataQuery(`SELECT c.relname,a.attnum,a.attname FROM `+r.qcat("pg_attribute")+` a JOIN `+r.qcat("pg_class")+` c ON c.oid=a.attrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped`, "c.relname", tables)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -476,14 +504,23 @@ func (r *PostgresReader) pgForeignKeys(ctx context.Context) ([]FKInfo, error) {
 }
 
 func (r *PostgresReader) pgForeignKeysForTarget(ctx context.Context, neutral bool) ([]FKInfo, error) {
+	return r.pgForeignKeysForTables(ctx, neutral, nil, false)
+}
+
+func (r *PostgresReader) pgForeignKeysForTables(ctx context.Context, neutral bool, tables []string, relationshipsOnly bool) ([]FKInfo, error) {
 	if neutral && !r.pgMetadataFunction("pg_get_constraintdef") {
 		return nil, fmt.Errorf("缺少元数据函数 pg_get_constraintdef 或 EXECUTE 权限")
 	}
-	q := `SELECT c.conname,t.relname,rn.nspname,rt.relname,c.conkey::text,c.confkey::text,c.confdeltype,c.confupdtype,c.condeferrable,c.confmatchtype,c.confrelid FROM ` + r.qcat("pg_constraint") + ` c JOIN ` + r.qcat("pg_class") + ` t ON t.oid=c.conrelid JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=t.relnamespace JOIN ` + r.qcat("pg_class") + ` rt ON rt.oid=c.confrelid JOIN ` + r.qcat("pg_namespace") + ` rn ON rn.oid=rt.relnamespace WHERE n.nspname=$1 AND c.contype='f' ORDER BY t.relname,c.conname`
+	projection := "c.conname,t.relname,rn.nspname,rt.relname"
+	if !relationshipsOnly {
+		projection += ",c.conkey::text,c.confkey::text,c.confdeltype,c.confupdtype,c.condeferrable,c.confmatchtype,c.confrelid"
+	}
+	q := "SELECT " + projection + " FROM " + r.qcat("pg_constraint") + ` c JOIN ` + r.qcat("pg_class") + ` t ON t.oid=c.conrelid JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=t.relnamespace JOIN ` + r.qcat("pg_class") + ` rt ON rt.oid=c.confrelid JOIN ` + r.qcat("pg_namespace") + ` rn ON rn.oid=rt.relnamespace WHERE n.nspname=$1 AND c.contype='f' ORDER BY t.relname,c.conname`
 	if neutral {
 		q = strings.Replace(q, " FROM ", ",c.condeferred,c.convalidated,pg_get_constraintdef(c.oid) FROM ", 1)
 	}
-	rows, err := r.db.QueryContext(ctx, q, r.schema)
+	q, args := r.pgTableMetadataQuery(q, "t.relname", tables)
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -493,11 +530,21 @@ func (r *PostgresReader) pgForeignKeysForTarget(ctx context.Context, neutral boo
 		oid        int64
 	}
 	var raw []fkRaw
+	var out []FKInfo
 	for rows.Next() {
 		var f fkRaw
 		var keys, refs, del, upd, match string
 		var deferred bool
-		values := []any{&f.fk.ConstraintName, &f.fk.TableName, &f.fk.RefSchema, &f.fk.RefTable, &keys, &refs, &del, &upd, &deferred, &match, &f.oid}
+		values := []any{&f.fk.ConstraintName, &f.fk.TableName, &f.fk.RefSchema, &f.fk.RefTable}
+		if relationshipsOnly {
+			if err = rows.Scan(values...); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, f.fk)
+			continue
+		}
+		values = append(values, &keys, &refs, &del, &upd, &deferred, &match, &f.oid)
 		if neutral {
 			f.fk.PG = &PGConstraintMetadata{Type: "f"}
 			values = append(values, &f.fk.PG.InitiallyDeferred, &f.fk.PG.Validated, &f.fk.PG.Definition)
@@ -537,30 +584,42 @@ func (r *PostgresReader) pgForeignKeysForTarget(ctx context.Context, neutral boo
 	if err != nil {
 		return nil, err
 	}
-	cols, err := r.pgAttributeNames(ctx)
+	if relationshipsOnly || (tables != nil && len(raw) == 0) {
+		return out, nil
+	}
+	cols, err := r.pgAttributeNames(ctx, tables)
 	if err != nil {
 		return nil, err
 	}
-	var out []FKInfo
+	referenceColumns := make(map[int64]map[int]string)
 	for _, f := range raw {
-		refcols := map[int]string{}
-		rs, e := r.db.QueryContext(ctx, `SELECT attnum,attname FROM `+r.qcat("pg_attribute")+` WHERE attrelid=$1 AND attnum>0 AND NOT attisdropped`, f.oid)
-		if e != nil {
-			return nil, e
+		refcols := referenceColumns[f.oid]
+		if tables != nil && f.fk.RefSchema == r.schema && cols[f.fk.RefTable] != nil {
+			refcols = cols[f.fk.RefTable]
 		}
-		for rs.Next() {
-			var n int
-			var name string
-			if e = rs.Scan(&n, &name); e != nil {
-				rs.Close()
+		if refcols == nil {
+			refcols = map[int]string{}
+			rs, e := r.db.QueryContext(ctx, `SELECT attnum,attname FROM `+r.qcat("pg_attribute")+` WHERE attrelid=$1 AND attnum>0 AND NOT attisdropped`, f.oid)
+			if e != nil {
 				return nil, e
 			}
-			refcols[n] = name
-		}
-		e = rs.Err()
-		rs.Close()
-		if e != nil {
-			return nil, e
+			if tables != nil {
+				referenceColumns[f.oid] = refcols
+			}
+			for rs.Next() {
+				var n int
+				var name string
+				if e = rs.Scan(&n, &name); e != nil {
+					rs.Close()
+					return nil, e
+				}
+				refcols[n] = name
+			}
+			e = rs.Err()
+			rs.Close()
+			if e != nil {
+				return nil, e
+			}
 		}
 		for i, n := range f.keys {
 			a, b := cols[f.fk.TableName][n], refcols[f.refs[i]]
@@ -628,6 +687,17 @@ func (r *PostgresReader) readPGSnapshot(ctx context.Context, selected map[string
 func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected map[string]bool, partial, neutral bool, mysql *PGMySQLSnapshotOptions) (*PGSnapshot, error) {
 	snap := &PGSnapshot{Profile: r.profile}
 	found := make(map[string]bool, len(selected))
+	var tableScope []string
+	if mysql != nil && mysql.ScopeTableMetadata {
+		tableScope = mysql.Tables
+	} else if neutral && selected != nil {
+		tableScope = make([]string, 0, len(selected))
+		for table := range selected {
+			tableScope = append(tableScope, table)
+		}
+		sort.Strings(tableScope)
+	}
+	rowsOnly := mysql != nil && mysql.DataOnly
 	partition := "false"
 	if r.profile.Fields["pg_class.parttype"] {
 		partition = "c.parttype IN ('p','s')"
@@ -648,7 +718,8 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	if declarative {
 		q = strings.Replace(q, " FROM "+r.qcat("pg_class")+" c JOIN ", ",c.relispartition FROM "+r.qcat("pg_class")+" c JOIN ", 1)
 	}
-	rows, err := r.db.QueryContext(ctx, q, r.schema)
+	q, args := r.pgTableMetadataQuery(q, "c.relname", tableScope)
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +766,7 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 			snap.Tables = append(snap.Tables, PGTable{Info: TableDDLInfo{TableName: name}, Unsupported: []PGObject{{Kind: "table", Name: name, Table: name, Reason: "选择的源表不存在或身份已变化"}}})
 		}
 	}
-	indexes, err := r.pgIndexesForTarget(ctx, neutral)
+	indexes, err := r.pgIndexesForTables(ctx, neutral, tableScope, rowsOnly && !mysql.ReadSecondaryIndexes)
 	if err != nil {
 		if !neutral || failure.IsTaskError(err) {
 			return nil, err
@@ -703,7 +774,7 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		pgObjectMetadataFailure(snap, "index", "索引元数据", err)
 		pgObjectMetadataFailure(snap, "primary_key", "主键元数据", err)
 	}
-	fks, err := r.pgForeignKeysForTarget(ctx, neutral)
+	fks, err := r.pgForeignKeysForTables(ctx, neutral, tableScope, rowsOnly)
 	if err != nil {
 		if !neutral || failure.IsTaskError(err) {
 			return nil, err
@@ -758,9 +829,13 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	if neutral {
 		constraintQuery = strings.Replace(constraintQuery, " FROM ", ",c.condeferrable,c.condeferred,"+r.field("pg_constraint", "connoinherit", "c", "false")+" FROM ", 1)
 	}
-	rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "check", "检查/排除约束元数据", "pg_get_constraintdef", constraintQuery, r.schema)
-	if err != nil {
-		return nil, err
+	rows = nil
+	if !rowsOnly || mysql.ReadChecks {
+		constraintQuery, args = r.pgTableMetadataQuery(constraintQuery, "t.relname", tableScope)
+		rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "check", "检查/排除约束元数据", "pg_get_constraintdef", constraintQuery, args...)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for rows != nil && rows.Next() {
 		var o PGObject
@@ -802,13 +877,15 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		}
 		pgObjectMetadataFailure(snap, "check", "检查/排除约束元数据", err)
 	}
-	if err := r.markPGOperatorClassesForTarget(ctx, byName, neutral); err != nil {
-		if !neutral || failure.IsTaskError(err) {
-			return nil, err
-		}
-		for _, table := range byName {
-			for i := range table.Indexes {
-				table.Indexes[i].Unsupported = "索引操作符类元数据无法核验: " + err.Error()
+	if !rowsOnly {
+		if err := r.markPGOperatorClassesForTables(ctx, byName, neutral, tableScope); err != nil {
+			if !neutral || failure.IsTaskError(err) {
+				return nil, err
+			}
+			for _, table := range byName {
+				for i := range table.Indexes {
+					table.Indexes[i].Unsupported = "索引操作符类元数据无法核验: " + err.Error()
+				}
 			}
 		}
 	}
@@ -1082,9 +1159,14 @@ func (r *PostgresReader) markPGOperatorClasses(ctx context.Context, byName map[s
 }
 
 func (r *PostgresReader) markPGOperatorClassesForTarget(ctx context.Context, byName map[string]*PGTable, neutral bool) error {
+	return r.markPGOperatorClassesForTables(ctx, byName, neutral, nil)
+}
+
+func (r *PostgresReader) markPGOperatorClassesForTables(ctx context.Context, byName map[string]*PGTable, neutral bool, tables []string) error {
 	// Source collations are intentionally ignored; MySQL inherits its own defaults.
 	// Non-default operator classes still require semantic adaptation.
-	rows, err := r.db.QueryContext(ctx, `SELECT t.relname,i.relname FROM `+r.qcat("pg_index")+` ix JOIN `+r.qcat("pg_class")+` t ON t.oid=ix.indrelid JOIN `+r.qcat("pg_class")+` i ON i.oid=ix.indexrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND EXISTS (SELECT 1 FROM `+r.qcat("pg_opclass")+` op WHERE op.oid=ANY(ix.indclass) AND NOT op.opcdefault)`, r.schema)
+	query, args := r.pgTableMetadataQuery(`SELECT t.relname,i.relname FROM `+r.qcat("pg_index")+` ix JOIN `+r.qcat("pg_class")+` t ON t.oid=ix.indrelid JOIN `+r.qcat("pg_class")+` i ON i.oid=ix.indexrelid JOIN `+r.qcat("pg_namespace")+` n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND EXISTS (SELECT 1 FROM `+r.qcat("pg_opclass")+` op WHERE op.oid=ANY(ix.indclass) AND NOT op.opcdefault)`, "t.relname", tables)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

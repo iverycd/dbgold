@@ -85,6 +85,28 @@ func TestSQLServerValidateExisting(t *testing.T) {
 		require.NoError(t, m.ExpectationsWereMet())
 	}
 }
+
+func TestSQLServerSelectedTableDefersTargetNotNull(t *testing.T) {
+	for _, deferConstraints := range []bool{false, true} {
+		w, mock := sqlServerMock(t)
+		rows := sqlmock.NewRows([]string{"name", "type", "length", "p", "s", "null", "identity", "computed"}).
+			AddRow("Id", "int", 4, 10, 0, false, true, false).
+			AddRow("Name", "nvarchar", 80, 0, 0, false, false, false)
+		mock.ExpectQuery("SELECT c.name,t.name").WithArgs("[dbo].[T]").WillReturnRows(rows)
+		ctx := t.Context()
+		if deferConstraints {
+			ctx = WithDeferredConstraintChecks(ctx)
+		}
+		err := w.ValidateExisting(ctx, w.dia.Tables["T"])
+		if deferConstraints {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "可空")
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
 func TestSQLServerDependenciesAreBounded(t *testing.T) {
 	w, m := sqlServerMock(t)
 	m.ExpectQuery("SELECT ps.name").WillReturnRows(sqlmock.NewRows([]string{"ps", "p", "fk", "rs", "r"}).AddRow("dbo", "Outside", "FK", "dbo", "T"))

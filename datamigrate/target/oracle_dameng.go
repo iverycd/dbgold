@@ -105,7 +105,7 @@ func (w *DaMengWriter) ValidateOracleDamengExisting(ctx context.Context, info *s
 		if !isFloat && base != actualBase && base != "XMLTYPE" && !strings.HasPrefix(base, "SYSGEO2.ST_") {
 			return fail(fmt.Sprintf("类型 %s 与所需 %s 不匹配", c.kind, want))
 		}
-		if src.IsNullable && c.nullable != "Y" {
+		if !ConstraintChecksDeferred(ctx) && src.IsNullable && c.nullable != "Y" {
 			return fail("不允许 NULL")
 		}
 		if c.identity != 0 {

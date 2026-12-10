@@ -158,7 +158,7 @@ func (m *Migrator) preflightSQLServerDameng(ctx context.Context, tables []string
 			if validator, ok := m.writer.(interface {
 				ValidateSQLServerDamengExisting(context.Context, *source.TableDDLInfo, dialect.TypeOpt) error
 			}); ok {
-				if e := validator.ValidateSQLServerDamengExisting(ctx, m.damengTargetInfo(info), opt); e != nil {
+				if e := validator.ValidateSQLServerDamengExisting(m.targetConstraintContext(ctx), m.damengTargetInfo(info), opt); e != nil {
 					tableIssue(&report.Tables, t, t, e)
 				}
 			}

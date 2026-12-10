@@ -93,8 +93,10 @@ func (r *pgPartitionRouteReader) ReadPGSnapshot(context.Context) (*source.PGSnap
 
 type pgPartitionRouteWriter struct {
 	*partitionFlowWriter
-	db         *sql.DB
-	countDelta int64
+	db              *sql.DB
+	tableCountCalls int
+	leafCountCalls  int
+	afterCopyCount  func(map[string]int64) error
 }
 
 func (w *pgPartitionRouteWriter) DBType() string           { return "mysql" }
@@ -106,8 +108,16 @@ func (w *pgPartitionRouteWriter) InspectMySQL(ctx context.Context) (target.MySQL
 	return p, err
 }
 func (w *pgPartitionRouteWriter) CountRows(ctx context.Context, table string) (int64, error) {
-	n, err := w.partitionFlowWriter.CountRows(ctx, table)
-	return n + w.countDelta, err
+	w.tableCountCalls++
+	return w.partitionFlowWriter.CountRows(ctx, table)
+}
+func (w *pgPartitionRouteWriter) CountPartitionRows(ctx context.Context, table string, spec *source.PartitionSpec) (map[string]int64, error) {
+	w.leafCountCalls++
+	counts, err := w.partitionFlowWriter.CountPartitionRows(ctx, table, spec)
+	if err == nil && len(w.copied) > 0 && w.afterCopyCount != nil {
+		err = w.afterCopyCount(counts)
+	}
+	return counts, err
 }
 
 func newPGPartitionRoute(t *testing.T) (*Migrator, *pgPartitionRouteReader, *pgPartitionRouteWriter, sqlmock.Sqlmock) {
@@ -134,15 +144,16 @@ func expectPGPartitionExistingTarget(mock sqlmock.Sqlmock, ordinary bool) {
 	mock.ExpectQuery(`SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE`).WillReturnRows(sqlmock.NewRows([]string{"name", "type", "nullable", "extra", "collation", "default", "generated"}).AddRow("Id", "bigint", "NO", "", nil, nil, nil))
 	if ordinary {
 		mock.ExpectQuery(`SELECT 1 FROM`).WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+		return
 	}
 	mock.ExpectQuery(`SELECT INDEX_NAME,COLUMN_NAME,NON_UNIQUE`).WillReturnRows(sqlmock.NewRows([]string{"name", "col", "non", "prefix", "method"}))
 	mock.ExpectQuery(`SELECT tc.CONSTRAINT_NAME,cc.CHECK_CLAUSE`).WillReturnRows(sqlmock.NewRows([]string{"name", "check", "enforced"}))
 	mock.ExpectQuery(`SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME`).WillReturnRows(sqlmock.NewRows([]string{"name", "col", "schema", "table", "refcol", "delete", "update"}))
-	mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME`).WillReturnRows(sqlmock.NewRows([]string{"table", "trigger"}))
+	mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME.*EVENT_OBJECT_TABLE IN`).WithArgs("Dst", "Root").WillReturnRows(sqlmock.NewRows([]string{"table", "trigger"}))
 }
 
 func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
-	for _, scenario := range []string{"both", "schema_only", "append", "count_mismatch", "target_drift", "copy_error", "missing_baseline", "ordinary_nonempty"} {
+	for _, scenario := range []string{"both", "schema_only", "append", "count_mismatch", "count_error", "target_drift", "copy_error", "missing_baseline", "ordinary_nonempty"} {
 		t.Run(scenario, func(t *testing.T) {
 			m, r, w, mock := newPGPartitionRoute(t)
 			if scenario == "both" || scenario == "schema_only" {
@@ -153,7 +164,16 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 				w.copyErr = errors.New("copy refused")
 			}
 			if scenario == "count_mismatch" {
-				w.countDelta = 1
+				w.afterCopyCount = func(counts map[string]int64) error {
+					counts["Dst.Low"]++
+					counts["Dst.High"]--
+					return nil
+				}
+			}
+			if scenario == "count_error" {
+				w.afterCopyCount = func(map[string]int64) error {
+					return errors.New("partition count denied")
+				}
 			}
 			if scenario == "ordinary_nonempty" {
 				delete(r.specs, "Root")
@@ -191,6 +211,7 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 			}
 			report := m.Run(context.Background())
 			require.Zero(t, r.pageReads["Root"])
+			require.Zero(t, w.tableCountCalls)
 			if scenario == "append" || scenario == "both" || scenario == "schema_only" {
 				require.False(t, report.HasFailures(), "preflight=%+v tables=%+v data=%+v", report.Preflight, report.Tables, report.Data)
 				require.Equal(t, "succeeded", report.PartitionMigration.Tables[0].Status)
@@ -207,16 +228,26 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 				}
 				require.Equal(t, []string{"Root"}, r.streamed)
 				require.Equal(t, 1, report.Data.Success)
+				require.Len(t, report.RowCounts, 1)
 				require.Equal(t, int64(2), report.RowCounts[0].Dst)
 				if scenario == "append" {
+					require.Equal(t, 2, w.leafCountCalls, "pre-copy baseline and one post-copy count")
 					require.Equal(t, map[string]int64{"Dst.Low": 4, "Dst.High": 3}, report.PartitionMigration.Tables[0].Baseline)
+				} else {
+					require.Equal(t, 1, w.leafCountCalls)
 				}
 				return
 			}
 			require.True(t, report.HasFailures(), "%+v", report)
-			if scenario == "count_mismatch" {
+			if scenario == "count_mismatch" || scenario == "count_error" {
 				require.Equal(t, 1, report.Data.Failed)
+				require.Len(t, report.RowCounts, 1)
 				require.False(t, report.RowCounts[0].Match)
+				require.Equal(t, 2, w.leafCountCalls)
+				if scenario == "count_mismatch" {
+					require.Equal(t, report.RowCounts[0].Src, report.RowCounts[0].Dst)
+					require.Contains(t, report.Data.Items[0].Error, "分区")
+				}
 			} else {
 				if scenario != "copy_error" {
 					require.Empty(t, r.streamed)
@@ -247,6 +278,17 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOrdinaryTableTaskReportsEmptySelection(t *testing.T) {
+	m, _, w := newPartitionFlow(t, "Root")
+	m.cfg.Mode, m.cfg.Filter = "include", "Missing"
+	report := m.Run(context.Background())
+	require.True(t, report.HasFailures())
+	require.NotNil(t, report.PartitionMigration)
+	require.Contains(t, report.PartitionMigration.FatalError, "没有可迁移的源表")
+	require.Empty(t, w.copied)
+	require.Zero(t, report.Tables.Success)
 }
 
 func TestPGMySQLPartitionWideRowPreflightHasCompleteSnapshot(t *testing.T) {
