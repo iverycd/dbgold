@@ -15,7 +15,11 @@
 
 ## 已实现映射
 
-普通整数、有限浮点、NUMERIC、布尔、UUID、二进制、字符、日期时间和 JSON 使用统一元数据转换。对整数 NUMERIC，整数位数按 `p-s` 计算。最多 9 位映射为有符号 INT，其余映射为有符号 BIGINT。含小数的有界 NUMERIC 使用 DECIMAL。PG 目录将无界 NUMERIC 和 DECIMAL 表示为精度、小数位均为 0，新任务统一映射为有符号 INT。复制任务在执行 DDL 前逐值检查，发现小数、非有限值或超出整数范围会阻止对应表。数组、范围、interval、enum 和未知扩展类型仍需人工适配。金仓内置 BLOB、CLOB、DATE 和 DATETIME 域从目录核验基础类型后转换。字符容量和 InnoDB 行宽/索引长度不足时阻止，不自动缩短索引或改成文本。
+普通整数、有限浮点、NUMERIC、布尔、UUID、二进制、字符、日期时间和 JSON 使用统一元数据转换。对已声明精度的整数 NUMERIC，整数位数按 `p-s` 计算。最多 9 位映射为有符号 INT，其余映射为有符号 BIGINT。含小数的有界 NUMERIC 使用 DECIMAL。
+
+对于未声明精度的 NUMERIC 和 DECIMAL，手动预检标出待推断列。启动「结构和数据」或「仅迁移结构」时，按表读取所选数值列，并把常量默认值计入选型。含有效小数的列从 `DECIMAL(26,6)` 起步，按全列需要增加整数位或小数位。接近总精度 65 时，预留位让给实际数据。纯整数按范围选择有符号 INT、BIGINT 或 `DECIMAL(p,0)`。空表或全 NULL 列没有数值默认值时使用 INT，报告会记录原因。非有限值、超过 30 位有效小数或所需总精度超过 65 时，任务在执行目标 DDL 前阻止该表，其余可迁移表继续执行。分步迁移按已有目标列的实际类型校验和写入。
+
+数组、范围、interval、enum 和未知扩展类型仍需人工适配。金仓内置 BLOB、CLOB、DATE 和 DATETIME 域从目录核验基础类型后转换。字符容量和 InnoDB 行宽/索引长度不足时阻止，不自动缩短索引或改成文本。
 
 `timestamptz` 转 UTC `DATETIME(6)`；普通 timestamp 保留墙上时间。时间必须在目标范围内，且不丢失微秒精度。布尔写入 0/1；bytea 参数化写入二进制；JSON 检查有效性与数值范围，明确提示键顺序、重复键及表示规范化差异。
 
@@ -55,7 +59,7 @@
 
 `POST /api/migration/data/preflight` 使用现有启动请求字段，附加可选的 `excluded_objects`、`migrate_objects`、`table_names`、`view_names`。`migrate_objects` 与 `view_names` 互斥。连接访问权限在建立连接前验证。
 
-PG 系 → MySQL 的预检、数据迁移和视图迁移接受 `pg_mysql_numeric_overrides`。每项使用源端原始名称 `table` 和 `column`，以及 `type`（`int`、`bigint`、`decimal`）。`decimal` 同时提供 `precision` 和 `scale`。无界数值列只接受 `int`，填写其他类型会报告映射冲突。表或视图补迁可设置 `create_missing_only: true`，同名目标会在预检中报冲突并保留，执行使用普通 CREATE。
+PG 系 → MySQL 的预检、数据迁移和视图迁移接受 `pg_mysql_numeric_overrides`。每项使用源端原始名称 `table` 和 `column`，以及 `type`（`int`、`bigint`、`decimal`）。`decimal` 同时提供 `precision` 和 `scale`。显式映射优先于自动选型，任务在建表前校验默认值和源数据能否无损写入指定类型。表或视图补迁可设置 `create_missing_only: true`，同名目标会在预检中报冲突并保留，执行使用普通 CREATE。
 
 ```json
 {
@@ -78,17 +82,18 @@ PG 系 → MySQL 的预检、数据迁移和视图迁移接受 `pg_mysql_numeric
 
 ## 验证矩阵和复现
 
-2026-09-16 验证状态：
+截至 2026-12-10 的验证结果
 
 | 源 | 目标 | 状态 |
 | --- | --- | --- |
 | PostgreSQL 16.6（Homebrew） | MySQL 8.0.41（Homebrew） | 独立临时实例，全量迁移及字符规则集成测试通过 |
 | PostgreSQL 16.6（Homebrew） | MySQL 5.7.20（Docker） | 独立临时容器，全量迁移及字符规则集成测试通过 |
-| PostgreSQL | MySQL 5.7.44 | 待实库验证；提供固定镜像夹具 |
+| PostgreSQL 16.6（Docker） | MySQL 5.7.44（Docker） | 全量迁移、字符规则、无界数值选型和分区分步迁移通过 |
+| PostgreSQL 16.6（Docker） | MySQL 8.0.46（Docker） | 全量迁移、字符规则、无界数值选型和分区分步迁移通过 |
 | PostgreSQL | MySQL 8.0.36 | 待实库验证；提供固定镜像夹具 |
 | GaussDB、HighGo、Vastbase、GBase、SeaBox、KingBase | MySQL 5.7.44 / 8.0.36 | 待提供各产品具体版本、兼容模式及独立测试 DSN |
 
-单元测试覆盖 8.0.12/13、8.0.15/16 门槛，不将模拟测试记为这些版本的实库通过。本次使用本机已有 MySQL 5.7.20 镜像验证，未运行 Compose 中的 5.7.44 / 8.0.36 矩阵。
+单元测试另覆盖 8.0.12/13、8.0.15/16 的默认值和 CHECK 版本门槛。
 
 在专用测试环境启动固定版本：
 
@@ -101,7 +106,7 @@ docker compose -f datamigrate/testdata/pgmysql/compose.yml up -d --wait
 ```sh
 DBGOLD_PGMYSQL_SOURCE_DSN='host=127.0.0.1 port=55432 user=postgres password=dbgold_fixture dbname=fixture sslmode=disable' \
 DBGOLD_PGMYSQL_TARGET_DSN='root:dbgold_fixture@tcp(127.0.0.1:55357)/fixture?parseTime=true&charset=utf8mb4' \
-go test ./datamigrate -run '^TestPGMySQL(Integration|TextComparisonIntegration)$' -v -count=1
+go test ./datamigrate -run '^TestPGMySQL(Integration|TextComparisonIntegration|InferredNumeric.*Integration|NumericIntegerIntegration57)$' -v -count=1
 ```
 
 国产源使用相同夹具，替换两个 DSN，并设置 `DBGOLD_PGMYSQL_PRODUCT` 和 `DBGOLD_PGMYSQL_DRIVER`（gaussdb/opengauss、highgo/highgo，其他产品/postgres）。夹具需要创建并删除独立 schema/database 的权限，只操作本次生成的 `dbgold_it_*` / `dbgold_text_*` 对象，结束时清理；未设置 DSN 时跳过实库测试。

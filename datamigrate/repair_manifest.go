@@ -15,6 +15,7 @@ import (
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"dbgold/datamigrate/typemap"
 	"dbgold/datamigrate/validation"
 )
 
@@ -202,7 +203,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	var prewarmed map[string]sourceTableDDLResult
 	// Oracle -> MySQL has already frozen all candidate metadata and target DDL
 	// before computing the executable FK scope. Never replace that snapshot here.
-	if m.oracleMySQL == nil && !m.isMySQLXugu() {
+	if m.oracleMySQL == nil && !m.isXuguMigration() {
 		prewarmed, err = m.prewarmSourceTableDDL(ctx, participating, progress)
 	}
 	if err != nil {
@@ -504,7 +505,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			}
 			add(repair.Object{Kind: "sequence", Name: name, Table: v.TableName, TargetName: name, Sequence: &v, Error: v.Unsupported, Dependencies: dependencies}, statements)
 		}
-	} else if want("sequences") && !m.isMySQLXugu() && !m.isPGMySQL() {
+	} else if want("sequences") && !m.isXuguMigration() && !m.isPGMySQL() {
 		finishStage = startRepairPreparationStage(m.log, "收集序列")
 		if values, e := m.reader.GetSequences(ctx); e == nil {
 			scoped := m.selectedSequences(values, selected)
@@ -1173,24 +1174,38 @@ func (m *Migrator) plannedRepairObject(v PlannedObject) repair.Object {
 	return repair.Object{Kind: v.Object.Kind, Name: name, Table: table, TargetName: name, SourceName: v.Object.Name, SourceTable: v.Object.Table}
 }
 
-// PG-to-MySQL plans bind auto-increment adjustments to source sequence names.
-// Seed that inventory from the plan so execution updates the same records.
-func (m *Migrator) recordPGMySQLSequencePlan(plan *PGMySQLPreflight) error {
-	if m.repairs == nil {
+// The initial inventory precedes numeric inference and sequence planning.
+func (m *Migrator) recordPGMySQLTablePlan(plan *PGMySQLPreflight) error {
+	r := m.repairs
+	if r == nil {
 		return nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
 	sequences := make(map[ObjectRef]source.SequenceInfo)
 	for _, table := range plan.tables {
+		name := m.objName(table.Info.TableName)
+		if pos := r.objectPosition(repairID("table", name, name)); pos >= 0 {
+			o := &r.objects[pos]
+			for i, c := range table.Info.Columns {
+				if c.PGMySQLNumericType == "" || i >= len(o.Columns) || o.Columns[i].Name != o.ColumnMapping[c.Name] {
+					continue
+				}
+				typ, err := typemap.PGToMySQLChecked(c)
+				if err == nil && o.Columns[i].DataType != typ {
+					o.Columns[i].DataType, o.Columns[i].FormattedType = typ, typ
+					o.Columns[i].Precision, o.Columns[i].Scale = c.Precision, c.Scale
+					changed = true
+				}
+			}
+		}
 		for _, seq := range table.Sequences {
 			info := seq.SequenceInfo
 			info.TableName, info.ColumnName = m.objName(info.TableName), m.objName(info.ColumnName)
 			sequences[ObjectRef{Kind: "sequence", Table: seq.TableName, Name: seq.Name}] = info
 		}
 	}
-	r := m.repairs
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	changed := false
 	for _, planned := range plan.Objects {
 		if planned.Stage != "sequence" {
 			continue

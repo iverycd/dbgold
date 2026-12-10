@@ -25,8 +25,9 @@ func TestTableTypeRepairSupportedDirectionDeclarations(t *testing.T) {
 			job := &store.DataMigrationJob{SrcDBType: pair.Source, DstDBType: pair.Target, Status: "failed"}
 			object := repair.Object{Kind: "table", SourceName: "T", TargetName: "T", Status: "failed"}
 			response := repairObjectResponse(job, object)
-			require.True(t, response.TableTypeEditable)
-			require.True(t, response.TableAlterEditable)
+			editable := pair.Target != "xugu" || pair.Source == "mysql"
+			require.Equal(t, editable, response.TableTypeEditable)
+			require.Equal(t, editable, response.TableAlterEditable)
 			const desired = "DECIMAL(18,4)"
 			types := map[string]string{"Amount": desired}
 			sourceType := "integer"

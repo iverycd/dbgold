@@ -65,8 +65,16 @@ func NewPostgresProductForMySQL(product, driverName, dsn, schema string, pool Co
 // NewPostgresProductForMySQLContext uses the caller's context while connecting
 // and detecting the source catalog.
 func NewPostgresProductForMySQLContext(ctx context.Context, product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
+	return newPostgresScopedReader(ctx, product, driverName, dsn, schema, pool, pgMetadataMySQL)
+}
+
+func NewPostgresProductForXuguContext(ctx context.Context, product, driverName, dsn, schema string, pool ConnPoolConfig) (*PostgresReader, error) {
+	return newPostgresScopedReader(ctx, product, driverName, dsn, schema, pool, pgMetadataOptionalObjects)
+}
+
+func newPostgresScopedReader(ctx context.Context, product, driverName, dsn, schema string, pool ConnPoolConfig, mode pgMetadataMode) (*PostgresReader, error) {
 	if driverName != "postgres" {
-		return newPostgresProductContext(ctx, product, driverName, dsn, schema, pool, pgMetadataMySQL)
+		return newPostgresProductContext(ctx, product, driverName, dsn, schema, pool, mode)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -76,7 +84,7 @@ func NewPostgresProductForMySQLContext(ctx context.Context, product, driverName,
 	if err != nil {
 		return nil, err
 	}
-	return initializePostgresReader(ctx, sql.OpenDB(connector), product, schema, pool, pgMetadataMySQL)
+	return initializePostgresReader(ctx, sql.OpenDB(connector), product, schema, pool, mode)
 }
 
 // NewPostgresProductForOracle keeps table-reading requirements strict while
@@ -149,10 +157,23 @@ func (r *PostgresReader) ListDatabases(ctx context.Context) ([]string, error) {
 }
 
 func (r *PostgresReader) ListTables(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT table_name FROM information_schema.tables
-		 WHERE table_schema = $1 AND table_type = 'BASE TABLE'
-		 ORDER BY table_name`, r.schema)
+	return r.ListTablesByName(ctx, nil)
+}
+
+// A nil list selects the schema. Exact selections only check the requested
+// table names and retain the visibility rules of information_schema.tables.
+func (r *PostgresReader) ListTablesByName(ctx context.Context, names []string) ([]string, error) {
+	q := `SELECT table_name FROM information_schema.tables
+		 WHERE table_schema = $1 AND table_type = 'BASE TABLE'`
+	args := []any{r.schema}
+	if names != nil {
+		if len(names) == 0 {
+			return nil, nil
+		}
+		q += " AND table_name::text = ANY($2::text[])"
+		args = append(args, pq.Array(names))
+	}
+	rows, err := r.db.QueryContext(ctx, q+" ORDER BY table_name", args...)
 	if err != nil {
 		return nil, err
 	}

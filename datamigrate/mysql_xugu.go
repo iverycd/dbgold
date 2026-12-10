@@ -19,7 +19,7 @@ func (m *Migrator) isMySQLXugu() bool {
 }
 
 func (m *Migrator) mySQLXuguTableCoversIndex(ctx context.Context, index source.IndexInfo) bool {
-	if !m.isMySQLXugu() || m.cfg.objectMode() || m.cfg.Content == "data_only" || len(index.Columns) != 1 {
+	if !m.isXuguMigration() || m.cfg.objectMode() || m.cfg.Content == "data_only" || len(index.Columns) != 1 {
 		return false
 	}
 	if !index.IsPrimary {
@@ -37,13 +37,16 @@ func (m *Migrator) mySQLXuguTableCoversIndex(ctx context.Context, index source.I
 	}
 	for _, column := range info.Columns {
 		if column.Name == index.Columns[0] && column.XuguIdentityNext != "" {
+			if m.isPGXugu() && !index.IsPrimary {
+				return index.IsUnique && index.PG != nil && index.PG.ConstraintType == "u" && index.PG.ConstraintName == column.XuguIdentityKeyName
+			}
 			return !index.IsPrimary || column.XuguIdentityPrimaryKey
 		}
 	}
 	return false
 }
 
-func (m *Migrator) checkMySQLXuguMigration(ctx context.Context) bool {
+func (m *Migrator) checkXuguMigration(ctx context.Context) bool {
 	started := time.Now()
 	m.log.Info("正在检查迁移条件…")
 	p := m.preparePartitionsWithProgress(ctx, func(progress PartitionCheckProgress) {
@@ -70,6 +73,10 @@ func (m *Migrator) checkMySQLXuguMigration(ctx context.Context) bool {
 		p.FatalError = "所选范围没有可迁移的源表"
 	}
 	for _, issue := range p.Issues {
+		if issue.Severity == "warning" {
+			m.log.Warnf("源表 %s：%s", issue.Object.Name, issue.Reason)
+			continue
+		}
 		m.log.Warnf("源表 %s 未通过预检：%s", issue.Object.Name, issue.Reason)
 	}
 	if p.FatalError != "" {
@@ -80,7 +87,14 @@ func (m *Migrator) checkMySQLXuguMigration(ctx context.Context) bool {
 		m.log.Errorf("全部 %d 张表未通过预检，耗时 %s", len(p.Tables), elapsed)
 		return false
 	}
-	m.log.Infof("迁移条件检查完成，耗时 %s，%d 张表可迁移，%d 张表被跳过", elapsed, len(p.Tables)-len(p.Issues), len(p.Issues))
+	if m.isPGXugu() {
+		for _, table := range p.Tables {
+			if !m.partitionState.blocked[table.SourceTable] {
+				m.log.Infof("预检通过，可以迁移表 %s", table.SourceTable)
+			}
+		}
+	}
+	m.log.Infof("迁移条件检查完成，耗时 %s，%d 张表可迁移，%d 张表被跳过", elapsed, len(p.Tables)-len(m.partitionState.blocked), len(m.partitionState.blocked))
 	return true
 }
 
@@ -170,7 +184,7 @@ func (m *Migrator) validateMySQLXuguData(ctx context.Context, info *source.Table
 	return nil
 }
 
-func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string, report *MigrationReport) {
+func (m *Migrator) prepareXuguRun(ctx context.Context, tables []string, report *MigrationReport) {
 	if m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
 		return
 	}
@@ -179,7 +193,10 @@ func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string, rep
 		if m.migrationTableBlocked(table) {
 			continue
 		}
-		err := m.prepareMySQLXuguTable(ctx, table)
+		var err error
+		if m.isMySQLXugu() {
+			err = m.prepareMySQLXuguTable(ctx, table)
+		}
 		if err == nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			m.xuguAppendCounts[table], err = m.writer.CountRows(ctx, m.objName(table))
 			if err != nil {
@@ -191,6 +208,9 @@ func (m *Migrator) prepareMySQLXuguRun(ctx context.Context, tables []string, rep
 				return
 			}
 			m.blockMigrationTable(table, "preflight", err)
+			continue
+		}
+		if m.isPGXugu() {
 			continue
 		}
 		// Preparation has already loaded and validated the cached column metadata.

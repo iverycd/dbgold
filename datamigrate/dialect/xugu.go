@@ -27,6 +27,10 @@ func (d *XuguDialect) QualifyTable(schema, table string) string {
 	return d.QuoteIdent(schema) + "." + d.QuoteIdent(table)
 }
 func (*XuguDialect) MapType(c source.ColumnInfo, src string, _ TypeOpt) string {
+	if source.IsPGFamily(src) {
+		t, _ := typemap.PGToXugu(c)
+		return t
+	}
 	if src != "mysql" {
 		return ""
 	}
@@ -190,8 +194,9 @@ func xuguValidName(s string) bool {
 }
 
 func (d *XuguDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, src string, opt TypeOpt, name NameFunc) ([]Statement, error) {
-	if src != "mysql" || info == nil || len(info.Columns) == 0 {
-		return nil, fmt.Errorf("虚谷建表缺少 MySQL 列元数据")
+	pg := source.IsPGFamily(src)
+	if (!pg && src != "mysql") || info == nil || len(info.Columns) == 0 {
+		return nil, fmt.Errorf("虚谷建表缺少支持的源列元数据")
 	}
 	if name == nil {
 		name = func(s string) string { return s }
@@ -202,27 +207,41 @@ func (d *XuguDialect) CreateTableStatements(schema string, info *source.TableDDL
 	}
 	columns := make([]string, len(info.Columns))
 	seen := map[string]bool{}
-	identityPrimaryKey := ""
+	identityKey := ""
 	for i, c := range info.Columns {
 		col := name(c.Name)
 		if seen[col] {
 			return nil, fmt.Errorf("表 %s 的目标列名 %s 冲突", table, col)
 		}
 		seen[col] = true
-		def, err := xuguColumnDeclaration(c, col, opt)
+		declare := xuguColumnDeclaration
+		if pg {
+			declare = pgXuguColumnDeclaration
+		}
+		def, err := declare(c, col, opt)
 		if err != nil {
 			return nil, fmt.Errorf("表 %s 列 %s: %w", info.TableName, c.Name, err)
 		}
 		columns[i] = "  " + def
-		if c.XuguIdentityPrimaryKey {
-			identityPrimaryKey = d.QuoteIdent(col)
+		if c.XuguIdentityPrimaryKey || pg && c.XuguIdentityKeyName != "" {
+			keyName := d.IndexName(source.IndexInfo{TableName: table, IsPrimary: true})
+			if pg && c.XuguIdentityKeyName != "" {
+				keyName = name(c.XuguIdentityKeyName)
+			}
+			if !xuguValidName(keyName) {
+				return nil, fmt.Errorf("虚谷自增约束名 %q 无效", keyName)
+			}
+			kind := "UNIQUE"
+			if c.XuguIdentityPrimaryKey {
+				kind = "PRIMARY KEY"
+			}
+			identityKey = "  CONSTRAINT " + d.QuoteIdent(keyName) + " " + kind + " (" + d.QuoteIdent(col) + ")"
 		}
 	}
 	// Xugu creates a unique key for IDENTITY. Declare the source primary key
 	// in the same CREATE TABLE so the server uses it instead of a separate key.
-	if identityPrimaryKey != "" {
-		keyName := d.IndexName(source.IndexInfo{TableName: table, IsPrimary: true})
-		columns = append(columns, "  CONSTRAINT "+d.QuoteIdent(keyName)+" PRIMARY KEY ("+identityPrimaryKey+")")
+	if identityKey != "" {
+		columns = append(columns, identityKey)
 	}
 	qt := d.QualifyTable(schema, table)
 	return []Statement{{SQL: "DROP TABLE IF EXISTS " + qt + " RESTRICT"}, {SQL: "CREATE TABLE " + qt + " (\n" + strings.Join(columns, ",\n") + "\n)"}}, nil
@@ -235,6 +254,11 @@ func (d *XuguDialect) IndexName(i source.IndexInfo) string {
 	if i.IsPrimary {
 		name = "PK_" + i.TableName
 	}
+	if i.PG != nil && (i.PG.ConstraintType == "p" || i.PG.ConstraintType == "u") && i.IndexName != "" {
+		// PG keeps the backing index and its owning key constraint under
+		// the same name. The caller has already mapped its case.
+		name = i.IndexName
+	}
 	if len(name) <= 127 {
 		return name
 	}
@@ -246,7 +270,7 @@ func (d *XuguDialect) IndexName(i source.IndexInfo) string {
 	return fmt.Sprintf("%s_%x", name[:cut], sum[:8])
 }
 func (d *XuguDialect) IndexStatements(schema string, i source.IndexInfo) []Statement {
-	if len(i.Columns) == 0 || i.Unsupported != "" || i.MySQLExpression != "" || (i.Method != "" && !strings.EqualFold(i.Method, "BTREE")) {
+	if !pgXuguIndexSupported(i) || len(i.Columns) == 0 || i.Unsupported != "" || i.MySQLExpression != "" || (i.Method != "" && !strings.EqualFold(i.Method, "BTREE")) {
 		return nil
 	}
 	for _, p := range i.MySQLPrefixLengths {
@@ -260,6 +284,12 @@ func (d *XuguDialect) IndexStatements(schema string, i source.IndexInfo) []State
 	if i.IsPrimary {
 		return []Statement{{SQL: "ALTER TABLE " + table + " ADD CONSTRAINT " + idx + " PRIMARY KEY (" + cols + ")"}}
 	}
+	if i.PG != nil && i.PG.ConstraintType == "u" {
+		if !i.IsUnique {
+			return nil
+		}
+		return []Statement{{SQL: "ALTER TABLE " + table + " ADD CONSTRAINT " + idx + " UNIQUE (" + cols + ")"}}
+	}
 	unique := ""
 	if i.IsUnique {
 		unique = "UNIQUE "
@@ -267,6 +297,9 @@ func (d *XuguDialect) IndexStatements(schema string, i source.IndexInfo) []State
 	return []Statement{{SQL: "CREATE " + unique + "INDEX " + idx + " ON " + table + " (" + cols + ")"}}
 }
 func (d *XuguDialect) ForeignKeyStatements(schema string, f source.FKInfo) []Statement {
+	if !pgXuguForeignKeySupported(f) {
+		return nil
+	}
 	if f.Unsupported != "" || len(f.Columns) == 0 || len(f.RefColumns) != len(f.Columns) {
 		return nil
 	}

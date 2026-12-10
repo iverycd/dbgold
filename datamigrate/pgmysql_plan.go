@@ -59,6 +59,7 @@ type PGMySQLPreflight struct {
 	textRules          map[string]map[string]target.MySQLTextRules
 	tables             []source.PGTable
 	snapshot           *source.PGSnapshot
+	pendingNumeric     map[[2]string]bool
 	validationFKs      []source.FKInfo
 	blocked            map[ObjectRef]error
 	dependencies       map[ObjectRef][]ObjectRef
@@ -344,7 +345,13 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 	if viewOnly {
 		selected = map[string]bool{}
 	}
+	overrides := m.cfg.PGMySQLNumericOverrides
 	if s := m.partitionState; s != nil {
+		// These selected tables already have a table-local partition failure.
+		// Their overrides must not turn it into a task-wide scope error.
+		overrides = slices.DeleteFunc(slices.Clone(overrides), func(o PGMySQLNumericOverride) bool {
+			return selected[o.Table] && s.blocked[o.Table]
+		})
 		for name := range selected {
 			if s.blocked[name] || s.roots[name] != "" && s.roots[name] != name {
 				delete(selected, name)
@@ -360,7 +367,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 	}
 	var numericOverrides map[[2]string]PGMySQLNumericOverride
 	if !viewOnly {
-		numericOverrides, err = pgMySQLNumericOverridesForTables(m.cfg.PGMySQLNumericOverrides, tablesByName, selected)
+		numericOverrides, err = pgMySQLNumericOverridesForTables(overrides, tablesByName, selected)
 		if err != nil {
 			return fail(err)
 		}
@@ -428,6 +435,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		}
 	}
 	dia := dialect.NewMySQL()
+	var tables []source.PGTable
 	for _, original := range snap.Tables {
 		if !selected[original.Info.TableName] {
 			continue
@@ -438,7 +446,11 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		t.Info.Columns = append([]source.ColumnInfo(nil), original.Info.Columns...)
 		ref := tableRef(t.Info.TableName)
 		for i, c := range t.Info.Columns {
-			t.Info.Columns[i] = planPGMySQLNumericColumn(p, ref, c, numericOverrides[[2]string{t.Info.TableName, c.Name}])
+			override := numericOverrides[[2]string{t.Info.TableName, c.Name}]
+			if override.Type == "" && pgMySQLUnboundedNumeric(c) {
+				continue // Resolve from source values or the existing target column.
+			}
+			t.Info.Columns[i] = planPGMySQLNumericColumn(p, ref, c, override)
 		}
 		registerName("relation", m.objName(t.Info.TableName), t.Info.TableName)
 		for _, u := range t.Unsupported {
@@ -468,13 +480,37 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 			}
 			t.Indexes = append(t.Indexes, idx)
 		}
+		for _, c := range t.Info.Columns {
+			registerName("column:"+t.Info.TableName, m.objName(c.Name), t.Info.TableName+"."+c.Name)
+			if _, e := typemap.PGToMySQLChecked(c); e != nil {
+				p.add(ref, "列 "+c.Name+": "+e.Error(), true)
+				break
+			}
+		}
+		tables = append(tables, t)
+	}
+	var scannedNumbers map[string]bool
+	if schemaRun {
+		scannedNumbers = m.inferPGMySQLNumericColumns(ctx, p, tables, excluded, stageLog)
+	}
+	for _, t := range tables {
+		ref := tableRef(t.Info.TableName)
+		if p.objectBlocked(ref) {
+			// Keep the owning table and its selected indexes in dependency reports.
+			p.tables = append(p.tables, t)
+			for _, idx := range t.Indexes {
+				if schemaRun || p.objectOnly && m.wantPGObject(idxRef(idx).Kind) {
+					p.Objects = append(p.Objects, m.planPGMySQLIndex(idx, p.Target.Database, dia))
+				}
+			}
+			continue
+		}
 		if !isExisting {
 			m.fitPGMySQLRow(p, &t)
 		}
 		var auto []source.ColumnInfo
 		validColumns := true
 		for _, c := range t.Info.Columns {
-			registerName("column:"+t.Info.TableName, m.objName(c.Name), t.Info.TableName+"."+c.Name)
 			typ, e := typemap.PGToMySQLChecked(c)
 			if e != nil {
 				p.add(ref, "列 "+c.Name+": "+e.Error(), true)
@@ -601,7 +637,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		// Preserve selected objects for cached-plan execution; exclusions do not
 		// change the immutable source snapshot used for diagnostics.
 		t.Checks = nil
-		for _, c := range original.Checks {
+		for _, c := range tablesByName[t.Info.TableName].Checks {
 			if excluded[pgRef(c)] {
 				continue
 			}
@@ -661,6 +697,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 		}
 		p.tables = append(p.tables, t)
 	}
+	var existingNumericFKs []source.FKInfo
 	for _, t := range p.tables {
 		if !m.wantPGObject("foreign_key") {
 			continue
@@ -708,7 +745,9 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 				p.add(ref, "引用表元数据缺失", true)
 				continue
 			}
-			if e := checkPGForeignKey(t, referenced, fk); e != nil {
+			if isExisting && (pgMySQLUnboundNumericKey(t, fk.Columns) || pgMySQLUnboundNumericKey(referenced, fk.RefColumns)) {
+				existingNumericFKs = append(existingNumericFKs, fk)
+			} else if e := p.checkPGForeignKey(t, referenced, fk); e != nil {
 				p.add(ref, e.Error(), true)
 				continue
 			}
@@ -747,6 +786,18 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 	targetErr := m.inspectPGMySQLTarget(ctx, p, w.InspectionDB(), isExisting, stageLog)
 	if targetErr != nil {
 		p.add(ObjectRef{Kind: "target", Name: p.Target.Database}, targetErr.Error(), false)
+	} else if len(existingNumericFKs) > 0 {
+		for _, t := range p.tables {
+			tablesByName[t.Info.TableName] = t
+		}
+		for _, fk := range existingNumericFKs {
+			if p.objectBlocked(tableRef(fk.TableName)) || p.objectBlocked(tableRef(fk.RefTable)) {
+				continue
+			}
+			if err := p.checkPGForeignKey(tablesByName[fk.TableName], tablesByName[fk.RefTable], fk); err != nil {
+				p.add(ObjectRef{"foreign_key", fk.TableName, fk.ConstraintName}, err.Error(), true)
+			}
+		}
 	}
 	m.checkPGMySQLTextStructure(p)
 	if selectedData {
@@ -764,7 +815,7 @@ func (m *Migrator) planPGMySQL(ctx context.Context, stageLog *Logger) *PGMySQLPr
 	}
 	finishTarget(targetErr, p.Issues[targetIssues:])
 	if stageLog != nil {
-		m.validatePGMySQLNumericRows(ctx, p, stageLog)
+		m.validatePGMySQLNumericRows(ctx, p, stageLog, scannedNumbers)
 		m.validatePGMySQLPartialUniqueRows(ctx, p, w.InspectionDB(), stageLog)
 		p.finish()
 	}
@@ -949,7 +1000,7 @@ func checkPGIndex(t source.PGTable, idx source.IndexInfo, p target.MySQLProfile,
 					bytes += max(c.Length, 1) * int64(rules[c.Name].MaxBytes)
 				}
 			default:
-				bytes += 32
+				bytes += pgMySQLFixedColumnBytes(c)
 			}
 			if idx.IsPrimary && c.IsNullable {
 				return fmt.Errorf("主键包含可空列")
@@ -964,7 +1015,7 @@ func checkPGIndex(t source.PGTable, idx source.IndexInfo, p target.MySQLProfile,
 	}
 	return nil
 }
-func checkPGForeignKey(t, ref source.PGTable, fk source.FKInfo) error {
+func (p *PGMySQLPreflight) checkPGForeignKey(t, ref source.PGTable, fk source.FKInfo) error {
 	if len(fk.Columns) != len(fk.RefColumns) || len(fk.Columns) == 0 {
 		return fmt.Errorf("外键列对应关系无效")
 	}
@@ -992,7 +1043,12 @@ func checkPGForeignKey(t, ref source.PGTable, fk source.FKInfo) error {
 			return e
 		}
 		if ta != tb {
-			return fmt.Errorf("外键列目标类型不匹配")
+			// A metadata-only preview cannot decide an inferred numeric type.
+			pending := p.pendingNumeric[[2]string{fk.TableName, a.Name}] && pgMySQLExactNumericType(tb) ||
+				p.pendingNumeric[[2]string{fk.RefTable, b.Name}] && pgMySQLExactNumericType(ta)
+			if !pending {
+				return fmt.Errorf("外键列目标类型不匹配")
+			}
 		}
 		if (fk.OnDelete == "SET NULL" || fk.OnUpdate == "SET NULL") && !a.IsNullable {
 			return fmt.Errorf("SET NULL 作用于 NOT NULL 列")

@@ -766,6 +766,11 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 			snap.Tables = append(snap.Tables, PGTable{Info: TableDDLInfo{TableName: name}, Unsupported: []PGObject{{Kind: "table", Name: name, Table: name, Reason: "选择的源表不存在或身份已变化"}}})
 		}
 	}
+	// A scoped table that is already blocked (for instance by RLS or lack of
+	// SELECT privilege) must not acquire further object or sequence reads.
+	if mysql != nil && mysql.columnSequencesOnly && len(snap.Tables) == 1 && pgTableMetadataBlocked(snap.Tables[0].Unsupported) {
+		return snap, nil
+	}
 	indexes, err := r.pgIndexesForTables(ctx, neutral, tableScope, rowsOnly && !mysql.ReadSecondaryIndexes)
 	if err != nil {
 		if !neutral || failure.IsTaskError(err) {
@@ -813,6 +818,9 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		if (!declarative && (t.Kind != "r" || t.Inherits && t.Info.Partition == nil)) || (declarative && (t.Kind != "r" && t.Kind != "p" || t.Inherits && t.Kind != "p" && !t.PartitionChild)) {
 			t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Table: t.Info.TableName, Name: t.Info.TableName, Reason: "分区、继承、外部表或物化视图首版不自动转换"})
 		}
+	}
+	if mysql != nil && mysql.columnSequencesOnly && len(snap.Tables) == 1 && pgTableMetadataBlocked(snap.Tables[0].Unsupported) {
+		return snap, nil
 	}
 	for _, idx := range indexes {
 		if t := byName[idx.TableName]; t != nil {
@@ -897,7 +905,11 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	if err != nil {
 		return nil, err
 	}
-	if neutral {
+	if mysql != nil && mysql.columnSequencesOnly {
+		if !mysql.DataOnly {
+			err = r.loadPGColumnSequences(ctx, snap, tableScope)
+		}
+	} else if neutral {
 		err = r.loadPGOracleSequences(ctx, snap, selected)
 	} else {
 		err = r.loadPGSequencesForTablesPartial(ctx, snap, selected, partial)

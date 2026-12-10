@@ -78,14 +78,38 @@ func xuguObjectLabel(object target.XuguRebuildObject) string {
 	return fmt.Sprintf("目录对象（类型 %s，模式 ID %d，对象 ID %d）", object.Kind, object.SchemaID, object.ID)
 }
 
+func (m *Migrator) inspectXuguRebuild(ctx context.Context, w xuguRebuildWriter, tables []string) (target.XuguRebuildCatalog, error) {
+	if m.isPGXugu() {
+		scoped, ok := w.(interface {
+			InspectXuguRebuildForTables(context.Context, []string) (target.XuguRebuildCatalog, error)
+		})
+		if !ok {
+			return target.XuguRebuildCatalog{}, fmt.Errorf("虚谷目标缺少按表读取依赖的能力")
+		}
+		names := make([]string, len(tables))
+		for i, table := range tables {
+			names[i] = m.objName(table)
+		}
+		return scoped.InspectXuguRebuildForTables(ctx, names)
+	}
+	return w.InspectXuguRebuild(ctx)
+}
+
 func (m *Migrator) prepareMySQLXuguRebuild(ctx context.Context, tables []string, ddl map[string]string, report *MigrationReport) []string {
 	w, ok := m.writer.(xuguRebuildWriter)
 	if !ok || len(ddl) == 0 {
 		return tables
 	}
-	catalog, err := w.InspectXuguRebuild(m.targetConstraintContext(ctx))
+	catalog, err := m.inspectXuguRebuild(m.targetConstraintContext(ctx), w, tables)
 	if err != nil {
-		if !m.stopMigrationTask(ctx, err) {
+		if m.stopMigrationTask(ctx, err) {
+			return tables
+		}
+		if m.isPGXugu() {
+			for _, name := range tables {
+				m.reportMySQLXuguBlockedTable(report, name, ddl[name], fmt.Errorf("虚谷目标依赖目录读取失败: %w", err))
+			}
+		} else {
 			m.log.Warnf("无法读取虚谷目标依赖目录，使用限制性删表：%v", err)
 		}
 		return tables
@@ -211,7 +235,7 @@ func (m *Migrator) prepareMySQLXuguRebuild(ctx context.Context, tables []string,
 
 func (m *Migrator) xuguRebuildSourceViews(ctx context.Context, s *mysqlXuguRebuild, selected, ddl map[string]string) map[string]xuguRebuildSourceView {
 	candidates := map[string]xuguRebuildSourceView{}
-	if m.cfg.Mode == "include" || len(m.cfg.ViewNames) != 0 {
+	if m.isPGXugu() || m.cfg.Mode == "include" || len(m.cfg.ViewNames) != 0 {
 		return candidates
 	}
 	var hasTargetView bool
@@ -444,7 +468,7 @@ func (m *Migrator) explainMySQLXuguDropFailure(ctx context.Context, table string
 	if !ok || !errors.As(err, &server) || server.Code != "E5025" || ctx.Err() != nil {
 		return err
 	}
-	catalog, inspectErr := w.InspectXuguRebuild(ctx)
+	catalog, inspectErr := m.inspectXuguRebuild(ctx, w, []string{table})
 	if inspectErr != nil {
 		m.stopMigrationTask(ctx, inspectErr)
 		return fmt.Errorf("%w；无法重新读取目标依赖：%v", err, inspectErr)

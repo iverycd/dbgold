@@ -58,8 +58,17 @@ func readXuguColumns(ctx context.Context, db repairAlterCatalog, schema, table s
 			c.Default = &def.String
 		}
 		switch c.DataType {
-		case "CHAR", "VARCHAR", "BIT", "BINARY":
+		case "DATETIME_TZ", "DATETIME WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE":
+			c.DataType = "DATETIME WITH TIME ZONE"
+			c.DateTimePrecision = scale.Int64
+		case "TIME_TZ", "TIME WITH TIME ZONE":
+			c.DataType = "TIME WITH TIME ZONE"
+			c.DateTimePrecision = scale.Int64
+		case "CHAR", "VARCHAR", "BIT", "VARBIT", "BIT VARYING", "BINARY":
 			c.Length = scale.Int64
+			if c.DataType == "BIT VARYING" || c.DataType == "BIT" && varying.Bool {
+				c.DataType = "VARBIT"
+			}
 			if c.DataType == "CHAR" && varying.Bool {
 				c.DataType = "VARCHAR"
 			}
@@ -77,11 +86,14 @@ func readXuguColumns(ctx context.Context, db repairAlterCatalog, schema, table s
 			c.Precision = scale.Int64 >> 16
 		}
 		c.FormattedType = actualColumnType(c.ColumnInfo, "xugu")
-		if c.DataType == "BIT" {
-			c.FormattedType = fmt.Sprintf("BIT(%d)", c.Length)
+		if c.DataType == "BIT" || c.DataType == "VARBIT" {
+			c.FormattedType = fmt.Sprintf("%s(%d)", c.DataType, c.Length)
 		}
 		if c.DataType == "TIMESTAMP" || c.DataType == "DATETIME" || c.DataType == "TIME" {
 			c.FormattedType = fmt.Sprintf("%s(%d)", c.DataType, c.DateTimePrecision)
+		}
+		if base, ok := strings.CutSuffix(c.DataType, " WITH TIME ZONE"); ok {
+			c.FormattedType = fmt.Sprintf("%s(%d) WITH TIME ZONE", base, c.DateTimePrecision)
 		}
 		result = append(result, c)
 	}
@@ -110,6 +122,17 @@ func (w *XuguWriter) checkXuguColumns(ctx context.Context, table string, cols ma
 		if err := xuguColumnCompatible(src, dst, ConstraintChecksDeferred(ctx)); err != nil {
 			return fmt.Errorf("虚谷表 %s 列 %s: %w", table, dst.Name, err)
 		}
+		if src.identityNext > 0 {
+			var maxID sql.NullInt64
+			d := w.Dialect()
+			query := "SELECT MAX(" + d.QuoteIdent(dst.Name) + ") FROM " + d.QualifyTable(w.schema, table)
+			if err := w.db.QueryRowContext(ctx, query).Scan(&maxID); err != nil {
+				return fmt.Errorf("检查虚谷表 %s 列 %s 的已有自增值: %w", table, dst.Name, err)
+			}
+			if maxID.Valid && maxID.Int64 >= dst.next.Int64 {
+				return fmt.Errorf("虚谷表 %s 列 %s 的 IDENTITY 续号未超过已有最大值", table, dst.Name)
+			}
+		}
 	}
 	return nil
 }
@@ -123,11 +146,18 @@ func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn, deferConstrain
 	}
 	if identity {
 		next, err := strconv.ParseInt(src.source.XuguIdentityNext, 10, 64)
-		if err != nil || !dst.step.Valid || dst.step.Int64 != 1 || !dst.cycle.Valid || dst.cycle.Bool || !dst.next.Valid || dst.next.Int64 < next {
+		step := src.source.XuguIdentityIncrement
+		if step == 0 {
+			step = 1
+		}
+		if err != nil || step <= 0 || !dst.step.Valid || dst.step.Int64 != step || !dst.cycle.Valid || dst.cycle.Bool || !dst.next.Valid || dst.next.Int64 < next || dst.next.Int64%step != next%step {
 			return fmt.Errorf("目标 IDENTITY 的续号或步长与源 AUTO_INCREMENT %s 不兼容", src.source.XuguIdentityNext)
 		}
 	}
 	want, _, _ := strings.Cut(src.mapped, "(")
+	if strings.HasSuffix(src.mapped, " WITH TIME ZONE") {
+		want += " WITH TIME ZONE"
+	}
 	if want == "INT" {
 		want = "INTEGER"
 	}
@@ -138,14 +168,14 @@ func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn, deferConstrain
 	valid := want == got
 	if valid {
 		switch want {
-		case "CHAR", "VARCHAR", "BINARY", "BIT":
+		case "CHAR", "VARCHAR", "BINARY", "BIT", "VARBIT":
 			var length int64
 			_, err := fmt.Sscanf(src.mapped, want+"(%d)", &length)
 			valid = err == nil && dst.Length >= length
 			if want == "BIT" || want == "CHAR" {
 				valid = valid && length == dst.Length
 			}
-		case "TIME", "TIMESTAMP", "DATETIME":
+		case "TIME", "TIMESTAMP", "DATETIME", "DATETIME WITH TIME ZONE", "TIME WITH TIME ZONE":
 			valid = dst.DateTimePrecision >= src.source.DateTimePrecision
 		case "NUMERIC":
 			precision, scale, ok := typemap.XuguNumericPrecision(src.mapped)

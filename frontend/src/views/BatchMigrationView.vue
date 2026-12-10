@@ -125,12 +125,12 @@
                       <a-input-number v-model="options.max_parallel" :min="1" :max="50" style="width:160px" />
                     </a-form-item>
                   </a-col>
-                  <a-col :span="8">
+                  <a-col v-if="!onlyPGXuguRows" :span="8">
                     <a-form-item label="表内并发 intraTableParallel">
                       <a-input-number v-model="options.intra_table_parallel" :min="1" :max="20" style="width:160px" />
                     </a-form-item>
                   </a-col>
-                  <a-col :span="16">
+                  <a-col v-if="!onlyPGXuguRows" :span="16">
                     <a-form-item label="视图剥离 schema 前缀（逗号分隔，可选）">
                       <a-input v-model="options.strip_view_schemas" placeholder="如 dbo,public" allow-clear />
                     </a-form-item>
@@ -287,6 +287,7 @@ import { ref, reactive, computed, onUnmounted, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import type { FileItem } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
+import { isPostgresDatabase } from '@/utils/connectionDatabase'
 import { defaultBatchOwnerOptions } from '@/utils/migrationOptions'
 import {
   validateBatch,
@@ -340,6 +341,7 @@ const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filte
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
 const hasXuguRows = computed(() => supportedRows.value.some(row => row.dst_db_type === 'xugu'))
 const onlyXuguRows = computed(() => supportedRows.value.length > 0 && supportedRows.value.every(row => row.dst_db_type === 'xugu'))
+const onlyPGXuguRows = computed(() => onlyXuguRows.value && supportedRows.value.every(row => isPostgresDatabase(row.src_db_type)))
 watch(hasXuguRows, present => { if (present) options.validate_data = false })
 const omitBatchOwnerAndDistribution = computed(() => {
   const rows = supportedRows.value
@@ -429,7 +431,8 @@ async function handleStart() {
   starting.value = true
   try {
     // 不支持的行后端会自动排除，这里无需传 exclude_rows
-    const { data } = await startBatch(selectedFile.value, [], options)
+    const resolved = onlyPGXuguRows.value ? { ...options, intra_table_parallel: 1, strip_view_schemas: '' } : options
+    const { data } = await startBatch(selectedFile.value, [], resolved)
     batchId.value = data.batch_id
     batchStatus.value = 'running'
     phase.value = 'progress'

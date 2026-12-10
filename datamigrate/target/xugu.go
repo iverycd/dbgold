@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,9 +48,12 @@ func (c xuguWriteConnector) Connect(ctx context.Context) (driver.Conn, error) {
 }
 
 type xuguColumn struct {
-	source     source.ColumnInfo
-	mapped     string
-	enumLabels []string
+	source       source.ColumnInfo
+	mapped       string
+	enumLabels   []string
+	pg           bool
+	identityNext int64
+	identityKey  string
 }
 
 type XuguWriter struct {
@@ -157,7 +161,7 @@ func (w *XuguWriter) CreateIndex(ctx context.Context, i source.IndexInfo) error 
 	if len(stmts) == 0 {
 		return fmt.Errorf("索引 %s 的定义无法等价迁移到虚谷", i.IndexName)
 	}
-	if !i.IsPrimary && len(stmts) == 1 {
+	if !i.IsPrimary && (i.PG == nil || i.PG.ConstraintType != "u") && len(stmts) == 1 {
 		return w.createXuguIndex(ctx, stmts[0].SQL, i)
 	}
 	return w.execStatements(ctx, stmts)
@@ -187,33 +191,56 @@ func (w *XuguWriter) CreateComment(ctx context.Context, c source.CommentInfo) er
 // PrepareMySQLXugu records type/width independently of the MySQL wire metadata,
 // which identifies BIT(1) and BIT(64) by the same database type name.
 func (w *XuguWriter) PrepareMySQLXugu(ctx context.Context, info *source.TableDDLInfo, name dialect.NameFunc, dataOnly bool) error {
+	return w.prepareXuguTable(ctx, info, name, dataOnly, false)
+}
+
+func (w *XuguWriter) PreparePGXugu(ctx context.Context, info *source.TableDDLInfo, name dialect.NameFunc, dataOnly bool) error {
+	return w.prepareXuguTable(ctx, info, name, dataOnly, true)
+}
+
+func (w *XuguWriter) prepareXuguTable(ctx context.Context, info *source.TableDDLInfo, name dialect.NameFunc, dataOnly, pg bool) error {
 	if info == nil || len(info.Columns) == 0 {
-		return fmt.Errorf("缺少 MySQL 表列定义")
+		return fmt.Errorf("缺少虚谷迁移源表列定义")
 	}
 	if name == nil {
 		name = func(s string) string { return s }
 	}
 	table := name(info.TableName)
 	cols := make(map[string]xuguColumn, len(info.Columns))
+	declare, mapType := dialect.XuguColumnDeclaration, typemap.MySQLToXugu
+	if pg {
+		declare, mapType = dialect.PGXuguColumnDeclaration, typemap.PGToXugu
+	}
 	for _, c := range info.Columns {
 		dst := name(c.Name)
-		if _, err := dialect.XuguColumnDeclaration(c, dst); err != nil {
-			return fmt.Errorf("表 %s 列 %s: %w", table, dst, err)
+		if !pg || !dataOnly {
+			if _, err := declare(c, dst); err != nil {
+				return fmt.Errorf("表 %s 列 %s: %w", table, dst, err)
+			}
 		}
 		if _, ok := cols[dst]; ok {
 			return fmt.Errorf("表 %s 目标列名 %s 冲突", table, dst)
 		}
-		mapped, err := typemap.MySQLToXugu(c)
+		mapped, err := mapType(c)
 		if err != nil {
 			return err
 		}
-		if c.DateTimePrecision > 3 && (strings.EqualFold(c.DataType, "time") || strings.EqualFold(c.DataType, "timestamp") || strings.EqualFold(c.DataType, "datetime")) {
+		if c.DateTimePrecision > 3 && (strings.HasPrefix(mapped, "TIME(") || strings.HasPrefix(mapped, "DATETIME(") || strings.HasPrefix(mapped, "TIMESTAMP(")) {
 			if err := w.checkXuguTimePrecision(ctx, c, mapped); err != nil {
 				return fmt.Errorf("表 %s 列 %s: %w", table, dst, err)
 			}
 		}
-		col := xuguColumn{source: c, mapped: mapped}
-		if strings.EqualFold(c.DataType, "enum") {
+		col := xuguColumn{source: c, mapped: mapped, pg: pg}
+		if pg && c.XuguIdentityKeyName != "" {
+			col.identityKey = name(c.XuguIdentityKeyName)
+		}
+		if pg && c.XuguIdentityNext != "" {
+			col.identityNext, err = strconv.ParseInt(c.XuguIdentityNext, 10, 64)
+			if err != nil || col.identityNext <= 0 {
+				return fmt.Errorf("表 %s 列 %s 的虚谷 IDENTITY 续号无效", table, dst)
+			}
+		}
+		if !pg && strings.EqualFold(c.DataType, "enum") {
 			col.enumLabels, err = sqlsyntax.MySQLEnumSetMembers(c.FormattedType, "enum")
 			if err != nil {
 				return err
@@ -243,13 +270,17 @@ func (w *XuguWriter) checkXuguTimePrecision(ctx context.Context, c source.Column
 		return nil
 	}
 	prefix := "2001-02-03 01:02:03."
-	if strings.EqualFold(c.DataType, "time") {
+	if strings.HasPrefix(mapped, "TIME(") {
 		prefix = "01:02:03."
 	}
 	prefix += strings.Repeat("1", int(c.DateTimePrecision-1))
 	q := "SELECT CASE WHEN CAST(? AS " + mapped + ") <> CAST(? AS " + mapped + ") THEN 1 ELSE 0 END FROM DUAL"
+	suffix := ""
+	if strings.HasSuffix(mapped, " WITH TIME ZONE") {
+		suffix = "+00:00"
+	}
 	var distinct int
-	if err := w.db.QueryRowContext(ctx, q, prefix+"1", prefix+"2").Scan(&distinct); err != nil {
+	if err := w.db.QueryRowContext(ctx, q, prefix+"1"+suffix, prefix+"2"+suffix).Scan(&distinct); err != nil {
 		return fmt.Errorf("检查 %s 小数秒精度: %w", mapped, err)
 	}
 	if distinct != 1 {
@@ -319,9 +350,19 @@ func (w *XuguWriter) CopyData(ctx context.Context, table string, columns, _ []st
 					}
 					raw = c.enumLabels[ordinal-1]
 				}
-				val, err := valueconv.MySQLXuguValue(c.source, c.mapped, raw)
+				convert := valueconv.MySQLXuguValue
+				if c.pg {
+					convert = valueconv.PGXuguValue
+				}
+				val, err := convert(c.source, c.mapped, raw)
 				if err != nil {
 					return fmt.Errorf("表 %s 列 %s 第 %d 行: %w", table, columns[j], first+1, err)
+				}
+				if c.identityNext > 0 {
+					n, ok := val.(int64)
+					if !ok || n >= c.identityNext {
+						return fmt.Errorf("表 %s 列 %s 第 %d 行的自增值已达到预检续号或为 NULL，请重新预检", table, columns[j], first+1)
+					}
 				}
 				if s, ok := val.(string); ok && !hasOrdinal && c.enumLabels != nil && !slices.Contains(c.enumLabels, s) {
 					return fmt.Errorf("表 %s 列 %s 第 %d 行含未定义 ENUM 值", table, columns[j], first+1)
@@ -330,6 +371,7 @@ func (w *XuguWriter) CopyData(ctx context.Context, table string, columns, _ []st
 				// Use the native empty literals and a dedicated literal for packed bits.
 				switch v := val.(type) {
 				case valueconv.XuguBits:
+					size += len(v)
 					placeholders[j] = "B'" + string(v) + "'"
 					continue
 				case string:

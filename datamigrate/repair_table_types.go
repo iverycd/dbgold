@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -437,45 +436,6 @@ func validateRepairPartitionTypes(spec *source.PartitionSpec, overrides map[stri
 	return nil
 }
 
-func canonicalPGMySQLNumericOverride(override PGMySQLNumericOverride) string {
-	typ := strings.ToUpper(strings.TrimSpace(override.Type))
-	if typ == "DECIMAL" {
-		return fmt.Sprintf("DECIMAL(%d,%d)", override.Precision, override.Scale)
-	}
-	return typ
-}
-
-func pgMySQLRepairHasNumericBinding(typ string) bool {
-	base, _, _ := strings.Cut(typ, "(")
-	return base == "INT" || base == "INTEGER" || base == "BIGINT" || base == "DECIMAL" || base == "NUMERIC"
-}
-
-func parsePGMySQLRepairNumeric(table, column, typ string) (PGMySQLNumericOverride, error) {
-	o := PGMySQLNumericOverride{Table: table, Column: column, Type: typ}
-	switch typ {
-	case "INTEGER":
-		o.Type = "INT"
-	case "INT", "BIGINT":
-	default:
-		base, raw, ok := strings.Cut(typ, "(")
-		if !ok || base != "DECIMAL" && base != "NUMERIC" {
-			return o, fmt.Errorf("PG 数值列 %s 请选择 INT、BIGINT 或精确 DECIMAL(精度,小数位)", column)
-		}
-		p, s, _ := strings.Cut(strings.TrimSuffix(raw, ")"), ",")
-		if s == "" {
-			s = "0"
-		}
-		var e1, e2 error
-		o.Precision, e1 = strconv.ParseInt(p, 10, 64)
-		o.Scale, e2 = strconv.ParseInt(s, 10, 64)
-		o.Type = "DECIMAL"
-		if !strings.HasSuffix(raw, ")") || e1 != nil || e2 != nil {
-			return o, fmt.Errorf("PG 数值列 %s 的 DECIMAL 精度无效", column)
-		}
-	}
-	return o, ValidatePGMySQLNumericOverrides([]PGMySQLNumericOverride{o})
-}
-
 func repairPGMySQLTable(ctx context.Context, m *Migrator, table string, types map[string]string) (*source.PGTable, *source.PGSnapshot, error) {
 	reader, ok := m.reader.(pgMySQLSnapshotReader)
 	if !ok {
@@ -505,8 +465,8 @@ func repairPGMySQLTable(ctx context.Context, m *Migrator, table string, types ma
 		for i, c := range t.Info.Columns {
 			override := configured[c.Name]
 			if edited := types[c.Name]; edited != "" && pgMySQLNumericColumn(c) {
-				if pgMySQLRepairHasNumericBinding(edited) {
-					override, err = parsePGMySQLRepairNumeric(table, c.Name, edited)
+				if pgMySQLExactNumericType(edited) {
+					override, err = parsePGMySQLNumericType(table, c.Name, edited)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -533,14 +493,14 @@ func repairPGMySQLTable(ctx context.Context, m *Migrator, table string, types ma
 		if m.cfg.Content != "schema_only" {
 			candidate := pgMySQLNumericValidationColumns(t.Info.Columns)
 			candidate = slices.DeleteFunc(candidate, func(c source.ColumnInfo) bool {
-				return types[c.Name] != "" && !pgMySQLRepairHasNumericBinding(types[c.Name])
+				return types[c.Name] != "" && !pgMySQLExactNumericType(types[c.Name])
 			})
 			if len(candidate) > 0 {
 				page := min(max(m.cfg.PageSize, 1), 20000)
 				if m.cfg.PageSize <= 0 {
 					page = 2000
 				}
-				if _, err = checkPGMySQLNumericTable(ctx, m.reader, table, pgPrimary(t), candidate, page); err != nil {
+				if _, err = checkPGMySQLNumericTable(ctx, m.reader, table, pgPrimary(t), candidate, page, nil); err != nil {
 					return nil, nil, err
 				}
 			}

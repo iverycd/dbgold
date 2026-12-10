@@ -136,8 +136,12 @@ func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
 func repairObjectResponse(j *store.DataMigrationJob, o repair.Object) repair.Object {
 	if o.Kind == "table" || o.Kind == "tables" {
 		o.TableTypeBlocker = tableTypeRepairBlocker(j, o)
-		o.TableTypeEditable = o.TableTypeBlocker == ""
 		o.TableAlterBlocker = tableAlterBlocker(j, o)
+		if j.DstDBType == "xugu" && j.SrcDBType != "mysql" {
+			o.TableTypeBlocker = "此方向的虚谷迁移记录仅供查看"
+			o.TableAlterBlocker = o.TableTypeBlocker
+		}
+		o.TableTypeEditable = o.TableTypeBlocker == ""
 		o.TableAlterEditable = o.TableAlterBlocker == ""
 	}
 	if j.DstDBType == "xugu" {

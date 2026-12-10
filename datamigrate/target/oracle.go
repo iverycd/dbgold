@@ -325,7 +325,14 @@ func (w *OracleWriter) validateObjectOn(ctx context.Context, q oracleObjectQueri
 }
 
 func (w *OracleWriter) loadColumns(ctx context.Context, table string) (map[string]valueconv.OracleColumn, error) {
+	return w.oracleColumns(ctx, table, false)
+}
+
+func (w *OracleWriter) oracleColumns(ctx context.Context, table string, refresh bool) (map[string]valueconv.OracleColumn, error) {
 	w.mu.Lock()
+	if refresh {
+		delete(w.columns, table)
+	}
 	cols, found := w.columns[table]
 	w.mu.Unlock()
 	if found {
@@ -376,6 +383,16 @@ func (w *OracleWriter) MigrationWarnings() []valueconv.MigrationWarning {
 }
 
 func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcTypes []string, rows [][]interface{}) error {
+	return w.copyData(ctx, table, cols, srcTypes, rows, nil, false)
+}
+
+// CopyPGOracleDataWithNumbers checks the frozen NUMBER definitions on every
+// batch and binds values against that same catalog snapshot.
+func (w *OracleWriter) CopyPGOracleDataWithNumbers(ctx context.Context, table string, cols, srcTypes []string, rows [][]any, numbers []valueconv.OracleColumn, partitionPlanVerified bool) error {
+	return w.copyData(ctx, table, cols, srcTypes, rows, numbers, partitionPlanVerified)
+}
+
+func (w *OracleWriter) copyData(ctx context.Context, table string, cols, srcTypes []string, rows [][]interface{}, numbers []valueconv.OracleColumn, partitionPlanVerified bool) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -387,6 +404,9 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 	pgMode, pgColumns := w.pgColumns != nil, w.pgColumns[table]
 	crossSource, crossColumns := w.crossSource, w.crossColumns[table]
 	w.mu.Unlock()
+	if len(numbers) > 0 && (!pgMode || crossSource != "") {
+		return fmt.Errorf("表 %s 缺少 PG → Oracle 数值迁移的冻结源元数据", table)
+	}
 	if crossSource == "dameng" || crossSource == "sqlserver" {
 		for _, name := range cols {
 			if _, ok := crossColumns[name]; !ok {
@@ -401,14 +421,32 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 			}
 		}
 	}
+	var tx *sql.Tx
+	var checkedNumbers map[string]valueconv.OracleColumn
+	if len(numbers) > 0 {
+		tx, err = w.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		checkedNumbers, err = w.checkPGOracleBatchNumbers(ctx, tx, table, cols, numbers, partitionPlanVerified)
+		if err != nil {
+			return err
+		}
+	}
 	codecs := make([]converters.IStringConverter, len(cols))
+	columnMetadata := make([]valueconv.OracleColumn, len(cols))
 	quoted, expressions := make([]string, len(cols)), make([]string, len(cols))
 	binds, emptyBinds, bindCount := make([]int, len(cols)), make([]int, len(cols)), 0
 	for i, name := range cols {
 		c, ok := metadata[name]
+		if current, checked := checkedNumbers[name]; checked {
+			c, ok = current, true
+		}
 		if !ok {
 			return fmt.Errorf("Oracle 表 %s 缺少列 %s", table, name)
 		}
+		columnMetadata[i] = c
 		codec := w.codec
 		if c.DataType == "NVARCHAR2" || c.DataType == "NCHAR" || c.DataType == "NCLOB" {
 			codec = w.ncodec
@@ -442,11 +480,13 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 		}
 	}
 	query := "INSERT INTO " + w.dia.QualifyTable(w.schema, table) + " (" + strings.Join(quoted, ", ") + ") VALUES (" + strings.Join(expressions, ", ") + ")"
-	tx, err := w.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	if tx == nil {
+		tx, err = w.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
 	}
-	defer tx.Rollback()
 	stmt, err := prepareTargetWrite(ctx, tx, query)
 	if err != nil {
 		return err
@@ -474,20 +514,29 @@ func (w *OracleWriter) CopyData(ctx context.Context, table string, cols, srcType
 				var v any
 				var warning string
 				var e error
+				dst := columnMetadata[ci]
 				if crossSource == "dameng" || crossSource == "sqlserver" {
-					v, warning, e = valueconv.ConvertCrossOracle(raw, crossColumns[cols[ci]], crossSource, metadata[cols[ci]], codecs[ci])
+					v, warning, e = valueconv.ConvertCrossOracle(raw, crossColumns[cols[ci]], crossSource, dst, codecs[ci])
 				} else if pgMode {
-					v, warning, e = valueconv.ConvertPGOracle(raw, pgColumns[cols[ci]], metadata[cols[ci]], codecs[ci])
+					_, checked := checkedNumbers[cols[ci]]
+					if checked && raw != nil {
+						v, e = valueconv.PGOracleFixedNumber(raw, dst.Precision, dst.Scale)
+					} else {
+						if checked && ConstraintChecksDeferred(ctx) {
+							dst.Nullable = true
+						}
+						v, warning, e = valueconv.ConvertPGOracle(raw, pgColumns[cols[ci]], dst, codecs[ci])
+					}
 				} else {
-					v, warning, e = valueconv.ConvertOracle(raw, src, metadata[cols[ci]], codecs[ci])
+					v, warning, e = valueconv.ConvertOracle(raw, src, dst, codecs[ci])
 				}
 				if e != nil {
 					return fmt.Errorf("表 %s 列 %s 页内第 %d 行: %w", table, cols[ci], ri+1, e)
 				}
 				bound := v
 				if bound == nil {
-					bound = oracleNullBinding(metadata[cols[ci]].DataType)
-					if (pgMode || crossSource != "") && strings.HasPrefix(metadata[cols[ci]].DataType, "TIMESTAMP") && strings.Contains(metadata[cols[ci]].DataType, "WITH TIME ZONE") {
+					bound = oracleNullBinding(dst.DataType)
+					if (pgMode || crossSource != "") && strings.HasPrefix(dst.DataType, "TIMESTAMP") && strings.Contains(dst.DataType, "WITH TIME ZONE") {
 						bound = (*goora.TimeStampTZ)(nil)
 					}
 				}

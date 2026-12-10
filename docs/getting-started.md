@@ -23,10 +23,11 @@ DBGold 是一款集迁移执行、过程查看与结果核对于一体的数据�
 | Oracle | PostgreSQL 内核系列、达梦、SQL Server、MySQL、神通 | 暂不支持 |
 | SQL Server | PostgreSQL 内核系列、达梦、Oracle、MySQL、神通 | 暂不支持 |
 | 达梦 | PostgreSQL 内核系列、Oracle、SQL Server、MySQL、达梦、神通 | 暂不支持 |
-| PostgreSQL 内核系列 | MySQL、Oracle、SQL Server、达梦 | 暂不支持 |
+| PostgreSQL 内核系列 | MySQL、Oracle、SQL Server、达梦、虚谷 | 暂不支持 |
 | 神通（Oscar） | MySQL、达梦 | 暂不支持 |
 
 - **系列范围：** PostgreSQL 内核系列包括 PostgreSQL、GaussDB、SeaBox、HighGo（瀚高）、Vastbase（海量数据库）、GBase（PG 兼容）、Kingbase（人大金仓）。
+- **迁移到虚谷**时选择实际源库产品、源 Schema 和目标 Schema。单次迁移可选择表结构与数据、仅结构或仅数据追加，批量迁移沿用相同的迁移能力。手动预检会列出各表的兼容性问题。开始后自动复检，并将结果保存到任务报告。
 - **适用范围：** 具体可迁移对象以页面选项为准。使用增量迁移前，进入 **迁移生成 → 增量迁移**，点击 **运行预检**，按提示完成设置和权限准备，预检通过后再启动任务。
 - **达梦同库迁移：** 达梦 → 达梦要求两端为相同版本的 DM8，迁移整个 Schema 的全部对象及数据，不能选择同一实例中的同一 Schema。
 
@@ -218,6 +219,22 @@ cd dbgold
 ## 8. 延伸阅读
 
 macOS 升级前，请确认迁移任务结束并停止 DBGold，将同架构新版解压到另一个目录，再使用新版主程序升级原目录，具体见 [单目录包升级](../README.md#单目录包升级)。其他安装、升级和部署说明请参阅项目 [README](../README.md)。
+
+### PostgreSQL 内核系列到虚谷的实库验收
+
+入口回归覆盖 PostgreSQL、GaussDB、HighGo、Vastbase、GBase（PG 兼容）、SeaBox 和 Kingbase 的单次及 Excel 批量任务。PostgreSQL 16.6 到虚谷 V12.10.13 已在隔离实库验证建表、数据写入、约束和分区行数。其余六种源产品待分别完成实库验收。
+
+源列声明为 `NOT NULL DEFAULT NULL::varchar` 时，目标列保留 `NOT NULL` 并省略默认值。采用默认 NULL 唯一性规则的普通 BTREE 唯一索引，如果过滤条件仅为首个键列 `IS NOT NULL`，迁移会按原列序生成覆盖全表的虚谷唯一索引。预检报告会列出源过滤条件。
+
+虚谷将 `UUID` 保存为 `CHAR(36)`，将 `JSON` 和 `JSONB` 保存为 `JSON`。`BIT(n)` 和 `VARBIT(n)` 支持 1 至 60000 位的声明宽度，保留前导零和空可变位串。时间类型保留 0 至 6 位小数秒。`timestamptz` 按 UTC 写入带时区时间戳，`timetz` 保留整分钟的固定时区偏移。超出日期范围或目标精度的值会报告错误。没有声明精度的 `NUMERIC` 按源值推导精度和小数位，追加到已有目标列时逐值检查可表示性。
+
+在源码目录运行下列测试前，设置 `PGXUGU_TEST_SOURCE_DSN`、`PGXUGU_TEST_TARGET_DSN` 和 `PGXUGU_TEST_SCHEMA`，分别指向专用源数据库、专用虚谷数据库和已存在的目标 Schema。源账号需能创建临时 Schema，目标账号需能在指定 Schema 中建表、建视图、添加约束及删除测试对象。测试会生成唯一的对象名称并在结束时清理。
+
+```sh
+go test ./datamigrate -run '^TestPGXuguIntegration$' -count=1 -v
+```
+
+默认源产品为 PostgreSQL。测试其他产品时，设置 `PGXUGU_TEST_PRODUCT` 为对应的连接类型，例如 `gaussdb` 或 `highgo`。用例会核对实际写入的数据、序列续号、外键保护、CHECK、所选视图、分区追加行数及失败报告。请按实际部署版本分别验收。
 
 ### 配图说明
 

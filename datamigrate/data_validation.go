@@ -86,6 +86,9 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		if frozen.err == nil && (m.isOscarMySQL() || m.isOscarDameng()) {
 			m.freezeOscarAppendContent(ctx, &frozen)
 		}
+		if frozen.err == nil && m.isOracleDameng() && m.hasDamengDataNumbers(table) && !m.hasPartitionPlan(table) {
+			m.freezeExistingAppendContent(ctx, &frozen, m.dmPlans[table].numberBaseline)
+		}
 		m.validationTables = append(m.validationTables, frozen)
 	}
 }

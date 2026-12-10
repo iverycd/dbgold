@@ -28,7 +28,9 @@ func (m *Migrator) readViews(ctx context.Context) ([]source.ViewInfo, error) {
 	}
 	var views []source.ViewInfo
 	var err error
-	if reader, ok := m.reader.(interface {
+	if m.isPGXugu() {
+		views, err = m.readPGXuguViews(ctx, m.cfg.ViewNames)
+	} else if reader, ok := m.reader.(interface {
 		GetViewsForTarget(context.Context, string) ([]source.ViewInfo, error)
 	}); ok {
 		views, err = reader.GetViewsForTarget(ctx, m.writer.DBType())

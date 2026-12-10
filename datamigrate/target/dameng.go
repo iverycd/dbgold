@@ -33,6 +33,9 @@ type DaMengWriter struct {
 
 	oracleDMMu sync.RWMutex
 	oracleDM   oracleDMCapabilityCache
+
+	dataNumbersMu sync.RWMutex
+	dataNumbers   map[string]map[string]DamengDataNumber
 }
 
 // NewDaMeng 创建并连接达梦 Writer。

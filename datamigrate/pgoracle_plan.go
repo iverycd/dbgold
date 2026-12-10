@@ -14,6 +14,7 @@ import (
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
 	"dbgold/datamigrate/typemap"
+	"dbgold/datamigrate/valueconv"
 )
 
 type PGOraclePreflight struct {
@@ -39,6 +40,7 @@ type PGOraclePreflight struct {
 	foreignKeys                    map[ObjectRef]source.FKInfo
 	names                          map[string]ObjectRef
 	inlineConstraints              map[string][]string
+	fixedNumbers                   map[string][]valueconv.OracleColumn
 	globalError                    bool
 	dataOnly, objectOnly, viewOnly bool
 }
@@ -395,13 +397,13 @@ func (m *Migrator) planPGOracle(ctx context.Context, running bool) *PGOraclePref
 			p.Objects = append(p.Objects, PlannedObject{Object: ref, Target: m.objName(ref.Name), Stage: ref.Kind, Statements: []dialect.Statement{}})
 		}
 	}
-	if err = m.inspectPGOraclePlan(ctx, p, w); err != nil {
+	if err = m.inspectPGOraclePlan(ctx, p, w, running); err != nil {
 		return fatal(err)
 	}
 	return p
 }
 
-func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight, w pgOracleInspector) error {
+func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight, w pgOracleInspector, running bool) error {
 	deferConstraints := m.cfg.skipTargetConstraintChecks()
 	inspectionCtx := ctx
 	if deferConstraints {
@@ -491,7 +493,7 @@ func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight
 						}
 					}
 				}
-				if e := w.ValidatePGOracleDataTable(inspectionCtx, m.objName(ref.Name), t.Info.Columns, allowed); e != nil {
+				if e := m.inspectPGOracleDataNumbers(inspectionCtx, p, w, t, allowed, running); e != nil {
 					if m.stopMigrationTask(ctx, e) {
 						return e
 					}

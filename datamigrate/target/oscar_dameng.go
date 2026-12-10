@@ -13,42 +13,41 @@ import (
 // ValidateOscarDamengExisting is read-only and runs before appending data to an
 // existing table. All column names are the planned, physical target names.
 func (w *DaMengWriter) ValidateOscarDamengExisting(ctx context.Context, info *source.TableDDLInfo) error {
-	rows, err := w.db.QueryContext(ctx, damengExistingColumnsSQL, w.schema, strings.ToUpper(info.TableName))
+	_, err := w.PlanOscarDamengDataNumbers(ctx, info, nil, false)
+	return err
+}
+
+// PlanOscarDamengDataNumbers checks the existing table and selects safe exact
+// target types for the caller's eligible data-only columns.
+func (w *DaMengWriter) PlanOscarDamengDataNumbers(ctx context.Context, info *source.TableDDLInfo, candidates map[string]bool, partitionVerified bool) (map[string]DamengDataNumber, error) {
+	actual, err := w.readDamengExistingColumns(ctx, info.TableName)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	actual := map[string]damengExistingColumn{}
-	for rows.Next() {
-		var c damengExistingColumn
-		if err := rows.Scan(&c.name, &c.kind, &c.chars, &c.bytes, &c.precision, &c.scale, &c.nullable, &c.units, &c.identity); err != nil {
-			return err
-		}
-		actual[c.name] = c
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	// Native type verification may need another query with a single-connection pool.
-	if err := rows.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(actual) != len(info.Columns) || len(actual) == 0 {
-		return fmt.Errorf("目标表 %s 不存在或列数不一致", info.TableName)
+		return nil, fmt.Errorf("目标表 %s 不存在或列数不一致", info.TableName)
 	}
+	numbers := map[string]DamengDataNumber{}
 	for _, src := range info.Columns {
 		c, ok := actual[strings.ToUpper(src.Name)]
 		if !ok {
-			return fmt.Errorf("目标表 %s 缺少列 %s", info.TableName, src.Name)
+			return nil, fmt.Errorf("目标表 %s 缺少列 %s", info.TableName, src.Name)
 		}
-		if err := w.validateOscarDamengColumn(ctx, info.TableName, src, c); err != nil {
-			return fmt.Errorf("目标列 %s.%s: %w", info.TableName, src.Name, err)
+		number, adopted := c.fixedDataNumber(src, candidates, partitionVerified)
+		if err := w.validateOscarDamengColumn(ctx, info.TableName, src, c, adopted); err != nil {
+			return nil, fmt.Errorf("目标列 %s.%s: %w", info.TableName, src.Name, err)
+		}
+		if adopted {
+			numbers[c.name] = number
 		}
 	}
-	return nil
+	if err := w.verifyDamengDataNumbers(ctx, w.db, info.TableName, numbers); err != nil {
+		return nil, err
+	}
+	return numbers, nil
 }
 
-func (w *DaMengWriter) validateOscarDamengColumn(ctx context.Context, table string, src source.ColumnInfo, c damengExistingColumn) error {
+func (w *DaMengWriter) validateOscarDamengColumn(ctx context.Context, table string, src source.ColumnInfo, c damengExistingColumn, adopted bool) error {
 	want, err := typemap.OscarToDamengChecked(src)
 	if err != nil {
 		return err
@@ -99,7 +98,7 @@ func (w *DaMengWriter) validateOscarDamengColumn(ctx context.Context, table stri
 			return fmt.Errorf("字符长度或单位不满足 %s", want)
 		}
 	case "NUMBER":
-		if c.precision > 0 && (src.Precision == 0 || c.scale < src.Scale || c.precision-c.scale < src.Precision-src.Scale) {
+		if !adopted && c.precision > 0 && (src.Precision == 0 || c.scale < src.Scale || c.precision-c.scale < src.Precision-src.Scale) {
 			return fmt.Errorf("精度或标度不满足 %s", want)
 		}
 	case "BINARY", "VARBINARY":

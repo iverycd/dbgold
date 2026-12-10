@@ -108,6 +108,13 @@ var supportedPairs = []SupportedPair{
 	{Source: "seabox", Target: "dameng"},
 	{Source: "kingbase", Target: "dameng"},
 	{Source: "mysql", Target: "xugu"},
+	{Source: "postgres", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "gaussdb", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "highgo", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "vastbase", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "gbase", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "seabox", Target: "xugu", SupportsCheckConstraints: true},
+	{Source: "kingbase", Target: "xugu", SupportsCheckConstraints: true},
 	{Source: "mysql", Target: "oscar"},
 	{Source: "sqlserver", Target: "oscar"},
 	{Source: "oracle", Target: "oscar"},
@@ -853,10 +860,13 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "dameng" {
 		return source.NewMySQLForDameng(dsn, db, pool)
 	}
-	if source.IsPGFamily(conn.DBType) && len(targetTypes) > 0 && (targetTypes[0] == "oracle" || targetTypes[0] == "mysql") {
+	if source.IsPGFamily(conn.DBType) && len(targetTypes) > 0 && (targetTypes[0] == "oracle" || targetTypes[0] == "mysql" || targetTypes[0] == "xugu") {
 		driverName := pgCompatibleDriverName(conn.DBType)
 		if conn.DBType == "gaussdb" {
 			driverName = "opengauss"
+		}
+		if targetTypes[0] == "xugu" {
+			return source.NewPostgresProductForXuguContext(ctx, conn.DBType, driverName, dsn, srcDatabase, pool)
 		}
 		if targetTypes[0] == "mysql" {
 			if deadline, ok := ctx.Deadline(); ok {
@@ -928,7 +938,7 @@ func migrationSourceDisplayDatabase(conn *store.Connection, override string) str
 }
 
 func resolvedMigrationSourceScope(reader source.Reader, srcType, dstType, requested string) string {
-	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isDamengNativePair(srcType, dstType) || isOraclePGSQLServerPair(srcType, dstType) {
+	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isPGXuguPair(srcType, dstType) || isDamengNativePair(srcType, dstType) || isOraclePGSQLServerPair(srcType, dstType) {
 		if scoped, ok := reader.(interface{ MigrationSchema() string }); ok {
 			return scoped.MigrationSchema()
 		}
@@ -1143,6 +1153,9 @@ func MigrateViews(c *gin.Context) {
 		}
 	}
 
+	if isPGXuguPair(srcConn.DBType, dstConn.DBType) {
+		req.StripViewSchemas = ""
+	}
 	var stripSchemas []string
 	for _, s := range strings.Split(req.StripViewSchemas, ",") {
 		if t := strings.TrimSpace(s); t != "" {

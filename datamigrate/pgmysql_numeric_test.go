@@ -92,7 +92,11 @@ func TestPGNumericIntegerBlocksLateInvalidValueBeforeAnyWrites(t *testing.T) {
 			r := numericReader([][]any{{"7.00"}, {tc.value}})
 			r.snapshot.Tables[0].Info.Columns[0].Precision, r.snapshot.Tables[0].Info.Columns[0].Scale = tc.precision, 0
 			w := &pgPlanWriter{db: db}
-			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 128)}, Config{Mode: "all", Content: "both", PageSize: 1})
+			cfg := Config{Mode: "all", Content: "both", PageSize: 1}
+			if tc.precision == 0 {
+				cfg.PGMySQLNumericOverrides = []PGMySQLNumericOverride{{Table: "MixedTable", Column: "id", Type: "INT"}}
+			}
+			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 128)}, cfg)
 			expectPGEmptyTarget(mock, "GRANT ALL PRIVILEGES ON *.* TO 'test'@'localhost'")
 			report := m.Run(context.Background())
 			require.False(t, report.Preflight.Ready)
@@ -108,21 +112,118 @@ func TestPGNumericIntegerBlocksLateInvalidValueBeforeAnyWrites(t *testing.T) {
 	}
 }
 
+type pgExistingNumericWriter struct {
+	pgPlanWriter
+	rows [][]any
+}
+
+func (w *pgExistingNumericWriter) CopyData(_ context.Context, _ string, _, _ []string, rows [][]any) error {
+	w.rows = append(w.rows, rows...)
+	return nil
+}
+
+func (w *pgExistingNumericWriter) CountRows(context.Context, string) (int64, error) {
+	return int64(len(w.rows)), nil
+}
+
+func TestPGNumericExistingDecimalDataOnly(t *testing.T) {
+	const table = "MixedTable"
+	maxValue := strings.Repeat("9", 24) + ".99"
+	for _, tc := range []struct {
+		name        string
+		value       string
+		nonempty    bool
+		forceInt    bool
+		recheckType string
+		wantError   string
+		wantChecks  int64
+	}{
+		{name: "exact", value: maxValue, recheckType: "decimal(26,2)", wantChecks: 2},
+		{name: "scale loss", value: "1.001", wantError: "小数精度损失", wantChecks: 2},
+		{name: "overflow", value: "1e24", wantError: "超出目标 DECIMAL(26,2) 范围", wantChecks: 2},
+		{name: "target type drift", value: maxValue, recheckType: "decimal(26,1)", wantError: "DECIMAL 类型在预检后变化", wantChecks: 2},
+		{name: "nonempty target", value: maxValue, nonempty: true, wantError: "要求空目标表"},
+		{name: "explicit integer mapping", value: maxValue, forceInt: true, wantError: "名称、类型或顺序不匹配"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			r := numericReader([][]any{{"1.2"}, {tc.value}})
+			sourceColumn := &r.snapshot.Tables[0].Info.Columns[0]
+			sourceColumn.Precision, sourceColumn.Scale = 0, 0
+			original := *sourceColumn
+			w := &pgExistingNumericWriter{pgPlanWriter: pgPlanWriter{db: db}}
+			cfg := Config{Mode: "include", Filter: table, Content: "data_only", PageSize: 1}
+			if tc.forceInt {
+				cfg.PGMySQLNumericOverrides = []PGMySQLNumericOverride{{Table: table, Column: "id", Type: "INT"}}
+			}
+			m := NewMigrator(r, w, &Job{LogCh: make(chan string, 128)}, cfg)
+			mock.ExpectQuery(`SELECT COUNT\(\*\) FROM information_schema.SCHEMATA`).WithArgs("target").
+				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+			mock.ExpectQuery(`SELECT ENGINE,TABLE_TYPE`).WithArgs("target", table).
+				WillReturnRows(sqlmock.NewRows([]string{"engine", "kind", "row_format"}).AddRow("InnoDB", "BASE TABLE", "Dynamic"))
+			expectColumns := func(targetType string) {
+				mock.ExpectQuery(`SELECT COLUMN_NAME,COLUMN_TYPE`).WithArgs("target", table).
+					WillReturnRows(sqlmock.NewRows([]string{"name", "type", "nullable", "extra", "collation", "default", "generated"}).
+						AddRow("id", targetType, "YES", "", nil, nil, nil))
+			}
+			expectColumns("decimal(26,2)")
+			if !tc.forceInt {
+				existingRows := sqlmock.NewRows([]string{"one"})
+				if tc.nonempty {
+					existingRows.AddRow(1)
+				}
+				mock.ExpectQuery(`SELECT 1 FROM .+ LIMIT 1`).WillReturnRows(existingRows)
+			}
+			if !tc.forceInt && !tc.nonempty {
+				mock.ExpectQuery(`SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME`).WithArgs("target", table).
+					WillReturnRows(sqlmock.NewRows([]string{"table", "trigger"}))
+				mock.ExpectQuery(`SHOW GRANTS`).WillReturnRows(sqlmock.NewRows([]string{"grant"}).AddRow("GRANT SELECT, INSERT ON *.* TO 'test'@'localhost'"))
+			}
+			if tc.recheckType != "" {
+				expectPGTextRecheck(mock)
+				expectColumns(tc.recheckType)
+			}
+
+			report := m.Run(t.Context())
+
+			require.Equal(t, original, *sourceColumn)
+			require.Equal(t, tc.wantChecks, report.Preflight.RowsChecked, "%+v", report.Preflight.Issues)
+			require.Zero(t, w.mutations, "data-only migration must not execute table DDL")
+			if tc.wantError != "" {
+				require.False(t, report.Preflight.CanStart)
+				require.ErrorContains(t, report.Preflight.blocked[tableRef(table)], tc.wantError)
+				require.Empty(t, w.rows)
+			} else {
+				require.False(t, report.HasFailures(), "%+v", report.Preflight.Issues)
+				require.Len(t, report.Preflight.Issues, 1)
+				require.Contains(t, report.Preflight.Issues[0].Reason, "DECIMAL(26,2)")
+				require.Equal(t, 1, report.Data.Success)
+				require.Equal(t, [][]any{{"1.20"}, {maxValue}}, w.rows)
+				require.Equal(t, []TableRowCount{{Table: table, Src: 2, Dst: 2, Match: true}}, report.RowCounts)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestPGNumericUnboundedOverridesKeepOtherTablesRunnable(t *testing.T) {
 	for _, tc := range []struct {
 		typ              string
 		precision, scale int64
-		allowed          bool
+		value, wantType  string
 	}{
-		{"int", 0, 0, true},
-		{"bigint", 0, 0, false},
-		{"decimal", 65, 2, false},
+		{"int", 0, 0, "7", "INT"},
+		{"bigint", 0, 0, "2147483648", "BIGINT"},
+		{"decimal", 65, 2, "1.25", "DECIMAL(65,2)"},
+		{"int", 0, 0, "0.25", ""},
 	} {
 		t.Run(tc.typ, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer db.Close()
-			r := numericReader(nil)
+			r := numericReader([][]any{{tc.value}})
 			r.snapshot.Tables[0].Info.Columns[0].Precision, r.snapshot.Tables[0].Info.Columns[0].Scale = 0, 0
 			r.snapshot.Tables = append(r.snapshot.Tables, pgPartialTable("Healthy", "int4"))
 			w := &pgPartialWriter{pgPlanWriter: pgPlanWriter{db: db}}
@@ -132,13 +233,13 @@ func TestPGNumericUnboundedOverridesKeepOtherTablesRunnable(t *testing.T) {
 			expectPGTextRecheck(mock)
 			report := m.Run(context.Background())
 			require.True(t, report.Preflight.CanStart)
-			require.Equal(t, tc.allowed, report.Preflight.Ready)
-			require.Zero(t, r.pages)
+			require.Equal(t, tc.wantType != "", report.Preflight.Ready)
+			require.Equal(t, 1, r.pages)
 			ddl := strings.Join(w.calls, "\n")
 			require.Contains(t, ddl, "`Healthy`")
-			if tc.allowed {
+			if tc.wantType != "" {
 				require.Equal(t, 2, report.Tables.Success)
-				require.Contains(t, ddl, "CREATE TABLE `target`.`MixedTable` (\n  `id` INT")
+				require.Contains(t, ddl, "CREATE TABLE `target`.`MixedTable` (\n  `id` "+tc.wantType)
 			} else {
 				require.Equal(t, 1, report.Tables.Success)
 				require.Len(t, report.Tables.Items, 1)
@@ -154,13 +255,12 @@ func TestPGNumericUnboundedOverridesKeepOtherTablesRunnable(t *testing.T) {
 
 func TestPGNumericUnboundedValidatesDefaultsInSchemaOnlyMode(t *testing.T) {
 	for _, tc := range []struct {
-		value string
-		error string
+		value, columnDDL, error string
 	}{
-		{"7.00", ""},
-		{"1.25", "含小数"},
-		{"2147483648", "有符号 INT"},
-		{"'NaN'::numeric", "非有限"},
+		{"7.00", "INT DEFAULT 7", ""},
+		{"1.25", "DECIMAL(26,6) DEFAULT 1.250000", ""},
+		{"2147483648", "BIGINT DEFAULT 2147483648", ""},
+		{"'NaN'::numeric", "", "非有限"},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -179,8 +279,8 @@ func TestPGNumericUnboundedValidatesDefaultsInSchemaOnlyMode(t *testing.T) {
 			require.Zero(t, r.pages)
 			require.Equal(t, tc.error == "", plan.Ready)
 			if tc.error == "" {
-				require.Contains(t, dialect.JoinSQL(plan.Objects[0].Statements), "`id` INT DEFAULT 7")
-				require.Contains(t, plan.Issues[0].Reason, "范围")
+				require.Contains(t, dialect.JoinSQL(plan.Objects[0].Statements), "`id` "+tc.columnDDL)
+				require.Contains(t, plan.Issues[0].Reason, "待任务启动时推断")
 			} else {
 				require.ErrorContains(t, plan.blocked[tableRef("MixedTable")], tc.error)
 			}

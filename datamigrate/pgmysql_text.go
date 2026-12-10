@@ -77,10 +77,25 @@ func pgDeclaredRowBytes(cols []source.ColumnInfo, rules map[string]target.MySQLT
 		case typ == "LONGTEXT" || typ == "LONGBLOB" || typ == "JSON":
 			n += 20
 		default:
-			n += 32
+			n += pgMySQLFixedColumnBytes(c)
 		}
 	}
 	return n
+}
+
+func pgMySQLFixedColumnBytes(c source.ColumnInfo) int64 {
+	if pgMySQLNumericColumn(c) {
+		switch typemap.PGMySQLNumericInteger(c) {
+		case "INT":
+			return 4
+		case "BIGINT":
+			return 8
+		}
+		// MySQL packs the integer and fractional parts separately in groups of nine digits.
+		packed := func(digits int64) int64 { return digits/9*4 + (digits%9+1)/2 }
+		return packed(c.Precision-c.Scale) + packed(c.Scale)
+	}
+	return 32
 }
 
 // Only new tables are reshaped. Existing tables use their inspected column
@@ -196,7 +211,7 @@ func (m *Migrator) checkPGMySQLTextStructure(p *PGMySQLPreflight) {
 			case typ == "LONGTEXT" || typ == "LONGBLOB" || typ == "JSON":
 				minRecord += 22
 			default:
-				minRecord += 32
+				minRecord += pgMySQLFixedColumnBytes(c)
 			}
 		}
 		if minRecord > int64(min(p.Target.PageSize/2-200, 16000)) {
@@ -367,7 +382,7 @@ func inspectPGTextPage(ctx context.Context, db *sql.DB, t source.PGTable, rules 
 
 // Recheck immediately before any target mutation. Existing column overrides
 // must stay stable as well as defaults used by CREATE TABLE.
-func (m *Migrator) recheckPGMySQLText(ctx context.Context, p *PGMySQLPreflight, db *sql.DB) error {
+func (m *Migrator) recheckPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight, db *sql.DB) error {
 	current, err := target.ReadMySQLDatabaseTextRules(ctx, db, p.Target.Database)
 	if err != nil {
 		return err
@@ -377,19 +392,45 @@ func (m *Migrator) recheckPGMySQLText(ctx context.Context, p *PGMySQLPreflight, 
 	}
 	if m.cfg.Content == "data_only" || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
 		for _, t := range p.tables {
-			if p.objectBlocked(tableRef(t.Info.TableName)) {
+			ref := tableRef(t.Info.TableName)
+			if p.objectBlocked(ref) {
 				continue
 			}
-			cols, err := loadMySQLColumns(ctx, db, p.Target.Database, m.objName(t.Info.TableName))
+			name := m.objName(t.Info.TableName)
+			cols, err := loadMySQLColumns(ctx, db, p.Target.Database, name)
 			if err != nil {
 				return err
 			}
-			actual := map[string]string{}
+			actual := make(map[string]mysqlColumn, len(cols))
 			for _, c := range cols {
-				actual[c.name] = c.collation.String
+				actual[c.name] = c
+			}
+			for _, c := range t.Info.Columns {
+				if c.PGMySQLNumericType == "" {
+					continue
+				}
+				column := m.objName(c.Name)
+				expected, err := typemap.PGToMySQLChecked(c)
+				if err != nil {
+					return err
+				}
+				actualType := actual[column].typ
+				if normalizedMySQLType(actualType) == normalizedMySQLType(expected) {
+					continue
+				}
+				if actualType == "" {
+					actualType = "列不存在"
+				}
+				err = fmt.Errorf("目标列 %s.%s 的 %s 类型在预检后变化（预检 %s，当前 %s），请重新预检", name, column, c.PGMySQLNumericType, expected, actualType)
+				p.add(ref, err.Error(), false)
+				m.blockMigrationTable(ref.Name, "preflight", err)
+				break
+			}
+			if p.objectBlocked(ref) {
+				continue
 			}
 			for name, r := range p.textRules[t.Info.TableName] {
-				if actual[m.objName(name)] != r.Collation {
+				if actual[m.objName(name)].collation.String != r.Collation {
 					return fmt.Errorf("目标列 %s.%s 排序规则在预检后变化，请重新预检", t.Info.TableName, name)
 				}
 			}

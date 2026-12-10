@@ -259,18 +259,11 @@ func PGColumnDefault(c source.ColumnInfo, typ string, v MySQLVersion) (string, e
 	if strings.HasPrefix(raw, "(") && strings.HasSuffix(raw, ")") {
 		raw = raw[1 : len(raw)-1]
 	}
-	ts, e := sqlsyntax.Lex(raw)
+	text, e := pgMySQLLiteralValue(raw)
 	if e != nil {
 		return "", e
 	}
-	var val any
-	if len(ts) == 1 && (ts[0].Kind == 's' || ts[0].Kind == 'n') {
-		val = ts[0].Value
-	} else if len(ts) == 2 && (ts[0].Is("-") || ts[0].Is("+")) && ts[1].Kind == 'n' {
-		val = ts[0].Text + ts[1].Text
-	} else {
-		return "", fmt.Errorf("默认值不是已验证常量")
-	}
+	var val any = text
 	if c.DataType == "bytea" {
 		s := fmt.Sprint(val)
 		if !strings.HasPrefix(s, `\x`) {
@@ -304,6 +297,33 @@ func PGColumnDefault(c source.ColumnInfo, typ string, v MySQLVersion) (string, e
 		return " DEFAULT (" + literal + ")", nil
 	}
 	return " DEFAULT " + literal, nil
+}
+
+func pgMySQLLiteralValue(raw string) (string, error) {
+	ts, err := sqlsyntax.Lex(raw)
+	if err != nil {
+		return "", err
+	}
+	if len(ts) == 1 && (ts[0].Kind == 's' || ts[0].Kind == 'n') {
+		return ts[0].Value, nil
+	}
+	if len(ts) == 2 && (ts[0].Is("-") || ts[0].Is("+")) && ts[1].Kind == 'n' {
+		return ts[0].Text + ts[1].Text, nil
+	}
+	return "", fmt.Errorf("默认值不是已验证常量")
+}
+
+// PGNumericDefaultLiteral reads a constant before choosing a target precision.
+// Use the same cast and expression rules as the final column DDL.
+func PGNumericDefaultLiteral(c source.ColumnInfo, v MySQLVersion) (any, error) {
+	if c.Default == nil || c.Extra == "auto_increment" {
+		return nil, nil
+	}
+	clause, err := PGDefault(*c.Default, "DECIMAL", true, v)
+	if err != nil || clause == " DEFAULT NULL" {
+		return nil, err
+	}
+	return pgMySQLLiteralValue(strings.TrimPrefix(clause, " DEFAULT "))
 }
 
 // Bit defaults use PostgreSQL's B'...' / '...'::bit notation. Accept only

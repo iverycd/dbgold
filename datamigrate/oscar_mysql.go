@@ -198,7 +198,14 @@ func (m *Migrator) migrateOscarMySQLTable(ctx context.Context, table string) err
 
 func (m *Migrator) freezeOscarAppendContent(ctx context.Context, frozen *frozenValidationTable) {
 	count, appendData := m.oscarAppendCounts[frozen.name]
-	if !appendData || count == 0 {
+	if !appendData {
+		return
+	}
+	m.freezeExistingAppendContent(ctx, frozen, count)
+}
+
+func (m *Migrator) freezeExistingAppendContent(ctx context.Context, frozen *frozenValidationTable, count int64) {
+	if count == 0 {
 		return
 	}
 	dst, ok := m.writer.(validation.Scanner)

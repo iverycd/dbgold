@@ -90,7 +90,7 @@ func PreflightDataMigration(c *gin.Context) {
 		return
 	}
 	if dst.DBType == "xugu" && req.MigrateTriggers != nil && *req.MigrateTriggers {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "MySQL → 虚谷暂不支持触发器迁移"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "虚谷目标暂不支持触发器迁移"})
 		return
 	}
 	if native {

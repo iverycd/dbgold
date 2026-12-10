@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -70,74 +71,175 @@ func (w *OracleWriter) PGOracleRelationExists(ctx context.Context, name string) 
 // ValidatePGOracleDataTable is observational and also used before recovery.
 // Only exact, frozen tool trigger programs may run during a data-only load.
 func (w *OracleWriter) ValidatePGOracleDataTable(ctx context.Context, table string, columns []source.ColumnInfo, allowedTriggers map[string]string) error {
+	_, err := w.inspectPGOracleDataTable(ctx, table, columns, allowedTriggers, nil, false)
+	return err
+}
+
+// InspectPGOracleDataTableNumbers allows the normal data-only planner to use
+// fixed NUMBER columns for eligible unbounded source numerics. The caller
+// must check the source values and pass the returned definitions to the writer.
+func (w *OracleWriter) InspectPGOracleDataTableNumbers(ctx context.Context, table string, columns []source.ColumnInfo, allowedTriggers map[string]string, candidates map[string]bool, partitionPlanVerified bool) (map[string]valueconv.OracleColumn, error) {
+	return w.inspectPGOracleDataTable(ctx, table, columns, allowedTriggers, candidates, partitionPlanVerified)
+}
+
+func (w *OracleWriter) inspectPGOracleDataTable(ctx context.Context, table string, columns []source.ColumnInfo, allowedTriggers map[string]string, candidates map[string]bool, partitionPlanVerified bool) (map[string]valueconv.OracleColumn, error) {
 	deferConstraints := ConstraintChecksDeferred(ctx)
 	if err := w.ValidatePGOracleName(table); err != nil {
-		return err
+		return nil, err
 	}
 	var tableCount int
-	if err := w.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER=:1 AND TABLE_NAME=:2 AND TEMPORARY='N' AND SECONDARY='N' AND NESTED='NO'`, w.schema, table).Scan(&tableCount); err != nil {
-		return err
+	query := "SELECT COUNT(*)"
+	values := []any{&tableCount}
+	var partitioned sql.NullString
+	checkTargetTopology := len(candidates) > 0 && !partitionPlanVerified
+	if checkTargetTopology {
+		query += ", MAX(PARTITIONED)"
+		values = append(values, &partitioned)
+	}
+	query += " FROM ALL_TABLES WHERE OWNER=:1 AND TABLE_NAME=:2 AND TEMPORARY='N' AND SECONDARY='N' AND NESTED='NO'"
+	if err := w.db.QueryRowContext(ctx, query, w.schema, table).Scan(values...); err != nil {
+		return nil, err
 	}
 	if tableCount != 1 {
-		return fmt.Errorf("目标 %s.%s 不是可迁入的普通表", w.schema, table)
+		return nil, fmt.Errorf("目标 %s.%s 不是可迁入的普通表", w.schema, table)
+	}
+	if checkTargetTopology && partitioned.String != "NO" {
+		candidates = nil
 	}
 	// Recovery and data-only preflights must observe repaired definitions afresh.
-	w.mu.Lock()
-	delete(w.columns, table)
-	w.mu.Unlock()
-	actual, err := w.loadColumns(ctx, table)
+	actual, err := w.oracleColumns(ctx, table, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(actual) == 0 {
-		return fmt.Errorf("目标表 %s 不存在或没有可写列", table)
+		return nil, fmt.Errorf("目标表 %s 不存在或没有可写列", table)
 	}
 	wanted := map[string]bool{}
+	var fixedNumbers map[string]valueconv.OracleColumn
 	for _, c := range columns {
 		name := strings.ToUpper(c.Name)
 		if wanted[name] {
-			return fmt.Errorf("源列大写映射冲突: %s", name)
+			return nil, fmt.Errorf("源列大写映射冲突: %s", name)
 		}
 		wanted[name] = true
 		if err := w.ValidatePGOracleName(name); err != nil {
-			return err
+			return nil, err
 		}
 		dst, ok := actual[name]
 		if !ok {
-			return fmt.Errorf("目标表 %s 缺少列 %s", table, name)
+			return nil, fmt.Errorf("目标表 %s 缺少列 %s", table, name)
+		}
+		if candidates[c.Name] && w.crossSource == "" && c.RepairTargetType == "" &&
+			typemap.PGOracleBaseType(c.DataType) == "numeric" && c.Precision == 0 && c.Scale == 0 &&
+			(c.Identity == "" || c.Identity == "0") && c.Extra != "auto_increment" &&
+			dst.DataType == "NUMBER" && dst.Precision > 0 && dst.Precision <= 38 &&
+			dst.ScaleKnown && dst.Scale >= -84 && dst.Scale <= 127 {
+			// Use the target capacity only for this structural comparison. The
+			// source declaration retained by the migration remains unbounded.
+			c.Precision, c.Scale = dst.Precision, dst.Scale
+			if fixedNumbers == nil {
+				fixedNumbers = make(map[string]valueconv.OracleColumn)
+			}
+			fixedNumbers[c.Name] = dst
 		}
 		if err := w.pgOracleCompatibleColumn(c, dst, deferConstraints); err != nil {
-			return fmt.Errorf("目标表 %s.%s: %w", table, name, err)
+			return nil, fmt.Errorf("目标表 %s.%s: %w", table, name, err)
 		}
 	}
 	// Extra required columns without defaults cannot be supplied by this load;
 	// virtual columns must never be targets of an explicit INSERT.
 	rows, err := w.db.QueryContext(ctx, `SELECT COLUMN_NAME,NULLABLE,DEFAULT_LENGTH,VIRTUAL_COLUMN FROM ALL_TAB_COLS WHERE OWNER=:1 AND TABLE_NAME=:2 AND HIDDEN_COLUMN='NO'`, w.schema, table)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for rows.Next() {
 		var name, nullable, virtual string
 		var length sql.NullInt64
 		if err = rows.Scan(&name, &nullable, &length, &virtual); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if wanted[name] && virtual == "YES" {
 			rows.Close()
-			return fmt.Errorf("目标列 %s.%s 是虚拟列", table, name)
+			return nil, fmt.Errorf("目标列 %s.%s 是虚拟列", table, name)
 		}
 		if !deferConstraints && !wanted[name] && nullable == "N" && (!length.Valid || length.Int64 == 0) && virtual != "YES" {
 			rows.Close()
-			return fmt.Errorf("目标必填列 %s.%s 未映射且无默认值", table, name)
+			return nil, fmt.Errorf("目标必填列 %s.%s 未映射且无默认值", table, name)
 		}
+		delete(wanted, name)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return w.ValidatePGOracleTriggers(ctx, table, allowedTriggers)
+	for _, c := range columns {
+		if dst, exists := fixedNumbers[c.Name]; exists && wanted[dst.Name] {
+			return nil, fmt.Errorf("目标列 %s.%s 缺少可显式写入的列定义", table, dst.Name)
+		}
+	}
+	if err := w.ValidatePGOracleTriggers(ctx, table, allowedTriggers); err != nil {
+		return nil, err
+	}
+	return fixedNumbers, nil
+}
+
+func (w *OracleWriter) checkPGOracleBatchNumbers(ctx context.Context, tx *sql.Tx, table string, columns []string, numbers []valueconv.OracleColumn, partitionPlanVerified bool) (map[string]valueconv.OracleColumn, error) {
+	planned := make(map[string]valueconv.OracleColumn, len(numbers))
+	args := []any{w.schema, table}
+	binds := make([]string, 0, len(numbers))
+	for _, c := range numbers {
+		if !slices.Contains(columns, c.Name) {
+			return nil, fmt.Errorf("表 %s 的写入数据缺少计划中的定点列 %s", table, c.Name)
+		}
+		planned[c.Name] = c
+		args = append(args, c.Name)
+		binds = append(binds, fmt.Sprintf(":%d", len(args)))
+	}
+	query := `SELECT c.COLUMN_NAME,c.DATA_TYPE,c.NULLABLE,c.DATA_PRECISION,c.DATA_SCALE,c.VIRTUAL_COLUMN,c.HIDDEN_COLUMN,t.PARTITIONED
+FROM ALL_TAB_COLS c JOIN ALL_TABLES t ON t.OWNER=c.OWNER AND t.TABLE_NAME=c.TABLE_NAME
+WHERE c.OWNER=:1 AND c.TABLE_NAME=:2 AND t.TEMPORARY='N' AND t.SECONDARY='N' AND t.NESTED='NO'
+AND c.COLUMN_NAME IN (` + strings.Join(binds, ",") + ")"
+	plannedPartition := "NO"
+	if partitionPlanVerified {
+		plannedPartition = "YES"
+		query += ` AND NOT EXISTS (SELECT 1 FROM ALL_PART_KEY_COLUMNS k WHERE k.OWNER=c.OWNER AND k.NAME=c.TABLE_NAME AND k.OBJECT_TYPE='TABLE' AND k.COLUMN_NAME=c.COLUMN_NAME)
+AND NOT EXISTS (SELECT 1 FROM ALL_SUBPART_KEY_COLUMNS k WHERE k.OWNER=c.OWNER AND k.NAME=c.TABLE_NAME AND k.OBJECT_TYPE='TABLE' AND k.COLUMN_NAME=c.COLUMN_NAME)`
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("复核 Oracle 表 %s 的定点列: %w", table, err)
+	}
+	defer rows.Close()
+	actual := make(map[string]valueconv.OracleColumn, len(numbers))
+	for rows.Next() {
+		var c valueconv.OracleColumn
+		var precision, scale sql.NullInt64
+		var nullable, virtual, hidden, partitioned string
+		if err := rows.Scan(&c.Name, &c.DataType, &nullable, &precision, &scale, &virtual, &hidden, &partitioned); err != nil {
+			return nil, err
+		}
+		want, known := planned[c.Name]
+		c.Precision, c.Scale, c.ScaleKnown, c.Nullable = precision.Int64, scale.Int64, scale.Valid, nullable == "Y"
+		if !known || c.DataType != "NUMBER" || !precision.Valid || !scale.Valid ||
+			c.Precision != want.Precision || c.Scale != want.Scale || virtual != "NO" || hidden != "NO" {
+			return nil, fmt.Errorf("目标列 %s.%s 的类型或可写性在预检后变化（预检 NUMBER(%d,%d)）", table, c.Name, want.Precision, want.Scale)
+		}
+		if partitioned != plannedPartition {
+			return nil, fmt.Errorf("目标表 %s 的分区状态在预检后变化", table)
+		}
+		actual[c.Name] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, c := range numbers {
+		if _, ok := actual[c.Name]; !ok {
+			return nil, fmt.Errorf("目标表 %s 的定点列 %s 不存在或当前用于分区路由", table, c.Name)
+		}
+	}
+	return actual, nil
 }
 
 func (w *OracleWriter) ValidatePGOracleTriggers(ctx context.Context, table string, allowed map[string]string) error {

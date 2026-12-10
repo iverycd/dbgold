@@ -13,14 +13,22 @@ import (
 // interface models an AUTO_INCREMENT column and rejects independent/shared
 // generators. The Oracle snapshot keeps the actual named source objects.
 func (r *PostgresReader) loadPGOracleSequences(ctx context.Context, snap *PGSnapshot, selected map[string]bool) error {
-	rows, err := r.db.QueryContext(ctx, `SELECT c.oid,n.nspname,c.relname FROM `+r.qcat("pg_class")+` c JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE c.relkind='S' AND (n.nspname=$1 OR EXISTS (SELECT 1 FROM `+r.qcat("pg_depend")+` d JOIN `+r.qcat("pg_attrdef")+` a ON a.oid=d.objid JOIN `+r.qcat("pg_class")+` t ON t.oid=a.adrelid JOIN `+r.qcat("pg_namespace")+` tn ON tn.oid=t.relnamespace WHERE d.refobjid=c.oid AND tn.nspname=$1)) ORDER BY n.nspname,c.relname`, r.schema)
+	return r.readPGSequenceCatalog(ctx, snap, selected, false, `SELECT c.oid,n.nspname,c.relname FROM `+r.qcat("pg_class")+` c JOIN `+r.qcat("pg_namespace")+` n ON n.oid=c.relnamespace WHERE c.relkind='S' AND (n.nspname=$1 OR EXISTS (SELECT 1 FROM `+r.qcat("pg_depend")+` d JOIN `+r.qcat("pg_attrdef")+` a ON a.oid=d.objid JOIN `+r.qcat("pg_class")+` t ON t.oid=a.adrelid JOIN `+r.qcat("pg_namespace")+` tn ON tn.oid=t.relnamespace WHERE d.refobjid=c.oid AND tn.nspname=$1)) ORDER BY n.nspname,c.relname`, r.schema)
+}
+
+func (r *PostgresReader) readPGSequenceCatalog(ctx context.Context, snap *PGSnapshot, selected map[string]bool, checkOtherConsumers bool, query string, args ...any) error {
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	var sequences []PGSequence
 	for rows.Next() {
 		var seq PGSequence
-		if err = rows.Scan(&seq.OID, &seq.Schema, &seq.Name); err != nil {
+		values := []any{&seq.OID, &seq.Schema, &seq.Name}
+		if checkOtherConsumers {
+			values = append(values, &seq.Shared)
+		}
+		if err = rows.Scan(values...); err != nil {
 			break
 		}
 		sequences = append(sequences, seq)
@@ -54,7 +62,7 @@ func (r *PostgresReader) loadPGOracleSequences(ctx context.Context, snap *PGSnap
 		if !relevant {
 			continue // Do not require state-read privileges for excluded owners.
 		}
-		seq.Shared = len(seq.Bindings) > 1
+		seq.Shared = seq.Shared || len(seq.Bindings) > 1
 		if len(seq.Bindings) == 1 {
 			seq.Identity = seq.Bindings[0].Identity
 		}

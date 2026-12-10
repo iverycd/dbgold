@@ -35,7 +35,7 @@ func (w *XuguWriter) CountPartitionRows(ctx context.Context, table string, spec 
 // Re-read routing columns even for an empty table. A name/bound-only catalog
 // comparison cannot detect that a DATE key became VARCHAR or accepted NULL.
 func (w *XuguWriter) VerifyPartitionKeyColumns(ctx context.Context, table string, plan *partition.Plan) error {
-	if plan == nil || plan.Target == nil || !strings.HasPrefix(plan.Rule, "mysql-xugu-native-partitions") || len(plan.KeyColumns) == 0 {
+	if plan == nil || plan.Target == nil || !partition.IsXuguNativePlan(plan) || len(plan.KeyColumns) == 0 {
 		return fmt.Errorf("虚谷分区计划缺少完整的键列定义")
 	}
 	columns, err := readXuguColumns(ctx, w.db, w.schema, table)

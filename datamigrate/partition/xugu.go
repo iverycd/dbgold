@@ -25,6 +25,9 @@ func (c *compiler) xuguKeys(src *source.PartitionSpec, method string) ([]xuguPar
 	for _, key := range src.Keys {
 		name, fn := key.Column, ""
 		if name == "" {
+			if source.IsPGFamily(c.opt.SourceType) {
+				return nil, fmt.Errorf("PG 表达式分区键 %q 无法证明与虚谷等价", key.Expression)
+			}
 			t, err := sqlsyntax.Lex(key.Expression)
 			if method != "RANGE" || err != nil || len(t) != 4 || (!t[0].Is("YEAR") && !t[0].Is("TO_DAYS")) || !t[1].Is("(") || (t[2].Kind != 'i' && t[2].Kind != 'q') || !t[3].Is(")") {
 				return nil, fmt.Errorf("虚谷 %s 分区表达式 %q 无法证明逐行归属", method, key.Expression)
@@ -40,7 +43,21 @@ func (c *compiler) xuguKeys(src *source.PartitionSpec, method string) ([]xuguPar
 			return nil, fmt.Errorf("分区键 %q 不在源表列中", name)
 		}
 		kind := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(col.DataType)), " unsigned")
-		targetType, err := typemap.MySQLToXugu(col)
+		var targetType string
+		var err error
+		if source.IsPGFamily(c.opt.SourceType) {
+			targetType, err = typemap.PGToXugu(col)
+			switch strings.ToUpper(targetType) {
+			case "SMALLINT", "INT", "INTEGER", "BIGINT":
+				kind = "integer"
+			case "DATE":
+				kind = "date"
+			default:
+				return nil, fmt.Errorf("PG 分区键 %s 的类型 %s 与虚谷路由尚未验证", name, col.FormattedType)
+			}
+		} else {
+			targetType, err = typemap.MySQLToXugu(col)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -125,11 +142,66 @@ func xuguBoundary(v source.PartitionValue, key xuguPartitionKey) (source.Partiti
 }
 
 func (c *compiler) prepareXugu(dst, src *source.PartitionSpec, mapping *[]Mapping) error {
-	if c.opt.SourceType != "mysql" || c.opt.TargetType != "xugu" {
-		return fmt.Errorf("虚谷仅支持 MySQL 分区源")
+	if source.IsPGFamily(c.opt.SourceType) {
+		if src.RowMovement != "enabled" || len(src.Keys) != 1 || len(src.Partitions) == 0 {
+			return fmt.Errorf("PG 到虚谷需要单列分区键、非空分区清单及等价的跨分区行移动能力")
+		}
+		for _, part := range src.Partitions {
+			if part.Subpartition != nil {
+				return fmt.Errorf("PG 多级分区尚无法保留虚谷物理叶映射")
+			}
+		}
+		if src.Method == "RANGE" {
+			// PG catalogs enumerate children by OID. Xugu's first lower bound is
+			// implicit and subsequent lower bounds come from the previous leaf.
+			sorted, err := orderedPGXuguRanges(src)
+			if err != nil {
+				return err
+			}
+			src = sorted
+			*dst = *source.ClonePartitionSpec(sorted)
+		}
+	} else if c.opt.SourceType != "mysql" || c.opt.TargetType != "xugu" {
+		return fmt.Errorf("虚谷不支持 %s 分区源", c.opt.SourceType)
 	}
 	var template string
 	return c.xuguLevel(dst, src, "", &template, mapping)
+}
+
+func orderedPGXuguRanges(src *source.PartitionSpec) (*source.PartitionSpec, error) {
+	byLower := make(map[source.PartitionValue]source.Partition, len(src.Partitions))
+	for _, part := range src.Partitions {
+		if part.Default || len(part.Lower) != 1 || len(part.Upper) != 1 {
+			return nil, fmt.Errorf("PG RANGE 分区 %s 缺少可转换的单列范围", part.Name)
+		}
+		lower, err := canonicalValue(part.Lower[0])
+		if err != nil {
+			return nil, err
+		}
+		byLower[lower] = part
+	}
+	sorted := *src
+	sorted.Partitions = make([]source.Partition, 0, len(src.Partitions))
+	next := source.PartitionValue{Kind: "minvalue"}
+	for len(sorted.Partitions) < len(src.Partitions) {
+		part, found := byLower[next]
+		if !found {
+			return nil, fmt.Errorf("PG RANGE 分区不是从 MINVALUE 开始的连续区间")
+		}
+		delete(byLower, next)
+		part.Ordinal = len(sorted.Partitions) + 1
+		sorted.Partitions = append(sorted.Partitions, part)
+		var err error
+		next, err = canonicalValue(part.Upper[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &sorted, nil
+}
+
+func IsXuguNativePlan(plan *Plan) bool {
+	return plan != nil && (strings.HasPrefix(plan.Rule, "mysql-xugu-native-partitions") || strings.HasPrefix(plan.Rule, "pg-xugu-native-partitions"))
 }
 
 func (c *compiler) xuguLevel(dst, src *source.PartitionSpec, parent string, template *string, mapping *[]Mapping) error {
@@ -147,7 +219,7 @@ func (c *compiler) xuguLevel(dst, src *source.PartitionSpec, parent string, temp
 		}
 	case "HASH":
 		if len(src.Partitions) != 1 {
-			return fmt.Errorf("MySQL %s 的 %d 个桶与虚谷 HASH 散列算法不保证逐行归属相同", src.Method, len(src.Partitions))
+			return fmt.Errorf("%s %s 的 %d 个桶与虚谷 HASH 散列算法不保证逐行归属相同", c.opt.SourceType, src.Method, len(src.Partitions))
 		}
 		if p := src.Partitions[0]; p.HashModulus != 1 || p.HashRemainder != 0 {
 			return fmt.Errorf("%s 单桶目录缺少有效模数/余数", src.Method)

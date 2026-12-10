@@ -90,6 +90,9 @@ func Compile(info *source.TableDDLInfo, base []dialect.Statement, profile Profil
 		clause, err = c.xuguClause(p.Target, false)
 		p.Statements[create].SQL = strings.TrimSuffix(strings.TrimSpace(p.Statements[create].SQL), ";") + " " + clause
 		p.Rule = "mysql-xugu-native-partitions"
+		if source.IsPGFamily(opt.SourceType) {
+			p.Rule = "pg-xugu-native-partitions"
+		}
 	case profile.Features["postgres_declarative"]:
 		p.Statements[create].SQL, err = c.pgRoot(p.Statements[create].SQL, p.Target)
 		if err == nil {

@@ -1,18 +1,23 @@
 <template>
-  <section class="partition-preflight" aria-label="分区迁移预检与核验">
+  <section class="partition-preflight" :aria-label="pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
     <div class="partition-heading">
-      <div><h3>{{ readonly ? '分区迁移记录' : '分区兼容性检查结果' }}</h3><p>{{ readonly ? '本次任务保存的分区计划、名称映射及核验结果' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p></div>
+      <div>
+        <h3>{{ pgXugu ? (readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检') : readonly ? '分区迁移记录' : structurePreview ? '数据迁移结构预检' : '分区兼容性检查结果' }}</h3>
+        <p>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
+      </div>
       <a-space wrap>
-        <a-button v-if="result" @click="download">导出分区记录</a-button>
+        <a-button v-if="result" @click="download">{{ pgXugu || structurePreview ? '导出预检记录' : '导出分区记录' }}</a-button>
       </a-space>
     </div>
-    <a-alert v-if="!readonly" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
+    <a-alert v-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
     <a-alert v-if="result?.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
     <a-alert v-else-if="result && !result.ready" :type="result.can_start ? 'warning' : 'error'">
       {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
     </a-alert>
     <template v-if="result">
       <div class="partition-summary" aria-live="polite">
+        <span v-if="pgXugu && result.ready && result.can_start">预检通过</span>
+        <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
         <span>{{ result.source_type }} → {{ result.target_type }}</span>
         <span>逻辑表 {{ result.tables.length }}</span><span>分区表 {{ partitionCount }}</span>
         <span>阻止 {{ blockedCount }}</span><span>核验失败 {{ failedCount }}</span>
@@ -24,7 +29,16 @@
           <a-table-column title="目标表" data-index="target_table" />
           <a-table-column title="源分区方式" :width="160"><template #cell="{ record }">{{ record.source?.method || '普通表' }}<span v-if="record.source?.automatic"> · 自动扩展</span></template></a-table-column>
           <a-table-column title="状态" :width="130"><template #cell="{ record }"><a-tag :color="statusColor(record.status)">{{ statusLabel(record.status) }}</a-tag></template></a-table-column>
-          <a-table-column title="说明"><template #cell="{ record }">{{ record.error || (record.plan ? '已生成原生分区计划' : '按普通表流程执行') }}</template></a-table-column>
+          <a-table-column title="说明">
+            <template #cell="{ record }">
+              <div v-if="record.error">{{ record.error }}</div>
+              <div v-for="issue in warningsByTable.get(record.source_table)" :key="issue.reason" class="partition-warning">
+                <div>{{ issue.reason }}</div>
+                <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
+              </div>
+              <template v-if="!record.error && !warningsByTable.has(record.source_table)">{{ record.plan ? '已生成原生分区计划' : '按普通表流程执行' }}</template>
+            </template>
+          </a-table-column>
         </template>
         <template #expand-row="{ record }">
           <div class="partition-detail">
@@ -54,12 +68,25 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { PartitionPreflight, PartitionTableResult } from '@/api/migration'
+import { isPostgresDatabase } from '@/utils/connectionDatabase'
+import type { CompatibilityIssue, PartitionPreflight, PartitionTableResult } from '@/api/migration'
 
-const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean }>()
+const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean }>()
+const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
 const partitionCount = computed(() => props.result?.tables.filter(table => table.source).length ?? 0)
 const blockedCount = computed(() => props.result?.tables.filter(table => table.status === 'blocked').length ?? 0)
 const failedCount = computed(() => props.result?.tables.filter(table => table.status === 'failed' || table.status === 'incomplete').length ?? 0)
+const warningsByTable = computed(() => {
+  const warnings = new Map<string, CompatibilityIssue[]>()
+  for (const issue of props.result?.issues ?? []) {
+    if (issue.severity !== 'warning' || issue.object.kind !== 'table') continue
+    const table = issue.object.name
+    const tableWarnings = warnings.get(table) ?? []
+    tableWarnings.push(issue)
+    warnings.set(table, tableWarnings)
+  }
+  return warnings
+})
 function statusLabel(status: string) {
   return ({ ordinary: '普通表', ready: '可迁移', blocked: '已阻止', succeeded: '核验通过', failed: '核验失败', incomplete: '未完成' } as Record<string, string>)[status] ?? status
 }
@@ -96,7 +123,7 @@ function plannedSQL(table: PartitionTableResult) {
 function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
-  link.href = url; link.download = 'partition-migration.json'; link.click(); URL.revokeObjectURL(url)
+  link.href = url; link.download = pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'; link.click(); URL.revokeObjectURL(url)
 }
 </script>
 
@@ -106,6 +133,8 @@ function download() {
 .partition-heading h3 { margin: 0 0 6px; font-size: 16px; }.partition-heading p { margin: 0; color: var(--color-text-3); font-size: 13px; }
 .partition-preflight :deep(.arco-alert) { margin-bottom: 12px; }.partition-summary { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 12px 0; color: var(--color-text-2); font-size: 13px; }
 .partition-detail { padding: 12px; min-width: 0; }.partition-detail p { color: var(--color-text-2); font-size: 13px; }.partition-detail details { margin-top: 14px; }summary { cursor: pointer; color: var(--color-text-2); }
+.partition-warning + .partition-warning { margin-top: 8px; }
+.partition-suggestion { color: var(--color-text-2); font-size: 12px; }
 pre { max-height: 360px; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-fill-1); font: 12px/1.7 monospace; }
 .partition-preflight :deep(.arco-table-cell) { overflow-wrap: anywhere; }
 </style>

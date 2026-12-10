@@ -15,10 +15,17 @@ type ColumnInfo struct {
 	RepairTargetType string `json:"-"`
 	// Exact next MySQL AUTO_INCREMENT value for the target IDENTITY seed.
 	XuguIdentityNext string `json:",omitempty"`
+	// PG generators may advance by a positive step greater than one.
+	XuguIdentityIncrement int64 `json:",omitempty"`
+	// Marks numeric precision derived from values, for FK endpoint reconciliation.
+	PGXuguInferredNumeric bool `json:"-"`
+	PGXuguEmptyNumeric    bool `json:"-"`
 	// A single-column key makes an AUTO_INCREMENT duplicate probe unnecessary.
 	XuguIdentityUnique bool `json:"-"`
 	// Xugu creates a single-column AUTO_INCREMENT primary key with the column.
 	XuguIdentityPrimaryKey bool `json:",omitempty"`
+	// Original PG name of the key emitted together with the target identity.
+	XuguIdentityKeyName string `json:",omitempty"`
 	// Target-specific annotation; the original Oracle type/default remain intact.
 	OracleMySQLAutoType string `json:",omitempty"`
 	// PGMySQLLongText is a private migration-plan override. Readers leave it false;
@@ -27,7 +34,7 @@ type ColumnInfo struct {
 	// PGMySQLDomainCast requests a trusted base-type projection for an
 	// Oracle-compatibility domain verified in the Kingbase catalog.
 	PGMySQLDomainCast string `json:"-"`
-	// PGMySQLNumericType records an explicit or previously deployed target type.
+	// PGMySQLNumericType records the inferred, explicit or existing target type.
 	PGMySQLNumericType string `json:",omitempty"`
 	// SQL Server planning may resolve an unconstrained decimal from source data
 	// and arrange a generator/default after the initial table has been loaded.
@@ -123,6 +130,9 @@ type IndexInfo struct {
 	// PGMySQLNullFilteredUnique marks a partial unique index that is
 	// enforced equivalently by a full unique index with standard NULL handling.
 	PGMySQLNullFilteredUnique bool `json:"-"`
+	// The source predicate was checked against the original first key before
+	// mapping identifiers. Keep this with the target index in repair plans.
+	PGXuguNullFilteredUnique bool `json:",omitempty"`
 	// Locality is LOCAL or GLOBAL when the source catalog establishes it.
 	// Derived indexes belong to an already represented logical parent index.
 	Locality    string `json:"locality,omitempty"`

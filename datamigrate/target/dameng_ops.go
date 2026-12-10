@@ -27,6 +27,13 @@ func (w *DaMengWriter) copyData(ctx context.Context, table string, cols, colType
 	if len(rows) == 0 {
 		return nil
 	}
+	var numbers map[string]DamengDataNumber
+	if w.srcType == "oracle" || w.srcType == "oscar" {
+		numbers = w.damengDataNumbers(table)
+		if err := validateDamengDataNumberBatch(table, numbers, cols, colTypes, rows); err != nil {
+			return err
+		}
+	}
 	if w.srcType == "oscar" {
 		if err := w.prepareOscarDamengLoad(ctx, table, cols, colTypes, rows); err != nil {
 			return err
@@ -71,6 +78,9 @@ func (w *DaMengWriter) copyData(ctx context.Context, table string, cols, colType
 		return err
 	}
 	defer tx.Rollback()
+	if err := w.verifyDamengDataNumbers(ctx, tx, table, numbers); err != nil {
+		return err
+	}
 	identityEnabled := hasIdentity
 	if hasIdentity {
 		// Always clean the same physical session, including failed INSERT/cancellation.

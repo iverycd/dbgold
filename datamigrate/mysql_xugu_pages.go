@@ -13,9 +13,9 @@ type mysqlXuguTransactionLimiter interface {
 
 // Resolve the effective source page before reads start. Every page is still
 // written in one transaction, even if its rows require several SQL commands.
-func (m *Migrator) prepareMySQLXuguPageSize(ctx context.Context) bool {
+func (m *Migrator) prepareXuguPageSize(ctx context.Context) bool {
 	m.xuguPageSize = 0
-	if !m.isMySQLXugu() || m.cfg.Content == "schema_only" || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
+	if !m.isXuguMigration() || m.cfg.Content == "schema_only" || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
 		return true
 	}
 	requested := m.cfg.PageSize

@@ -6,15 +6,19 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/damengnames"
+	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
 	"dbgold/datamigrate/tsqldameng"
 )
 
 type damengTablePlan struct {
-	source  *source.TableDDLInfo
-	target  *source.TableDDLInfo
-	columns map[string]string
-	renamed bool
+	source                          *source.TableDDLInfo
+	target                          *source.TableDDLInfo
+	columns                         map[string]string
+	renamed                         bool
+	numbers                         map[string]target.DamengDataNumber
+	numberBaseline, numberCommitted int64
 }
 
 // Plans are built before data workers start. Source metadata remains untouched.
@@ -124,7 +128,11 @@ func (m *Migrator) prepareDamengColumns(ctx context.Context, tables []string, re
 			if m.isOscarDameng() {
 				info := *p.target
 				info.TableName = m.objName(table)
-				err = validateOscarDamengExisting(m.targetConstraintContext(ctx), m.writer, &info)
+				var planned bool
+				planned, err = m.planDamengDataNumbers(ctx, p, dialect.TypeOpt{}, false)
+				if !planned {
+					err = validateOscarDamengExisting(m.targetConstraintContext(ctx), m.writer, &info)
+				}
 			} else {
 				err = m.validateDamengMapping(ctx, p)
 			}

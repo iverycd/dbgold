@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"dbgold/internal/jdbcbridge"
@@ -151,12 +152,35 @@ func (r *OscarDamengReader) scanDamengRows(ctx context.Context, table string, p 
 // StreamOscarDamengTable reads every source row through one cursor, including
 // tables with duplicate rows and tables lacking a stable key.
 func (r *OscarDamengReader) StreamOscarDamengTable(ctx context.Context, table string, batch int, consume func([]string, []string, [][]any) error) error {
+	return r.streamOscarDamengColumns(ctx, table, nil, batch, consume)
+}
+
+func (r *OscarDamengReader) StreamDamengNumericRows(ctx context.Context, table string, names []string, batch int, consume func([]string, []string, [][]any) error) error {
+	if len(names) == 0 {
+		return fmt.Errorf("表 %s 缺少数值预检所需的源列", table)
+	}
+	return r.streamOscarDamengColumns(ctx, table, names, batch, consume)
+}
+
+func (r *OscarDamengReader) streamOscarDamengColumns(ctx context.Context, table string, names []string, batch int, consume func([]string, []string, [][]any) error) error {
 	if batch <= 0 || consume == nil {
 		return fmt.Errorf("神通流式读取需要正数批次大小和回调")
 	}
 	raw, err := r.columns(ctx, table)
 	if err != nil {
 		return err
+	}
+	if names != nil {
+		selected := make([]jdbcbridge.MigrationColumn, 0, len(names))
+		for _, c := range raw {
+			if slices.Contains(names, c.Name) {
+				selected = append(selected, c)
+			}
+		}
+		if len(selected) != len(names) {
+			return fmt.Errorf("表 %s 缺少数值预检所需的源列", table)
+		}
+		raw = selected
 	}
 	p := newOscarDamengProjection(raw)
 	return r.scanDamengRows(ctx, table, p, p.query(r.table(table)), min(batch, oscarCursorRows), func(rows [][]any) error {

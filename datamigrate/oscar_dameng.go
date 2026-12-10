@@ -83,6 +83,9 @@ func (m *Migrator) migrateOscarDamengTable(ctx context.Context, table string) er
 		m.log.Errorf("迁移神通表 [%s] 失败: %v", table, err)
 		return err
 	}
+	if m.hasDamengDataNumbers(table) {
+		m.dmPlans[table].numberCommitted = copied
+	}
 	m.log.Dataf("迁移 %s: %d 行 ... OK", table, copied)
 	return nil
 }

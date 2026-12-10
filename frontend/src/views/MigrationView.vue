@@ -234,7 +234,7 @@
                   </a-form-item>
                   <a-row :gutter="16">
                     <a-col :span="8">
-                      <a-form-item :label="useMySQLStream || isOscarDameng ? '每批行数' : '每页行数'">
+                      <a-form-item :label="useMySQLStream || isOscarDameng || isPGXugu ? '每批行数' : '每页行数'">
                         <a-input-number v-model="dataMigrate.pageSize" :min="1000" :max="500000" :step="1000" style="width: 100%" />
                       </a-form-item>
                     </a-col>
@@ -243,7 +243,7 @@
                         <a-input-number v-model="dataMigrate.maxParallel" :min="1" :max="50" style="width: 100%" />
                       </a-form-item>
                     </a-col>
-                    <a-col v-if="!isOscarDameng" :span="8">
+                    <a-col v-if="!isOscarDameng && !isPGXugu" :span="8">
                       <a-form-item :label="useMySQLStream ? '表内写入并发数' : '表内分页并发数'">
                         <a-input-number v-model="dataMigrate.intraTableParallel" :min="1" :max="20" style="width: 100%" />
                       </a-form-item>
@@ -281,7 +281,7 @@
                     </a-col>
                   </a-row>
 
-                  <template v-if="!isDamengNative && !isOscarDameng"><div class="adv-section-title">视图剥离模式名</div>
+                  <template v-if="!isDamengNative && !isOscarDameng && !isPGXugu"><div class="adv-section-title">视图剥离模式名</div>
                   <a-input
                     v-model="dataMigrate.stripViewSchemas"
                     placeholder="逗号分隔，如 financeplatform_3.0, otherdb"
@@ -346,7 +346,7 @@
             @check="runPGCheck('data')" @exclude="excludePGObject('data', $event)" @restore="restorePGObject('data', $event)" />
           <section ref="dataResultsSection" tabindex="-1" v-if="dataMigrate.running || dataMigrate.logs.length || dataMigrate.currentJobId || partitionCheckIssues" class="migration-surface migration-results">
             <div class="migration-section-heading"><h3>执行结果</h3><span>{{ dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '迁移进行中' : '查看日志与迁移报告' }}</span></div>
-            <PartitionPreflightPanel v-if="partitionCheckIssues" :result="partitionCheckIssues" />
+            <PartitionPreflightPanel v-if="partitionCheckIssues" :result="partitionCheckIssues" :structure-preview="isDamengDataPreflight" />
             <a-tabs v-model:active-key="dataMigrateResultTab" :destroy-on-hide="false" :lazy-load="false">
               <a-tab-pane key="logs" title="执行日志">
                 <a-empty v-if="!dataMigrate.logs.length" description="等待迁移日志…" />
@@ -410,6 +410,12 @@
           </section>
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
+            <a-button
+              v-if="isDamengDataPreflight || isPGXugu"
+              :disabled="!canStartMigration"
+              :loading="pgBusy.data"
+              @click="runPGCheck('data')"
+            >{{ partitionCheckIssues ? '重新预检' : '运行预检' }}</a-button>
             <a-button
               type="primary"
               :disabled="!canStartMigration"
@@ -630,13 +636,15 @@
                   <a-checkbox v-model="viewMigrate.changeOwner" :disabled="vmSelectedDst?.db_type === 'oracle' || vmSelectedDst?.db_type === 'sqlserver'" class="adv-check">更改对象 owner 为 Schema 同名角色</a-checkbox>
                 </a-col>
               </a-row>
-              <div class="adv-section-title">视图剥离模式名</div>
-              <a-input
-                v-model="viewMigrate.stripViewSchemas"
-                placeholder="逗号分隔，如 financeplatform_3.0, otherdb"
-                allow-clear
-              />
-              <div class="adv-hint">从视图定义中去除这些模式名前缀（忽略大小写）。用于跨库引用导致目标库找不到 schema 的场景。</div>
+              <template v-if="!viewPGXugu">
+                <div class="adv-section-title">视图剥离模式名</div>
+                <a-input
+                  v-model="viewMigrate.stripViewSchemas"
+                  placeholder="逗号分隔，如 financeplatform_3.0, otherdb"
+                  allow-clear
+                />
+                <div class="adv-hint">从视图定义中去除这些模式名前缀（忽略大小写）。用于跨库引用导致目标库找不到 schema 的场景。</div>
+              </template>
             </a-collapse-item>
           </a-collapse>
 
@@ -1147,9 +1155,10 @@ function validateTableFilter(): boolean {
     return true
   }
   const parts = dataMigrate.filter.split(',')
+  const validName = isPGXugu.value ? /^[\p{L}\p{M}\p{N}_*%-]+$/u : /^[a-zA-Z0-9_*%-]+$/
   for (const part of parts) {
     const trimmed = part.trim()
-    if (trimmed && !/^[a-zA-Z0-9_*%\-]+$/.test(trimmed)) {
+    if (trimmed && !validName.test(trimmed)) {
       tableFilterError.value = '表名只能包含字母、数字、下划线和通配符 *，分隔符只能使用英文逗号'
       return false
     }
@@ -1236,7 +1245,10 @@ function sourceUsesSchema(connection?: Connection): boolean {
 
 const isDamengNative = computed(() => selectedSrc.value?.db_type === 'dameng' && selectedDst.value?.db_type === 'dameng')
 const isOscarDameng = computed(() => selectedSrc.value?.db_type === 'oscar' && selectedDst.value?.db_type === 'dameng')
+const isDamengDataPreflight = computed(() => dataMigrate.content === 'data_only' && selectedDst.value?.db_type === 'dameng' &&
+  (selectedSrc.value?.db_type === 'oracle' || selectedSrc.value?.db_type === 'oscar'))
 const isMySQLXugu = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'xugu')
+const isPGXugu = computed(() => selectedDst.value?.db_type === 'xugu' && isPostgresDatabase(selectedSrc.value?.db_type ?? ''))
 const isPGMySQLData = computed(() => isPGMySQLSelection('data'))
 watch(isDamengNative, enabled => {
   if (!enabled) return
@@ -1535,6 +1547,7 @@ const viewMigrate = reactive({
 })
 
 const vmSelectedSrc = computed(() => connections.value.find((c) => c.id === viewMigrate.srcConnId))
+const viewPGXugu = computed(() => vmSelectedDst.value?.db_type === 'xugu' && isPostgresDatabase(vmSelectedSrc.value?.db_type ?? ''))
 const viewOmitsOwner = computed(() => vmSelectedDst.value?.db_type === 'xugu' || isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
 const vmSelectedDst = computed(() => connections.value.find((c) => c.id === viewMigrate.dstConnId))
 
@@ -1656,7 +1669,7 @@ async function handleMigrateViews() {
       target_schema: viewMigrate.dstSchema || undefined,
       lower_case_names: viewMigrate.lowerCaseNames,
       change_owner: !viewOmitsOwner.value && viewMigrate.changeOwner,
-      strip_view_schemas: viewMigrate.stripViewSchemas || undefined,
+      strip_view_schemas: viewPGXugu.value ? undefined : viewMigrate.stripViewSchemas || undefined,
     })
     viewMigrate.jobId = res.data.job_id ?? ''
     viewMigrate.results = res.data.results ?? []
@@ -2171,7 +2184,7 @@ return {
       validate_data: dataMigrate.validateData,
       page_size: dataMigrate.pageSize,
       max_parallel: dataMigrate.maxParallel,
-      intra_table_parallel: isOscarDameng.value ? 1 : dataMigrate.intraTableParallel,
+      intra_table_parallel: isOscarDameng.value || isPGXugu.value ? 1 : dataMigrate.intraTableParallel,
       ...(useMySQLStream.value ? { mysql_read_strategy: 'stream' as const } : {}),
       ...(canSelectDamengWriteStrategy.value ? { dameng_write_strategy: dataMigrate.damengWriteStrategy } : {}),
       lower_case_names: !isDamengNative.value && dataMigrate.lowerCaseNames,
@@ -2181,7 +2194,7 @@ return {
       change_owner: !isDamengNative.value && !dataOmitsOwnerAndDistribution.value && dataMigrate.changeOwner,
       src_database: dataMigrate.srcDatabase,
       target_schema: dataMigrate.dstSchema || undefined,
-      strip_view_schemas: isDamengNative.value || isOscarDameng.value ? undefined : dataMigrate.stripViewSchemas || undefined,
+      strip_view_schemas: isDamengNative.value || isOscarDameng.value || isPGXugu.value ? undefined : dataMigrate.stripViewSchemas || undefined,
       src_max_open_conns: dataMigrate.srcMaxOpenConns || undefined,
       src_max_idle_conns: dataMigrate.srcMaxIdleConns || undefined,
       src_conn_max_lifetime: dataMigrate.srcConnMaxLifetime || undefined,
@@ -2196,7 +2209,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (result.fatal_error || !result.ready || result.issues?.length || result.tables.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || result.fatal_error || !result.ready || result.issues?.length || result.tables.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()
@@ -2231,7 +2244,7 @@ function pgRequest(kind: PGCheckKind): PGPreflightRequest {
     src_database: state.srcDatabase || undefined, target_schema: state.dstSchema || undefined,
     lower_case_names: state.lowerCaseNames, change_owner: state.changeOwner,
     excluded_objects: pgExclusions[kind],
-    ...(kind === 'views' ? { view_names: viewMigrate.selected, strip_view_schemas: viewMigrate.stripViewSchemas || undefined } : { migrate_objects: objMigrate.objects, table_names: omFinalTables.value, distributed: objMigrate.distributed }),
+    ...(kind === 'views' ? { view_names: viewMigrate.selected, strip_view_schemas: viewPGXugu.value ? undefined : viewMigrate.stripViewSchemas || undefined } : { migrate_objects: objMigrate.objects, table_names: omFinalTables.value, distributed: objMigrate.distributed }),
   }
 }
 async function ensurePGCheck(kind: PGCheckKind) {

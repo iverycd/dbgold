@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -155,8 +156,30 @@ func (r *OracleDamengReader) StreamPartitionRows(ctx context.Context, table stri
 	if err != nil {
 		return err
 	}
+	return r.streamOracleDamengColumns(ctx, table, info.Columns, batchSize, consume)
+}
+
+// StreamDamengNumericRows uses the same exact projection as the copy cursor.
+func (r *OracleDamengReader) StreamDamengNumericRows(ctx context.Context, table string, names []string, batchSize int, consume func([]string, []string, [][]any) error) error {
+	info, err := r.GetTableDDLInfo(ctx, table)
+	if err != nil {
+		return err
+	}
+	var columns []ColumnInfo
+	for _, c := range info.Columns {
+		if slices.Contains(names, c.Name) {
+			columns = append(columns, c)
+		}
+	}
+	if len(columns) == 0 || len(columns) != len(names) {
+		return fmt.Errorf("表 %s 缺少数值预检所需的源列", table)
+	}
+	return r.streamOracleDamengColumns(ctx, table, columns, batchSize, consume)
+}
+
+func (r *OracleDamengReader) streamOracleDamengColumns(ctx context.Context, table string, columns []ColumnInfo, batchSize int, consume func([]string, []string, [][]any) error) error {
 	var projections, types []string
-	for _, column := range info.Columns {
+	for _, column := range columns {
 		if column.Generated != "" {
 			return fmt.Errorf("表 %s 列 %s 为虚拟列，暂不支持迁移", table, column.Name)
 		}

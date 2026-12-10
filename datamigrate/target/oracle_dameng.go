@@ -29,30 +29,31 @@ func (w *DaMengWriter) ValidateOracleDamengCapabilities(ctx context.Context, inf
 // modes. Alias spellings are accepted only when the effective family and
 // capacity preserve the source values.
 func (w *DaMengWriter) ValidateOracleDamengExisting(ctx context.Context, info *source.TableDDLInfo, opt dialect.TypeOpt) error {
-	rows, err := w.db.QueryContext(ctx, damengExistingColumnsSQL, w.schema, strings.ToUpper(info.TableName))
+	_, err := w.PlanOracleDamengDataNumbers(ctx, info, opt, nil, false)
+	return err
+}
+
+// PlanOracleDamengDataNumbers checks the existing table and selects safe exact
+// target types for the caller's eligible data-only columns.
+func (w *DaMengWriter) PlanOracleDamengDataNumbers(ctx context.Context, info *source.TableDDLInfo, opt dialect.TypeOpt, candidates map[string]bool, partitionVerified bool) (map[string]DamengDataNumber, error) {
+	actual, err := w.readDamengExistingColumns(ctx, info.TableName)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	actual := map[string]damengExistingColumn{}
-	for rows.Next() {
-		var c damengExistingColumn
-		if err := rows.Scan(&c.name, &c.kind, &c.chars, &c.bytes, &c.precision, &c.scale, &c.nullable, &c.units, &c.identity); err != nil {
-			return err
-		}
-		actual[c.name] = c
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	// Release the catalog cursor before feature-specific metadata queries. Some
-	// migration pools deliberately use a single connection.
-	if err := rows.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(actual) != len(info.Columns) {
-		return fmt.Errorf("目标表 %s 不存在或列数不一致", info.TableName)
+		return nil, fmt.Errorf("目标表 %s 不存在或列数不一致", info.TableName)
 	}
+	numbers := map[string]DamengDataNumber{}
+	if err := w.validateOracleDamengColumns(ctx, info, opt, actual, candidates, partitionVerified, numbers); err != nil {
+		return nil, err
+	}
+	if err := w.verifyDamengDataNumbers(ctx, w.db, info.TableName, numbers); err != nil {
+		return nil, err
+	}
+	return numbers, nil
+}
+
+func (w *DaMengWriter) validateOracleDamengColumns(ctx context.Context, info *source.TableDDLInfo, opt dialect.TypeOpt, actual map[string]damengExistingColumn, candidates map[string]bool, partitionVerified bool, numbers map[string]DamengDataNumber) error {
 	for _, src := range info.Columns {
 		if err := typemap.ValidateOracleDamengColumn(src); err != nil {
 			return err
@@ -128,6 +129,10 @@ func (w *DaMengWriter) ValidateOracleDamengExisting(ctx context.Context, info *s
 			}
 		case "NUMBER":
 			if isFloat || isDamengRepairDecimal(src.RepairTargetType, c) {
+				continue
+			}
+			if number, ok := c.fixedDataNumber(src, candidates, partitionVerified); ok {
+				numbers[c.name] = number
 				continue
 			}
 			p, s := src.Precision, src.Scale

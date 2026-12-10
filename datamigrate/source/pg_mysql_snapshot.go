@@ -14,7 +14,10 @@ import (
 // PGMySQLSnapshotOptions selects the tables and view definitions used by the
 // MySQL migration plan. Nil Tables or ViewDefinitions select all of that kind.
 // ViewIdentities also includes the named views for validating saved exclusions.
-type PGMySQLSnapshotOptions struct {
+type PGMySQLSnapshotOptions = PGSnapshotOptions
+
+type PGSnapshotOptions struct {
+	columnSequencesOnly   bool
 	Tables                []string
 	Strict                bool
 	ReadTriggers          bool
@@ -134,7 +137,7 @@ func (r *PostgresReader) readPGMySQLViews(ctx context.Context, snap *PGSnapshot,
 		if v.Definition == "" {
 			continue
 		}
-		info, err := r.pgColumnsForTarget(ctx, v.ViewName, false)
+		info, err := r.pgColumnsForTarget(ctx, v.ViewName, options.columnSequencesOnly)
 		if err != nil {
 			err = fmt.Errorf("读取视图 %s 列元数据: %w", v.ViewName, err)
 			if options.Strict || failure.IsTaskError(err) {

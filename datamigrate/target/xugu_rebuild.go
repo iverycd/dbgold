@@ -47,11 +47,25 @@ type XuguRebuildCatalog struct {
 // The prefix is an internal choice of complete or visibility-filtered catalog
 // views. ALL inventory is only useful for diagnostics.
 func (w *XuguWriter) InspectXuguRebuild(ctx context.Context) (XuguRebuildCatalog, error) {
+	return w.inspectXuguRebuild(ctx, nil)
+}
+
+// InspectXuguRebuildForTables reads the named targets and dependencies touching
+// them. PG table jobs retain dependent views; they never need a view's transitive
+// dependencies to recreate it. An empty list performs no catalog reads.
+func (w *XuguWriter) InspectXuguRebuildForTables(ctx context.Context, tables []string) (XuguRebuildCatalog, error) {
+	if len(tables) == 0 {
+		return XuguRebuildCatalog{Schema: w.schema, Complete: true}, nil
+	}
+	return w.inspectXuguRebuild(ctx, tables)
+}
+
+func (w *XuguWriter) inspectXuguRebuild(ctx context.Context, tables []string) (XuguRebuildCatalog, error) {
 	var sensitive bool
 	if err := w.db.QueryRowContext(ctx, "SHOW cata_case_sensitive").Scan(&sensitive); err != nil {
 		return XuguRebuildCatalog{}, err
 	}
-	catalog, err := w.readXuguRebuild(ctx, "DBA")
+	catalog, err := w.readXuguRebuild(ctx, "DBA", tables, sensitive)
 	if err == nil {
 		catalog.Complete, catalog.FoldNames = true, !sensitive
 		return catalog, nil
@@ -59,7 +73,7 @@ func (w *XuguWriter) InspectXuguRebuild(ctx context.Context) (XuguRebuildCatalog
 	if failure.IsTaskError(err) {
 		return XuguRebuildCatalog{}, err
 	}
-	fallback, fallbackErr := w.readXuguRebuild(ctx, "ALL")
+	fallback, fallbackErr := w.readXuguRebuild(ctx, "ALL", tables, sensitive)
 	if fallbackErr != nil {
 		return XuguRebuildCatalog{}, errors.Join(err, fallbackErr)
 	}
@@ -67,25 +81,74 @@ func (w *XuguWriter) InspectXuguRebuild(ctx context.Context) (XuguRebuildCatalog
 	return fallback, nil
 }
 
-func (w *XuguWriter) readXuguRebuild(ctx context.Context, prefix string) (XuguRebuildCatalog, error) {
+func (w *XuguWriter) readXuguRebuild(ctx context.Context, prefix string, tables []string, sensitive bool) (XuguRebuildCatalog, error) {
 	result := XuguRebuildCatalog{Schema: w.schema}
-	objectSQL := strings.ReplaceAll(xuguRebuildObjectsSQL, "DBA_", prefix+"_")
-	if err := w.readXuguRebuildObjects(ctx, objectSQL, &result); err != nil {
-		return result, err
-	}
-	dependencySQL := strings.ReplaceAll(xuguRebuildDependenciesSQL, "DBA_", prefix+"_")
-	if ConstraintChecksDeferred(ctx) {
-		dependencySQL = strings.Replace(dependencySQL, " ORDER BY", " AND NOT (d.OBJ_TYPE1=5 AND d.OBJ_TYPE2=5) ORDER BY", 1)
-	} else {
-		fkSQL := strings.ReplaceAll(xuguRebuildForeignKeysSQL, "DBA_", prefix+"_")
-		foreignKeys, err := w.readXuguRebuildForeignKeys(ctx, fkSQL)
-		if err != nil {
+	// Each FK query binds the scope twice plus the endpoint schemas. Keep
+	// each physical command below the native 2047-parameter limit.
+	for start := 0; ; start += 500 {
+		names := tables[start:min(start+500, len(tables))]
+		objArgs := []any{w.schema}
+		depArgs := []any{w.schema}
+		fkArgs := []any{w.schema, w.schema}
+		objects, dependencies, foreignKeys := xuguRebuildObjectsSQL, xuguRebuildDependenciesSQL, xuguRebuildForeignKeysSQL
+		andFilter := func(q, filter string) string { return strings.Replace(q, " ORDER BY", " AND "+filter+" ORDER BY", 1) }
+		if len(names) > 0 {
+			filter := func(column string) string {
+				if !sensitive {
+					column = "LOWER(" + column + ")"
+				}
+				return column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(names)), ",") + ")"
+			}
+			makeArgs := func() []any {
+				args := []any{w.schema}
+				for _, n := range names {
+					if !sensitive {
+						n = strings.ToLower(n)
+					}
+					args = append(args, n)
+				}
+				return args
+			}
+			objects = andFilter(objects, filter("o.OBJ_NAME"))
+			dependencies = andFilter(dependencies, filter("r.OBJ_NAME"))
+			foreignKeys = strings.Replace(foreignKeys, "(cs.SCHEMA_NAME=? OR ps.SCHEMA_NAME=?)", "((cs.SCHEMA_NAME=? AND "+filter("c.OBJ_NAME")+") OR (ps.SCHEMA_NAME=? AND "+filter("p.OBJ_NAME")+"))", 1)
+			objArgs = makeArgs()
+			depArgs = objArgs
+			fkArgs = append(slices.Clone(objArgs), objArgs...)
+		}
+		qualify := func(q string) string { return strings.ReplaceAll(q, "DBA_", prefix+"_") }
+		if err := w.readXuguRebuildObjects(ctx, qualify(objects), &result, objArgs...); err != nil {
 			return result, err
 		}
-		result.Dependencies = foreignKeys
+		if ConstraintChecksDeferred(ctx) {
+			dependencies = andFilter(dependencies, "NOT (d.OBJ_TYPE1=5 AND d.OBJ_TYPE2=5)")
+		} else {
+			deps, err := w.readXuguRebuildForeignKeys(ctx, qualify(foreignKeys), fkArgs...)
+			if err != nil {
+				return result, err
+			}
+			result.Dependencies = append(result.Dependencies, deps...)
+		}
+		if err := w.readXuguRebuildDependencies(ctx, qualify(dependencies), &result, depArgs...); err != nil {
+			return result, err
+		}
+		if start+500 >= len(tables) {
+			break
+		}
 	}
-	if err := w.readXuguRebuildDependencies(ctx, dependencySQL, &result); err != nil {
-		return result, err
+	// Both endpoints of an FK may be selected in different batches.
+	if len(tables) > 500 {
+		type key struct {
+			child, parent XuguRebuildObject
+			constraint    string
+		}
+		seen := map[key]bool{}
+		result.Dependencies = slices.DeleteFunc(result.Dependencies, func(d XuguRebuildDependency) bool {
+			k := key{d.Dependent, d.Referenced, d.Constraint}
+			old := seen[k]
+			seen[k] = true
+			return old
+		})
 	}
 	return result, nil
 }
@@ -152,8 +215,8 @@ func (obj *xuguRebuildCatalogObject) identity() XuguRebuildObject {
 	return obj.XuguRebuildObject
 }
 
-func (w *XuguWriter) readXuguRebuildObjects(ctx context.Context, query string, result *XuguRebuildCatalog) error {
-	rows, err := w.db.QueryContext(ctx, query, w.schema)
+func (w *XuguWriter) readXuguRebuildObjects(ctx context.Context, query string, result *XuguRebuildCatalog, args ...any) error {
+	rows, err := w.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -173,8 +236,8 @@ func (w *XuguWriter) readXuguRebuildObjects(ctx context.Context, query string, r
 	return rows.Err()
 }
 
-func (w *XuguWriter) readXuguRebuildForeignKeys(ctx context.Context, query string) ([]XuguRebuildDependency, error) {
-	rows, err := w.db.QueryContext(ctx, query, w.schema, w.schema)
+func (w *XuguWriter) readXuguRebuildForeignKeys(ctx context.Context, query string, args ...any) ([]XuguRebuildDependency, error) {
+	rows, err := w.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +292,8 @@ func xuguRebuildColumnList(tokens []string) ([]string, []string) {
 	return nil, nil
 }
 
-func (w *XuguWriter) readXuguRebuildDependencies(ctx context.Context, query string, result *XuguRebuildCatalog) error {
-	rows, err := w.db.QueryContext(ctx, query, w.schema)
+func (w *XuguWriter) readXuguRebuildDependencies(ctx context.Context, query string, result *XuguRebuildCatalog, args ...any) error {
+	rows, err := w.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

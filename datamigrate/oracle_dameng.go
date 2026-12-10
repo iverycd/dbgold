@@ -93,14 +93,20 @@ func (m *Migrator) preflightOracleDamengTable(ctx context.Context, table string,
 			return err
 		}
 	}
-	validator, ok := m.writer.(interface {
-		ValidateOracleDamengExisting(context.Context, *source.TableDDLInfo, dialect.TypeOpt) error
-	})
-	if !ok {
-		return fmt.Errorf("目标写入器不支持仅数据模式的列兼容检查")
-	}
-	if err := validator.ValidateOracleDamengExisting(m.targetConstraintContext(ctx), p.target, opt); err != nil {
+	planned, err := m.planDamengDataNumbers(ctx, p, opt, false)
+	if err != nil {
 		return err
+	}
+	if !planned {
+		validator, ok := m.writer.(interface {
+			ValidateOracleDamengExisting(context.Context, *source.TableDDLInfo, dialect.TypeOpt) error
+		})
+		if !ok {
+			return fmt.Errorf("目标写入器不支持仅数据模式的列兼容检查")
+		}
+		if err := validator.ValidateOracleDamengExisting(m.targetConstraintContext(ctx), p.target, opt); err != nil {
+			return err
+		}
 	}
 	if checker, ok := m.writer.(interface {
 		ValidateOracleDamengLoadTriggers(context.Context, *source.TableDDLInfo) error

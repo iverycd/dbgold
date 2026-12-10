@@ -76,8 +76,8 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 	}
 	plan := m.planPGMySQL(ctx, m.log)
 	report.Preflight = plan
-	if err := m.recordPGMySQLSequencePlan(plan); err != nil {
-		m.log.Errorf("保存序列计划失败，未写入目标库。%v", err)
+	if err := m.recordPGMySQLTablePlan(plan); err != nil {
+		m.log.Errorf("保存目标列类型和序列计划失败，未写入目标库。%v", err)
 		m.stopMigrationTask(ctx, err)
 		return report
 	}
@@ -127,14 +127,33 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 		validationTables = append(validationTables, table.Info.TableName)
 	}
 	m.freezeDataValidation(ctx, validationTables)
-	finishRecheck := startPGMySQLPreparationStage(ctx, m.log, "复核目标库字符配置")
-	recheckErr := m.recheckPGMySQLText(ctx, plan, m.writer.(mysqlInspector).InspectionDB())
-	finishRecheck(recheckErr, nil)
+	recheckStage := "复核目标库字符配置"
+	if m.cfg.Content == "data_only" {
+		recheckStage += "和数值列类型"
+	}
+	finishRecheck := startPGMySQLPreparationStage(ctx, m.log, recheckStage)
+	recheckIssues := len(plan.Issues)
+	recheckErr := m.recheckPGMySQLTarget(ctx, plan, m.writer.(mysqlInspector).InspectionDB())
+	finishRecheck(recheckErr, plan.Issues[recheckIssues:])
 	if recheckErr != nil {
 		plan.add(ObjectRef{Kind: "target", Name: plan.Target.Database}, recheckErr.Error(), false)
 		plan.finish()
 		m.log.Errorf("执行前复核失败，未写入目标库。%v", recheckErr)
 		return report
+	}
+	if len(plan.Issues) > recheckIssues {
+		plan.finish()
+		for _, issue := range plan.Issues[recheckIssues:] {
+			if plan.CanStart {
+				m.log.Warnf("跳过 [%s] %s", issue.Object.Name, issue.Reason)
+			} else {
+				m.log.Errorf("阻止 [%s] %s", issue.Object.Name, issue.Reason)
+			}
+		}
+		if !plan.CanStart {
+			m.log.Error("迁移计划无法执行，未写入目标库")
+			return report
+		}
 	}
 	var dependencyTarget oracleMySQLTarget
 	completed := false

@@ -146,7 +146,7 @@ func TestMySQLXuguTransactionLimitFallbackAndScope(t *testing.T) {
 				m.cfg.PageSize = 20000
 			}
 			m.cfg.Content, m.cfg.Objects, m.cfg.ViewNames = tc.content, tc.objects, tc.views
-			require.True(t, m.prepareMySQLXuguPageSize(t.Context()))
+			require.True(t, m.prepareXuguPageSize(t.Context()))
 			require.Equal(t, tc.want, m.copyPageSize())
 			if tc.content == "schema_only" || len(tc.objects)+len(tc.views) > 0 {
 				require.Zero(t, w.probes)

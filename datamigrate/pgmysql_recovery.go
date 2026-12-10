@@ -30,7 +30,7 @@ func planPGMySQLRecoveryColumns(ctx context.Context, r source.Reader, cfg Config
 	if p.TableTypePlan != nil {
 		for _, column := range columns {
 			if typ := p.TableTypePlan.ColumnTypes[column.Name]; typ != "" && pgMySQLNumericColumn(column) {
-				override, err := parsePGMySQLRepairNumeric(p.SourceTable, column.Name, typ)
+				override, err := parsePGMySQLNumericType(p.SourceTable, column.Name, typ)
 				if err != nil {
 					return nil, err
 				}
@@ -56,15 +56,17 @@ func planPGMySQLRecoveryColumns(ctx context.Context, r source.Reader, cfg Config
 			continue
 		}
 		dst := actual[p.ColumnMapping[c.Name]]
+		if override.Type == "" && pgMySQLUnboundedNumeric(c) {
+			if bound, ok := pgMySQLExistingNumericColumn(p.SourceTable, c, dst.DataType); ok {
+				c = bound
+			}
+		}
 		if legacy, compatible := pgMySQLLegacyDecimal(c, mysqlColumn{typ: dst.DataType}); compatible && override.Type == "" {
 			columns[i] = legacy
 			continue
 		}
 		if override.Type != "" {
-			c.PGMySQLNumericType = override.Type
-			if override.Type == "DECIMAL" {
-				c.Precision, c.Scale = override.Precision, override.Scale
-			}
+			c = override.apply(c)
 		}
 		typ, err := typemap.PGToMySQLChecked(c)
 		if err != nil {
@@ -94,7 +96,7 @@ func validatePGMySQLRecoveryNumbers(ctx context.Context, r source.Reader, p repa
 			return err
 		}
 	}
-	checked, err := checkPGMySQLNumericTable(ctx, r, p.SourceTable, keys, selected, pageSize)
+	checked, err := checkPGMySQLNumericTable(ctx, r, p.SourceTable, keys, selected, pageSize, nil)
 	if err != nil {
 		return fmt.Errorf("补迁前数值校验 %s: %w", p.SourceTable, err)
 	}

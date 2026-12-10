@@ -53,7 +53,8 @@ func TestPGMySQLTableTypeRepairIntegration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pg.ExecContext(ctx, "INSERT INTO "+pgTable+" VALUES (1, 1.25)")
 	require.NoError(t, err)
-	cfg := Config{Mode: "include", Filter: table, Content: "both", TargetSchema: name, CaptureRepair: true, PageSize: 1}
+	cfg := Config{Mode: "include", Filter: table, Content: "both", TargetSchema: name, CaptureRepair: true, PageSize: 1,
+		PGMySQLNumericOverrides: []PGMySQLNumericOverride{{Table: table, Column: "referenceweight", Type: "INT"}}}
 	job := &Job{LogCh: make(chan string, 256)}
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -122,7 +123,8 @@ func TestPGMySQLExistingTableAlterRecoveryIntegration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pg.ExecContext(ctx, "INSERT INTO "+pgTable+" VALUES (1, 1.25)")
 	require.NoError(t, err)
-	cfg := Config{Mode: "include", Filter: table, Content: "both", TargetSchema: name, CaptureRepair: true, PageSize: 1}
+	cfg := Config{Mode: "include", Filter: table, Content: "both", TargetSchema: name, CaptureRepair: true, PageSize: 1,
+		PGMySQLNumericOverrides: []PGMySQLNumericOverride{{Table: table, Column: "referenceweight", Type: "INT"}}}
 	job := &Job{LogCh: make(chan string, 256)}
 	report := NewMigrator(r, w, job, cfg).Run(ctx)
 	require.Len(t, report.Tables.Items, 1)

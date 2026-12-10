@@ -29,7 +29,7 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 			report.Warnings = append(report.Warnings, warnings.MigrationWarnings()...)
 		}
 	}()
-	m.log.Info("=== PG 内核 → Oracle：只读结构预检；复制阶段逐值严格校验 ===")
+	m.log.Info("=== PG 内核 → Oracle：自动预检与精确值校验 ===")
 	p := m.planPGOracle(ctx, true)
 	report.PGOraclePreflight = p
 	for _, o := range p.Objects {
@@ -46,8 +46,12 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		if issue.Severity == "warning" {
 			m.log.Warnf("%s: %s", issue.Object.Name, issue.Reason)
 			report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: issue.Object.Table, Reason: issue.Reason, Count: 1})
-		} else if issue.Severity == "error" && !p.CanStart {
-			m.log.Errorf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
+		} else if issue.Severity == "error" {
+			if p.CanStart {
+				m.log.Warnf("跳过 [%s] %s", issue.Object.Name, issue.Reason)
+			} else {
+				m.log.Errorf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
+			}
 		}
 	}
 	if m.cfg.CaptureRepair {
@@ -216,8 +220,20 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 			copied := int64(0)
 			page := 1
 			failedPage := 0
+			numbers := p.fixedNumbers[ref.Name]
+			copyCtx := ctx
+			if len(numbers) > 0 && m.cfg.skipTargetConstraintChecks() {
+				copyCtx = target.WithDeferredConstraintChecks(ctx)
+			}
 			err := m.eachPGOraclePage(ctx, t, func(cols []string, types []string, rows [][]any) error {
-				if e := m.writer.CopyData(ctx, m.objName(ref.Name), mapNames(cols, m.objName), types, rows); e != nil {
+				name, mapped := m.objName(ref.Name), mapNames(cols, m.objName)
+				var e error
+				if len(numbers) > 0 {
+					e = m.writer.(pgOracleFixedNumberWriter).CopyPGOracleDataWithNumbers(copyCtx, name, mapped, types, rows, numbers, m.hasPartitionPlan(ref.Name))
+				} else {
+					e = m.writer.CopyData(copyCtx, name, mapped, types, rows)
+				}
+				if e != nil {
 					failedPage = page
 					return fmt.Errorf("第 %d 页失败，已提交 %d 行: %w", page, copied, e)
 				}

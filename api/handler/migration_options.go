@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"dbgold/datamigrate/source"
 )
 
 func validateObjectMigrationOptions(src, dst string, objects []string) error {
@@ -47,6 +49,17 @@ func resolveOwnerAndDistribution(src, dst string, changeOwner, distributed bool)
 		return false, false
 	}
 	return changeOwner, distributed
+}
+
+func isPGXuguPair(src, dst string) bool {
+	return dst == "xugu" && source.IsPGFamily(src)
+}
+
+func validatePGXuguContent(src, dst, content string) error {
+	if isPGXuguPair(src, dst) && content != "" && content != "both" && content != "schema_only" && content != "data_only" {
+		return fmt.Errorf("PG 内核到虚谷的 migrate_content 只支持 both、schema_only 或 data_only")
+	}
+	return nil
 }
 
 func validateXuguContentScan(target string, enabled bool) error {
@@ -111,6 +124,12 @@ func resolveDamengWriteStrategy(requested, src, dst, content string) string {
 // JSON binding checks the enum. Preflight and start share the same resolution;
 // a mixed Excel batch instead ignores its common option on ineligible rows.
 func (req *startDataMigrationRequest) resolveCopyStrategies(src, dst, content string) error {
+	if err := validatePGXuguContent(src, dst, req.MigrateContent); err != nil {
+		return err
+	}
+	if isPGXuguPair(src, dst) {
+		req.IntraTableParallel, req.StripViewSchemas = 1, ""
+	}
 	if err := validateXuguContentScan(dst, req.ValidateData); err != nil {
 		return err
 	}

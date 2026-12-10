@@ -30,13 +30,7 @@ func equivalentPGMySQLPartialUnique(idx source.IndexInfo, preserveCase bool) boo
 		case tok.Is(")"):
 			depth--
 		case depth == 0 && tok.Is("WHERE"):
-			predicate := tokens[i+1:]
-			for len(predicate) > 2 && predicate[0].Is("(") && predicate[len(predicate)-1].Is(")") {
-				predicate = predicate[1 : len(predicate)-1]
-			}
-			return len(predicate) == 4 && (predicate[0].Kind == 'i' || predicate[0].Kind == 'q') &&
-				predicate[0].Identifier(preserveCase) == idx.Columns[0] &&
-				predicate[1].Is("IS") && predicate[2].Is("NOT") && predicate[3].Is("NULL")
+			return sqlsyntax.ColumnIsNotNull(tokens[i+1:], idx.Columns[0], preserveCase)
 		}
 	}
 	return false

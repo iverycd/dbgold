@@ -119,3 +119,29 @@ func TestXuguPartitionKeysUseMappedNumericRanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []KeyColumnDomain{{Column: "Id", DataType: "NUMERIC(38,30)"}}, plan.KeyColumns)
 }
+
+func TestPGXuguPartitionUsesBoundsAndPreservesLeafIdentity(t *testing.T) {
+	spec := xuguTestRange(source.PartitionKey{Column: "Id"}, source.PartitionValue{Kind: "number", Text: "10"})
+	spec.RowMovement = "enabled"
+	spec.Partitions[0], spec.Partitions[1] = spec.Partitions[1], spec.Partitions[0]
+	for i := range spec.Partitions {
+		spec.Partitions[i].Ordinal = i + 1
+	}
+	info := &source.TableDDLInfo{TableName: "items", Columns: []source.ColumnInfo{{Name: "Id", DataType: "int4"}}, Partition: spec}
+	compile := func() (*Plan, error) {
+		return Compile(info, []dialect.Statement{{SQL: `CREATE TABLE "dst"."items" ("Id" INTEGER)`}},
+			Profile{Product: "xugu", Version: "12", Features: map[string]bool{"inline_xugu": true}}, Options{SourceType: "postgres", TargetType: "xugu", TargetSchema: "dst"})
+	}
+	p, err := compile()
+	require.NoError(t, err)
+	require.True(t, IsXuguNativePlan(p))
+	require.Equal(t, spec.Partitions[1].Name, p.Mapping[0].SourceName)
+	require.Contains(t, p.Statements[0].SQL, "VALUES LESS THAN (10)")
+	spec.RowMovement = "disabled"
+	_, err = compile()
+	require.Error(t, err)
+	spec.RowMovement = "enabled"
+	spec.Partitions[0].Lower[0].Text = "11"
+	_, err = compile()
+	require.ErrorContains(t, err, "连续")
+}

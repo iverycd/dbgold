@@ -424,6 +424,10 @@ func StartBatch(c *gin.Context) {
 		return
 	}
 	for _, row := range valid {
+		if err := validatePGXuguContent(row.SrcDBType, row.DstDBType, opts.MigrateContent); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
+			return
+		}
 		if err := validateXuguContentScan(row.DstDBType, opts.ValidateData); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
 			return
@@ -460,6 +464,9 @@ func StartBatch(c *gin.Context) {
 func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) {
 	for _, r := range rows {
 		rowOpts := opts
+		if isPGXuguPair(r.SrcDBType, r.DstDBType) {
+			rowOpts.IntraTableParallel, rowOpts.StripViewSchemas = 1, ""
+		}
 		if r.DstDBType == "xugu" {
 			rowOpts.CharInLength, rowOpts.UseNvarchar2 = false, false
 		}

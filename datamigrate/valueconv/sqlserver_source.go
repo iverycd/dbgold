@@ -25,11 +25,13 @@ func SQLServerDecimalDigits(v any) (integer, fraction int, err error) {
 	if err != nil {
 		return 0, 0, fmt.Errorf("无效或非有限的十进制值")
 	}
-	integer, fraction = sqlServerDecimalDigits(n)
+	integer, fraction = DecimalDigits(n)
 	return integer, fraction, nil
 }
 
-func sqlServerDecimalDigits(n decimal.Decimal) (integer, fraction int) {
+// DecimalDigits gives the integer and fractional capacities required to
+// preserve the value, excluding insignificant fractional zeroes.
+func DecimalDigits(n decimal.Decimal) (integer, fraction int) {
 	if n.IsZero() {
 		return 0, 0
 	}
@@ -84,7 +86,7 @@ func ConvertSQLServerForSource(v any, c source.ColumnInfo, src string) (any, err
 		if err != nil {
 			return fail()
 		}
-		integer, fraction := sqlServerDecimalDigits(n)
+		integer, fraction := DecimalDigits(n)
 		if integer <= args[0]-args[1] && fraction <= args[1] {
 			if n.IsZero() {
 				return "0", nil

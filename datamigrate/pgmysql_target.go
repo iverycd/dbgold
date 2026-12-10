@@ -103,7 +103,13 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		}
 		for i, c := range t.Info.Columns {
 			actual := cols[i]
-			if legacy, ok := pgMySQLLegacyDecimal(c, actual); ok {
+			if actual.name == m.objName(c.Name) && pgMySQLUnboundedNumeric(c) && c.PGMySQLNumericType == "" {
+				if bound, ok := pgMySQLExistingNumericColumn(ref.Name, c, actual.typ); ok {
+					c = bound
+					t.Info.Columns[i] = c
+					p.warn(ref, fmt.Sprintf("列 %s 按目标已有 %s 迁移", c.Name, strings.ToUpper(normalizedMySQLType(actual.typ))))
+				}
+			} else if legacy, ok := pgMySQLLegacyDecimal(c, actual); ok {
 				c = legacy
 				t.Info.Columns[i] = c
 				p.warn(ref, fmt.Sprintf("列 %s 按已有 DECIMAL(%d,0) 目标列的定义校验", c.Name, c.Precision))

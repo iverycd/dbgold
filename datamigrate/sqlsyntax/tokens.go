@@ -30,6 +30,16 @@ func (t Token) Identifier(preserveCase bool) string {
 	return t.Value
 }
 
+// ColumnIsNotNull matches a complete predicate from a PostgreSQL catalog.
+func ColumnIsNotNull(predicate []Token, column string, preserveCase bool) bool {
+	for len(predicate) > 2 && predicate[0].Is("(") && predicate[len(predicate)-1].Is(")") {
+		predicate = predicate[1 : len(predicate)-1]
+	}
+	return len(predicate) == 4 && (predicate[0].Kind == 'i' || predicate[0].Kind == 'q') &&
+		predicate[0].Identifier(preserveCase) == column &&
+		predicate[1].Is("IS") && predicate[2].Is("NOT") && predicate[3].Is("NULL")
+}
+
 func Lex(s string) ([]Token, error) {
 	var out []Token
 	for i := 0; i < len(s); {
@@ -178,9 +188,13 @@ func QuoteIdent(s string) string  { return "`" + strings.ReplaceAll(s, "`", "``"
 // Casts are checked, never stripped blind. Additional syntax requires explicit
 // callbacks that validate metadata in the caller.
 type Expr struct {
-	Tokens  []Token
-	Pos     int
-	Resolve func([]string) (string, error)
+	// NativeBoolean keeps boolean constants as TRUE/FALSE for native boolean targets.
+	NativeBoolean bool
+	// StringLiteral applies the target dialect's string escaping.
+	StringLiteral func(string) (string, error)
+	Tokens        []Token
+	Pos           int
+	Resolve       func([]string) (string, error)
 	// PreserveIdentifierCase affects only reference names, including qualifiers.
 	PreserveIdentifierCase bool
 	// CastReference is opt-in: callers must validate source metadata before
@@ -301,7 +315,17 @@ func (p *Expr) atom() (string, error) {
 	if literal {
 		switch {
 		case t.Kind == 's':
-			text = QuoteString(t.Value)
+			if p.StringLiteral != nil {
+				var err error
+				text, err = p.StringLiteral(t.Value)
+				if err != nil {
+					return "", err
+				}
+			} else {
+				text = QuoteString(t.Value)
+			}
+		case p.NativeBoolean && (t.Is("TRUE") || t.Is("FALSE")):
+			text = strings.ToUpper(t.Text)
 		case t.Is("TRUE"):
 			text = "1"
 		case t.Is("FALSE"):
@@ -480,6 +504,13 @@ func (p *Expr) cast(text string, t Token, literal bool, sign string) (string, er
 					text = "0"
 				default:
 					return "", fmt.Errorf("非法布尔常量")
+				}
+			}
+			if p.NativeBoolean {
+				if text == "1" {
+					text = "TRUE"
+				} else if text == "0" {
+					text = "FALSE"
 				}
 			}
 		case "date", "time", "timestamp", "timestamptz", "uuid", "json", "jsonb", "bytea":

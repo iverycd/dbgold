@@ -3,13 +3,14 @@
     <div class="repair-heading">
       <div><h3>对象修复</h3><p v-if="!xuguLedger">修复对象后，可按需接续数据与关联对象迁移。原始报告保持不变。</p></div>
       <a-space wrap>
-        <a-button size="small" :disabled="busy" @click="openBinding">{{ xuguLedger ? '绑定原目标连接' : '连接与配置' }}</a-button>
+        <a-button v-if="!xuguReadOnly" size="small" :disabled="busy" @click="openBinding">{{ xuguLedger ? '绑定原目标连接' : '连接与配置' }}</a-button>
         <a-button size="small" @click="openHistory()">执行历史</a-button>
         <a-button size="small" :loading="loading" @click="refresh">刷新</a-button>
       </a-space>
     </div>
     <a-alert v-if="error" type="error">{{ error }}</a-alert>
-    <a-alert v-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
+    <a-alert v-if="xuguReadOnly" type="info">此方向的迁移记录可查看对象诊断和原始错误。</a-alert>
+    <a-alert v-else-if="job?.status === 'running'" type="info">原迁移仍在运行，结束后才能修复。</a-alert>
     <a-alert v-else-if="xuguLedger && binding && !repairBindingReady" type="warning">请绑定原目标连接后执行虚谷对象修复。</a-alert>
     <a-alert v-else-if="xuguLedger" type="info">带有 DDL 编辑入口的对象可逐个修复。</a-alert>
     <a-alert v-else-if="binding && !binding.configured" type="warning">此历史或批量任务需要先绑定匹配的已保存连接，并确认原迁移配置。</a-alert>
@@ -124,7 +125,7 @@
           <a-button v-if="tableTypeEditorAvailable(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ tableTypeEntryLabel(record.object) }}</a-button>
           <a-button v-else-if="canEditTargetDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
           <a-button v-else-if="record.object.manual_sql" type="text" size="mini" @click="openEditor(primaryRecord(record))">查看 SQL</a-button>
-          <a-button v-else-if="xuguLedger && !record.object.table_type_blocker" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
+          <a-button v-else-if="xuguReadOnly || xuguLedger && !record.object.table_type_blocker" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
           <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
           <a-button v-else type="text" size="mini" @click="openEditor(primaryRecord(record))">查看诊断</a-button>
           <a-button v-if="!xuguLedger && isTableRepair(record.object) && (!record.object.diagnostic_only || Object.keys(record.object.applied_target_column_types || {}).length)" type="text" size="mini" :disabled="busy || !binding?.configured || recoveryBlockedByAlter(record.object)" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
@@ -517,6 +518,7 @@ let disposed = false
 let pendingExecution: { jobID: string; objectID: string; version: number; signature: string; key: string; retryOriginal: boolean } | null = null
 
 const xuguLedger = computed(() => job.value?.dst_db_type === 'xugu')
+const xuguReadOnly = computed(() => xuguLedger.value && !!job.value?.src_db_type && job.value.src_db_type !== 'mysql')
 const xuguViewDeclaration = computed(() => {
   const object = editing.value?.object
   if (!xuguLedger.value || !object?.schema || !object.target_name || !['view', 'views'].includes(object.kind)) return ''

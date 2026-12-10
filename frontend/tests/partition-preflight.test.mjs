@@ -26,7 +26,7 @@ const pageNodes = descendants(baseParse(descriptor.template.content))
 const resultsNode = pageNodes.find(node => node.tag === 'section' && node.props.some(prop => prop.name === 'ref' && prop.value?.content === 'dataResultsSection'))
 const actionNode = pageNodes.find(node => node.tag === 'MigrationActionBar')
 const renderResults = new Function('Vue', compile(resultsNode.loc.source + actionNode.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
-const partitionPanel = load(compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content, id => id === 'vue' ? Vue : {}).default
+const partitionPanel = load(compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content, id => id === 'vue' ? Vue : id === '@/utils/connectionDatabase' ? connectionDatabaseUtils : {}).default
 
 function registerShells(app, controls = {}) {
   for (const name of ['a-space', 'a-alert', 'a-tag', 'a-tabs', 'a-tab-pane', 'a-empty', 'icon-arrow-right', 'MigrationReportPanel']) {
@@ -34,7 +34,11 @@ function registerShells(app, controls = {}) {
   }
   app.component('a-button', {
     props: ['disabled', 'loading'],
-    setup: (props, { slots }) => () => Vue.h('button', { disabled: props.disabled }, slots.default?.()),
+    setup: (props, { slots, attrs }) => () => {
+      const content = slots.default?.()
+      controls.buttons?.push({ label: (content ?? []).map(vnode => vnode.children).join(''), click: attrs.onClick })
+      return Vue.h('button', { disabled: props.disabled }, content)
+    },
   })
   app.component('a-table', {
     props: ['data', 'pagination', 'expandable'],
@@ -51,9 +55,9 @@ function registerShells(app, controls = {}) {
   })
   app.component('a-table-column', { setup: () => () => null })
 }
-async function renderPage(p) {
+async function renderPage(p, controls = {}) {
   const app = Vue.createSSRApp({ render: () => renderResults(Vue.proxyRefs(p), []) })
-  registerShells(app)
+  registerShells(app, controls)
   app.component('PartitionPreflightPanel', partitionPanel)
   app.component('MigrationActionBar', {
     props: ['status', 'busy'],
@@ -67,9 +71,9 @@ async function renderPanel(result, readonly = false) {
   registerShells(app, { tables })
   return { html: await renderToString(app), tables }
 }
-function page() {
+function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -79,7 +83,7 @@ function page() {
       case '@/utils/migrationOptions': return { applyTargetMigrationDefaults() {} }
       case '@/utils/migrationReport': return migrationReportUtils
       case '@/api/migration': return {
-        preflightDataMigration: async request => { checks.push(request); return partitionPreflightResponse() },
+        preflightDataMigration: async request => { checks.push(request); return preflightResponse },
         startDataMigration: async request => { starts.push(request); return { data: { job_id: 'job' } } },
         cancelDataMigration: async id => { cancellations.push(id) },
         createDataMigrateEventSource: () => ({ addEventListener: (name, listener) => messages.set(name, listener), close() {} }),
@@ -113,6 +117,113 @@ test('the migration page sends one launch request and reports partition checks i
     receive('[STREAM_END]')
     assert.equal(p.dataMigrate.finished, true)
     assert.equal(checks.length, 0)
+  } finally { scope.stop() }
+})
+
+test('达梦 data-only manual preview displays numeric hints and empty successful results', async () => {
+  for (const source of ['oracle', 'oscar']) {
+    const scope = Vue.effectScope()
+    try {
+      const warnings = source === 'oracle' ? [{ object: { kind: 'table', name: 'Orders' }, severity: 'warning',
+        reason: '列 Amount 按目标已有 NUMBER(26,2) 迁移', suggestion: '任务启动后逐值检查是否可无损写入' }] : []
+      const manual = partitionPreflightResponse({ source_type: source, target_type: 'dameng', issues: warnings, tables: [
+        { source_table: 'Orders', target_table: 'ORDERS', status: 'ordinary' },
+      ] })
+      const { p, starts, checks, receive } = scope.run(() => page(manual))
+      p.connections.value = [{ id: 1, db_type: source, database: 'source' }, { id: 2, db_type: 'dameng', database: 'target' }]
+      Object.assign(p.dataMigrate, { content: 'data_only', mode: 'include', filter: 'Orders', srcDatabase: 'source', dstSchema: 'APP' })
+      await Vue.nextTick()
+
+      const buttons = []
+      assert.match(await renderPage(p, { buttons }), /运行预检/)
+      await buttons.find(button => button.label.trim() === '运行预检').click()
+      assert.equal(checks.length, 1)
+      assert.equal(checks[0].migrate_content, 'data_only')
+      assert.equal(checks[0].table_filter, 'Orders')
+      assert.equal(starts.length, 0)
+      const html = await renderPage(p)
+      assert.match(html, /数据迁移结构预检/)
+      assert.match(html, /结构预检通过/)
+      if (warnings.length) {
+        assert.match(html, /列 Amount 按目标已有 NUMBER\(26,2\) 迁移/)
+        assert.match(html, /任务启动后逐值检查是否可无损写入/)
+      }
+
+      await p.startDataMigration()
+      assert.equal(starts.length, 1)
+      assert.equal(checks.length, 1)
+      assert.match(await renderPage(p), /<button[^>]*disabled[^>]*>重新预检<\/button>/)
+      receive('[STREAM_END]')
+      p.dataMigrate.content = 'both'
+      await Vue.nextTick()
+      assert.doesNotMatch(await renderPage(p), /运行预检|重新预检|数据迁移结构预检/)
+    } finally { scope.stop() }
+  }
+})
+
+test('PG sources can preview XuGu table migration and submit the same selection once', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const manual = partitionPreflightResponse({ source_type: 'kingbase', target_type: 'xugu', tables: [
+      { source_table: '订单', target_table: '订单', status: 'ordinary' },
+    ] })
+    const { p, starts, checks } = scope.run(() => page(manual))
+    p.connections.value = [{ id: 1, db_type: 'kingbase', database: 'source' }, { id: 2, db_type: 'xugu', database: 'target' }]
+    Object.assign(p.dataMigrate, { content: 'both', mode: 'include', filter: '订单', srcDatabase: 'app', dstSchema: 'dest', intraTableParallel: 8, stripViewSchemas: 'stale' })
+    await Vue.nextTick()
+    const buttons = []
+    await renderPage(p, { buttons })
+    await buttons.find(button => button.label.trim() === '运行预检').click()
+    const html = await renderPage(p)
+    assert.match(html, /虚谷迁移预检/)
+    assert.match(html, /预检通过/)
+    assert.match(html, /订单/)
+    assert.equal(starts.length, 0)
+    await p.startDataMigration()
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 1)
+    for (const request of [starts[0], checks[0]]) {
+      assert.equal(request.migrate_mode, 'include')
+      assert.equal(request.table_filter, '订单')
+      assert.equal(request.src_database, 'app')
+      assert.equal(request.target_schema, 'dest')
+      assert.equal(request.intra_table_parallel, 1)
+      assert.equal(request.strip_view_schemas, undefined)
+    }
+    const history = await renderPanel(manual.data.partition_preflight, true)
+    assert.match(history.html, /虚谷迁移预检与核验记录/)
+  } finally { scope.stop() }
+})
+
+test('PG to XuGu batch resolves cursor and schema options per direction', async () => {
+  const { descriptor } = parse(readFileSync(new URL('../src/views/BatchMigrationView.vue', import.meta.url), 'utf8'))
+  const scope = Vue.effectScope()
+  const requests = []
+  try {
+    const page = scope.run(() => load(descriptor.scriptSetup.content + '\nexport { validateResult, selectedFile, options, onlyPGXuguRows, handleStart }', id => {
+      if (id === 'vue') return { ...Vue, onUnmounted() {} }
+      if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
+      if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }
+      if (id === '@/api/migration') return {
+        startBatch: async (_file, _excluded, options) => { requests.push({ ...options }); return { data: { batch_id: 'test' } } },
+        listBatchJobs: async () => ({ data: [] }),
+      }
+      return {}
+    }, { setInterval: () => 1, clearInterval() {} }))
+    const row = (src_db_type, dst_db_type) => ({ supported: true, src_db_type, dst_db_type })
+    page.selectedFile.value = { name: 'routes.xlsx' }
+    page.options.intra_table_parallel = 8
+    page.options.strip_view_schemas = 'other'
+    page.validateResult.value = { rows: [row('highgo', 'xugu'), row('postgres', 'xugu')] }
+    assert.equal(page.onlyPGXuguRows.value, true)
+    await page.handleStart()
+    assert.equal(requests[0].intra_table_parallel, 1)
+    assert.equal(requests[0].strip_view_schemas, '')
+    page.validateResult.value = { rows: [row('postgres', 'xugu'), row('mysql', 'dameng')] }
+    assert.equal(page.onlyPGXuguRows.value, false)
+    await page.handleStart()
+    assert.equal(requests[1].intra_table_parallel, 8)
+    assert.equal(requests[1].strip_view_schemas, 'other')
   } finally { scope.stop() }
 })
 

@@ -2,6 +2,7 @@ package datamigrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"dbgold/datamigrate/typemap"
+	"dbgold/datamigrate/valueconv"
 )
 
 // PartitionPreflight is additive: Ready means every selected table passed;
@@ -28,6 +31,8 @@ type PartitionPreflight struct {
 }
 
 type PartitionTableResult struct {
+	sourceDefinition    string
+	committed           int64
 	schemaExecuted      bool
 	dataExecuted        bool
 	baselineCountFailed bool
@@ -59,6 +64,8 @@ type partitionRunState struct {
 	profile       partition.Profile
 	hasPartitions bool
 	pgSnapshot    *source.PGSnapshot
+	pgXuguTables  map[string]*source.PGTable
+	pgXuguOrder   []string
 	mySQLProfile  target.MySQLProfile
 	pgBaseLoaded  bool
 	pgBaseError   error
@@ -78,11 +85,14 @@ func partitionSourceProduct(r source.Reader) string {
 // the migration continues to come from the validated snapshot.
 func partitionSourceReader(r source.Reader) source.Reader {
 	for {
-		snapshot, ok := r.(*sqlServerDamengSnapshot)
-		if !ok {
+		switch snapshot := r.(type) {
+		case *sqlServerDamengSnapshot:
+			r = snapshot.Reader
+		case interface{ UnderlyingReader() source.Reader }:
+			r = snapshot.UnderlyingReader()
+		default:
 			return r
 		}
-		r = snapshot.Reader
 	}
 }
 
@@ -103,6 +113,12 @@ func (m *Migrator) PreflightPartitions(ctx context.Context) *PartitionPreflight 
 }
 
 func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
+	originalReader := m.reader
+	defer func() { m.reader = originalReader }()
+	if m.isPGXugu() {
+		m.resetViewMigrationState()
+		m.xuguRebuild = nil
+	}
 	m.sqlServerSource = nil
 	m.oracleMySQL = nil
 	m.mysqlPGSpatial = mysqlPGSpatialState{readOnly: true}
@@ -111,7 +127,11 @@ func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress
 	m.partitionState = nil
 	m.xuguPrepared = nil
 	m.dmPlans, m.dmUsable, m.dmBlocked = nil, nil, nil
-	return m.preparePartitionsWithProgress(ctx, progress)
+	p := m.preparePartitionsWithProgress(ctx, progress)
+	if m.canPlanDamengDataNumbers() && p.CanStart {
+		m.inspectDamengDataNumbers(ctx, p)
+	}
+	return p
 }
 
 func (m *Migrator) preparePartitions(ctx context.Context) *PartitionPreflight {
@@ -159,6 +179,14 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			return p
 		}
 	}
+	if m.isPGXugu() && len(m.cfg.ViewNames) > 0 {
+		m.preflightPGXuguViews(ctx, p)
+		return p
+	}
+	if !enabled && m.isPGXugu() {
+		p.Ready, p.FatalError = false, "PG 源库缺少分区目录读取能力"
+		return p
+	}
 	if !enabled {
 		p.CanStart = true
 		return p
@@ -185,11 +213,38 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	if progress != nil {
 		progress(PartitionCheckProgress{Stage: "listing"})
 	}
-	all, err := m.reader.ListTables(ctx)
+	var all []string
+	var err error
+	scopedList, hasScopedList := r.(interface {
+		ListTablesByName(context.Context, []string) ([]string, error)
+	})
+	if m.isPGXugu() && hasScopedList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
+		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
+	} else if m.isPGXugu() && hasScopedList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
+		all, err = scopedList.ListTablesByName(ctx, append([]string{}, parsePatterns(m.cfg.Filter)...))
+	} else {
+		all, err = m.reader.ListTables(ctx)
+	}
 	if err != nil {
 		return fatal(fmt.Errorf("读取分区迁移表清单: %w", err))
 	}
-	s.roots, err = r.PartitionRoots(ctx)
+	requested := slices.Clone(m.cfg.TableNames)
+	if m.cfg.Mode == "include" {
+		for _, name := range strings.FieldsFunc(m.cfg.Filter, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '\n' }) {
+			requested = append(requested, strings.TrimSpace(name))
+		}
+	}
+	if scoped, ok := r.(interface {
+		PartitionRootsForTables(context.Context, []string) (map[string]string, error)
+	}); ok && m.isPGXugu() && (m.cfg.Mode == "include" || m.cfg.Mode == "exclude" || len(m.cfg.TableNames) > 0) {
+		names := FilterTables(slices.Clone(all), m.cfg.Mode, m.cfg.Filter)
+		if m.cfg.objectMode() && len(m.cfg.TableNames) > 0 {
+			names = slices.Clone(m.cfg.TableNames)
+		}
+		s.roots, err = scoped.PartitionRootsForTables(ctx, append(names, requested...))
+	} else {
+		s.roots, err = r.PartitionRoots(ctx)
+	}
 	if err != nil {
 		return fatal(fmt.Errorf("读取分区父子关系: %w", err))
 	}
@@ -211,13 +266,9 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 	}
 	// Explicit physical children never silently broaden the user's selection.
-	requested := slices.Clone(m.cfg.TableNames)
-	if m.cfg.Mode == "include" {
-		requested = append(requested, strings.FieldsFunc(m.cfg.Filter, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '\n' })...)
-	}
 	for _, name := range requested {
 		name = strings.TrimSpace(name)
-		if root := s.roots[name]; root != "" && root != name {
+		if root := s.roots[name]; root != "" && root != name && s.tables[name] == nil {
 			entry := &PartitionTableResult{SourceTable: name, TargetTable: m.objName(name)}
 			s.tables[name] = entry
 			p.Tables = append(p.Tables, entry)
@@ -233,7 +284,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 		return fatal(fmt.Errorf("所选范围没有可迁移的源表"))
 	}
-	if m.isOscarMySQL() || m.isMySQLXugu() {
+	if m.isOscarMySQL() || m.isXuguMigration() {
 		m.preflightMigrationNames(selected)
 	}
 	batchReader, canBatch := r.(interface {
@@ -278,7 +329,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		entry := &PartitionTableResult{SourceTable: table, TargetTable: m.objName(table), Status: "ordinary"}
 		s.tables[table] = entry
 		p.Tables = append(p.Tables, entry)
-		if m.isOscarMySQL() || m.isMySQLXugu() {
+		if m.isOscarMySQL() || m.isXuguMigration() {
 			if e := m.migrationTableError(table); e != nil {
 				m.blockPartitionTable(entry, e)
 				continue
@@ -292,7 +343,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			if batchMySQL && ctx.Err() != nil {
 				return fatal(ctx.Err())
 			}
-			if (m.isOscarMySQL() || m.isOscarDameng() || m.isMySQLXugu()) && isMigrationTaskError(e) {
+			if (m.isOscarMySQL() || m.isOscarDameng() || m.isXuguMigration()) && isMigrationTaskError(e) {
 				m.stopMigrationTask(ctx, e)
 				return fatal(e)
 			}
@@ -322,9 +373,12 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			m.blockPartitionTable(entry, fmt.Errorf("%s", spec.Unsupported))
 			continue
 		}
+		if m.isPGXugu() {
+			continue // Bind the partition to the same PG column plan used for copying.
+		}
 		info, e := m.sourceTableDDLInfo(ctx, table)
 		if e != nil || info == nil {
-			if m.isMySQLXugu() && m.stopMigrationTask(ctx, e) {
+			if m.isXuguMigration() && m.stopMigrationTask(ctx, e) {
 				return fatal(e)
 			}
 			if e == nil {
@@ -340,6 +394,11 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 		m.sourceDDLCache.tables[table] = cloneSourceTableDDLInfo(info)
 		m.sourceDDLCache.mu.Unlock()
+	}
+	if m.isPGXugu() {
+		if err := m.preparePGXuguTables(ctx, p); err != nil {
+			return fatal(err)
+		}
 	}
 	inspectTargetPartitions := s.hasPartitions && slices.ContainsFunc(p.Tables, func(t *PartitionTableResult) bool {
 		return t.Source != nil && !s.blocked[t.SourceTable]
@@ -369,7 +428,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			}
 		} else {
 			targetChecked, targetTotal := 0, 0
-			if progress != nil && m.isMySQLXugu() {
+			if progress != nil && m.isXuguMigration() {
 				for _, t := range p.Tables {
 					if t.Source != nil && !s.blocked[t.SourceTable] {
 						targetTotal++
@@ -385,12 +444,12 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 					continue
 				}
 				if err != nil {
-					if m.isMySQLXugu() && m.stopMigrationTask(ctx, err) {
+					if m.isXuguMigration() && m.stopMigrationTask(ctx, err) {
 						return fatal(err)
 					}
 					m.blockPartitionTable(t, fmt.Errorf("目标分区能力读取失败: %w", err))
 				} else if e := m.compilePartitionTable(ctx, t, inspector); e != nil {
-					if m.isMySQLXugu() && m.stopMigrationTask(ctx, e) {
+					if m.isXuguMigration() && m.stopMigrationTask(ctx, e) {
 						return fatal(e)
 					}
 					m.blockPartitionTable(t, e)
@@ -406,7 +465,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 		m.checkPartitionPlanNames()
 	}
-	if m.isMySQLXugu() && len(m.cfg.ViewNames) == 0 && !m.cfg.objectMode() {
+	if m.isXuguMigration() && len(m.cfg.ViewNames) == 0 && !m.cfg.objectMode() {
 		tableCheckTotal := len(p.Tables) - len(s.blocked)
 		tablesChecked := 0
 		if tableCheckTotal > 0 {
@@ -433,7 +492,11 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 				}
 			}
 			if e == nil {
-				e = m.prepareMySQLXuguTable(ctx, t.SourceTable)
+				if m.isPGXugu() {
+					e = m.preparePGXuguTarget(ctx, t.SourceTable)
+				} else {
+					e = m.prepareMySQLXuguTable(ctx, t.SourceTable)
+				}
 			}
 			if e != nil {
 				if ctx.Err() != nil {
@@ -447,6 +510,27 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			tablesChecked++
 			reportXuguProgress("xugu_prepare", tablesChecked, tableCheckTotal)
 		}
+	}
+	if m.isPGXugu() && m.cfg.Content != "data_only" {
+		if m.cfg.objectMode() {
+			for _, entry := range p.Tables {
+				if s.blocked[entry.SourceTable] {
+					continue
+				}
+				if err := m.checkPGXuguObjectNames(ctx, s.pgXuguTables[entry.SourceTable]); err != nil {
+					if m.stopMigrationTask(ctx, err) || ctx.Err() != nil {
+						return fatal(err)
+					}
+					m.blockPartitionTable(entry, err)
+				}
+			}
+		} else if !m.cfg.skipTargetConstraintChecks() {
+			m.preflightPGXuguRebuild(ctx, p)
+			if ctx.Err() != nil {
+				return fatal(context.Cause(ctx))
+			}
+		}
+		m.reportPGXuguIndexConversions(p)
 	}
 	p.Ready = p.FatalError == "" && len(s.blocked) == 0
 	p.CanStart = false
@@ -471,7 +555,11 @@ func (m *Migrator) blockPartitionTable(t *PartitionTableResult, err error) {
 	t.Status = "blocked"
 	t.Error = err.Error()
 	s.preflight.Ready = false
-	s.preflight.Issues = append(s.preflight.Issues, CompatibilityIssue{Object: tableRef(t.SourceTable), Severity: "error", Reason: err.Error(), Suggestion: "调整源定义或明确排除此表后重试；本次其他表继续执行", Excludable: true})
+	var definition interface{ SourceDefinition() string }
+	if errors.As(err, &definition) {
+		t.sourceDefinition = definition.SourceDefinition()
+	}
+	s.preflight.Issues = append(s.preflight.Issues, CompatibilityIssue{Object: tableRef(t.SourceTable), Severity: "error", Reason: err.Error(), Definition: t.sourceDefinition, Suggestion: "调整源定义或明确排除此表后重试；本次其他表继续执行", Excludable: true})
 }
 
 func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableResult, inspector target.PartitionInspector) error {
@@ -597,7 +685,32 @@ func (m *Migrator) pgPartitionBaseStatements(ctx context.Context, table string) 
 		}
 		t := original
 		t.Info.Columns = slices.Clone(original.Info.Columns)
-		if m.cfg.Content != "data_only" && !m.cfg.objectMode() {
+		// This preliminary DDL is metadata-only. The execution planner
+		// recompiles the partition statements with the full-column mappings.
+		existing := m.cfg.Content == "data_only" || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0
+		overrides := map[string]PGMySQLNumericOverride{}
+		for _, o := range m.cfg.PGMySQLNumericOverrides {
+			if o.Table == table {
+				o.Type = strings.ToUpper(strings.TrimSpace(o.Type))
+				overrides[o.Column] = o
+			}
+		}
+		for i, c := range t.Info.Columns {
+			if existing && pgMySQLNumericColumn(c) {
+				c.Default = nil // Existing targets supply their own numeric definition.
+				t.Info.Columns[i] = c
+			}
+			if o, ok := overrides[c.Name]; ok {
+				t.Info.Columns[i] = o.apply(c)
+			} else if pgMySQLUnboundedNumeric(c) {
+				r, err := pgMySQLDefaultRange(c, s.mySQLProfile.Parsed)
+				if err != nil {
+					return nil, fmt.Errorf("列 %s 默认值: %w", c.Name, err)
+				}
+				t.Info.Columns[i] = r.binding().apply(c)
+			}
+		}
+		if !existing {
 			preview := &PGMySQLPreflight{Target: s.mySQLProfile, Source: s.pgSnapshot.Profile, snapshot: s.pgSnapshot}
 			m.fitPGMySQLRow(preview, &t)
 			for _, issue := range preview.Issues {
@@ -638,6 +751,25 @@ func partitionKeyColumns(spec *source.PartitionSpec) ([]string, bool) {
 	return names, expression
 }
 
+// A numeric mapping must not change the domain of a partition routing column.
+func (m *Migrator) fixedNumericNonRoutingColumn(table, column string) bool {
+	s := m.partitionState
+	if s == nil {
+		return true
+	}
+	t := s.tables[table]
+	if t == nil || t.Source == nil {
+		return true
+	}
+	if t.Plan == nil || t.Plan.Target == nil || s.blocked[table] {
+		return false
+	}
+	sourceKeys, sourceExpressions := partitionKeyColumns(t.Source)
+	targetKeys, targetExpressions := partitionKeyColumns(t.Plan.Target)
+	return !sourceExpressions && !targetExpressions &&
+		!slices.Contains(sourceKeys, column) && !slices.Contains(targetKeys, m.targetColumn(table, column))
+}
+
 func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 	s := m.partitionState
 	if m.isPGOracle() {
@@ -653,7 +785,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 		}
 		return nil
 	}
-	isXugu := m.isMySQLXugu()
+	isXugu := m.isXuguMigration()
 	if !slices.ContainsFunc(s.preflight.Tables, func(t *PartitionTableResult) bool {
 		return t.Plan != nil && !s.blocked[t.SourceTable]
 	}) {
@@ -703,7 +835,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 		}); ok {
 			extra, e := pr.PartitionIndexes(ctx, t.SourceTable)
 			if e != nil {
-				if m.isMySQLXugu() && m.stopMigrationTask(ctx, e) {
+				if m.isXuguMigration() && m.stopMigrationTask(ctx, e) {
 					return e
 				}
 				m.blockPartitionTable(t, e)
@@ -717,7 +849,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 			// index containing that column already fixes its original partition.
 			keys, expression = partitionKeyColumns(t.Plan.Target)
 		}
-		needsKeys := source.IsPGFamily(m.writer.DBType()) || m.writer.DBType() == "mysql" || m.isOraclePGSQLServer()
+		needsKeys := m.isPGXugu() || source.IsPGFamily(m.writer.DBType()) || m.writer.DBType() == "mysql" || m.isOraclePGSQLServer()
 		for _, idx := range all {
 			if idx.TableName != t.SourceTable || (!idx.IsPrimary && !idx.IsUnique) {
 				continue
@@ -872,6 +1004,21 @@ func (m *Migrator) recheckPartitionSource(ctx context.Context, table string) err
 			if err := verifyPartitionKeySourceChecks(ctx, m.reader, table, t.Plan); err != nil {
 				return err
 			}
+			if m.isPGXugu() && t.Plan != nil {
+				info, err := partitionSourceReader(m.reader).GetTableDDLInfo(ctx, table)
+				if err != nil {
+					return err
+				}
+				for _, key := range t.Plan.KeyColumns {
+					matches := info != nil && slices.ContainsFunc(info.Columns, func(c source.ColumnInfo) bool {
+						typ, err := typemap.PGToXugu(c)
+						return err == nil && m.objName(c.Name) == key.Column && typ == key.DataType && c.IsNullable == key.Nullable
+					})
+					if !matches {
+						return fmt.Errorf("分区键 %s 的源类型或可空性已变化", key.Column)
+					}
+				}
+			}
 			if partitionNeedsColumnProof(t.Source) || m.isOscarMySQL() || m.isMySQLXugu() {
 				// Interval and exact KEY expression proofs depend on the full
 				// key domain and nullability, beyond the partition catalog.
@@ -910,7 +1057,7 @@ func partitionNeedsColumnProof(spec *source.PartitionSpec) bool {
 }
 
 func verifyPartitionKeySourceChecks(ctx context.Context, r source.Reader, table string, plan *partition.Plan) error {
-	if plan == nil || len(plan.KeyColumns) == 0 || strings.HasPrefix(plan.Rule, "mysql-xugu-native-partitions") {
+	if plan == nil || len(plan.KeyColumns) == 0 || partition.IsXuguNativePlan(plan) {
 		return nil
 	}
 	oscar := strings.Contains(plan.Rule, "oscar-mysql-exact-key-domain")
@@ -967,6 +1114,27 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		m.stopMigrationTask(ctx, e)
 		return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", e)}
 	}
+	if (m.hasDamengDataNumbers(table) || m.isPGXugu()) && m.cfg.Content == "data_only" {
+		counts, err := inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
+		if err != nil {
+			m.stopMigrationTask(ctx, err)
+			return dataCheckError{rowCountError, fmt.Errorf("复核目标分区追加前行数: %w", err)}
+		}
+		for _, mapping := range t.Plan.Mapping {
+			current, found := partitionRowCount(counts, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+			baseline, frozen := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+			if !found || !frozen || current != baseline {
+				return dataCheckError{verificationError, fmt.Errorf("目标分区 %s 追加前行数已变化或无法核对", mapping.TargetName)}
+			}
+		}
+	}
+	if m.isPGXugu() {
+		if err := m.copyPGXuguTable(ctx, table); err != nil {
+			return err
+		}
+		t.dataExecuted = true
+		return nil
+	}
 	batch := m.copyPageSize()
 	if batch <= 0 {
 		batch = 20000
@@ -976,6 +1144,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		return fmt.Errorf("源库缺少分区固定游标读取能力")
 	}
 	page := 0
+	var committed int64
 	e = reader.StreamPartitionRows(ctx, table, batch, func(cols, types []string, rows [][]interface{}) error {
 		page++
 		mapped := make([]string, len(cols))
@@ -983,14 +1152,23 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 			mapped[i] = m.targetColumn(table, c)
 		}
 		err := m.writer.CopyData(ctx, t.TargetTable, mapped, types, rows)
-		if err != nil && m.isMySQLXugu() {
+		if err != nil && m.isXuguMigration() {
 			return fmt.Errorf("表 %s 第 %d 批写入失败: %w", table, page, err)
+		}
+		if err != nil && m.hasDamengDataNumbers(table) {
+			return fmt.Errorf("表 %s 已提交 %d 行，第 %d 批写入失败: %w", table, committed, page, err)
+		}
+		if err == nil {
+			committed += int64(len(rows))
 		}
 		return err
 	})
 	if e != nil {
 		m.stopMigrationTask(ctx, e)
 		return e
+	}
+	if m.hasDamengDataNumbers(table) {
+		m.dmPlans[table].numberCommitted = committed
 	}
 	t.dataExecuted = true
 	return nil
@@ -1089,6 +1267,12 @@ func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTable
 			check.mismatch = fmt.Sprintf("分区 %s 行数不一致: 源=%d 目标增量=%d", mapping.SourceName, src, increment)
 		}
 	}
+	if p := m.dmPlans[t.SourceTable]; p != nil && len(p.numbers) != 0 && check.mismatch == "" && p.numberCommitted != check.count.Src {
+		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, p.numberCommitted, check.count.Dst)
+	}
+	if m.isPGXugu() && check.mismatch == "" && t.committed != check.count.Src {
+		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, t.committed, check.count.Dst)
+	}
 	check.count.Match = check.mismatch == ""
 	return check
 }
@@ -1098,10 +1282,17 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 	if s == nil || m.isDamengNative() {
 		return
 	}
-	if !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
+	if !m.isPGXugu() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
 		return
 	}
 	report.PartitionMigration = s.preflight
+	if m.isPGXugu() {
+		for _, issue := range s.preflight.Issues {
+			if issue.Severity == "warning" {
+				report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: issue.Object.Name, Reason: issue.Reason, Count: 1})
+			}
+		}
+	}
 	if s.preflight.FatalError != "" {
 		report.Tables.Total++
 		report.Tables.Failed++
@@ -1115,7 +1306,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 			}
 			report.Tables.Total++
 			report.Tables.Failed++
-			result := ObjectResult{Name: t.SourceTable, Stage: "preflight", Error: t.Error}
+			result := ObjectResult{Name: t.SourceTable, Stage: "preflight", Error: t.Error, SourceDDL: t.sourceDefinition}
 			if m.isOscarDameng() || m.isMySQLXugu() {
 				if t.Source != nil {
 					result.SourceDDL = t.Source.SourceDDL
@@ -1124,7 +1315,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 					result.SourceDDL = m.oscarSourceTableDDL(ctx, t.SourceTable)
 				}
 			}
-			if t.Plan != nil && m.isMySQLXugu() {
+			if t.Plan != nil && m.isXuguMigration() {
 				var statements []string
 				for _, stmt := range t.Plan.Statements {
 					statements = append(statements, stmt.SQL)

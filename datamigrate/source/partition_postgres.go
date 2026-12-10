@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dbgold/datamigrate/sqlsyntax"
+	"github.com/lib/pq"
 )
 
 func (r *PostgresReader) partitionProfile(ctx context.Context) error {
@@ -255,7 +256,36 @@ func (r *PostgresReader) PartitionRoots(ctx context.Context) (map[string]string,
 		return result, nil
 	}
 	query := `WITH RECURSIVE roots AS (SELECT c.oid,c.relname root,c.oid node FROM ` + r.qcat("pg_class") + ` c JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='p' AND NOT c.relispartition UNION ALL SELECT roots.oid,roots.root,h.inhrelid FROM roots JOIN ` + r.qcat("pg_inherits") + ` h ON h.inhparent=roots.node) SELECT ns.nspname,c.relname,roots.root FROM roots JOIN ` + r.qcat("pg_class") + ` c ON c.oid=roots.node JOIN ` + r.qcat("pg_namespace") + ` ns ON ns.oid=c.relnamespace WHERE roots.node<>roots.oid ORDER BY roots.root,ns.nspname,c.relname`
-	rows, err := r.db.QueryContext(ctx, query, r.schema)
+	return r.pgReadPartitionRoots(ctx, query, r.schema)
+}
+
+// PartitionRootsForTables walks upward from the requested physical candidates.
+// OpenGauss native partitions are catalog entries of a root, not standalone
+// pg_class tables, and need no physical-relation map.
+func (r *PostgresReader) PartitionRootsForTables(ctx context.Context, tables []string) (map[string]string, error) {
+	if len(tables) == 0 {
+		return map[string]string{}, nil
+	}
+	if err := r.partitionProfile(ctx); err != nil {
+		return nil, err
+	}
+	if !r.profile.Fields["pg_class.relispartition"] {
+		return map[string]string{}, nil
+	}
+	relation, namespace, inherits := r.qcat("pg_class"), r.qcat("pg_namespace"), r.qcat("pg_inherits")
+	query := `WITH RECURSIVE ancestors(leaf_schema, leaf_name, node, is_partition) AS (
+ SELECT n.nspname,c.relname,c.oid,c.relispartition FROM ` + relation + ` c JOIN ` + namespace + ` n ON n.oid=c.relnamespace
+ WHERE c.relispartition AND ((n.nspname=$1 AND c.relname::text=ANY($2::text[])) OR (n.nspname || '.' || c.relname)=ANY($2::text[]))
+ UNION ALL SELECT a.leaf_schema,a.leaf_name,p.oid,p.relispartition FROM ancestors a
+ JOIN ` + inherits + ` h ON h.inhrelid=a.node JOIN ` + relation + ` p ON p.oid=h.inhparent WHERE a.is_partition
+ ) SELECT a.leaf_schema,a.leaf_name,CASE WHEN n.nspname=$1 THEN p.relname::text ELSE n.nspname || '.' || p.relname END
+ FROM ancestors a JOIN ` + relation + ` p ON p.oid=a.node JOIN ` + namespace + ` n ON n.oid=p.relnamespace WHERE NOT a.is_partition`
+	return r.pgReadPartitionRoots(ctx, query, r.schema, pq.Array(tables))
+}
+
+func (r *PostgresReader) pgReadPartitionRoots(ctx context.Context, query string, args ...any) (map[string]string, error) {
+	result := map[string]string{}
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

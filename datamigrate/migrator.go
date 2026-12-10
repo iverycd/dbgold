@@ -258,7 +258,7 @@ func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Confi
 		}
 	}
 	_, nativeXugu := writer.(*target.XuguWriter)
-	if (cfg.TargetDBType == "xugu" || nativeXugu) && reader.DBType() == "mysql" {
+	if (cfg.TargetDBType == "xugu" || nativeXugu) && (reader.DBType() == "mysql" || source.IsPGFamily(reader.DBType())) {
 		cfg.TargetDBType, cfg.ChangeOwner, cfg.Distributed = "xugu", false, false
 		if w, ok := writer.(interface{ EffectiveSchema() string }); ok && cfg.TargetSchema == "" {
 			cfg.TargetSchema = w.EffectiveSchema()
@@ -324,6 +324,8 @@ func (m *Migrator) stripViewSchemas(def string) string {
 
 // Run 执行完整的三阶段迁移，返回 MigrationReport；结束时不关闭 job.LogCh（由调用方关闭）
 func (m *Migrator) Run(ctx context.Context) MigrationReport {
+	originalReader := m.reader
+	defer func() { m.reader = originalReader }()
 	m.resetViewMigrationState()
 	if m.reader.DBType() == "mysql" {
 		m.mysqlForeignKeyCache = &mysqlForeignKeyRunCache{}
@@ -367,8 +369,12 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	}
 	defer func() { m.preparationStartedAt = time.Time{} }()
 
-	if m.isOracleDameng() {
+	if m.isOracleDameng() || m.isOscarDameng() {
 		m.dmPlans = nil
+		if writer, ok := m.writer.(damengDataNumberWriter); ok {
+			writer.ConfigureDamengDataNumbers(nil)
+			defer writer.ConfigureDamengDataNumbers(nil)
+		}
 	}
 	var cross *CrossPreflight
 	if m.isCrossMigration() {
@@ -446,11 +452,11 @@ func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
 		m.log.Info("正在生成迁移计划…")
 	}
 	if !(m.isOraclePGSQLServer() || m.isCrossOracle()) || len(m.cfg.ViewNames) == 0 {
-		if m.isMySQLXugu() && !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 {
-			if !m.checkMySQLXuguMigration(ctx) {
+		if m.isXuguMigration() && !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 {
+			if !m.checkXuguMigration(ctx) {
 				return newMigrationReport()
 			}
-			if !m.prepareMySQLXuguPageSize(ctx) {
+			if !m.prepareXuguPageSize(ctx) {
 				return newMigrationReport()
 			}
 		} else if p := m.preparePartitionsForRun(ctx); p.FatalError != "" || !p.CanStart && len(p.Tables) > 0 && !m.isOscarMySQL() && !m.isOscarDameng() {
@@ -578,8 +584,8 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 	}
 
 	tablesFailed := m.prepareDamengColumns(ctx, tables, &report)
-	if m.isMySQLXugu() {
-		m.prepareMySQLXuguRun(ctx, tables, &report)
+	if m.isXuguMigration() {
+		m.prepareXuguRun(ctx, tables, &report)
 		if ctx.Err() != nil {
 			return report
 		}
@@ -626,6 +632,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		report.Tables.Total = len(tables)
 		return report
 	}
+	if m.canPlanDamengDataNumbers() && !m.preflightDamengDataNumberValues(ctx, tables, tablesFailed, &report) {
+		return report
+	}
 	if m.cfg.Content == "data_only" || m.cfg.objectMode() {
 		for _, table := range tables {
 			if !tablesFailed[table] {
@@ -647,6 +656,11 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				m.blockMigrationTable(table, "preflight", err)
 			}
 		}
+	}
+	if m.canPlanDamengDataNumbers() && len(tables) > 0 && len(tablesFailed) == len(tables) {
+		report.Tables.Total = len(tables)
+		m.log.Error("本次预检后没有可迁移的表")
+		return report
 	}
 	if m.cfg.Content == "data_only" && !m.cfg.objectMode() {
 		if !m.preflightMySQLPGSpatialData(ctx, tables, &report, tablesFailed) {
@@ -751,7 +765,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				schemaOrder = orderSelectedTableDrops(tables, fks)
 			}
 		}
-		if m.isMySQLXugu() {
+		if m.isPGXugu() && !m.cfg.skipTargetConstraintChecks() {
+			schemaOrder = m.partitionState.pgXuguOrder
+		} else if m.isMySQLXugu() {
 			schemaOrder = m.prepareMySQLXuguRebuild(ctx, schemaOrder, preparedText, &report)
 			defer func() { m.restoreMySQLXuguViews(ctx, &report) }()
 		} else if !m.protectRetainedMigrationTables(ctx, tables, &report) {
@@ -789,7 +805,15 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				tablesFailed[table] = true
 				continue
 			}
-			if err := m.repairTable(ctx, table, stmts); err != nil {
+			err := m.repairTable(ctx, table, stmts)
+			if err == nil && m.isPGXugu() {
+				if verifier, ok := m.writer.(interface {
+					VerifyPGXuguIdentityKey(context.Context, string) error
+				}); ok {
+					err = verifier.VerifyPGXuguIdentityKey(ctx, m.objName(table))
+				}
+			}
+			if err != nil {
 				if m.stopOracleDamengTask(ctx, err) {
 					return report
 				}
@@ -807,7 +831,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					result.SourceDDL = m.oscarSourceTableDDL(ctx, table)
 				}
 				report.Tables.Items = append(report.Tables.Items, result)
-				if !m.isMySQLXugu() && !m.protectRetainedMigrationTables(ctx, tables, &report, completed) {
+				if !m.isXuguMigration() && !m.protectRetainedMigrationTables(ctx, tables, &report, completed) {
 					return report
 				}
 				continue
@@ -846,8 +870,16 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		var mu sync.Mutex
 		dataFailed := map[string]bool{}
 
+		order := tables
+		var waitBefore map[string]bool
+		if m.isPGXugu() && skipSchema && m.partitionState.pgSnapshot != nil {
+			order, waitBefore = pgXuguAppendOrder(tables, m.partitionState.pgSnapshot)
+		}
 	dataLoop:
-		for _, table := range tables {
+		for _, table := range order {
+			if waitBefore[table] {
+				wg.Wait()
+			}
 			if tablesFailed[table] {
 				continue
 			}
@@ -881,7 +913,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					firstErr := err.Error()
 					report.Data.Failed++
 					item := objectResultForError(tbl, "", err)
-					if m.isMySQLXugu() {
+					if m.isXuguMigration() {
 						item = m.xuguCopyFailure(ctx, tbl, err)
 					}
 					if m.isMySQLDameng() && copyIssueKind(err) == copyError {
@@ -987,26 +1019,42 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					return
 				}
 				rc := TableRowCount{Table: dstTable}
+				var detail string
 				if srcErr == nil && dstErr == nil {
 					rc.Src = srcCount
 					rc.Dst = dstCount
 					if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
 						rc.Dst -= m.oscarAppendCounts[tbl]
-					} else if m.isMySQLXugu() && skipSchema {
+					} else if m.isOracleDameng() && m.hasDamengDataNumbers(tbl) {
+						rc.Dst -= m.dmPlans[tbl].numberBaseline
+					} else if m.isXuguMigration() && skipSchema {
 						rc.Dst -= m.xuguAppendCounts[tbl]
 					}
 					rc.Match = rc.Src == rc.Dst
+					if m.isPGXugu() && m.partitionState.tables[tbl].committed != rc.Src {
+						rc.Match = false
+						detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d", rc.Src, m.partitionState.tables[tbl].committed, rc.Dst)
+					}
+					if m.hasDamengDataNumbers(tbl) {
+						if committed := m.dmPlans[tbl].numberCommitted; committed != rc.Src {
+							rc.Match = false
+							detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d", rc.Src, committed, rc.Dst)
+						}
+					}
 					if !rc.Match {
-						m.log.Warnf("行数不一致 [%s]: 源=%d 目标=%d", tbl, srcCount, dstCount)
+						if detail == "" {
+							detail = fmt.Sprintf("源=%d 目标=%d", rc.Src, rc.Dst)
+						}
+						m.log.Warnf("行数不一致 [%s] %s", tbl, detail)
 					} else {
-						m.log.Dataf("行数校验 [%s]: 源=%d 目标=%d ... OK", tbl, srcCount, dstCount)
+						m.log.Dataf("行数校验 [%s]: 源=%d 目标=%d ... OK", tbl, rc.Src, rc.Dst)
 					}
 				} else if srcErr != nil {
 					m.log.Errorf("读取源表行数失败 [%s]: %v", tbl, srcErr)
 				} else {
 					m.log.Errorf("读取目标表行数失败 [%s]: %v", tbl, dstErr)
 				}
-				rowCounts[idx] = countResult{count: rc, err: countReadError(srcErr, dstErr)}
+				rowCounts[idx] = countResult{count: rc, err: countReadError(srcErr, dstErr), detail: detail}
 			}(i, table)
 		}
 		rcWg.Wait()
@@ -1088,11 +1136,17 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	if m.hasPartitionPlan(table) {
 		return m.migratePartitionData(ctx, table)
 	}
+	if m.isPGXugu() {
+		return m.copyPGXuguTable(ctx, table)
+	}
 	if m.isOscarMySQL() {
 		return m.migrateOscarMySQLTable(ctx, table)
 	}
 	if m.isOscarDameng() {
 		return m.migrateOscarDamengTable(ctx, table)
+	}
+	if m.isOracleDameng() && m.hasDamengDataNumbers(table) {
+		return m.migrateOracleDamengNumberTable(ctx, table)
 	}
 	if m.isCrossMigration() {
 		if reader, ok := m.reader.(interface {
@@ -1421,7 +1475,12 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					m.log.Errorf("创建主键失败 [%s]: %v", pkName, err)
 					report.PrimaryKeys.Failed++
-					report.PrimaryKeys.Items = append(report.PrimaryKeys.Items, objectResultForError(pkName, ddl, err))
+					result := objectResultForError(pkName, ddl, err)
+					if m.isPGXugu() {
+						result.SourceDDL = pk.Definition
+						result.Table = pk.TableName
+					}
+					report.PrimaryKeys.Items = append(report.PrimaryKeys.Items, result)
 				} else {
 					m.log.Indexf("创建主键 %s ... OK", pkName)
 					report.PrimaryKeys.Success++
@@ -1430,7 +1489,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 		}
 	}
 
-	if want("sequences") && !m.isMySQLXugu() {
+	if want("sequences") && !m.isXuguMigration() {
 		seqs, err := m.reader.GetSequences(ctx)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
@@ -1508,7 +1567,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				}
 			}
 			report.Indexes.Total = len(filtered)
-			if m.isMySQLDameng() || m.isMySQLXugu() {
+			if m.isMySQLDameng() || m.isXuguMigration() {
 				// Create UNIQUE indexes first. An ordinary index on the same
 				// keys can block a later UNIQUE index in Dameng and Xugu.
 				slices.SortStableFunc(filtered, func(a, b source.IndexInfo) int {
@@ -1579,6 +1638,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					if idxCopy.PGUniqueConstraint && target.IsPGUniqueConstraintViolation(err) {
 						result.Suggestion = fmt.Sprintf("请检查目标表中 %s 两列组合是否重复。", strings.Join(idxCopy.Columns, "、"))
 					}
+					if m.isPGXugu() {
+						result.SourceDDL = idx.Definition
+					}
 					if stage == "unsupported" {
 						result.Suggestion = "请根据源端定义手工适配目标库后创建索引。"
 						if reader, ok := m.reader.(interface {
@@ -1622,7 +1684,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	// 外键:
 	// - 非对象模式:沿用原逻辑,include 模式跳过(引用表可能不在迁移范围内)
 	// - 对象模式:用户明确要求迁外键(want),引用表视为已存在,不受 include 限制
-	migrateFK := want("foreign_keys") && (m.cfg.objectMode() || m.cfg.Mode != "include" || m.isSQLServerDameng() || m.isOracleDameng() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng() || m.isMySQLXugu())
+	migrateFK := want("foreign_keys") && (m.cfg.objectMode() || m.cfg.Mode != "include" || m.isSQLServerDameng() || m.isOracleDameng() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng() || m.isXuguMigration())
 	if migrateFK {
 		fks, err := m.migrationForeignKeys(ctx)
 		if err != nil {
@@ -1637,8 +1699,8 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				if m.oracleMySQL != nil && !m.oracleMySQLForeignKeyInScope(fk) {
 					continue
 				}
-				if m.isMySQLXugu() && !m.cfg.objectMode() {
-					if (m.cfg.Mode == "include" && !selectedSet[fk.RefTable]) || m.crossExcluded("foreign_key", fk.TableName, fk.ConstraintName) {
+				if m.isXuguMigration() && !m.cfg.objectMode() {
+					if (m.isMySQLXugu() && m.cfg.Mode == "include" && !selectedSet[fk.RefTable]) || m.crossExcluded("foreign_key", fk.TableName, fk.ConstraintName) {
 						continue
 					}
 				}
@@ -1674,9 +1736,12 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				if m.isOscarDameng() {
 					fk = m.checkOscarDamengForeignKey(fk)
 				}
-				if (m.isMySQLXugu() || m.isOracleDameng() || m.isOscarMySQL() || m.isOscarDameng()) && fk.Unsupported != "" {
+				if (m.isXuguMigration() || m.isOracleDameng() || m.isOscarMySQL() || m.isOscarDameng()) && fk.Unsupported != "" {
 					report.Constraints.Failed++
 					result := objectResultForError(fk.ConstraintName, "", fmt.Errorf("%s", fk.Unsupported))
+					if m.isPGXugu() && fk.PG != nil {
+						result.Stage, result.Table, result.SourceDDL = "unsupported", fk.TableName, fk.PG.Definition
+					}
 					if m.isOscarDameng() {
 						result.Stage, result.Table = "unsupported", fk.TableName
 						result.SourceDDL = m.oscarSourceTableDDL(ctx, fk.TableName)
@@ -1712,11 +1777,15 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					m.log.Errorf("创建外键失败 [%s]: %v", fkCopy.ConstraintName, err)
 					report.Constraints.Failed++
-					report.Constraints.Items = append(report.Constraints.Items, (ObjectResult{
+					result := (ObjectResult{
 						Name:  fkCopy.ConstraintName,
 						DDL:   ddl,
 						Error: err.Error(),
-					}).withDriverError(err))
+					}).withDriverError(err)
+					if m.isPGXugu() && fk.PG != nil {
+						result.Table, result.SourceDDL = fk.TableName, fk.PG.Definition
+					}
+					report.Constraints.Items = append(report.Constraints.Items, result)
 				} else {
 					m.log.Indexf("创建外键 %s ... OK", fkCopy.ConstraintName)
 					report.Constraints.Success++
@@ -1726,7 +1795,10 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	}
 
 	// 视图:对象模式不处理(不在对象迁移范围内);非对象模式沿用原逻辑,include 模式跳过
-	if !m.cfg.objectMode() && m.cfg.Mode != "include" {
+	if m.isPGXugu() && want("check_constraints") {
+		m.createPGXuguChecks(ctx, report, tableSet)
+	}
+	if !m.cfg.objectMode() && m.cfg.Mode != "include" && !m.isPGXugu() {
 		views, err := m.readViews(ctx)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
@@ -1824,6 +1896,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 
 // prepareView applies target dialect and schema settings once for migration and repair.
 func (m *Migrator) prepareView(ctx context.Context, v source.ViewInfo) (source.ViewInfo, error) {
+	if m.isPGXugu() {
+		return m.preparePGXuguView(ctx, v)
+	}
 	if m.reader.DBType() == "mysql" && (m.writer.DBType() == "mysql" || m.writer.DBType() == "dameng" || m.writer.DBType() == "xugu") {
 		return m.prepareMySQLView(ctx, v)
 	}
@@ -1881,6 +1956,11 @@ func (m *Migrator) createOneView(ctx context.Context, v source.ViewInfo) (string
 // MigrateViews 按名称批量创建视图,返回每个视图的结果(复用 createOneView)。
 // viewNames 以源库原始大小写匹配 ViewInfo.ViewName。
 func (m *Migrator) MigrateViews(ctx context.Context, viewNames []string) []ObjectResult {
+	if m.isPGXugu() {
+		saved := m.cfg.ViewNames
+		m.cfg.ViewNames = viewNames
+		defer func() { m.cfg.ViewNames = saved }()
+	}
 	m.compatibilityFunctions = nil
 	if len(viewNames) == 0 {
 		return []ObjectResult{{Name: "视图范围", Error: "必须选择视图"}}

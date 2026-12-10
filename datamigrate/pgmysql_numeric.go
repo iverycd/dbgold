@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"dbgold/datamigrate/source"
@@ -19,6 +20,45 @@ type PGMySQLNumericOverride struct {
 	Type      string `json:"type"`
 	Precision int64  `json:"precision,omitempty"`
 	Scale     int64  `json:"scale,omitempty"`
+}
+
+func canonicalPGMySQLNumericOverride(override PGMySQLNumericOverride) string {
+	typ := strings.ToUpper(strings.TrimSpace(override.Type))
+	if typ == "DECIMAL" {
+		return fmt.Sprintf("DECIMAL(%d,%d)", override.Precision, override.Scale)
+	}
+	return typ
+}
+
+func pgMySQLExactNumericType(typ string) bool {
+	base, _, _ := strings.Cut(typ, "(")
+	return base == "INT" || base == "INTEGER" || base == "BIGINT" || base == "DECIMAL" || base == "NUMERIC"
+}
+
+func parsePGMySQLNumericType(table, column, typ string) (PGMySQLNumericOverride, error) {
+	o := PGMySQLNumericOverride{Table: table, Column: column, Type: typ}
+	switch typ {
+	case "INTEGER":
+		o.Type = "INT"
+	case "INT", "BIGINT":
+	default:
+		base, raw, ok := strings.Cut(typ, "(")
+		if !ok || base != "DECIMAL" && base != "NUMERIC" {
+			return o, fmt.Errorf("PG 数值列 %s 请选择 INT、BIGINT 或精确 DECIMAL(精度,小数位)", column)
+		}
+		p, s, _ := strings.Cut(strings.TrimSuffix(raw, ")"), ",")
+		if s == "" {
+			s = "0"
+		}
+		var e1, e2 error
+		o.Precision, e1 = strconv.ParseInt(p, 10, 64)
+		o.Scale, e2 = strconv.ParseInt(s, 10, 64)
+		o.Type = "DECIMAL"
+		if !strings.HasSuffix(raw, ")") || e1 != nil || e2 != nil {
+			return o, fmt.Errorf("PG 数值列 %s 的 DECIMAL 精度无效", column)
+		}
+	}
+	return o, ValidatePGMySQLNumericOverrides([]PGMySQLNumericOverride{o})
 }
 
 func ValidatePGMySQLNumericOverrides(overrides []PGMySQLNumericOverride) error {
@@ -69,6 +109,24 @@ func pgMySQLNumericColumn(c source.ColumnInfo) bool {
 	return strings.EqualFold(c.DataType, "numeric") || strings.EqualFold(c.DataType, "decimal")
 }
 
+func pgMySQLUnboundedNumeric(c source.ColumnInfo) bool {
+	return pgMySQLNumericColumn(c) && c.Precision == 0 && c.Scale == 0
+}
+
+func pgMySQLUnboundNumericKey(t source.PGTable, keys []string) bool {
+	return slices.ContainsFunc(t.Info.Columns, func(c source.ColumnInfo) bool {
+		return pgMySQLUnboundedNumeric(c) && c.PGMySQLNumericType == "" && slices.Contains(keys, c.Name)
+	})
+}
+
+func (o PGMySQLNumericOverride) apply(c source.ColumnInfo) source.ColumnInfo {
+	c.PGMySQLNumericType = o.Type
+	if o.Type == "DECIMAL" {
+		c.Precision, c.Scale = o.Precision, o.Scale
+	}
+	return c
+}
+
 // View SQL resolves names and expressions using source metadata. Its dependent
 // tables join the plan only after compilation for comparison with the target.
 func (m *Migrator) planPGMySQLViewNumericColumns(p *PGMySQLPreflight, tables map[string]source.PGTable) error {
@@ -99,21 +157,12 @@ func planPGMySQLNumericColumn(p *PGMySQLPreflight, ref ObjectRef, c source.Colum
 	originalPrecision, originalScale := c.Precision, c.Scale
 	original := fmt.Sprintf("%s(%d,%d)", strings.ToLower(c.DataType), originalPrecision, originalScale)
 	unbounded := originalPrecision == 0 && originalScale == 0
-	if unbounded && override.Type != "" && override.Type != "INT" {
-		p.add(ref, fmt.Sprintf("列 %s: %s 统一映射为有符号 INT，显式 %s 映射与此规则冲突", c.Name, original, override.Type), true)
-		return c
-	}
 	if override.Type != "" {
-		c.PGMySQLNumericType = override.Type
-		if override.Type == "DECIMAL" {
-			c.Precision, c.Scale = override.Precision, override.Scale
-		}
+		c = override.apply(c)
 	}
 	if integer := typemap.PGMySQLNumericInteger(c); integer != "" {
 		reason := "按源定义的整数位数映射"
-		if unbounded {
-			reason = "无界数值列使用固定整数范围，目标范围收窄"
-		} else if override.Type != "" {
+		if override.Type != "" {
 			reason = "按指定映射"
 		}
 		limit := "-9223372036854775808..9223372036854775807"
@@ -164,6 +213,17 @@ func pgMySQLLegacyDecimal(c source.ColumnInfo, actual mysqlColumn) (source.Colum
 	return c, true
 }
 
+// Only bind signed exact types. Other actual types still go through the
+// planner's ordinary type-mismatch check.
+func pgMySQLExistingNumericColumn(table string, c source.ColumnInfo, actualType string) (source.ColumnInfo, bool) {
+	typ := strings.ToUpper(normalizedMySQLType(actualType))
+	o, err := parsePGMySQLNumericType(table, c.Name, typ)
+	if err != nil || canonicalPGMySQLNumericOverride(o) != typ {
+		return c, false
+	}
+	return o.apply(c), true
+}
+
 type pgMySQLNumericStreamReader interface {
 	StreamPGMySQLNumericRows(context.Context, string, []string, int, func([]string, []string, [][]any) error) error
 }
@@ -178,24 +238,30 @@ func pgMySQLNumericValidationColumns(columns []source.ColumnInfo) []source.Colum
 	return selected
 }
 
-func (m *Migrator) validatePGMySQLNumericRows(ctx context.Context, p *PGMySQLPreflight, stageLog *Logger) {
-	if p.globalError || p.viewOnly || p.objectOnly || m.cfg.Content == "schema_only" {
-		return
-	}
+func (m *Migrator) pgMySQLNumericBatchSize() int {
 	batch := m.cfg.PageSize
 	if batch <= 0 {
 		batch = 2000
 	}
-	batch = min(batch, 20000)
+	return min(batch, 20000)
+}
+
+func (m *Migrator) validatePGMySQLNumericRows(ctx context.Context, p *PGMySQLPreflight, stageLog *Logger, scanned map[string]bool) {
+	if p.globalError || p.viewOnly || p.objectOnly {
+		return
+	}
 	var finish func(error, []CompatibilityIssue)
 	var taskErr error
 	startIssues := len(p.Issues)
 	for _, t := range p.tables {
 		ref := tableRef(t.Info.TableName)
-		if p.objectBlocked(ref) {
+		if p.objectBlocked(ref) || scanned[ref.Name] {
 			continue
 		}
 		selected := pgMySQLNumericValidationColumns(t.Info.Columns)
+		if m.cfg.Content == "schema_only" {
+			selected = slices.DeleteFunc(selected, func(c source.ColumnInfo) bool { return c.PGMySQLNumericType == "" })
+		}
 		if len(selected) == 0 {
 			continue
 		}
@@ -204,7 +270,7 @@ func (m *Migrator) validatePGMySQLNumericRows(ctx context.Context, p *PGMySQLPre
 			p.CheckScope = "structure_and_numeric"
 			p.ScopeNote = strings.TrimSpace(p.ScopeNote + " 执行前逐值校验需转换的数值列。")
 		}
-		checked, err := checkPGMySQLNumericTable(ctx, m.reader, t.Info.TableName, pgPrimary(t), selected, batch)
+		checked, err := checkPGMySQLNumericTable(ctx, m.reader, t.Info.TableName, pgPrimary(t), selected, m.pgMySQLNumericBatchSize(), nil)
 		p.RowsChecked += checked
 		if err != nil {
 			if m.stopMigrationTask(ctx, err) || ctx.Err() != nil {
@@ -220,7 +286,7 @@ func (m *Migrator) validatePGMySQLNumericRows(ctx context.Context, p *PGMySQLPre
 	}
 }
 
-func checkPGMySQLNumericTable(ctx context.Context, r source.Reader, table string, primaryKey []string, selected []source.ColumnInfo, batch int) (int64, error) {
+func checkPGMySQLNumericTable(ctx context.Context, r source.Reader, table string, primaryKey []string, selected []source.ColumnInfo, batch int, infer map[string]*pgMySQLNumericRange) (int64, error) {
 	var checked int64
 	consume := func(names, _ []string, rows [][]any) error {
 		positions := make([]int, len(selected))
@@ -236,7 +302,14 @@ func checkPGMySQLNumericTable(ctx context.Context, r source.Reader, table string
 			}
 			checked++
 			for i, c := range selected {
-				if _, err := valueconv.PGMySQLValue(row[positions[i]], c); err != nil {
+				v := row[positions[i]]
+				var err error
+				if profile := infer[c.Name]; profile != nil && v != nil {
+					err = profile.observe(v)
+				} else {
+					_, err = valueconv.PGMySQLValue(v, c)
+				}
+				if err != nil {
 					return fmt.Errorf("列 %s 的数据不能无损迁移: %w", c.Name, err)
 				}
 			}
