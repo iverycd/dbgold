@@ -13,6 +13,7 @@ func (m *Migrator) resetViewMigrationState() {
 	m.repairs = nil
 	m.sqlServerSource = nil
 	m.compatibilityFunctions = nil
+	m.xuguRoutineInventory = nil
 	m.partitionState = nil
 	m.xuguPrepared, m.xuguAppendCounts = nil, nil
 	m.dmPlans, m.dmUsable, m.dmBlocked = nil, nil, nil
@@ -58,7 +59,7 @@ func (m *Migrator) RunSelectedViews(ctx context.Context) (MigrationReport, []Obj
 	if m.isPGMySQL() {
 		report = m.runPGMySQL(ctx)
 	} else {
-		results = m.MigrateViews(ctx, m.cfg.ViewNames)
+		results = m.migrateViews(ctx, m.cfg.ViewNames)
 		for _, result := range results {
 			report.Views.Total++
 			if result.Error != "" {

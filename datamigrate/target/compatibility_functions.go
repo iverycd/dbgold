@@ -60,22 +60,22 @@ type compatibilityInitializer interface {
 	EnsureCompatibilityFunctions(context.Context, CompatibilityRoutineNames) (*CompatibilityFunctionsReport, error)
 }
 
-func pgCompatibilityInitializer(w Writer) compatibilityInitializer {
-	if initializer, ok := w.(compatibilityInitializer); ok && source.IsPGFamily(w.DBType()) {
+func targetCompatibilityInitializer(w Writer) compatibilityInitializer {
+	if initializer, ok := w.(compatibilityInitializer); ok && (source.IsPGFamily(w.DBType()) || w.DBType() == "xugu") {
 		return initializer
 	}
 	return nil
 }
 
-// SupportsCompatibilityFunctions reports whether the writer can prepare PG-family routines.
+// SupportsCompatibilityFunctions reports whether the writer can prepare preset routines.
 func SupportsCompatibilityFunctions(w Writer) bool {
-	return pgCompatibilityInitializer(w) != nil
+	return targetCompatibilityInitializer(w) != nil
 }
 
 // EnsureCompatibilityFunctions initializes only built-ins matching a source
 // routine of the same kind and name.
 func EnsureCompatibilityFunctions(ctx context.Context, w Writer, names CompatibilityRoutineNames) (*CompatibilityFunctionsReport, error) {
-	if initializer := pgCompatibilityInitializer(w); initializer != nil {
+	if initializer := targetCompatibilityInitializer(w); initializer != nil {
 		return initializer.EnsureCompatibilityFunctions(ctx, names)
 	}
 	return nil, nil

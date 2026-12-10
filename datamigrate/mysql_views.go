@@ -193,7 +193,9 @@ func (r *mysqlViewRewriter) Enter(node ast.Node) (ast.Node, bool) {
 			r.mapQualifier(&n.WildCard.Schema, &n.WildCard.Table)
 		}
 	case *ast.FuncCallExpr:
-		r.relocate(&n.Schema)
+		if !r.xugu {
+			r.relocate(&n.Schema)
+		}
 	case *ast.Join:
 		if (r.dm || r.xugu) && n.Right != nil && n.Tp == ast.CrossJoin && n.On == nil && len(n.Using) == 0 && !n.NaturalJoin {
 			// TiDB restores a cartesian product as JOIN without ON. DM requires a condition.

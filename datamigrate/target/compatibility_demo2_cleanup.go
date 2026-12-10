@@ -50,6 +50,11 @@ func demo2ScopedRelations() string {
 }
 
 func demo2ClearAllPVIDDL(schema, catalog string, native bool) string {
+	tables, statements := demo2ClearAllPVIStatements()
+	return demo2CleanupDDL(schema, catalog, native, "clearallpvi", tables, statements)
+}
+
+func demo2ClearAllPVIStatements() ([]pgProcedureTable, []string) {
 	tables := []pgProcedureTable{
 		{"storage", "workflow_attachstorage", []string{"attachguid"}},
 		{"storageinfo", "workflow_attachstorageinfo", strings.Fields("attachstorageguid attachstorageinfogroupguid")},
@@ -64,7 +69,7 @@ func demo2ClearAllPVIDDL(schema, catalog string, native bool) string {
 		{"notification", "workflow_workitem_notify", nil},
 		{"pvi", "workflow_pvi", nil},
 	}
-	return demo2CleanupDDL(schema, catalog, native, "clearallpvi", tables, []string{
+	return tables, []string{
 		`DELETE FROM {{storage}} AS s WHERE s.{{storage.attachguid}} NOT IN
  (SELECT i.{{storageinfo.attachstorageguid}} FROM {{storageinfo}} AS i WHERE i.{{storageinfo.attachstorageinfogroupguid}} IN
   (SELECT m.{{template.template_asinfogroupguid}} FROM {{template}} AS m))`,
@@ -81,10 +86,15 @@ func demo2ClearAllPVIDDL(schema, catalog string, native bool) string {
 		"DELETE FROM {{workitem}}",
 		"DELETE FROM {{notification}}",
 		"DELETE FROM {{pvi}}",
-	})
+	}
 }
 
 func demo2ClearDirtyDataDDL(schema, catalog string, native bool) string {
+	tables, statements := demo2ClearDirtyDataStatements()
+	return demo2CleanupDDL(schema, catalog, native, "cleardirtydata", tables, statements)
+}
+
+func demo2ClearDirtyDataStatements() ([]pgProcedureTable, []string) {
 	tables := []pgProcedureTable{
 		{"process", "workflow_process", []string{"processguid"}},
 		{"version", "workflow_processversion", strings.Fields("processguid processversionguid")},
@@ -102,7 +112,7 @@ func demo2ClearDirtyDataDDL(schema, catalog string, native bool) string {
 		{"participant", "workflow_participator", strings.Fields("sourceguid processversionguid belongto")},
 	}
 	// Keep NOT IN predicates: NULL reference keys suppress deletion in the source.
-	return demo2CleanupDDL(schema, catalog, native, "cleardirtydata", tables, []string{
+	return tables, []string{
 		`DELETE FROM {{version}} AS v WHERE v.{{version.processguid}} NOT IN
  (SELECT p.{{process.processguid}} FROM {{process}} AS p)`,
 		`DELETE FROM {{material}} AS m WHERE m.{{material.processversionguid}} NOT IN
@@ -136,7 +146,7 @@ func demo2ClearDirtyDataDDL(schema, catalog string, native bool) string {
  (SELECT t.{{transition.transitionguid}} FROM {{transition}} AS t)`,
 		`DELETE FROM {{config}} AS c WHERE c.{{config.belongto}}='40' AND c.{{config.sourceguid}} NOT IN
  (SELECT m.{{material.materialguid}} FROM {{material}} AS m)`,
-		`DELETE FROM {{participant}} AS p WHERE p.{{participant.sourceguid}}::text='' OR p.{{participant.sourceguid}} IS NULL`,
+		`DELETE FROM {{participant}} AS p WHERE CAST(p.{{participant.sourceguid}} AS VARCHAR)='' OR p.{{participant.sourceguid}} IS NULL`,
 		`DELETE FROM {{participant}} AS p WHERE p.{{participant.processversionguid}} NOT IN
  (SELECT v.{{version.processversionguid}} FROM {{version}} AS v)`,
 		`DELETE FROM {{participant}} AS p WHERE p.{{participant.belongto}} IN ('30','35') AND p.{{participant.sourceguid}} NOT IN
@@ -149,7 +159,7 @@ func demo2ClearDirtyDataDDL(schema, catalog string, native bool) string {
 		`UPDATE {{participant}} AS p SET {{participant.processversionguid}}=
  (SELECT t.{{transition.processversionguid}} FROM {{transition}} AS t WHERE t.{{transition.transitionguid}}=p.{{participant.sourceguid}})
  WHERE p.{{participant.processversionguid}} IS NULL AND p.{{participant.belongto}} IN ('30','35')`,
-	})
+	}
 }
 
 func demo2DeleteReMailDDL(schema, catalog string, native bool) string {

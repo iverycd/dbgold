@@ -22,6 +22,18 @@ func (r *mysqlViewRewriter) xuguNode(node ast.Node) (ast.Node, bool) {
 			return &mysqlViewSQL{n, quoted}, true
 		}
 	case *ast.FuncCallExpr:
+		if name, ok := r.m.mySQLXuguViewFunctionName(r.ctx, n.Schema.O, n.FnName.O); ok {
+			args := make([]string, 0, len(n.Args))
+			for _, arg := range n.Args {
+				text, err := r.sql(arg)
+				if err != nil {
+					r.err = err
+					return node, false
+				}
+				args = append(args, text)
+			}
+			return &mysqlViewSQL{n, name + "(" + strings.Join(args, ", ") + ")"}, true
+		}
 		switch {
 		case n.Schema.O != "":
 			r.err = fmt.Errorf("虚谷视图不支持源函数 %s.%s", n.Schema.O, n.FnName.O)

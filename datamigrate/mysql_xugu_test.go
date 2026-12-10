@@ -168,6 +168,70 @@ func TestMySQLXuguViewRejectsOtherConvertForms(t *testing.T) {
 	}
 }
 
+type mysqlXuguRoutineTestReader struct {
+	*partialMigrationReader
+	functions      []string
+	functionReads  int
+	procedureReads int
+}
+
+func (r *mysqlXuguRoutineTestReader) ListFunctionNames(context.Context) ([]string, error) {
+	r.functionReads++
+	return r.functions, nil
+}
+
+func (r *mysqlXuguRoutineTestReader) ListProcedureNames(context.Context) ([]string, error) {
+	r.procedureReads++
+	return []string{"AutoMarkCount"}, nil
+}
+
+type mysqlXuguRoutineTestWriter struct {
+	*xuguRecordingWriter
+	inventory target.CompatibilityRoutineNames
+}
+
+func (w *mysqlXuguRoutineTestWriter) EnsureCompatibilityFunctions(_ context.Context, names target.CompatibilityRoutineNames) (*target.CompatibilityFunctionsReport, error) {
+	w.inventory = names
+	return &target.CompatibilityFunctionsReport{}, nil
+}
+
+func TestMySQLXuguSelectedViewsShareScopedRoutineInventoryWithRepair(t *testing.T) {
+	reader, writer, m := partialMigrationFixture("mysql", "xugu", "", false)
+	r := &mysqlXuguRoutineTestReader{partialMigrationReader: reader, functions: []string{"GeT_UuId"}}
+	w := &mysqlXuguRoutineTestWriter{xuguRecordingWriter: &xuguRecordingWriter{partialMigrationWriter: writer}}
+	m.reader, m.writer = r, w
+	m.dmSourceSchema = "Source"
+	m.cfg.TargetSchema = `Dst"Scope`
+	m.cfg.CaptureRepair = true
+	m.cfg.StripViewSchemas = []string{"External"}
+	r.views = []source.ViewInfo{
+		{ViewName: "Local", Definition: "SELECT `Get_UUID`()"},
+		{ViewName: "Selected", Definition: "SELECT IFNULL(`Source`.`Get_UUID`(), `Get_UUID`())"},
+		{ViewName: "External", Definition: "SELECT `External`.`Get_UUID`()"},
+	}
+	m.cfg.ViewNames = []string{"Selected", "External"}
+	report, results := m.RunSelectedViews(t.Context())
+	require.NotNil(t, report.CompatibilityFunctions)
+	require.Equal(t, 1, r.functionReads)
+	require.Equal(t, 1, r.procedureReads)
+	require.Equal(t, r.functions, w.inventory.Functions)
+	require.Equal(t, []string{"AutoMarkCount"}, w.inventory.Procedures)
+	require.Len(t, results, 2)
+	require.Equal(t, 1, report.Views.Success)
+	require.Equal(t, 1, report.Views.Failed)
+	require.Equal(t, "External", report.Views.Items[0].SourceName)
+	require.Len(t, w.views, 1)
+	require.Contains(t, w.views[0].Definition, `COALESCE("Dst""Scope"."get_uuid"(), "Dst""Scope"."get_uuid"())`)
+
+	r.functions = nil
+	results = m.MigrateViews(t.Context(), []string{"Selected"})
+	require.Equal(t, 2, r.functionReads)
+	require.Equal(t, 2, r.procedureReads)
+	require.Len(t, results, 1)
+	require.Contains(t, results[0].Error, "Get_UUID")
+	require.Len(t, w.views, 1)
+}
+
 type xuguCountFixture struct{ *partialMigrationReader }
 
 type xuguPartitionPreflightReader struct {

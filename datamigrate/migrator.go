@@ -105,6 +105,7 @@ type Migrator struct {
 	validationCopied       sync.Map
 	preparationStartedAt   time.Time
 	compatibilityFunctions *target.CompatibilityFunctionsReport
+	xuguRoutineInventory   *compatibilityRoutineInventory
 	mysqlPGTriggers        []preparedMySQLPGTrigger
 	mysqlPGTriggerError    error
 	mysqlPGSpatial         mysqlPGSpatialState
@@ -1956,6 +1957,14 @@ func (m *Migrator) createOneView(ctx context.Context, v source.ViewInfo) (string
 // MigrateViews 按名称批量创建视图,返回每个视图的结果(复用 createOneView)。
 // viewNames 以源库原始大小写匹配 ViewInfo.ViewName。
 func (m *Migrator) MigrateViews(ctx context.Context, viewNames []string) []ObjectResult {
+	if m.isMySQLXugu() {
+		m.resetViewMigrationState()
+		defer m.clearSourceTableDDLCache()
+	}
+	return m.migrateViews(ctx, viewNames)
+}
+
+func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []ObjectResult {
 	if m.isPGXugu() {
 		saved := m.cfg.ViewNames
 		m.cfg.ViewNames = viewNames
@@ -2062,35 +2071,21 @@ func (m *Migrator) prepareCompatibilityFunctions(ctx context.Context) error {
 		m.log.Warn("任务已取消")
 		return ctx.Err()
 	}
-	if !target.SupportsCompatibilityFunctions(m.writer) {
+	if (m.writer.DBType() == "xugu" && !m.isMySQLXugu()) || !target.SupportsCompatibilityFunctions(m.writer) {
 		return nil
 	}
-	var names target.CompatibilityRoutineNames
-	var functionDiscoveryErr, procedureDiscoveryErr error
-	names.Functions, functionDiscoveryErr = source.ListFunctionNames(ctx, m.reader)
+	inventory := m.readCompatibilityRoutineInventory(ctx)
 	if ctx.Err() != nil {
 		m.log.Warn("任务已取消")
 		return ctx.Err()
 	}
-	if reader, ok := m.reader.(interface {
-		ListProcedureNames(context.Context) ([]string, error)
-	}); ok {
-		names.Procedures, procedureDiscoveryErr = reader.ListProcedureNames(ctx)
-		if procedureDiscoveryErr != nil {
-			names.Procedures = nil
-		}
-		if ctx.Err() != nil {
-			m.log.Warn("任务已取消")
-			return ctx.Err()
-		}
-	}
-	report, err := target.EnsureCompatibilityFunctions(ctx, m.writer, names)
+	report, err := target.EnsureCompatibilityFunctions(ctx, m.writer, inventory.names)
 	for _, discovery := range []struct {
 		kind, label string
 		err         error
 	}{
-		{kind: "function", label: "源库函数列表", err: functionDiscoveryErr},
-		{kind: "procedure", label: "源库存储过程列表", err: procedureDiscoveryErr},
+		{kind: "function", label: "源库函数列表", err: inventory.functionErr},
+		{kind: "procedure", label: "源库存储过程列表", err: inventory.procedureErr},
 	} {
 		if discovery.err == nil {
 			continue
