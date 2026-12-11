@@ -129,7 +129,7 @@ function editor(initialProps) {
       return require(id)
     },
   }
-  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { editorHost, formatSQL, getExecutableSQL };`), context)
+  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { editorHost, formatSQL, getExecutableSQL, getQueryInput, insertIdentifier };`), context)
   context.exports.editorHost.value = {}
   lifecycle.mount()
   const runShortcut = key => view.state.facet(keymap).flat().find(binding => binding.key === key).run(view)
@@ -220,6 +220,23 @@ test('toolbar and execution shortcut both resolve the final statement after its 
       assert.equal(e.runShortcut('Mod-Enter'), true)
       assert.deepEqual(e.emitted.at(-1), ['execute', expected])
     }
+  } finally { scope.stop() }
+})
+
+test('session mode sends the full document and UTF-16 cursor or the exact selected text and source line', () => {
+  const scope = Vue.effectScope()
+  try {
+    const sql = "SELECT '🍊';\nSELECT * FROM sales"
+    const e = scope.run(() => editor({ modelValue: sql, dialect: 'postgres', executionMode: 'session' }))
+    const pos = sql.indexOf('sales')
+    e.view.dispatch({ selection: EditorSelection.cursor(pos) })
+    assert.deepEqual({ ...e.getQueryInput() }, { mode: 'current', sql, cursor: pos })
+    e.view.dispatch({ selection: EditorSelection.range(pos, pos + 5) })
+    assert.deepEqual({ ...e.getQueryInput() }, { mode: 'selection', sql: 'sales', lineOffset: 1 })
+    e.insertIdentifier('"app"."Orders"')
+    assert.equal(e.view.state.doc.toString(), sql.slice(0, pos) + '"app"."Orders"')
+    assert.equal(e.runShortcut('Mod-Enter'), true)
+    assert.deepEqual(e.emitted.at(-1), ['execute', ''])
   } finally { scope.stop() }
 })
 

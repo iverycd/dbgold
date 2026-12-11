@@ -3,13 +3,13 @@ package handler
 import (
 	"context"
 	"database/sql"
-	"dbgold/internal/pgschema"
 	"dbgold/middleware"
 	"dbgold/store"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,18 +31,6 @@ func SetQueryConfig(timeoutSeconds, maxRows int) {
 	}
 }
 
-type queryObject struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
-
-type queryColumn struct {
-	Name       string `json:"name"`
-	DataType   string `json:"data_type"`
-	Nullable   bool   `json:"nullable"`
-	PrimaryKey bool   `json:"primary_key"`
-}
-
 type executeQueryRequest struct {
 	ConnectionID     uint   `json:"connection_id" binding:"required"`
 	Namespace        string `json:"namespace"`
@@ -62,7 +50,7 @@ func ownedQueryConnection(c *gin.Context, id uint) (*store.Connection, bool) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
 		return nil, false
 	}
-	if conn.DBType != "mysql" && conn.DBType != "postgres" && conn.DBType != "gaussdb" && conn.DBType != "vastbase" && conn.DBType != "gbase" {
+	if _, supported := queryEngineCapabilities(conn.DBType); !supported {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("查询中心暂不支持 %s", conn.DBType)})
 		return nil, false
 	}
@@ -76,159 +64,6 @@ func queryConnectionFromParam(c *gin.Context) (*store.Connection, bool) {
 		return nil, false
 	}
 	return ownedQueryConnection(c, uint(id))
-}
-
-func openQueryDB(conn *store.Connection) (*sql.DB, error) {
-	driverName := "postgres"
-	if conn.DBType == "mysql" {
-		driverName = "mysql"
-	}
-	if conn.DBType == "gaussdb" {
-		driverName = "opengauss"
-	}
-	return sql.Open(driverName, buildDSN(conn))
-}
-
-func ListQueryNamespaces(c *gin.Context) {
-	conn, ok := queryConnectionFromParam(c)
-	if !ok {
-		return
-	}
-	db, err := openQueryDB(conn)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-	defer db.Close()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), queryTimeout)
-	defer cancel()
-	var rows *sql.Rows
-	if conn.DBType == "mysql" {
-		rows, err = db.QueryContext(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
-			WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME`)
-	} else {
-		rows, err = db.QueryContext(ctx, `SELECT nspname FROM pg_namespace
-			WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg_%' ORDER BY nspname`)
-	}
-	if err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	defer rows.Close()
-	list := make([]string, 0)
-	for rows.Next() {
-		var name string
-		if rows.Scan(&name) == nil {
-			if conn.DBType != "mysql" && pgschema.IsHidden(name) {
-				continue
-			}
-			list = append(list, name)
-		}
-	}
-	if err = rows.Err(); err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, list)
-}
-
-func ListQueryObjects(c *gin.Context) {
-	conn, ok := queryConnectionFromParam(c)
-	if !ok {
-		return
-	}
-	namespace := strings.TrimSpace(c.Query("namespace"))
-	if namespace == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace is required"})
-		return
-	}
-	db, err := openQueryDB(conn)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-	defer db.Close()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), queryTimeout)
-	defer cancel()
-	var rows *sql.Rows
-	if conn.DBType == "mysql" {
-		rows, err = db.QueryContext(ctx, `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES
-			WHERE TABLE_SCHEMA = ? ORDER BY TABLE_TYPE, TABLE_NAME`, namespace)
-	} else {
-		rows, err = db.QueryContext(ctx, `SELECT table_name, table_type FROM information_schema.tables
-			WHERE table_schema = $1 ORDER BY table_type, table_name`, namespace)
-	}
-	if err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	defer rows.Close()
-	objects := make([]queryObject, 0)
-	for rows.Next() {
-		var name, objectType string
-		if rows.Scan(&name, &objectType) == nil {
-			typ := "table"
-			if strings.Contains(strings.ToUpper(objectType), "VIEW") {
-				typ = "view"
-			}
-			objects = append(objects, queryObject{Name: name, Type: typ})
-		}
-	}
-	if err = rows.Err(); err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, objects)
-}
-
-func ListQueryColumns(c *gin.Context) {
-	conn, ok := queryConnectionFromParam(c)
-	if !ok {
-		return
-	}
-	namespace, objectName := strings.TrimSpace(c.Query("namespace")), strings.TrimSpace(c.Query("object"))
-	if namespace == "" || objectName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace and object are required"})
-		return
-	}
-	db, err := openQueryDB(conn)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-	defer db.Close()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), queryTimeout)
-	defer cancel()
-	var rows *sql.Rows
-	if conn.DBType == "mysql" {
-		rows, err = db.QueryContext(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE = 'YES', COLUMN_KEY = 'PRI'
-			FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, namespace, objectName)
-	} else {
-		rows, err = db.QueryContext(ctx, `SELECT c.column_name, c.data_type, c.is_nullable = 'YES', EXISTS (
-			SELECT 1 FROM information_schema.table_constraints tc
-			JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name
-			 AND tc.constraint_schema = kcu.constraint_schema AND tc.table_name = kcu.table_name
-			WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema
-			 AND tc.table_name = c.table_name AND kcu.column_name = c.column_name)
-			FROM information_schema.columns c WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position`, namespace, objectName)
-	}
-	if err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	defer rows.Close()
-	columns := make([]queryColumn, 0)
-	for rows.Next() {
-		var col queryColumn
-		if rows.Scan(&col.Name, &col.DataType, &col.Nullable, &col.PrimaryKey) == nil {
-			columns = append(columns, col)
-		}
-	}
-	if err = rows.Err(); err != nil {
-		writeQueryGatewayError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, columns)
 }
 
 func ExecuteQuery(c *gin.Context) {
@@ -278,6 +113,10 @@ func ExecuteQuery(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), queryTimeout)
 	defer cancel()
+	if conn.DBType == "oscar" {
+		executeLegacyOscar(c, ctx, conn, req, analysis, audit, started)
+		return
+	}
 	db, err := openQueryDB(conn)
 	if err != nil {
 		finishQueryError(c, audit, started, err)
@@ -333,18 +172,6 @@ func ExecuteQuery(c *gin.Context) {
 	})
 }
 
-func setQueryNamespace(ctx context.Context, conn *sql.Conn, dbType, namespace string) error {
-	if strings.TrimSpace(namespace) == "" {
-		return nil
-	}
-	if dbType == "mysql" {
-		_, err := conn.ExecContext(ctx, "USE `"+strings.ReplaceAll(namespace, "`", "``")+"`")
-		return err
-	}
-	_, err := conn.ExecContext(ctx, `SELECT set_config('search_path', $1, false)`, namespace)
-	return err
-}
-
 func scanQueryRows(rows *sql.Rows, maxRows int) ([]queryResultColumn, [][]any, bool, error) {
 	names, err := rows.Columns()
 	if err != nil {
@@ -391,6 +218,11 @@ func normalizeQueryValue(value any, databaseType string) any {
 	switch v := value.(type) {
 	case time.Time:
 		return v.Format(time.RFC3339Nano)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return strconv.FormatFloat(v, 'g', -1, 64)
+		}
+		return v
 	case int64:
 		if v > 9007199254740991 || v < -9007199254740991 {
 			return strconv.FormatInt(v, 10)

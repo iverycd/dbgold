@@ -69,7 +69,13 @@ func driverDiagnosticFromCause(err error) *DriverError {
 		return mssqlDiagnostic(*e)
 	case *oranetwork.OracleError:
 		if e.ErrCode != 1013 && !oracleTaskConnectionError(e) {
-			return &DriverError{Message: e.Error(), Code: driverNumber(int64(e.ErrCode))}
+			// go-ora may append a client-side parse position to Error().
+			// Keep the original vendor diagnostic when the server supplied it.
+			message := e.ErrMsg
+			if message == "" {
+				message = e.Error()
+			}
+			return &DriverError{Message: message, Code: driverNumber(int64(e.ErrCode))}
 		}
 	case *dm.DmError:
 		// DM reports server errors with negative codes and has two batch

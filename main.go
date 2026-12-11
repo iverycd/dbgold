@@ -191,6 +191,11 @@ func runServerWithReady(ctx context.Context, cfg *config.Config, onReady func())
 	}()
 
 	handler.SetQueryConfig(cfg.QueryTimeoutSeconds, cfg.QueryMaxRows)
+	closeWorkspaces, err := handler.StartQueryWorkspaces(cfg.SQLitePath, address, cfg.QueryScriptMaxBytes, time.Duration(cfg.QueryRunTimeoutSeconds)*time.Second)
+	if err != nil {
+		return fmt.Errorf("initialize query workspaces: %w", err)
+	}
+	defer closeWorkspaces()
 	cleanupExpiredQueryAudits(cfg.QueryAuditRetentionDays)
 	go runQueryAuditCleanup(cfg.QueryAuditRetentionDays)
 	cleanupExpiredIncrementalLogs()

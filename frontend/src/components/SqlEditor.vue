@@ -13,14 +13,16 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { basicSetup } from 'codemirror'
 import { EditorState, Compartment, Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
-import { sql, MySQL, PostgreSQL } from '@codemirror/lang-sql'
+import { sql, MSSQL, MySQL, PLSQL, PostgreSQL, StandardSQL, type SQLNamespace } from '@codemirror/lang-sql'
 import { Message } from '@arco-design/web-vue'
 import { createSQLFormatTransaction } from '@/utils/sqlFormatting'
 
 const props = defineProps<{
   modelValue: string
-  dialect: 'mysql' | 'postgres' | 'gaussdb'
-  executionMode?: 'statement' | 'document'
+  dialect: string
+  completionSchema?: SQLNamespace
+  defaultSchema?: string
+  executionMode?: 'statement' | 'document' | 'session'
   formatDbType?: string
   formatDisabled?: boolean
   autoHeight?: boolean
@@ -40,7 +42,11 @@ const lineSeparatorCompartment = new Compartment()
 let view: EditorView | null = null
 
 function languageExtension() {
-  return sql({ dialect: props.dialect === 'mysql' ? MySQL : PostgreSQL })
+  const dialects: Record<string, typeof StandardSQL> = {
+    mysql: MySQL, postgres: PostgreSQL, postgresql: PostgreSQL, gaussdb: PostgreSQL,
+    sqlserver: MSSQL, tsql: MSSQL, mssql: MSSQL, oracle: PLSQL, plsql: PLSQL, dameng: PLSQL,
+  }
+  return sql({ dialect: dialects[props.dialect] ?? StandardSQL, schema: props.completionSchema, defaultSchema: props.defaultSchema })
 }
 
 function selectedSQL(state: EditorState): string {
@@ -130,14 +136,31 @@ function formatSQL(): void {
   }
 }
 
-defineExpose({ getExecutableSQL })
+function getQueryInput() {
+  const state = view?.state
+  if (!state) return { mode: 'current' as const, sql: props.modelValue, cursor: 0 }
+  const selected = selectedSQL(state)
+  return selected
+    ? { mode: 'selection' as const, sql: state.sliceDoc(state.selection.main.from, state.selection.main.to),
+      lineOffset: state.doc.lineAt(state.selection.main.from).number - 1 }
+    : { mode: 'current' as const, sql: state.sliceDoc(), cursor: state.selection.main.head }
+}
+
+function insertIdentifier(value: string) {
+  if (!view || props.readOnly) return
+  const transaction = view.state.replaceSelection(value)
+  view.dispatch({ ...transaction, scrollIntoView: true, userEvent: 'input' })
+  view.focus()
+}
+
+defineExpose({ getExecutableSQL, getQueryInput, insertIdentifier })
 
 onMounted(() => {
   if (!editorHost.value) return
   const executeKeymap = keymap.of([{
     key: 'Mod-Enter',
     run: () => {
-      emit('execute', getExecutableSQL())
+      emit('execute', props.executionMode === 'session' ? '' : getExecutableSQL())
       return true
     },
   }])
@@ -186,7 +209,7 @@ watch(() => props.modelValue, (value) => {
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } })
 })
 
-watch(() => props.dialect, () => {
+watch([() => props.dialect, () => props.completionSchema, () => props.defaultSchema], () => {
   view?.dispatch({ effects: dialectCompartment.reconfigure(languageExtension()) })
 })
 watch(() => props.readOnly, value => {

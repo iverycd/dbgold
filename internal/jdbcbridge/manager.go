@@ -505,10 +505,16 @@ func (m *Manager) writeRequest(requestID uint64, op byte, body []byte) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	if err := binary.Write(w, binary.BigEndian, uint32(e.Len())); err != nil {
-		return err
+		return transportError{err}
 	}
-	_, err := w.Write(e.Bytes())
-	return err
+	n, err := w.Write(e.Bytes())
+	if err != nil {
+		return transportError{err}
+	}
+	if n != e.Len() {
+		return transportError{io.ErrShortWrite}
+	}
+	return nil
 }
 
 func (m *Manager) request(ctx context.Context, op byte, body []byte) ([]byte, error) {

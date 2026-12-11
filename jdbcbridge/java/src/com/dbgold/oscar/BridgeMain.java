@@ -31,6 +31,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Types;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayDeque;
@@ -84,6 +85,10 @@ public final class BridgeMain {
     private static final int MIGRATION_CURSOR_FETCH = 23;
     private static final int OSCAR_DAMENG_CURSOR_OPEN = 24;
 
+    // Additive version-3 operations. Older clients continue to use pooled migration sessions.
+    private static final int WORKSHEET_OPEN = 25, WORKSHEET_EXECUTE = 26, WORKSHEET_FETCH = 27,
+            WORKSHEET_NEXT = 28, WORKSHEET_FINISH = 29, WORKSHEET_TX = 30, WORKSHEET_CLOSE = 31;
+
     private static final int NULL = 0;
     private static final int BOOL = 1;
     private static final int INT64 = 2;
@@ -111,6 +116,7 @@ public final class BridgeMain {
     private final Map<Long, Batch> batches = new ConcurrentHashMap<Long, Batch>();
     private final Map<Long, Cursor> cursors = new ConcurrentHashMap<Long, Cursor>();
     private final Map<Long, Cursor> activeCursors = new ConcurrentHashMap<Long, Cursor>();
+    private final Map<Long, Worksheet> worksheets = new ConcurrentHashMap<Long, Worksheet>();
     private final AtomicLong nextCursor = new AtomicLong(1);
     private final AtomicLong nextSession = new AtomicLong(1);
     private final AtomicLong nextBatch = new AtomicLong(1);
@@ -243,6 +249,17 @@ public final class BridgeMain {
                     return;
                 case CURSOR_CLOSE:
                     closeCursor(body.readLong());
+                    writeSuccess(requestId, null);
+                    return;
+                case WORKSHEET_OPEN:
+                    openWorksheet(requestId, body);
+                    return;
+                case WORKSHEET_EXECUTE: case WORKSHEET_FETCH: case WORKSHEET_NEXT:
+                case WORKSHEET_FINISH: case WORKSHEET_TX:
+                    worksheetOperation(requestId, op, body);
+                    return;
+                case WORKSHEET_CLOSE:
+                    closeWorksheet(body.readLong());
                     writeSuccess(requestId, null);
                     return;
                 case CLOSE_SESSION:
@@ -814,61 +831,66 @@ public final class BridgeMain {
     }
 
     private void bind(Batch batch, DataInputStream body, int index) throws Exception {
+        bindParameter(batch.statement, batch, body, index);
+    }
+
+    private void bindParameter(PreparedStatement statement, Batch batch, DataInputStream body, int index) throws Exception {
         int kind = body.readUnsignedByte();
         switch (kind) {
             case NULL:
-                int sqlType = batch.parameterTypes != null && index <= batch.parameterTypes.length
+                int sqlType = batch != null && batch.parameterTypes != null && index <= batch.parameterTypes.length
                         ? batch.parameterTypes[index - 1] : java.sql.Types.NULL;
-                if (sqlType == java.sql.Types.NULL || sqlType == 0) batch.statement.setObject(index, null);
-                else batch.statement.setNull(index, sqlType);
+                if (sqlType == java.sql.Types.NULL || sqlType == 0) statement.setObject(index, null);
+                else statement.setNull(index, sqlType);
                 return;
             case BOOL:
-                batch.statement.setBoolean(index, body.readUnsignedByte() != 0);
+                statement.setBoolean(index, body.readUnsignedByte() != 0);
                 return;
             case INT64:
-                batch.statement.setLong(index, body.readLong());
+                statement.setLong(index, body.readLong());
                 return;
             case UINT64:
             case DECIMAL:
-                batch.statement.setBigDecimal(index, new BigDecimal(readString(body)));
+                statement.setBigDecimal(index, new BigDecimal(readString(body)));
                 return;
             case FLOAT64:
-                batch.statement.setDouble(index, body.readDouble());
+                statement.setDouble(index, body.readDouble());
                 return;
             case STRING: {
                 String value = readString(body);
-                if (value.length() > 65535) batch.statement.setCharacterStream(index, new StringReader(value), value.length());
-                else batch.statement.setString(index, value);
+                if (value.length() > 65535) statement.setCharacterStream(index, new StringReader(value), value.length());
+                else statement.setString(index, value);
                 return;
             }
             case BYTES: {
                 byte[] value = readBytes(body);
-                if (value.length > 65535) batch.statement.setBinaryStream(index, new ByteArrayInputStream(value), value.length);
-                else batch.statement.setBytes(index, value);
+                if (value.length > 65535) statement.setBinaryStream(index, new ByteArrayInputStream(value), value.length);
+                else statement.setBytes(index, value);
                 return;
             }
             case DATE:
-                batch.statement.setDate(index, java.sql.Date.valueOf(readString(body)));
+                statement.setDate(index, java.sql.Date.valueOf(readString(body)));
                 return;
             case TIME:
                 // Oscar accepts fractional seconds more reliably as text than java.sql.Time.
-                batch.statement.setString(index, readString(body));
+                statement.setString(index, readString(body));
                 return;
             case TIMESTAMP:
-                batch.statement.setTimestamp(index, Timestamp.valueOf(readString(body)));
+                statement.setTimestamp(index, Timestamp.valueOf(readString(body)));
                 return;
             case LOB_REF: {
+                if (batch == null) throw new IOException("unexpected query LOB reference");
                 LOB lob = batch.lobs.get(body.readLong());
                 if (lob == null || !lob.sealed || lob.consumed) throw new IOException("Oscar LOB reference is missing, unsealed or already consumed");
                 lob.consumed = true;
                 if (lob.kind == LOB_TEXT) {
                     Reader reader = lob.openReader();
                     batch.lobStreams.add(reader);
-                    batch.statement.setCharacterStream(index, reader, lob.characters);
+                    statement.setCharacterStream(index, reader, lob.characters);
                 } else {
                     InputStream stream = Files.newInputStream(lob.path);
                     batch.lobStreams.add(stream);
-                    batch.statement.setBinaryStream(index, stream, lob.total);
+                    statement.setBinaryStream(index, stream, lob.total);
                 }
                 return;
             }
@@ -927,6 +949,197 @@ public final class BridgeMain {
         writeSuccess(requestId, null);
     }
 
+    private static final class Worksheet {
+        final Connection connection;
+        final long openingRequest;
+        volatile Statement statement;
+        volatile boolean closed, operationActive;
+        ResultSet rows;
+        ResultSetMetaData metadata;
+        byte[] pending;
+
+        Worksheet(Connection connection, long request) { this.connection = connection; this.openingRequest = request; }
+
+        void finish() {
+            closeQuietly(rows);
+            rows = null;
+            metadata = null;
+            pending = null;
+            closeQuietly(statement);
+            statement = null;
+        }
+    }
+
+    private void openWorksheet(final long requestId, DataInputStream body) throws Exception {
+        long id = body.readLong();
+        String url = readString(body), user = readString(body), password = readString(body), schema = readString(body);
+        ConnectionPool factory = new ConnectionPool(url, user, password, schema, 1, 0, 0, body.readInt(), body.readInt());
+        Worksheet w = new Worksheet(factory.create().connection, requestId);
+        boolean published = false;
+        try {
+            if (worksheets.putIfAbsent(id, w) != null) throw new SQLException("worksheet ID collision");
+            published = true;
+            if (!running || requestCancelled(requestId) || w.closed) throw new SQLException("worksheet open cancelled", "57014");
+            writeSuccess(requestId, null);
+        } catch (Throwable error) {
+            if (published) worksheets.remove(id, w);
+            closeQuietly(w.connection);
+            throw error;
+        }
+    }
+
+    private void closeWorksheet(long id) {
+        Worksheet w = worksheets.remove(id);
+        if (w == null) return;
+        w.closed = true;
+        if (w.operationActive) {
+            // An executing commit has no Statement to cancel. Terminate this
+            // worksheet's own connection without waiting for its operation lock.
+            try {
+                w.connection.abort(new java.util.concurrent.Executor() {
+                    public void execute(Runnable cleanup) { cleanup.run(); }
+                });
+            } catch (Throwable unsupported) {
+                closeQuietly(w.connection);
+            }
+        }
+        synchronized (w) {
+            w.finish();
+            try { if (!w.connection.getAutoCommit()) rollbackQuietly(w.connection); } catch (SQLException ignored) { }
+            closeQuietly(w.connection);
+        }
+    }
+
+    private void worksheetOperation(long requestId, int op, DataInputStream body) throws Exception {
+        Worksheet w = worksheets.get(body.readLong());
+        if (w == null) throw new SQLException("Oscar worksheet is closed", "08003");
+        synchronized (w) {
+            w.operationActive = true;
+            try {
+                if (w.closed) throw new SQLException("Oscar worksheet is closed", "08003");
+                if (requestCancelled(requestId)) throw new SQLException("worksheet request cancelled", "57014");
+                if (op == WORKSHEET_EXECUTE) {
+                    if (w.statement != null) throw new SQLException("worksheet result still open");
+                    String sql = readString(body);
+                    int n = body.readInt();
+                    if (n < 0 || n > 65536) throw new IOException("invalid parameter count");
+                    if (n == 0) {
+                        w.statement = w.connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                    } else {
+                        PreparedStatement ps = w.connection.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                        w.statement = ps;
+                        for (int i = 1; i <= n; i++) bindParameter(ps, null, body, i);
+                    }
+                    activeStatements.put(requestId, w.statement);
+                    w.statement.setFetchSize(128);
+                    if (requestCancelled(requestId) || w.closed) throw new SQLException("worksheet execution cancelled", "57014");
+                    boolean rows = n == 0 ? w.statement.execute(sql) : ((PreparedStatement)w.statement).execute();
+                    writeWorksheetHead(requestId, w, rows);
+                } else if (op == WORKSHEET_TX) {
+                    if (w.statement != null) throw new SQLException("worksheet result still open");
+                    int action = body.readUnsignedByte();
+                    if (action == 1) {
+                        if (!w.connection.getAutoCommit()) throw new SQLException("worksheet transaction already active");
+                        w.connection.setAutoCommit(false);
+                    } else if (action == 2 || action == 3) {
+                        if (w.connection.getAutoCommit()) throw new SQLException("no active worksheet transaction");
+                        if (action == 2) w.connection.commit(); else w.connection.rollback();
+                        w.connection.setAutoCommit(true);
+                    } else throw new IOException("invalid worksheet transaction action");
+                    writeSuccess(requestId, null);
+                } else if (op == WORKSHEET_FINISH) {
+                    w.finish();
+                    writeSuccess(requestId, null);
+                } else {
+                    if (w.statement == null) throw new SQLException("worksheet statement is closed");
+                    activeStatements.put(requestId, w.statement);
+                    if (op == WORKSHEET_FETCH) fetchWorksheet(requestId, w);
+                    else {
+                        boolean hasRows = w.statement.getMoreResults();
+                        w.rows = null;
+                        w.metadata = null;
+                        w.pending = null;
+                        writeWorksheetHead(requestId, w, hasRows);
+                    }
+                }
+            } catch (Throwable error) {
+                w.finish();
+                throw error;
+            } finally {
+                activeStatements.remove(requestId);
+                w.operationActive = false;
+            }
+        }
+    }
+
+    private void writeWorksheetHead(long requestId, final Worksheet w, boolean hasRows) throws Exception {
+        if (hasRows) {
+            w.rows = w.statement.getResultSet();
+            w.metadata = w.rows.getMetaData();
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream meta = new DataOutputStream(bytes);
+            meta.writeByte(1);
+            int n = w.metadata.getColumnCount();
+            if (n < 1 || n > 65536) throw new IOException("invalid worksheet column count");
+            meta.writeInt(n);
+            for (int i = 1; i <= n; i++) {
+                writeString(meta, w.metadata.getColumnLabel(i));
+                String type = w.metadata.getColumnTypeName(i);
+                writeString(meta, type == null ? "" : type);
+                if (bytes.size() > MAX_FRAME - 1024) throw new IOException("worksheet column metadata exceeds bridge frame");
+            }
+            writeSuccess(requestId, new BodyWriter() { public void write(DataOutputStream out) throws IOException { bytes.writeTo(out); } });
+        } else {
+            long affected;
+            try { affected = w.statement.getLargeUpdateCount(); }
+            catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError unavailable) { affected = w.statement.getUpdateCount(); }
+            final long count = affected;
+            if (count == -1) w.finish();
+            writeSuccess(requestId, new BodyWriter() { public void write(DataOutputStream out) throws IOException {
+                out.writeByte(count == -1 ? 0 : 2);
+                if (count != -1) out.writeLong(count);
+            } });
+        }
+    }
+
+    private void fetchWorksheet(long requestId, Worksheet w) throws Exception {
+        if (w.rows == null) throw new SQLException("worksheet has no current rows");
+        final int rowBudget = (int)Math.min(MAX_FRAME - 1024, Runtime.getRuntime().maxMemory() / 8);
+        final int batchBudget = Math.min(1 << 20, rowBudget);
+        int size = 5;
+        List<byte[]> rows = new ArrayList<byte[]>();
+        boolean done = false;
+        while (rows.size() < 128 && size < batchBudget) {
+            if (requestCancelled(requestId) || w.closed) throw new SQLException("worksheet fetch cancelled", "57014");
+            byte[] row = w.pending;
+            w.pending = null;
+            if (row == null) {
+                if (!w.rows.next()) { done = true; break; }
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(bytes);
+                int n = w.metadata.getColumnCount();
+                out.writeInt(n);
+                for (int i = 1; i <= n; i++) {
+                    int type = w.metadata.getColumnType(i);
+                    switch (type) {
+                        case Types.OTHER: case Types.ARRAY: case Types.STRUCT: case Types.SQLXML:
+                        case Types.ROWID: case Types.JAVA_OBJECT: case Types.DISTINCT: case Types.REF:
+                            writeNativeTextCursorValue(out, w.rows, i, type, rowBudget - bytes.size());
+                            break;
+                        default:
+                            writeCursorValue(out, w.rows, i, type, rowBudget - bytes.size());
+                    }
+                    if (bytes.size() + 5 > rowBudget) throw new SQLException("worksheet row exceeds JDBC frame budget");
+                }
+                row = bytes.toByteArray();
+            }
+            if (size + row.length > batchBudget && !rows.isEmpty()) { w.pending = row; break; }
+            rows.add(row);
+            size += row.length;
+        }
+        writeCursorResponse(requestId, done, rows, size);
+    }
+
     private void closeSession(long requestId, long sessionId) throws Exception {
         Session session = sessions.remove(sessionId);
         if (session != null) {
@@ -958,6 +1171,12 @@ public final class BridgeMain {
                 toAbort.add(batch);
             }
         }
+        if (running) for (Map.Entry<Long, Worksheet> entry : worksheets.entrySet()) {
+            if (entry.getValue().openingRequest == target) {
+                final long id = entry.getKey();
+                workers.execute(new Runnable() { public void run() { closeWorksheet(id); } });
+            }
+        }
         final Statement statement = activeStatements.get(target);
         Cursor active = activeCursors.get(target);
         final List<Cursor> toClose = new ArrayList<Cursor>();
@@ -980,6 +1199,7 @@ public final class BridgeMain {
 
     private void closeEverything() {
         running = false;
+        for (long id : worksheets.keySet()) closeWorksheet(id);
         for (Session session : sessions.values()) session.closed = true;
         for(Cursor c:new ArrayList<Cursor>(cursors.values())) closeCursor(c.id);
         for (Future<?> request : requests.values()) request.cancel(true);
@@ -1322,8 +1542,13 @@ public final class BridgeMain {
             props.setProperty("tcpKeepAlive", "true");
             props.setProperty("loglevel", "0");
             Connection connection = DriverManager.getConnection(url, props);
-            if (schema != null && !schema.isEmpty()) connection.setSchema(schema);
-            return new PooledConnection(connection);
+            try {
+                if (schema != null && !schema.isEmpty()) connection.setSchema(schema);
+                return new PooledConnection(connection);
+            } catch (Throwable error) {
+                closeQuietly(connection);
+                throw error;
+            }
         }
 
         synchronized void release(PooledConnection holder) {

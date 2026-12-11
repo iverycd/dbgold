@@ -80,12 +80,13 @@ type DmConnection struct {
 	autoCommit         bool
 	isBatch            bool
 
-	watching bool
-	watcher  chan<- context.Context
-	closech  chan struct{}
-	finished chan<- struct{}
-	canceled atomicError
-	closed   atomicBool
+	watching         bool
+	watcher          chan<- context.Context
+	closech          chan struct{}
+	finished         chan<- struct{}
+	canceled         atomicError
+	closed           atomicBool
+	worksheetContext context.Context
 }
 
 func (conn *DmConnection) setTrxFinish(status int32) {

@@ -198,6 +198,7 @@ type innerRows struct {
 	isBdta bool
 
 	nextExecInfo *execRetInfo
+	nextFetchErr error
 
 	next *innerRows
 
@@ -271,7 +272,11 @@ func (innerRows *innerRows) Next(dest []driver.Value) error {
 	}
 
 	if innerRows.currentPos+1 < innerRows.datasStartPos || innerRows.currentPos+1 >= innerRows.datasStartPos+int64(len(innerRows.datas)) {
-		if innerRows.fetchData(innerRows.currentPos + 1) {
+		haveRows, err := innerRows.fetchData(innerRows.currentPos + 1)
+		if err != nil {
+			return err
+		}
+		if haveRows {
 			innerRows.currentPos++
 			err := innerRows.getRowData(dest)
 			if err != nil {
@@ -303,10 +308,16 @@ func (innerRows *innerRows) HasNextResultSet() bool {
 	if innerRows.nextExecInfo != nil {
 		return innerRows.nextExecInfo.hasResultSet
 	}
+	if innerRows.nextFetchErr != nil {
+		return true
+	}
 
 	innerRows.nextExecInfo, err = innerRows.dmStmt.dmConn.Access.Dm_build_131(innerRows.dmStmt, 0)
 	if err != nil {
-		return false
+		// HasNextResultSet cannot report an error. Let database/sql advance
+		// once so NextResultSet can return the failed worksheet fetch.
+		innerRows.nextFetchErr = innerRows.dmStmt.dmConn.worksheetFetchError(err)
+		return innerRows.nextFetchErr != nil
 	}
 
 	if innerRows.nextExecInfo.hasResultSet {
@@ -325,6 +336,9 @@ func (innerRows *innerRows) NextResultSet() error {
 
 	if innerRows.nextExecInfo == nil {
 		innerRows.HasNextResultSet()
+	}
+	if innerRows.nextFetchErr != nil {
+		return innerRows.nextFetchErr
 	}
 
 	if innerRows.next == nil {
@@ -462,10 +476,10 @@ func (innerRows *innerRows) checkIndex(index int) *column {
 	return &innerRows.columns[index]
 }
 
-func (innerRows *innerRows) fetchData(startPos int64) bool {
+func (innerRows *innerRows) fetchData(startPos int64) (bool, error) {
 	execInfo, err := innerRows.dmStmt.dmConn.Access.Dm_build_138(innerRows, startPos)
 	if err != nil {
-		return false
+		return false, innerRows.dmStmt.dmConn.worksheetFetchError(err)
 	}
 
 	innerRows.totalRowCount = execInfo.updateCount
@@ -473,10 +487,10 @@ func (innerRows *innerRows) fetchData(startPos int64) bool {
 		innerRows.datas = execInfo.rsDatas
 		innerRows.datasStartPos = startPos
 		innerRows.datasOffset = 0
-		return true
+		return true, nil
 	}
 
-	return false
+	return false, nil
 }
 
 func (innerRows *innerRows) getRowData(dest []driver.Value) (err error) {

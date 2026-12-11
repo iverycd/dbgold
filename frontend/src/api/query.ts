@@ -1,8 +1,19 @@
 import api from './index'
 
+export interface QueryCapability {
+  db_type: string
+  dialect: string
+  catalog_mode: 'list' | 'manual' | 'fixed'
+  namespace_mode: 'database' | 'schema' | 'qualify'
+  object_types: string[]
+}
+
 export interface QueryObject {
   name: string
-  type: 'table' | 'view'
+  type: string
+  parent?: string
+  signature?: string
+  matched_columns?: string[]
 }
 
 export interface QueryColumn {
@@ -12,87 +23,92 @@ export interface QueryColumn {
   primary_key: boolean
 }
 
-export interface ResultColumn {
-  name: string
-  type: string
-}
-
-export interface QueryRowsResult {
-  kind: 'rows'
-  columns: ResultColumn[]
-  rows: unknown[][]
+export interface QueryResult {
+  id: string
+  kind: 'rows' | 'command'
+  columns: { name: string; type: string }[]
   row_count: number
-  truncated: boolean
-  duration_ms: number
-  audit_id: number
-}
-
-export interface QueryCommandResult {
-  kind: 'command'
+  read_count?: number
   affected_rows: number
-  duration_ms: number
-  audit_id: number
+  complete: boolean
 }
 
-export type QueryResult = QueryRowsResult | QueryCommandResult
+export interface QueryStep {
+  line: number
+  end_line: number
+  statement_type: string
+  status: string
+  error?: string
+  duration_ms: number
+  results: QueryResult[]
+}
 
-export interface ExecuteQueryPayload {
-  connection_id: number
-  namespace: string
+export interface QueryExecution {
+  id: string
+  status: 'running' | 'success' | 'failed' | 'cancelled' | 'unknown'
+  transaction: 'idle' | 'active' | 'unknown'
+  session_lost: boolean
+  expires_at?: string
+  steps: QueryStep[]
+}
+
+export interface QueryInput {
   sql: string
+  mode: 'current' | 'selection' | 'script'
+  cursor?: number
+  request_id: string
   confirmed?: boolean
   confirmation_text?: string
 }
 
 export interface ConfirmationRequired {
   code: 'confirmation_required'
-  error: string
-  risk_level: 'write' | 'dangerous'
+  risk_level: string
   confirmation_mode: 'click' | 'type_connection_name'
   statement_type: string
   connection_name: string
+  preview_sql?: string
+  first_line?: number
+  end_line?: number
 }
 
-export interface QueryAudit {
-  id: number
-  owner_id: number
-  username?: string
+export interface QueryContext {
   connection_id: number
-  connection_name: string
-  db_type: string
+  catalog: string
   namespace: string
-  sql: string
-  statement_type: string
-  risk_level: string
-  confirmed: boolean
-  status: 'success' | 'failed'
-  duration_ms: number
-  row_count: number
-  affected_rows: number
-  truncated: boolean
-  error?: string
-  client_ip: string
-  created_at: string
 }
 
-export const listQueryNamespaces = (connectionId: number) =>
-  api.get<string[]>(`/query/connections/${connectionId}/namespaces`)
+function sessionPath(session: string) {
+  return '/query/sessions/' + encodeURIComponent(session)
+}
+function executionPath(session: string, execution: string) {
+  return sessionPath(session) + '/executions/' + encodeURIComponent(execution)
+}
 
-export const listQueryObjects = (connectionId: number, namespace: string) =>
-  api.get<QueryObject[]>(`/query/connections/${connectionId}/objects`, { params: { namespace } })
-
-export const listQueryColumns = (connectionId: number, namespace: string, object: string) =>
-  api.get<QueryColumn[]>(`/query/connections/${connectionId}/columns`, {
-    params: { namespace, object },
+export const listQueryCapabilities = () => api.get<QueryCapability[]>('/query/capabilities')
+export const listQueryCatalogs = (id: number) => api.get<string[]>(`/query/connections/${id}/catalogs`)
+export const listQueryNamespaces = (id: number, catalog: string) =>
+  api.get<string[]>(`/query/connections/${id}/namespaces`, { params: { catalog } })
+export const listQueryObjects = (ctx: QueryContext, q = '') =>
+  api.get<QueryObject[]>(`/query/connections/${ctx.connection_id}/objects`, { params: { catalog: ctx.catalog, namespace: ctx.namespace, q } })
+export const listQueryColumns = (ctx: QueryContext, object: string) =>
+  api.get<QueryColumn[]>(`/query/connections/${ctx.connection_id}/columns`, { params: { catalog: ctx.catalog, namespace: ctx.namespace, object } })
+export const getQueryDefinition = (ctx: QueryContext, obj: QueryObject) =>
+  api.get<{ definition: string; format: 'source' | 'catalog' }>(`/query/connections/${ctx.connection_id}/definition`, {
+    params: { catalog: ctx.catalog, namespace: ctx.namespace, object: obj.name, type: obj.type, parent: obj.parent, signature: obj.signature },
   })
 
-export const executeQuery = (payload: ExecuteQueryPayload) =>
-  api.post<QueryResult>('/query/execute', payload, { timeout: 35_000 })
+export const createQuerySession = (context: QueryContext) => api.post<{ id: string }>('/query/sessions', context)
+export const closeQuerySession = (session: string) => api.delete(sessionPath(session))
+export const startQueryExecution = (session: string, input: QueryInput) =>
+  api.post<{ id: string }>(sessionPath(session) + '/executions', input)
+export const getQueryExecution = (session: string, id: string) => api.get<QueryExecution>(executionPath(session, id))
+export const cancelQueryExecution = (session: string, id: string) => api.post(executionPath(session, id) + '/cancel')
+export const getQueryPage = (session: string, id: string, result: string, offset: number, limit: number) =>
+  api.get<{ rows: unknown[][]; row_count: number; complete: boolean }>(
+    executionPath(session, id) + '/results/' + encodeURIComponent(result), { params: { offset, limit } })
 
-export const listQueryHistory = (params: {
-  scope?: 'mine' | 'all'
-  connection_id?: number
-  status?: string
-  before_id?: number
-  limit?: number
-} = {}) => api.get<QueryAudit[] | null>('/query/history', { params })
+// Page navigation can outlive the Vue instance. Let the browser finish the short close request.
+export function closeDepartingQuerySession(id: string, token: string) {
+  void fetch('/api' + sessionPath(id), { method: 'DELETE', headers: { Authorization: 'Bearer ' + token }, keepalive: true }).catch(() => {})
+}

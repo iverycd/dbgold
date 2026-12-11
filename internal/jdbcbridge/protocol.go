@@ -40,6 +40,13 @@ const (
 	opMigrationColumns
 	opMigrationCursorFetch
 	opOscarDamengCursorOpen
+	opWorksheetOpen
+	opWorksheetExecute
+	opWorksheetFetch
+	opWorksheetNext
+	opWorksheetFinish
+	opWorksheetTx
+	opWorksheetClose
 )
 
 const (

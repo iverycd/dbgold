@@ -47,6 +47,14 @@ func LobGetSQL(d *LobDescriptor) string {
 
 // ReadLobGetBody consumes the get-lob response (A + fields + R + chunks; no trailing K).
 func ReadLobGetBody(t Transport, protocolVersion int) ([]byte, error) {
+	return ReadLobGetBodyLimited(t, protocolVersion, 0)
+}
+
+// ReadLobGetBodyLimited enforces a per-value budget as chunks arrive.
+func ReadLobGetBodyLimited(t Transport, protocolVersion, maxBytes int) ([]byte, error) {
+	if maxBytes > 0 {
+		t = worksheetTransport{t}
+	}
 	tag, err := t.ReadExact(1)
 	if err != nil {
 		return nil, err
@@ -81,6 +89,9 @@ func ReadLobGetBody(t Transport, protocolVersion int) ([]byte, error) {
 		}
 		if chunkLen == 0 {
 			continue
+		}
+		if maxBytes > 0 && int(chunkLen) > maxBytes-len(out) {
+			return nil, fmt.Errorf("xugu: LOB exceeds %d bytes", maxBytes)
 		}
 		chunk, err := readExactBundle(t, int(chunkLen), b)
 		if err != nil {

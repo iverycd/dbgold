@@ -2,926 +2,436 @@
   <div ref="workbenchRef" class="query-center" :class="{ 'sidebar-open': sidebarOpen }">
     <aside id="query-object-panel" class="object-panel" aria-label="对象浏览器" tabindex="-1">
       <div class="panel-heading">
-        <div>
-          <div class="panel-title">对象浏览器</div>
-          <div class="panel-subtitle">选择连接并浏览数据库对象</div>
-        </div>
-        <a-button size="mini" aria-label="刷新对象" title="刷新对象" :disabled="!activeConnection" :loading="metadataLoading" @click="loadNamespaces">
+        <strong class="panel-title">对象浏览器</strong>
+        <a-button aria-label="刷新对象" title="刷新对象" size="mini" :loading="metadataState === 'loading'" @click="refreshBrowser">
           <template #icon><icon-refresh /></template>
         </a-button>
       </div>
-
       <div class="connection-controls">
         <a-select v-model="envFilter" placeholder="全部环境" allow-clear size="small">
           <a-option v-for="env in environments" :key="env" :value="env">{{ env }}</a-option>
         </a-select>
-        <a-select
-          :model-value="currentTab.connectionId"
-          placeholder="选择数据库连接"
-          allow-search
-          size="small"
-          @change="onConnectionChange"
-        >
-          <a-option v-for="conn in filteredConnections" :key="conn.id" :value="conn.id">
-            {{ conn.name }} · {{ getDbTypeLabel(conn.db_type) }}
-          </a-option>
+        <a-select :model-value="tab.connectionId" placeholder="选择数据库连接" allow-search size="small"
+          :disabled="run.closing" @change="changeConnection">
+          <a-option v-for="conn in filteredConnections" :key="conn.id" :value="conn.id">{{ conn.name }} · {{ getDbTypeLabel(conn.db_type) }}</a-option>
         </a-select>
-        <a-select
-          :model-value="currentTab.namespace"
-          :placeholder="namespaceLabel"
-          allow-search
-          size="small"
-          :loading="namespaceStatus === 'loading'"
-          :disabled="namespaceStatus !== 'ready' || !namespaces.length"
-          @change="onNamespaceChange"
-        >
+        <a-select v-if="capability?.catalog_mode === 'list'" :model-value="tab.catalog || undefined" placeholder="选择数据库"
+          allow-search size="small" :disabled="run.closing || metadataState === 'loading'" @change="changeCatalog">
+          <a-option v-for="name in catalogs" :key="name" :value="name">{{ name }}</a-option>
+        </a-select>
+        <div v-else-if="capability?.catalog_mode === 'manual'" class="catalog-input">
+          <a-input v-model="manualCatalog" aria-label="数据库名" placeholder="输入数据库名" size="small" @press-enter="changeCatalog(manualCatalog)" />
+          <a-button size="mini" :disabled="manualCatalog.trim() === tab.catalog || run.closing" @click="changeCatalog(manualCatalog)">切换</a-button>
+        </div>
+        <a-select v-if="capability && capability.namespace_mode !== 'database'" :model-value="tab.namespace || undefined"
+          placeholder="选择 Schema" allow-search size="small" :disabled="run.closing || metadataState !== 'ready'" @change="changeNamespace">
           <a-option v-for="name in namespaces" :key="name" :value="name">{{ name }}</a-option>
         </a-select>
-        <a-input v-model="objectSearch" size="small" allow-clear placeholder="搜索对象或已加载字段">
+        <a-input v-model="searchText" size="small" allow-clear placeholder="搜索对象或字段" aria-label="搜索对象或字段">
           <template #prefix><icon-search /></template>
         </a-input>
+        <small v-if="capability?.namespace_mode === 'qualify'">SQL Server 的 Schema 仅用于浏览和补全，请使用限定名执行 SQL。</small>
       </div>
-
       <div class="object-tree">
-        <a-spin v-if="metadataLoading" />
-        <a-empty v-else-if="!activeConnection" description="请先选择连接" />
-        <a-alert v-else-if="metadataError" type="error">{{ metadataError }}</a-alert>
-        <template v-else>
-          <div v-for="group in objectGroups" :key="group.type" class="object-group">
-            <div class="group-title">
-              <component :is="group.type === 'table' ? 'icon-storage' : 'icon-file'" />
-              {{ group.label }}
-              <span>{{ group.items.length }}</span>
-            </div>
-            <div v-for="object in group.items" :key="object.type + ':' + object.name" class="object-entry">
-              <button class="object-row" :aria-expanded="expandedObjects.has(objectKey(object))" @click="toggleObject(object)" @dblclick="insertObjectName(object.name)">
-                <icon-down v-if="expandedObjects.has(objectKey(object))" />
-                <icon-right v-else />
-                <span :title="object.name">{{ object.name }}</span>
+        <a-alert v-if="startupError || metadataError" type="error">{{ startupError || metadataError }}</a-alert>
+        <a-spin v-if="booting || metadataState === 'loading' || loadingObjects" />
+        <a-empty v-else-if="!activeConnection" description="请选择可用于查询的连接" />
+        <a-empty v-else-if="!objectGroups.length && !metadataError" description="没有匹配的数据库对象" />
+        <div v-for="group in objectGroups" :key="group.type" class="object-group">
+          <div class="group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
+          <div v-for="obj in group.items" :key="queryObjectKey(obj)" class="object-entry">
+            <div class="object-line">
+              <button class="object-row" :title="objectLabel(obj)" @click="hasColumns(obj) && toggleObject(obj)"
+                @dblclick="insertObject(obj)">
+                <icon-down v-if="hasColumns(obj) && expanded.has(queryObjectKey(obj))" /><icon-right v-else-if="hasColumns(obj)" /><icon-code v-else />
+                <span>{{ objectLabel(obj) }}</span>
               </button>
-              <div v-if="expandedObjects.has(objectKey(object))" class="column-list">
-                <a-spin v-if="columnsLoading.has(objectKey(object))" :size="14" />
-                <button
-                  v-for="column in filteredColumns(object)"
-                  :key="column.name"
-                  class="column-row"
-                  @dblclick="insertColumnName(column.name)"
-                >
-                  <icon-key v-if="column.primary_key" class="pk-icon" />
-                  <span v-else class="column-dot"></span>
-                  <span class="column-name">{{ column.name }}</span>
-                  <span class="column-type">{{ column.data_type }}</span>
-                </button>
-              </div>
+              <button class="object-definition" :aria-label="'查看 ' + obj.name + ' 的定义'" title="查看定义" @click="showDefinition(obj)"><icon-code /></button>
+              <button class="object-definition" :aria-label="'插入 ' + obj.name" title="插入限定名" @click="insertObject(obj)"><icon-plus /></button>
+            </div>
+            <small v-if="obj.matched_columns?.length" class="matches">{{ obj.matched_columns.join(' · ') }}</small>
+            <div v-if="expanded.has(queryObjectKey(obj))" class="column-list">
+              <a-spin v-if="loadingColumns.has(queryObjectKey(obj))" :size="14" />
+              <button v-for="column in columns[queryObjectKey(obj)]" :key="column.name" class="column-row"
+                :title="'插入字段 ' + column.name" @dblclick="insertName(column.name)" @keydown.enter.prevent="insertName(column.name)">
+                <icon-key v-if="column.primary_key" class="pk-icon" />
+                <span class="column-name">{{ column.name }}</span><span class="column-type">{{ column.data_type }}</span>
+              </button>
             </div>
           </div>
-          <a-empty v-if="objects.length === 0" description="当前命名空间暂无表或视图" />
-          <a-empty v-else-if="!objectGroups.length" description="没有匹配的对象或已加载字段" />
-        </template>
+        </div>
       </div>
     </aside>
     <div class="object-panel-backdrop" aria-hidden="true" @click="toggleSidebar"></div>
-
     <section ref="workspaceRef" class="workspace" :style="{ '--query-editor-height': editorHeight }">
       <div id="query-editor-panel" class="editor-card">
-        <div class="tab-strip">
-          <button
-            v-for="tab in tabs"
-            :key="tab.id"
-            class="query-tab"
-            :class="{ active: tab.id === activeTabId }"
-            @click="activeTabId = tab.id"
-          >
-            <span class="status-mark" :class="{ dirty: tab.sql.trim() }"></span>
-            <span>{{ tab.title }}</span>
-            <span v-if="tabs.length > 1" class="tab-close" @click.stop>
-              <a-popconfirm
-                v-if="needsCloseConfirmation(tab)"
-                :content="closeConfirmationText(tab)"
-                position="bottom"
-                @ok="closeTab(tab.id)"
-              >
-                <icon-close />
-              </a-popconfirm>
-              <icon-close v-else @click="closeTab(tab.id)" />
-            </span>
-          </button>
-          <button class="add-tab" title="新建查询" @click="newTab()"><icon-plus /></button>
+        <div class="tab-strip" aria-label="查询标签">
+          <div v-for="item in tabs" :key="item.id" class="query-tab" :class="{ active: item.id === tab.id }">
+            <button class="tab-label" @click="activeId = item.id"><span class="status-mark" :class="{ dirty: item.sql.trim() }"></span>
+              {{ item.title }}<icon-loading v-if="runs[item.id] && isRunning(runs[item.id])" />
+            </button>
+            <button class="tab-close plain" :aria-label="'关闭' + item.title" @click="askClose(item)"><icon-close /></button>
+          </div>
+          <button class="add-tab" title="新建查询" aria-label="新建查询" @click="newTab"><icon-plus /></button>
         </div>
-
         <div class="query-toolbar">
           <div class="connection-summary">
-            <a-button
-              size="small"
-              class="toggle-objects"
-              :aria-expanded="sidebarOpen"
-              aria-controls="query-object-panel"
-              :aria-label="sidebarOpen ? '收起对象浏览器' : '展开对象浏览器'"
-              :title="sidebarOpen ? '收起对象浏览器' : '展开对象浏览器'"
-              @click="toggleSidebar"
-            >
-              <template #icon><icon-storage /></template>
-            </a-button>
-            <a-tag v-if="activeConnection" :color="getDbTypeColor(activeConnection.db_type)" size="small">
-              {{ getDbTypeLabel(activeConnection.db_type) }}
-            </a-tag>
-            <span class="connection-name" :title="activeConnection?.name">{{ activeConnection?.name || '未选择连接' }}</span>
-            <span v-if="currentTab.namespace" class="namespace-path" :title="currentTab.namespace">/ {{ currentTab.namespace }}</span>
-            <a-tag v-if="activeConnection?.env" class="query-environment" :color="isProductionEnvironment(activeConnection.env) ? 'red' : undefined" size="small">
-              {{ environmentLabel(activeConnection.env) }}
-            </a-tag>
+            <a-button aria-label="对象浏览器" :aria-expanded="sidebarOpen" aria-controls="query-object-panel" size="mini" @click="toggleSidebar"><icon-storage /></a-button>
+            <span class="connection-name" :title="contextLabel">{{ contextLabel }}</span>
+            <a-tag v-if="activeConnection?.env" :color="isProd ? 'red' : undefined" size="small">{{ activeConnection.env }}</a-tag>
           </div>
           <div class="query-actions">
-            <span class="shortcut">⌘/Ctrl + Enter</span>
-            <a-button
-              type="primary"
-              size="small"
-              class="execute-button"
-              :loading="executing"
-              :disabled="!canExecute"
-              @mousedown.prevent
-              @click="executeFromToolbar"
-            >
-              <template #icon><icon-play-arrow /></template>
-              {{ hasSQLSelection ? '执行选区' : '执行当前语句' }}
+            <a-button size="small" type="primary" class="execute-button" :disabled="!canExecute" title="Ctrl / ⌘ + Enter" @mousedown.prevent @click="executeCurrent">
+              {{ hasSelection ? '执行选区' : '执行当前语句' }}
             </a-button>
+            <a-button size="small" :disabled="!canExecute" @mousedown.prevent @click="executeScript">执行脚本</a-button>
+            <a-button v-if="isRunning(run)" size="small" status="danger" :loading="run.cancelRequested" @click="requestCancel(run)">取消执行</a-button>
           </div>
         </div>
-
         <div class="editor-area">
-          <SqlEditor
-            ref="editorRef"
-            v-model="currentTab.sql"
-            :key="currentTab.id"
-            :dialect="activeDialect"
-            @selection-change="hasSQLSelection = $event"
-            @execute="runQuery"
-          />
+          <SqlEditor :key="tab.id" ref="editor" v-model="tab.sql" execution-mode="session" :dialect="capability?.dialect ?? ''"
+            :format-db-type="activeConnection?.db_type" :completion-schema="completionSchema" :default-schema="tab.namespace"
+            @selection-change="hasSelection = $event" @execute="executeCurrent" />
         </div>
       </div>
-
-      <div
-        class="workspace-divider"
-        role="separator"
-        tabindex="0"
-        aria-label="调整 SQL 编辑器和结果区高度"
-        aria-controls="query-editor-panel"
-        aria-orientation="horizontal"
-        :aria-valuemin="separatorMin"
-        :aria-valuemax="separatorMax"
-        :aria-valuenow="separatorValue"
-        @pointerdown="resizeOnPointer"
-        @keydown="resizeOnKey"
-      ></div>
-
-      <div :key="currentTab.id" class="result-card">
+      <div class="workspace-divider" role="separator" tabindex="0" aria-label="调整编辑器和结果区高度" aria-controls="query-editor-panel"
+        aria-orientation="horizontal" :aria-valuemin="separatorMin" :aria-valuemax="separatorMax" :aria-valuenow="separatorValue"
+        @pointerdown="resizeOnPointer" @keydown="resizeOnKey"></div>
+      <div class="result-card">
         <div class="result-tabs">
-          <div class="result-tab-buttons">
-            <button :class="{ active: resultTab === 'result' }" @click="resultTab = 'result'">执行结果</button>
-            <button :class="{ active: resultTab === 'history' }" @click="openHistory">执行历史</button>
-          </div>
-          <div v-if="resultTab === 'result' && currentRuntime.source" class="result-meta">
-            <span class="result-source" :title="sourceLabel(currentRuntime.source)">{{ sourceLabel(currentRuntime.source) }}</span>
-            <a-tag class="query-environment" :color="isProductionEnvironment(currentRuntime.source.env) ? 'red' : undefined" size="small">
-              {{ environmentLabel(currentRuntime.source.env) }}
-            </a-tag>
-            <template v-if="lastResult">
-              <span>{{ lastResult.duration_ms }} ms</span>
-              <span v-if="lastResult.kind === 'rows'">{{ lastResult.row_count }} 行</span>
-              <span v-else>影响 {{ lastResult.affected_rows }} 行</span>
-            </template>
-          </div>
+          <strong>执行结果</strong>
+          <span v-if="run.report">{{ statusLabel(run.report.status) }}</span>
+          <a-tag v-if="run.report?.transaction === 'active'" color="orange" size="small">事务进行中</a-tag>
+          <a-tag v-if="run.report?.transaction === 'unknown'" color="red" size="small">事务状态未知</a-tag>
+          <span class="result-source" v-if="run.session">{{ contextLabel }}</span>
+          <a-button v-if="run.session" size="mini" :loading="run.closing" @click="disconnect">关闭会话</a-button>
         </div>
-
-        <div v-if="resultTab === 'result'" class="result-content">
-          <a-alert v-if="executionError" type="error" closable @close="executionError = ''">
-            {{ executionError }}
-          </a-alert>
-          <a-alert v-else-if="lastResult?.kind === 'rows' && lastResult.truncated" type="warning">
-            已达到返回上限，当前结果仅包含前 {{ lastResult.row_count }} 行。
-          </a-alert>
-          <div v-if="executing" class="result-empty"><a-spin tip="正在执行 SQL…" /></div>
-          <div v-else-if="lastResult?.kind === 'rows' && !lastResult.rows.length" class="result-empty">
-            <icon-check-circle />
-            <span>查询成功，返回 0 行</span>
-          </div>
-          <div v-else-if="lastResult?.kind === 'rows'" ref="resultGridRef" class="result-grid-wrap">
-            <table class="result-grid">
-              <thead>
-                <tr>
-                  <th class="row-number" scope="col">#</th>
-                  <th v-for="(column, index) in lastResult.columns" :key="index" scope="col">
-                    <span>{{ column.name }}</span>
-                    <small>{{ column.type }}</small>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(row, rowIndex) in pageRows" :key="resultOffset + rowIndex">
-                  <th class="row-number" scope="row">{{ resultOffset + rowIndex + 1 }}</th>
-                  <td v-for="(value, columnIndex) in row" :key="columnIndex">
-                    <button
-                      type="button"
-                      class="result-cell"
-                      :class="{ 'null-value': value === null }"
-                      :aria-label="'查看第 ' + (resultOffset + rowIndex + 1) + ' 行的 ' + lastResult.columns[columnIndex]?.name"
-                      @click="openDetail(lastResult.columns[columnIndex]?.name, displayValue(value))"
-                    >{{ displayValue(value) }}</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div v-else-if="lastResult?.kind === 'command'" class="command-result">
-            <icon-check-circle-fill />
-            <div>
-              <strong>执行成功</strong>
-              <span>影响 {{ lastResult.affected_rows }} 行，用时 {{ lastResult.duration_ms }} ms</span>
+        <div class="result-content">
+          <a-alert v-if="run.error" type="error" closable @close="run.error = ''">{{ run.error }}</a-alert>
+          <div v-if="run.uncertainInput" class="result-choice"><a-button size="small" @click="retrySubmission">使用原请求重试</a-button></div>
+          <a-alert v-if="run.statusError" type="warning">{{ run.statusError }}</a-alert>
+          <a-alert v-if="run.report?.session_lost" type="warning">数据库会话已断开。请核实事务状态，再次执行将创建新会话。</a-alert>
+          <div v-if="run.report?.steps?.length" class="steps" aria-label="执行步骤">
+            <div v-for="(step, i) in run.report.steps" :key="i" class="step">
+              <span>第 {{ i + 1 }} 步 · 行 {{ run.lineOffset + step.line }}<template v-if="step.end_line !== step.line">–{{ run.lineOffset + step.end_line }}</template></span>
+              <strong>{{ step.statement_type?.toUpperCase() }}</strong><span>{{ statusLabel(step.status) }} · {{ step.duration_ms }} ms</span>
+              <span v-if="step.error && !(interruption && selectedChoice?.stepIndex === i)" class="step-error">{{ step.error }}</span>
             </div>
           </div>
-          <div v-else-if="!executionError" class="result-empty">
-            <icon-code-square />
-            <span>执行 SQL 后，结果会显示在这里</span>
+          <div v-if="resultChoices.length" class="result-choice">
+            <a-select :model-value="run.resultId" size="small" aria-label="选择结果集" @change="chooseResult">
+              <a-option v-for="choice in resultChoices" :key="choice.result.id" :value="choice.result.id">
+                第 {{ choice.stepIndex + 1 }} 步 · {{ choice.result.kind === 'rows' ? '结果集' : '执行结果' }} {{ choice.resultIndex + 1 }}
+              </a-option>
+            </a-select>
+            <span v-if="result?.kind === 'rows' && !interruption">{{ result.row_count }} 行 · {{ result.complete ? '已读取' : '读取中' }}</span>
           </div>
-          <div v-if="lastResult?.kind === 'rows' && lastResult.rows.length > PAGE_SIZE" class="result-pagination">
-            <a-pagination
-              :current="currentRuntime.resultPage"
-              :page-size="PAGE_SIZE"
-              :total="lastResult.rows.length"
-              :show-page-size="false"
-              simple
-              size="small"
-              @change="changeResultPage"
-            />
+          <a-alert v-if="interruption" type="warning" class="result-interruption">
+            <strong>{{ interruption.counts }}</strong><div><span>中断原因</span> {{ interruption.reason }}</div>
+          </a-alert>
+          <a-alert v-if="run.pageError" type="error">{{ run.pageError }} <a-button size="mini" @click="loadPage(run)">重试</a-button></a-alert>
+          <div v-if="result?.kind === 'rows' && run.pageLoading && !run.rows.length" class="result-empty"><a-spin /></div>
+          <div v-else-if="result?.kind === 'rows' && run.rows.length" :key="run.resultId + '-' + run.page" class="result-grid-wrap">
+            <table class="result-grid">
+              <thead><tr><th class="row-number" scope="col">#</th><th v-for="(column, i) in result.columns" :key="i" scope="col">{{ column.name }}<small>{{ column.type }}</small></th></tr></thead>
+              <tbody><tr v-for="(row, rowIndex) in run.rows" :key="rowIndex">
+                <th class="row-number" scope="row">{{ (run.page - 1) * run.pageSize + rowIndex + 1 }}</th>
+                <td v-for="(value, i) in row" :key="i"><button class="result-cell" :class="{ 'null-value': value === null }"
+                  @click="detail = { title: result?.columns[i]?.name || '单元格', text: displayValue(value) }">{{ displayValue(value) }}</button></td>
+              </tr></tbody>
+            </table>
           </div>
-        </div>
-
-        <div v-else class="history-content">
-          <div class="history-toolbar">
-            <a-radio-group v-if="isAdmin" v-model="historyScope" size="small" type="button">
-              <a-radio value="mine">我的记录</a-radio>
-              <a-radio value="all">全部记录</a-radio>
-            </a-radio-group>
-            <span v-else>最近 {{ HISTORY_LIMIT }} 条执行记录</span>
-            <a-button size="mini" :loading="historyLoading" @click="loadHistory">
-              <template #icon><icon-refresh /></template>
-              刷新
-            </a-button>
+          <div v-else-if="result?.kind === 'command'" class="command-result"><icon-check-circle-fill /><span>影响 {{ result.affected_rows }} 行</span></div>
+          <div v-else-if="result?.kind === 'rows' && !run.pageError" class="result-empty">{{ interruption ? '没有可查看的行' : result.complete ? '此结果集没有数据' : '等待读取数据' }}</div>
+          <div v-else-if="isRunning(run)" class="result-empty"><a-spin tip="正在执行 SQL…" /></div>
+          <div v-else-if="!run.report && !run.error" class="result-empty"><icon-code-square />执行 SQL 后，结果会显示在这里</div>
+          <div v-if="result?.kind === 'rows' && result.row_count > 0" class="result-pagination">
+            <a-pagination :current="run.page" :page-size="run.pageSize" :total="result.row_count" :page-size-options="[10,25,50,100]"
+              show-page-size size="small" @change="switchPage(run, $event)" @page-size-change="switchPage(run, 1, $event)" />
           </div>
-          <a-table
-            class="history-table"
-            :data="history"
-            :loading="historyLoading"
-            :pagination="{ current: historyPage, pageSize: PAGE_SIZE, showPageSize: false, size: 'small' }"
-            :scroll="{ x: isAdmin && historyScope === 'all' ? 940 : 840 }"
-            :scrollbar="false"
-            row-key="id"
-            size="small"
-            @page-change="historyPage = $event"
-          >
-            <template #columns>
-              <a-table-column title="状态" :width="76">
-                <template #cell="{ record }">
-                  <a-tag v-if="record.status === 'success'" color="green" size="small">成功</a-tag>
-                  <button v-else type="button" class="history-failure" @click="showHistoryError(record)">失败详情</button>
-                </template>
-              </a-table-column>
-              <a-table-column v-if="isAdmin && historyScope === 'all'" title="用户" data-index="username" :width="100" />
-              <a-table-column title="连接" :width="150">
-                <template #cell="{ record }">
-                  <div class="history-connection">{{ record.connection_name }}<small>{{ record.namespace }}</small></div>
-                </template>
-              </a-table-column>
-              <a-table-column title="SQL">
-                <template #cell="{ record }"><code class="history-sql">{{ record.sql }}</code></template>
-              </a-table-column>
-              <a-table-column title="类型" data-index="statement_type" :width="90" />
-              <a-table-column title="耗时" :width="85">
-                <template #cell="{ record }">{{ record.duration_ms }} ms</template>
-              </a-table-column>
-              <a-table-column title="时间" :width="170">
-                <template #cell="{ record }">{{ formatDate(record.created_at) }}</template>
-              </a-table-column>
-              <a-table-column title="操作" :width="80">
-                <template #cell="{ record }">
-                  <a-button size="mini" @click="restoreHistory(record)">再次编辑</a-button>
-                </template>
-              </a-table-column>
-            </template>
-          </a-table>
         </div>
       </div>
     </section>
-
-    <a-modal
-      v-model:visible="confirmationVisible"
-      title="确认执行风险 SQL"
-      :mask-closable="false"
-      :footer="false"
-      width="min(560px, calc(100vw - 32px))"
-      @cancel="clearPendingConfirmation"
-    >
-      <a-alert :type="confirmation?.risk_level === 'dangerous' ? 'error' : 'warning'">
-        {{ confirmation?.risk_level === 'dangerous' ? '该语句可能修改数据库结构或执行高风险操作。' : '该语句会修改数据库数据。' }}
-      </a-alert>
-      <div class="confirm-context">
-        <template v-if="pendingExecution">
-          <strong>{{ sourceLabel(pendingExecution.source) }}</strong>
-          <a-tag class="query-environment" :color="isProductionEnvironment(pendingExecution.source.env) ? 'red' : undefined" size="small">
-            {{ environmentLabel(pendingExecution.source.env) }}
-          </a-tag>
-        </template>
-        <span>{{ confirmation?.statement_type?.toUpperCase() }}</span>
-      </div>
-      <pre class="confirm-sql">{{ pendingSQL }}</pre>
-      <div v-if="confirmation?.confirmation_mode === 'type_connection_name'" class="typed-confirm">
-        <label>这是生产环境连接，请输入连接名称 <strong>{{ confirmation.connection_name }}</strong>：</label>
-        <a-input v-model="confirmationText" placeholder="输入连接名称以确认" />
-      </div>
-      <div class="modal-actions">
-        <a-button @click="clearPendingConfirmation">取消</a-button>
-        <a-button
-          type="primary"
-          status="danger"
-          class="confirm-execute-button"
-          :disabled="confirmation?.confirmation_mode === 'type_connection_name' && confirmationText !== confirmation.connection_name"
-          @click="confirmAndExecute"
-        >
-          确认执行
-        </a-button>
-      </div>
+    <a-modal :visible="Boolean(run.confirmation)" title="确认执行风险 SQL" :mask-closable="false" :footer="false" @cancel="dismissConfirmation">
+      <template v-if="run.confirmation">
+        <a-alert :type="run.confirmation.required.risk_level === 'dangerous' ? 'error' : 'warning'">{{ contextLabel }} · {{ run.confirmation.required.statement_type }} · {{ activeConnection?.env }}</a-alert>
+        <p v-if="run.confirmation.required.first_line" class="confirm-context">
+          原文行 {{ (run.confirmation.input.lineOffset ?? 0) + run.confirmation.required.first_line }}
+          <template v-if="run.confirmation.required.end_line && run.confirmation.required.end_line !== run.confirmation.required.first_line">–{{ (run.confirmation.input.lineOffset ?? 0) + run.confirmation.required.end_line }}</template>
+        </p>
+        <pre class="confirm-sql">{{ run.confirmation.required.preview_sql ?? run.confirmation.input.sql }}</pre>
+        <label v-if="run.confirmation.required.confirmation_mode === 'type_connection_name'" class="typed-confirm">请输入连接名称 {{ run.confirmation.required.connection_name }}
+          <a-input v-model="confirmationText" placeholder="连接名称" />
+        </label>
+        <div class="modal-actions"><a-button @click="dismissConfirmation">取消</a-button><a-button status="danger" type="primary" :disabled="!canConfirm" @click="confirmSQL">确认执行</a-button></div>
+      </template>
     </a-modal>
-
-    <a-modal
-      :visible="Boolean(detail)"
-      :title="detail?.title"
-      :mask-closable="false"
-      :footer="false"
-      width="min(640px, calc(100vw - 32px))"
-      @cancel="detail = null"
-    >
-      <pre v-if="detail?.text" class="query-detail-content">{{ detail.text }}</pre>
-      <a-empty v-else description="空字符串" />
-      <div class="modal-actions">
-        <a-button @click="detail = null">关闭</a-button>
-        <a-button type="primary" class="execute-button" @click="copyDetail">复制内容</a-button>
-      </div>
+    <a-modal :visible="Boolean(detail)" :title="detail?.title" :footer="false" @cancel="detail = null">
+      <pre v-if="detail?.text" class="query-detail-content">{{ detail.text }}</pre><a-empty v-else description="空字符串" />
+      <div class="modal-actions"><a-button @click="detail = null">关闭</a-button><a-button @click="copyDetail">复制内容</a-button></div>
     </a-modal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { Message } from '@arco-design/web-vue'
-import type { AxiosError } from 'axios'
+import { onBeforeRouteLeave } from 'vue-router'
+import { Message, Modal } from '@arco-design/web-vue'
 import SqlEditor from '@/components/SqlEditor.vue'
 import { listConnections, type Connection } from '@/api/connections'
-import {
-  executeQuery,
-  listQueryColumns,
-  listQueryHistory,
-  listQueryNamespaces,
-  listQueryObjects,
-  type ConfirmationRequired,
-  type QueryAudit,
-  type QueryColumn,
-  type QueryObject,
-  type QueryResult,
-} from '@/api/query'
-import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
+import { listQueryCapabilities, type QueryCapability, type QueryObject } from '@/api/query'
+import { getDbTypeLabel } from '@/utils/dbType'
 import { copyText } from '@/utils/clipboard'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryWorkspace } from '@/composables/useQueryWorkspace'
+import { draftContext, hasColumns, queryObjectKey, quoteQueryName, useQueryBrowser, type QueryDraft } from '@/composables/useQueryBrowser'
+import { abandonRun, closeRun, executeInput, interruptedResult, isRunning, loadPage, newQueryRun, queryError, requestCancel, resultsFor,
+  switchPage, switchResult, type EditorInput, type QueryRun } from '@/composables/useQueryExecution'
 
-interface QueryTab {
-  id: string
-  title: string
-  sql: string
-  connectionId?: number
-  namespace: string
-}
-
-interface TabRuntimeState {
-  result: QueryResult | null
-  source: ExecutionSource | null
-  resultPage: number
-  error: string
-  resultPane: 'result' | 'history'
-  executing: boolean
-}
-
-interface ExecutionSource {
-  connectionId: number
-  connectionName: string
-  env: string
-  dbType: string
-  namespace: string
-}
-
-interface PendingExecution {
-  tabId: string
-  source: ExecutionSource
-  sql: string
-}
-
-const SESSION_KEY = 'dbgold-query-center-tabs-v1'
-const PAGE_SIZE = 10
-const HISTORY_LIMIT = 50
-const {
-  workbenchRef, workspaceRef, sidebarOpen, editorHeight, separatorValue, separatorMin, separatorMax,
-  toggleSidebar, resizeOnPointer, resizeOnKey,
-} = useQueryWorkspace()
+const { workbenchRef, workspaceRef, sidebarOpen, editorHeight, separatorValue, separatorMin, separatorMax,
+  toggleSidebar, resizeOnPointer, resizeOnKey } = useQueryWorkspace()
 const auth = useAuthStore()
-const isAdmin = computed(() => auth.user?.role === 'admin')
-const connections = ref<Connection[]>([])
-const connectionsLoaded = ref(false)
-const envFilter = ref<string>()
-const namespaces = ref<string[]>([])
-const objects = ref<QueryObject[]>([])
-const objectSearch = ref('')
-const namespaceStatus = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
-const objectsLoading = ref(false)
-const metadataLoading = computed(() => namespaceStatus.value === 'loading' || objectsLoading.value)
-const metadataError = ref('')
-let metadataGeneration = 0
-const columnsByObject = reactive<Record<string, QueryColumn[]>>({})
-const columnsLoading = reactive(new Set<string>())
-const expandedObjects = reactive(new Set<string>())
-let tabSequence = 1
-const initialTab = makeTab()
-const tabs = ref<QueryTab[]>([initialTab])
-const activeTabId = ref(initialTab.id)
-const tabRuntime = reactive<Record<string, TabRuntimeState>>({
-  [initialTab.id]: createTabRuntime(),
-})
-const editorRef = ref<InstanceType<typeof SqlEditor> | null>(null)
-const hasSQLSelection = ref(false)
-const resultGridRef = ref<HTMLElement | null>(null)
-const runningTabId = ref<string | null>(null)
-const history = ref<QueryAudit[]>([])
-const historyLoading = ref(false)
-const historyScope = ref<'mine' | 'all'>('mine')
-const historyPage = ref(1)
-let historyGeneration = 0
-const confirmationVisible = ref(false)
-const confirmation = ref<ConfirmationRequired | null>(null)
-const confirmationText = ref('')
-const pendingExecution = ref<PendingExecution | null>(null)
+const loginToken = auth.token ?? ''
+const storageKey = computed(() => auth.user?.id ? 'dbgold-query-center-drafts-' + auth.user.id : undefined)
+const connections = ref<Connection[]>([]), capabilities = ref<QueryCapability[]>([])
+const booting = ref(false), startupError = ref('')
+const envFilter = ref<string>(), manualCatalog = ref(''), confirmationText = ref('')
 const detail = ref<{ title: string; text: string } | null>(null)
+const editor = ref<InstanceType<typeof SqlEditor> | null>(null), hasSelection = ref(false)
+let seq = 0, disposed = false, detailVersion = 0
+const blankDraft = (): QueryDraft => ({ id: 'tab-' + ++seq, title: '查询 ' + seq, catalog: '', namespace: '', sql: '' })
+const tabs = ref<QueryDraft[]>([blankDraft()])
+const activeId = ref(tabs.value[0].id)
+const runs = reactive<Record<string, QueryRun>>({ [activeId.value]: newQueryRun() })
+const tab = computed(() => tabs.value.find(t => t.id === activeId.value) ?? tabs.value[0])
+const run = computed(() => runs[tab.value.id])
+const activeConnection = computed(() => connections.value.find(c => c.id === tab.value.connectionId))
+const capability = computed(() => capabilities.value.find(c => c.db_type === activeConnection.value?.db_type))
+const environments = computed(() => Array.from(new Set(connections.value.map(c => c.env).filter(Boolean))).sort())
+const filteredConnections = computed(() => connections.value.filter(c => !envFilter.value || c.env === envFilter.value))
+const contextLabel = computed(() => [activeConnection.value?.name || '未选择连接', tab.value.catalog,
+  tab.value.namespace === tab.value.catalog ? '' : tab.value.namespace].filter(Boolean).join(' / '))
+const isProd = computed(() => /生产|prod/i.test(activeConnection.value?.env ?? ''))
+const { catalogs, namespaces, columns, expanded, loadingColumns, query: searchText, state: metadataState, loadingObjects,
+  error: metadataError, groups: objectGroups, completionSchema, refresh, toggle: toggleObject, definition, invalidate } =
+  useQueryBrowser(tab, activeConnection, capability, () => Boolean(run.value.session))
+const canExecute = computed(() => capability.value && metadataState.value === 'ready' && !isRunning(run.value)
+  && !run.value.closing && !run.value.confirmation && !run.value.uncertainInput && !!tab.value.sql.trim())
+const resultChoices = computed(() => resultsFor(run.value))
+const selectedChoice = computed(() => resultChoices.value.find(item => item.result.id === run.value.resultId))
+const result = computed(() => selectedChoice.value?.result)
+const interruption = computed(() => interruptedResult(result.value, selectedChoice.value?.step))
+const canConfirm = computed(() => run.value.confirmation?.required.confirmation_mode !== 'type_connection_name' ||
+  run.value.confirmation.required.connection_name === confirmationText.value)
 
-const currentTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0])
-const currentRuntime = computed(() => ensureTabRuntime(activeTabId.value))
-const lastResult = computed(() => currentRuntime.value.result)
-const resultOffset = computed(() => (currentRuntime.value.resultPage - 1) * PAGE_SIZE)
-const pageRows = computed(() => {
-  const result = lastResult.value
-  return result?.kind === 'rows' ? result.rows.slice(resultOffset.value, resultOffset.value + PAGE_SIZE) : []
-})
-const executionError = computed({
-  get: () => currentRuntime.value.error,
-  set: (value: string) => { currentRuntime.value.error = value },
-})
-const resultTab = computed({
-  get: () => currentRuntime.value.resultPane,
-  set: (value: 'result' | 'history') => { currentRuntime.value.resultPane = value },
-})
-const executing = computed(() => currentRuntime.value.executing)
-const anyExecuting = computed(() => runningTabId.value !== null)
-const pendingSQL = computed(() => pendingExecution.value?.sql ?? '')
-const activeConnection = computed(() => connections.value.find((conn) => conn.id === currentTab.value?.connectionId))
-const canExecute = computed(() =>
-  Boolean(activeConnection.value) && namespaceStatus.value === 'ready' && !anyExecuting.value && !confirmationVisible.value,
-)
-const activeDialect = computed<'mysql' | 'postgres' | 'gaussdb'>(() => {
-  const type = activeConnection.value?.db_type
-  return type === 'mysql' || type === 'gaussdb' ? type : 'postgres'
-})
-const namespaceLabel = computed(() => activeConnection.value?.db_type === 'mysql' ? '选择数据库' : '选择 Schema')
-const environments = computed(() => Array.from(new Set(connections.value.map((item) => item.env).filter(Boolean))).sort())
-const filteredConnections = computed(() => connections.value.filter((item) => !envFilter.value || item.env === envFilter.value))
+function newTab() {
+  const old = tab.value, draft = { ...blankDraft(), connectionId: old.connectionId, catalog: old.catalog, namespace: old.namespace }
+  runs[draft.id] = newQueryRun()
+  tabs.value.push(draft)
+  activeId.value = draft.id
+}
 
-const objectGroups = computed(() => {
-  const keyword = objectSearch.value.toLowerCase()
-  const filter = (type: QueryObject['type']) => objects.value.filter((object) => {
-    if (object.type !== type) return false
-    if (!keyword) return true
-    if (object.name.toLowerCase().includes(keyword)) return true
-    return (columnsByObject[objectKey(object)] ?? []).some((column) => column.name.toLowerCase().includes(keyword))
+function ask(message: string): Promise<boolean> {
+  return new Promise(resolve => {
+    Modal.confirm({ title: '确认关闭数据库会话', content: message, okText: '继续', cancelText: '取消',
+      onOk: () => resolve(true), onCancel: () => resolve(false), onClose: () => resolve(false) })
   })
-  return [
-    { type: 'table' as const, label: '数据表', items: filter('table') },
-    { type: 'view' as const, label: '视图', items: filter('view') },
-  ].filter((group) => group.items.length > 0)
-})
-
-function makeTab(overrides: Partial<QueryTab> = {}): QueryTab {
-  const id = 'query-' + Date.now() + '-' + tabSequence
-  const title = '查询 ' + tabSequence
-  tabSequence += 1
-  return { id, title, sql: '', namespace: '', ...overrides }
 }
 
-function createTabRuntime(): TabRuntimeState {
-  return { result: null, source: null, resultPage: 1, error: '', resultPane: 'result', executing: false }
+function closeMessage(r: QueryRun) {
+  if (isRunning(r)) return '将取消正在执行的 SQL，回滚未提交事务并清除本次结果。'
+  return '将关闭会话，回滚未提交事务并清除本次结果。'
 }
 
-function ensureTabRuntime(tabId: string): TabRuntimeState {
-  if (!tabRuntime[tabId]) tabRuntime[tabId] = createTabRuntime()
-  return tabRuntime[tabId]
+async function disconnect() {
+  const r = run.value
+  if (!r.closing && await ask(closeMessage(r))) await closeRun(r)
 }
 
-function resetTabRuntime() {
-  Object.keys(tabRuntime).forEach((tabId) => delete tabRuntime[tabId])
-  tabs.value.forEach((tab) => { tabRuntime[tab.id] = createTabRuntime() })
-}
-
-function needsCloseConfirmation(tab: QueryTab): boolean {
-  const runtime = tabRuntime[tab.id]
-  return Boolean(
-    tab.sql.trim()
-    || runtime?.result
-    || runtime?.error
-    || runtime?.executing,
-  )
-}
-
-function closeConfirmationText(tab: QueryTab): string {
-  const runtime = tabRuntime[tab.id]
-  if (runtime?.executing) {
-    return '查询仍在执行。关闭后不会主动取消数据库端查询，返回结果将被忽略，确认关闭？'
-  }
-  const hasSQL = Boolean(tab.sql.trim())
-  const hasExecutionState = Boolean(runtime?.result || runtime?.error)
-  if (hasSQL && hasExecutionState) return '关闭后将丢失此 Tab 的 SQL 内容和执行结果，确认关闭？'
-  if (hasSQL) return '关闭后将丢失此 Tab 中的 SQL 内容，确认关闭？'
-  return '关闭后将丢失此 Tab 的执行结果，确认关闭？'
-}
-
-function newTab(overrides: Partial<QueryTab> = {}) {
-  const source = currentTab.value
-  const tab = makeTab({
-    connectionId: source?.connectionId,
-    namespace: source?.namespace ?? '',
-    ...overrides,
-  })
-  tabs.value.push(tab)
-  tabRuntime[tab.id] = createTabRuntime()
-  activeTabId.value = tab.id
-}
-
-function closeTab(id: string) {
-  const index = tabs.value.findIndex((tab) => tab.id === id)
-  if (index < 0 || tabs.value.length === 1) return
-  if (pendingExecution.value?.tabId === id) clearPendingConfirmation()
-  delete tabRuntime[id]
+async function askClose(draft: QueryDraft) {
+  const r = runs[draft.id]
+  if (r.closing) return
+  if ((draft.sql.trim() || r.session || isRunning(r)) && !await ask('关闭标签将清除草稿。' + (r.session || isRunning(r) ? closeMessage(r) : ''))) return
+  if (!runs[draft.id] || !await closeRun(r)) return
+  const index = tabs.value.findIndex(t => t.id === draft.id)
+  if (index < 0) return
+  if (tabs.value.length === 1) newTab()
   tabs.value.splice(index, 1)
-  if (activeTabId.value === id) activeTabId.value = tabs.value[Math.max(0, index - 1)].id
+  if (activeId.value === draft.id) activeId.value = tabs.value[Math.max(0, index - 1)].id
+  delete runs[draft.id]
 }
 
-async function onConnectionChange(value: unknown) {
-  if (typeof value !== 'number' || currentTab.value.connectionId === value) return
-  currentTab.value.connectionId = value
-  currentTab.value.namespace = ''
-  await loadNamespaces()
+async function changeContext(update: Partial<QueryDraft>, namespaceOnly = false) {
+  const draft = tab.value, r = run.value
+  if (r.closing) return
+  if ((r.session || isRunning(r)) && !await ask(closeMessage(r))) return
+  if (draft !== tab.value || !await closeRun(r)) return
+  Object.assign(draft, update)
+  if (draft === tab.value) { ++detailVersion; detail.value = null; await refresh(namespaceOnly) }
 }
 
-async function onNamespaceChange(value: unknown) {
-  if (namespaceStatus.value !== 'ready' || typeof value !== 'string' || !namespaces.value.includes(value)) return
-  currentTab.value.namespace = value
-  await loadObjects()
+function changeConnection(value: unknown) {
+  if (typeof value === 'number' && value !== tab.value.connectionId) void changeContext({ connectionId: value, catalog: '', namespace: '' })
 }
-
-async function loadNamespaces() {
-  const generation = ++metadataGeneration
-  const tab = currentTab.value
-  const conn = activeConnection.value
-  namespaces.value = []
-  clearObjectState()
-  if (!connectionsLoaded.value || !conn) {
-    namespaceStatus.value = 'idle'
-    return
-  }
-  namespaceStatus.value = 'loading'
-  try {
-    const { data } = await listQueryNamespaces(conn.id)
-    if (generation !== metadataGeneration) return
-    namespaces.value = data
-    const preferred = tab.namespace || (conn.db_type === 'mysql' ? conn.database : 'public')
-    tab.namespace = data.includes(preferred) ? preferred : (data[0] ?? '')
-    namespaceStatus.value = 'ready'
-  } catch (error) {
-    if (generation !== metadataGeneration) return
-    namespaceStatus.value = 'error'
-    metadataError.value = errorMessage(error, '加载数据库命名空间失败')
-    return
-  }
-  if (tab.namespace) await loadObjects(generation)
+function changeCatalog(value: unknown) {
+  if (typeof value === 'string' && value.trim() !== tab.value.catalog) void changeContext({ catalog: value.trim(), namespace: '' })
 }
-
-async function loadObjects(generation = ++metadataGeneration) {
-  const { connectionId, namespace } = currentTab.value
-  clearObjectState()
-  if (!connectionId || !namespace) return
-  objectsLoading.value = true
-  try {
-    const { data } = await listQueryObjects(connectionId, namespace)
-    if (generation === metadataGeneration) objects.value = data
-  } catch (error) {
-    if (generation === metadataGeneration) metadataError.value = errorMessage(error, '加载对象列表失败')
-  } finally {
-    if (generation === metadataGeneration) objectsLoading.value = false
-  }
+function changeNamespace(value: unknown) {
+  if (typeof value === 'string' && value !== tab.value.namespace) void changeContext({ namespace: value }, true)
 }
-
-function clearObjectState() {
-  objects.value = []
-  objectsLoading.value = false
-  metadataError.value = ''
-  expandedObjects.clear()
-  columnsLoading.clear()
-  Object.keys(columnsByObject).forEach((key) => delete columnsByObject[key])
+function refreshBrowser() {
+  if (startupError.value) void boot()
+  else void refresh()
 }
-
-function objectKey(object: QueryObject) {
-  return object.type + ':' + object.name
+function objectLabel(obj: QueryObject) {
+  return (obj.parent ? obj.parent + ' · ' : '') + obj.name + (obj.signature ? ' ' + obj.signature : '')
 }
-
-async function toggleObject(object: QueryObject) {
-  const key = objectKey(object)
-  if (expandedObjects.has(key)) {
-    expandedObjects.delete(key)
-    return
-  }
-  expandedObjects.add(key)
-  const { connectionId, namespace } = currentTab.value
-  if (columnsByObject[key] || columnsLoading.has(key) || !connectionId || !namespace) return
-  const generation = metadataGeneration
-  columnsLoading.add(key)
-  try {
-    const { data } = await listQueryColumns(connectionId, namespace, object.name)
-    if (generation === metadataGeneration) columnsByObject[key] = data
-  } catch (error) {
-    if (generation === metadataGeneration) Message.error(errorMessage(error, '加载字段失败'))
-  } finally {
-    if (generation === metadataGeneration) columnsLoading.delete(key)
-  }
+function insertName(name: string) {
+  editor.value?.insertIdentifier(quoteQueryName(name, capability.value?.dialect ?? ''))
 }
-
-function filteredColumns(object: QueryObject) {
-  const list = columnsByObject[objectKey(object)] ?? []
-  const keyword = objectSearch.value.toLowerCase()
-  return keyword ? list.filter((column) => column.name.toLowerCase().includes(keyword)) : list
+function insertObject(obj: QueryObject) {
+  const parts = [tab.value.namespace, obj.name].filter(Boolean)
+  editor.value?.insertIdentifier(parts.map(name => quoteQueryName(name, capability.value?.dialect ?? '')).join('.'))
 }
-
-function quoteIdentifier(name: string) {
-  if (activeDialect.value === 'mysql') return '`' + name.split('`').join('``') + '`'
-  return '"' + name.split('"').join('""') + '"'
+async function showDefinition(obj: QueryObject) {
+  const version = ++detailVersion
+  const data = await definition(obj)
+  if (version === detailVersion && data) detail.value = { title: objectLabel(obj) + (data.format === 'catalog' ? ' · 目录属性' : ' · 定义'), text: data.definition }
 }
-
-function insertObjectName(name: string) {
-  if (!currentTab.value) return
-  const qualified = quoteIdentifier(currentTab.value.namespace) + '.' + quoteIdentifier(name)
-  currentTab.value.sql += (currentTab.value.sql && !currentTab.value.sql.endsWith(' ') ? ' ' : '') + qualified
+function statusLabel(status: string) {
+  const labels: Record<string, string> = { running: '执行中', success: '成功', failed: '失败', cancelled: '已取消', unknown: '执行状态未知' }
+  return labels[status] ?? status
 }
-
-function insertColumnName(name: string) {
-  if (!currentTab.value) return
-  currentTab.value.sql += (currentTab.value.sql && !currentTab.value.sql.endsWith(' ') ? ' ' : '') + quoteIdentifier(name)
-}
-
-function executeFromToolbar() {
-  runQuery(editorRef.value?.getExecutableSQL() ?? currentTab.value.sql)
-}
-
-async function runQuery(sql: string, confirmed = false, confirmationInput = '', source?: PendingExecution) {
-  if (anyExecuting.value || (!source && confirmationVisible.value)) return
-  if (!sql.trim()) {
-    Message.warning('当前没有可执行的 SQL')
-    return
-  }
-  const conn = activeConnection.value
-  if (!source && (!conn || namespaceStatus.value !== 'ready')) {
-    Message.warning(conn ? '请先完成数据库或 Schema 加载' : '请先选择数据库连接')
-    return
-  }
-  const target = source ?? (conn && {
-    tabId: currentTab.value.id,
-    source: {
-      connectionId: conn.id,
-      connectionName: conn.name,
-      env: conn.env,
-      dbType: conn.db_type,
-      namespace: currentTab.value.namespace,
-    },
-    sql,
-  })
-  if (!target || !tabRuntime[target.tabId]) return
-  const runtime = ensureTabRuntime(target.tabId)
-  runningTabId.value = target.tabId
-  runtime.executing = true
-  runtime.error = ''
-  runtime.resultPane = 'result'
-  runtime.result = null
-  runtime.resultPage = 1
-  runtime.source = target.source
-  try {
-    const { data } = await executeQuery({
-      connection_id: target.source.connectionId,
-      namespace: target.source.namespace,
-      sql: target.sql,
-      confirmed,
-      confirmation_text: confirmationInput,
-    })
-    if (tabRuntime[target.tabId] !== runtime) return
-    runtime.result = data
-    if (confirmed) clearPendingConfirmation()
-  } catch (error) {
-    if (tabRuntime[target.tabId] !== runtime) return
-    const axiosError = error as AxiosError<ConfirmationRequired & { audit_id?: number }>
-    if (axiosError?.response?.status === 409 && axiosError.response.data?.code === 'confirmation_required') {
-      confirmation.value = axiosError.response.data
-      pendingExecution.value = target
-      confirmationText.value = ''
-      confirmationVisible.value = true
-    } else {
-      runtime.error = errorMessage(error, 'SQL 执行失败')
-      if (confirmed) clearPendingConfirmation()
-    }
-  } finally {
-    if (tabRuntime[target.tabId] === runtime) runtime.executing = false
-    if (runningTabId.value === target.tabId) runningTabId.value = null
-  }
-}
-
-async function confirmAndExecute() {
-  const pending = pendingExecution.value
-  if (!pending || !tabs.value.some((tab) => tab.id === pending.tabId)) {
-    clearPendingConfirmation()
-    return
-  }
-  if (anyExecuting.value || (confirmation.value?.confirmation_mode === 'type_connection_name'
-    && confirmationText.value !== confirmation.value.connection_name)) return
-  confirmationVisible.value = false
-  await runQuery(pending.sql, true, confirmationText.value, pending)
-}
-
-function clearPendingConfirmation() {
-  confirmationVisible.value = false
-  confirmation.value = null
-  confirmationText.value = ''
-  pendingExecution.value = null
-}
-
-async function openHistory() {
-  resultTab.value = 'history'
-  await loadHistory()
-}
-
-async function loadHistory() {
-  const generation = ++historyGeneration
-  const scope = historyScope.value
-  historyLoading.value = true
-  try {
-    const { data } = await listQueryHistory({ scope, limit: HISTORY_LIMIT })
-    if (generation !== historyGeneration) return
-    const records = data ?? []
-    history.value = records
-    historyPage.value = Math.min(historyPage.value, Math.max(1, Math.ceil(records.length / PAGE_SIZE)))
-  } catch (error) {
-    if (generation === historyGeneration && resultTab.value === 'history') {
-      Message.error(errorMessage(error, '加载执行历史失败'))
-    }
-  } finally {
-    if (generation === historyGeneration) historyLoading.value = false
-  }
-}
-
-function restoreHistory(record: QueryAudit) {
-  const connectionExists = connections.value.some((item) => item.id === record.connection_id)
-  newTab({
-    title: record.statement_type.toUpperCase(),
-    sql: record.sql,
-    connectionId: connectionExists ? record.connection_id : undefined,
-    namespace: connectionExists ? record.namespace : '',
-  })
-  resultTab.value = 'result'
-  if (!connectionExists) Message.warning('原连接已不存在，请重新选择连接')
-}
-
-function displayValue(value: unknown) {
-  if (value === null) return 'NULL'
-  if (typeof value === 'object') return JSON.stringify(value)
-  return String(value)
-}
-
-function changeResultPage(page: number) {
-  currentRuntime.value.resultPage = page
-  if (resultGridRef.value) resultGridRef.value.scrollTop = 0
-}
-
-function sourceLabel(source: ExecutionSource) {
-  const namespace = source.namespace || (source.dbType === 'mysql' ? '默认数据库' : '默认 Schema')
-  return source.connectionName + ' / ' + namespace
-}
-
-function isProductionEnvironment(env: string) {
-  return /生产|prod/i.test(env)
-}
-
-function environmentLabel(env: string) {
-  if (isProductionEnvironment(env) && env !== '生产') return '生产 · ' + env
-  return env || '环境未标记'
-}
-
-function openDetail(title: string | undefined, text: string) {
-  detail.value = { title: title || '单元格内容', text }
-}
-
-function showHistoryError(record: QueryAudit) {
-  openDetail('执行失败详情', record.error || '暂无错误详情')
-}
-
+function displayValue(value: unknown) { return value === null ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value) }
 async function copyDetail() {
   if (!detail.value) return
+  try { await copyText(detail.value.text); Message.success('已复制内容') }
+  catch { Message.error('复制失败') }
+}
+function chooseResult(id: unknown) {
+  if (typeof id === 'string') switchResult(run.value, id)
+}
+function submit(input?: EditorInput) {
+  if (!canExecute.value || !input?.sql.trim()) return
+  confirmationText.value = ''
+  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  void executeInput(run.value, draftContext(tab.value), { ...input, request_id: requestId })
+}
+function executeCurrent() { submit(editor.value?.getQueryInput()) }
+function executeScript() { submit({ mode: 'script', sql: tab.value.sql }) }
+function retrySubmission() {
+  const original = run.value.uncertainInput
+  if (original) void executeInput(run.value, draftContext(tab.value), original)
+}
+function dismissConfirmation() { run.value.confirmation = null; confirmationText.value = '' }
+function confirmSQL() {
+  const pending = run.value.confirmation
+  if (!pending || !canConfirm.value) return
+  void executeInput(run.value, draftContext(tab.value), { ...pending.input, confirmed: true, confirmation_text: confirmationText.value })
+  confirmationText.value = ''
+}
+
+function restoreDrafts() {
+  if (!storageKey.value) return
   try {
-    await copyText(detail.value.text)
-    Message.success('已复制内容')
-  } catch {
-    Message.error('复制失败')
-  }
-}
-
-function formatDate(value: string) {
-  return new Date(value).toLocaleString('zh-CN', { hour12: false })
-}
-
-function errorMessage(error: unknown, fallback: string) {
-  const axiosError = error as AxiosError<{ error?: string }>
-  return axiosError?.response?.data?.error || fallback
-}
-
-function restoreSession() {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? '{}') as { tabs?: QueryTab[]; activeTabId?: string }
-    if (saved.tabs?.length) {
-      tabs.value = saved.tabs
-      resetTabRuntime()
-      activeTabId.value = saved.tabs.some((tab) => tab.id === saved.activeTabId) ? saved.activeTabId! : saved.tabs[0].id
-      tabSequence = saved.tabs.length + 1
-      return
+    const saved = JSON.parse(sessionStorage.getItem(storageKey.value) ?? 'null')
+    if (!Array.isArray(saved?.tabs)) return
+    const restored: QueryDraft[] = []
+    const allowed = new Set(connections.value.map(c => c.id))
+    for (const item of saved.tabs) {
+      if (!item || typeof item.sql !== 'string') continue
+      const draft = blankDraft()
+      draft.sql = item.sql
+      if (typeof item.title === 'string') draft.title = item.title
+      if (allowed.has(item.connectionId)) {
+        draft.connectionId = item.connectionId
+        draft.catalog = typeof item.catalog === 'string' ? item.catalog : ''
+        draft.namespace = typeof item.namespace === 'string' ? item.namespace : ''
+      }
+      runs[draft.id] = newQueryRun()
+      restored.push(draft)
     }
-  } catch {
-    sessionStorage.removeItem(SESSION_KEY)
-  }
-  activeTabId.value = tabs.value[0].id
+    if (restored.length) { tabs.value = restored; activeId.value = restored[saved.activeIndex]?.id ?? restored[0].id }
+  } catch { /* Storage may be unavailable in a private browser. */ }
+}
+let initialized = false
+async function boot() {
+  if (booting.value) return
+  booting.value = true
+  startupError.value = ''
+  try {
+    const [conns, caps] = await Promise.all([listConnections(), listQueryCapabilities()])
+    if (!auth.user && auth.token) await auth.fetchMe()
+    if (disposed) return
+    capabilities.value = caps.data ?? []
+    connections.value = (conns.data ?? []).filter(c => capabilities.value.some(cap => cap.db_type === c.db_type))
+    if (!initialized) restoreDrafts()
+    if (!tab.value.connectionId && !tab.value.sql.trim()) tab.value.connectionId = connections.value[0]?.id
+    initialized = true
+    await refresh()
+  } catch (error) {
+    if (!disposed) startupError.value = queryError(error, '加载连接与查询能力失败')
+  } finally { booting.value = false }
 }
 
-watch([tabs, activeTabId], () => {
-  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ tabs: tabs.value, activeTabId: activeTabId.value }))
+watch(activeId, () => {
+  hasSelection.value = false
+  confirmationText.value = ''
+  ++detailVersion
+  detail.value = null
+  searchText.value = ''
+  if (initialized) void refresh()
+}, { flush: 'sync' })
+watch(() => [tab.value.id, tab.value.catalog], () => { manualCatalog.value = tab.value.catalog }, { immediate: true })
+watch(() => [run.value.session, run.value.execution], () => { detail.value = null })
+watch([tabs, activeId], () => {
+  if (!initialized || !storageKey.value) return
+  try { sessionStorage.setItem(storageKey.value, JSON.stringify({ tabs: tabs.value, activeIndex: tabs.value.findIndex(t => t.id === activeId.value) })) }
+  catch { /* Draft storage is optional. */ }
 }, { deep: true })
 
-watch(activeTabId, () => {
-  ensureTabRuntime(activeTabId.value)
-  hasSQLSelection.value = false
-  void loadNamespaces()
-  if (resultTab.value === 'history') void loadHistory()
-}, { flush: 'sync' })
-
-watch(historyScope, () => {
-  history.value = []
-  historyPage.value = 1
-  void loadHistory()
-}, { flush: 'sync' })
-
-onMounted(async () => {
-  restoreSession()
-  try {
-    const { data } = await listConnections()
-    connections.value = data.filter((item) => ['mysql', 'postgres', 'gaussdb', 'vastbase', 'gbase'].includes(item.db_type))
-    const available = new Set(connections.value.map((item) => item.id))
-    tabs.value.forEach((tab) => {
-      if (tab.connectionId && !available.has(tab.connectionId)) {
-        tab.connectionId = undefined
-        tab.namespace = ''
-      }
-    })
-    if (!currentTab.value.connectionId && !currentTab.value.sql.trim() && connections.value[0]) {
-      currentTab.value.connectionId = connections.value[0].id
-    }
-    connectionsLoaded.value = true
-    await loadNamespaces()
-  } catch (error) {
-    Message.error(errorMessage(error, '加载连接列表失败'))
+function depart() {
+  Object.values(runs).forEach(r => abandonRun(r, loginToken))
+}
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (Object.values(runs).some(r => isRunning(r) || r.report?.transaction === 'active')) {
+    event.preventDefault()
+    event.returnValue = ''
   }
+}
+onBeforeRouteLeave(async () => {
+  if (!Object.values(runs).some(r => r.session || isRunning(r))) return true
+  return ask('离开查询中心将关闭全部标签的数据库会话，取消执行并回滚未提交事务。')
 })
-
+onMounted(() => {
+  window.addEventListener('pagehide', depart)
+  window.addEventListener('beforeunload', beforeUnload)
+  void boot()
+})
 onBeforeUnmount(() => {
-  metadataGeneration += 1
-  historyGeneration += 1
+  disposed = true
+  invalidate()
+  ++detailVersion
+  window.removeEventListener('pagehide', depart)
+  window.removeEventListener('beforeunload', beforeUnload)
+  depart()
 })
 </script>
 
-<style scoped src="@/styles/query-workspace.css"></style>
+<style scoped src="@/styles/query-workspace.css">
+.tab-label, .plain, .object-definition { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
+.tab-label { display: inline-flex; align-items: center; gap: 6px; font: inherit; }
+.object-line, .catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
+.object-row { flex: 1; min-width: 0; }
+.object-definition { flex: none; padding: 4px; color: var(--fg-muted); }
+.matches { display: block; padding-left: 16px; color: var(--fg-muted); }
+.steps { flex: 0 1 auto; max-height: 32%; min-height: 32px; overflow: auto; padding: 4px 10px; border-bottom: 1px solid var(--border); }
+.step { display: flex; flex-wrap: wrap; gap: 10px; padding: 3px 0; color: var(--fg-secondary); font-size: 12px; }
+.step-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #b91c1c; width: 100%; }
+.result-choice { flex-shrink: 0; justify-content: space-between; padding: 4px 10px; color: var(--fg-muted); font-size: 12px; }
+.result-choice .arco-select { width: min(100%, 230px); }
+.connection-controls small { color: var(--fg-muted); }
+</style>
 <style scoped>
 .object-panel,
 .editor-card,
@@ -985,7 +495,7 @@ onBeforeUnmount(() => {
 .result-meta { flex: 1; min-width: min(100%, 245px); min-height: 30px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--fg-muted); font-size: 12px; }
 .result-meta > :not(.result-source) { flex-shrink: 0; white-space: nowrap; }
 .result-source { color: var(--fg-secondary); }
-.result-content, .history-content { flex: 1; min-height: 0; }
+.result-content { flex: 1; min-height: 0; }
 .result-content { display: flex; flex-direction: column; overflow: hidden; }
 .result-content > .arco-alert { flex: 0 0 auto; width: auto; max-height: 65%; overflow: auto; margin: 8px 10px; }
 .result-empty { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--fg-muted); }
@@ -1010,18 +520,6 @@ onBeforeUnmount(() => {
 .command-result > svg { font-size: 34px; }
 .command-result div { display: flex; flex-direction: column; gap: 4px; }
 .command-result span { color: var(--fg-muted); font-size: 12px; }
-.history-content { display: flex; flex-direction: column; overflow: hidden; }
-.history-toolbar { flex: 0 0 auto; display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: var(--bg-surface); color: var(--fg-muted); font-size: 12px; }
-.history-table { flex: 1; min-height: 0; box-shadow: none !important; }
-.history-table :deep(.arco-table-container) { flex: 1; min-height: 0; }
-.history-table :deep(.arco-table-content) { overflow: auto; }
-.history-table :deep(thead th) { position: sticky; top: 0; z-index: 1; }
-.history-table :deep(.arco-table-pagination) { flex: 0 0 auto; margin: 0; padding: 5px 10px; border-top: 1px solid var(--border); }
-.history-failure { border: 0; padding: 0; background: transparent; color: #b91c1c; font: inherit; cursor: pointer; white-space: nowrap; }
-.history-failure:hover { text-decoration: underline; }
-.history-connection { display: flex; flex-direction: column; }
-.history-connection small { color: var(--fg-muted); }
-.history-sql { display: block; max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-secondary); }
 .confirm-context { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 14px 0 8px; color: var(--fg-secondary); font-size: 12px; overflow-wrap: anywhere; }
 .confirm-sql { max-height: 180px; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #0F172A; color: #E2E8F0; font: 12px/1.6 var(--font-mono); white-space: pre-wrap; }
 .typed-confirm { display: grid; gap: 7px; margin-top: 14px; color: var(--fg-secondary); font-size: 12px; }
@@ -1034,4 +532,17 @@ onBeforeUnmount(() => {
   .connection-summary > .arco-tag:first-of-type { display: none; }
   .query-toolbar { flex-wrap: wrap; }
 }
+
+.tab-label, .plain, .object-definition { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
+.tab-label { display: inline-flex; align-items: center; gap: 6px; font: inherit; }
+.object-line, .catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
+.object-row { flex: 1; min-width: 0; }
+.object-definition { flex: none; padding: 4px; color: var(--fg-muted); }
+.matches { display: block; padding-left: 16px; color: var(--fg-muted); }
+.steps { flex: 0 1 auto; max-height: 32%; min-height: 32px; overflow: auto; padding: 4px 10px; border-bottom: 1px solid var(--border); }
+.step { display: flex; flex-wrap: wrap; gap: 10px; padding: 3px 0; color: var(--fg-secondary); font-size: 12px; }
+.step-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #b91c1c; width: 100%; }
+.result-choice { flex-shrink: 0; justify-content: space-between; padding: 4px 10px; color: var(--fg-muted); font-size: 12px; }
+.result-choice .arco-select { width: min(100%, 230px); }
+.connection-controls small { color: var(--fg-muted); }
 </style>

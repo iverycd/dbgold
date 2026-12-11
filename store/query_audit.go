@@ -9,6 +9,7 @@ type QueryAudit struct {
 	ConnectionID   uint      `gorm:"index;not null" json:"connection_id"`
 	ConnectionName string    `gorm:"not null" json:"connection_name"`
 	DBType         string    `gorm:"not null" json:"db_type"`
+	Catalog        string    `json:"catalog,omitempty"`
 	Namespace      string    `json:"namespace"`
 	SQLText        string    `gorm:"type:text;not null" json:"sql"`
 	StatementType  string    `gorm:"index;not null" json:"statement_type"`

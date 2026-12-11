@@ -106,6 +106,33 @@ func ReadBundle(t Transport, protocolVersion int) (*Bundle, error) {
 // ReadBundleWithStreams is ReadBundle plus TYPE_STREAM (S) lob body upload (通信协议 §8).
 // streams maps big-endian lob_id → full payload prepared by the client for this command.
 func ReadBundleWithStreams(t Transport, protocolVersion int, streams map[uint64][]byte) (*Bundle, error) {
+	return ReadBundleResults(t, protocolVersion, streams, nil)
+}
+
+// ResultConsumer receives wire results in order. It is called synchronously, so the
+// destination controls the read rate and ordinary result rows never accumulate.
+type ResultConsumer struct {
+	Columns  func([]FieldMeta) error
+	Row      func([][]byte) error
+	Affected func(int64) error
+	Output   func(OutputValue) error
+}
+
+const MaxWorksheetRowBytes = 64 << 20
+
+type worksheetTransport struct{ Transport }
+
+func (t worksheetTransport) ReadExact(n int) ([]byte, error) {
+	if n > MaxWorksheetRowBytes {
+		return nil, fmt.Errorf("xugu: result field exceeds %d bytes", MaxWorksheetRowBytes)
+	}
+	return t.Transport.ReadExact(n)
+}
+
+func ReadBundleResults(t Transport, protocolVersion int, streams map[uint64][]byte, consumer *ResultConsumer) (*Bundle, error) {
+	if consumer != nil {
+		t = worksheetTransport{t}
+	}
 	b := &Bundle{}
 	var pending byte
 	hasPending := false
@@ -130,13 +157,17 @@ func ReadBundleWithStreams(t Transport, protocolVersion int, streams map[uint64]
 			if err != nil {
 				return b, err
 			}
-			b.Errors = append(b.Errors, TaggedText{Tag: tag, Text: txt})
+			if consumer == nil || len(b.Errors) == 0 {
+				b.Errors = append(b.Errors, TaggedText{Tag: tag, Text: txt})
+			}
 		case 'W', 'M':
 			txt, err := readStr32Bundle(t, b)
 			if err != nil {
 				return b, err
 			}
-			b.Messages = append(b.Messages, TaggedText{Tag: tag, Text: txt})
+			if consumer == nil {
+				b.Messages = append(b.Messages, TaggedText{Tag: tag, Text: txt})
+			}
 		case 'I':
 			bmLen, err := readI32Bundle(t, b)
 			if err != nil {
@@ -166,21 +197,35 @@ func ReadBundleWithStreams(t Transport, protocolVersion int, streams map[uint64]
 					}
 				}
 			}
-			b.Affected = append(b.Affected, Affected{Tag: 'I', Count: 1, Bookmark: bm, Identity: ident})
-			b.ResultSets = append(b.ResultSets, emptyDML())
+			if consumer != nil {
+				if err := consumer.Affected(1); err != nil {
+					return b, err
+				}
+			} else {
+				b.Affected = append(b.Affected, Affected{Tag: 'I', Count: 1, Bookmark: bm, Identity: ident})
+				b.ResultSets = append(b.ResultSets, emptyDML())
+			}
 		case 'U', 'D':
 			n, err := readI32Bundle(t, b)
 			if err != nil {
 				return b, err
 			}
-			b.Affected = append(b.Affected, Affected{Tag: tag, Count: n})
-			b.ResultSets = append(b.ResultSets, emptyDML())
+			if consumer != nil {
+				if err := consumer.Affected(int64(n)); err != nil {
+					return b, err
+				}
+			} else {
+				b.Affected = append(b.Affected, Affected{Tag: tag, Count: n})
+				b.ResultSets = append(b.ResultSets, emptyDML())
+			}
 		case 'A':
-			rs, next, has, err := readResultSet(t, b, protocolVersion)
+			rs, next, has, err := readResultSet(t, b, protocolVersion, consumer)
 			if err != nil {
 				return b, err
 			}
-			b.ResultSets = append(b.ResultSets, rs)
+			if consumer == nil {
+				b.ResultSets = append(b.ResultSets, rs)
+			}
 			if has {
 				pending = next
 				hasPending = true
@@ -214,7 +259,12 @@ func ReadBundleWithStreams(t Transport, protocolVersion int, streams map[uint64]
 					return b, err
 				}
 			}
-			b.Outputs = append(b.Outputs, OutputValue{Tag: 'O', TypeID: typ, Data: data})
+			output := OutputValue{Tag: 'O', TypeID: typ, Data: data}
+			if consumer == nil {
+				b.Outputs = append(b.Outputs, output)
+			} else if err := consumer.Output(output); err != nil {
+				return b, err
+			}
 		case 'P':
 			idx, err := readI32Bundle(t, b)
 			if err != nil {
@@ -235,7 +285,12 @@ func ReadBundleWithStreams(t Transport, protocolVersion int, streams map[uint64]
 					return b, err
 				}
 			}
-			b.Outputs = append(b.Outputs, OutputValue{Tag: 'P', Index: idx, TypeID: typ, Data: data})
+			output := OutputValue{Tag: 'P', Index: idx, TypeID: typ, Data: data}
+			if consumer == nil {
+				b.Outputs = append(b.Outputs, output)
+			} else if err := consumer.Output(output); err != nil {
+				return b, err
+			}
 		case 'S':
 			idRaw, err := readExactBundle(t, 8, b)
 			if err != nil {
@@ -287,7 +342,7 @@ func emptyDML() ResultSet {
 	return ResultSet{DMLPlaceholder: true}
 }
 
-func readResultSet(t Transport, b *Bundle, protocolVersion int) (ResultSet, byte, bool, error) {
+func readResultSet(t Transport, b *Bundle, protocolVersion int, consumer *ResultConsumer) (ResultSet, byte, bool, error) {
 	fc, err := readI32Bundle(t, b)
 	if err != nil {
 		return ResultSet{}, 0, false, err
@@ -303,6 +358,11 @@ func readResultSet(t Transport, b *Bundle, protocolVersion int) (ResultSet, byte
 			return ResultSet{}, 0, false, err
 		}
 		fields = append(fields, fm)
+	}
+	if consumer != nil {
+		if err := consumer.Columns(fields); err != nil {
+			return ResultSet{}, 0, false, err
+		}
 	}
 	var rows [][][]byte
 	var bookmarks [][]byte
@@ -334,20 +394,33 @@ func readResultSet(t Transport, b *Bundle, protocolVersion int) (ResultSet, byte
 			}
 		}
 		row := make([][]byte, len(fields))
+		remaining := MaxWorksheetRowBytes
 		for i := range fields {
 			dl, err := readI32Bundle(t, b)
 			if err != nil {
 				return ResultSet{}, 0, false, err
 			}
 			if dl > 0 {
+				if consumer != nil {
+					if int(dl) > remaining {
+						return ResultSet{}, 0, false, fmt.Errorf("xugu: result row exceeds %d bytes", MaxWorksheetRowBytes)
+					}
+					remaining -= int(dl)
+				}
 				row[i], err = readExactBundle(t, int(dl), b)
 				if err != nil {
 					return ResultSet{}, 0, false, err
 				}
 			}
 		}
-		rows = append(rows, row)
-		bookmarks = append(bookmarks, bm)
+		if consumer != nil {
+			if err := consumer.Row(row); err != nil {
+				return ResultSet{}, 0, false, err
+			}
+		} else {
+			rows = append(rows, row)
+			bookmarks = append(bookmarks, bm)
+		}
 	}
 }
 

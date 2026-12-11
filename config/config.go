@@ -27,8 +27,10 @@ type Config struct {
 	UploadDir               string // 工单离线文件落盘目录
 	MaxUploadBytes          int64  // 单个上传文件大小上限（字节）
 	JWTExpireHours          int    // JWT 过期时间（小时），默认 240
-	QueryTimeoutSeconds     int    // 查询中心单语句超时，默认 30 秒
-	QueryMaxRows            int    // 查询中心最大返回行数，默认 1000
+	QueryTimeoutSeconds     int    // 元数据和旧单语句接口超时，默认 30 秒
+	QueryMaxRows            int    // 旧单语句接口最大返回行数，默认 1000
+	QueryScriptMaxBytes     int64
+	QueryRunTimeoutSeconds  int
 	QueryAuditRetentionDays int    // 查询中心审计保留天数，默认 90 天
 	OscarJavaBin            string // Oscar JDBC Java 可执行文件；空值时查找 JAVA_HOME 和 PATH
 	OscarJDBCJar            string // Oscar JDBC 驱动路径；空值时使用内置 lib/oscarJDBC8.jar
@@ -123,6 +125,8 @@ func loadFile(path string, allowEnv bool, defaultHost string) (*Config, error) {
 		MaxUploadBytes:          lookupInt64("MAX_UPLOAD_BYTES", 50<<30), // 默认 50GB
 		JWTExpireHours:          lookupInt("JWT_EXPIRE_HOURS", 240),
 		QueryTimeoutSeconds:     lookupInt("QUERY_TIMEOUT_SECONDS", 30),
+		QueryScriptMaxBytes:     lookupInt64("QUERY_SCRIPT_MAX_BYTES", 16<<20),
+		QueryRunTimeoutSeconds:  lookupInt("QUERY_WORKSPACE_TIMEOUT_SECONDS", 300),
 		QueryMaxRows:            lookupInt("QUERY_MAX_ROWS", 1000),
 		QueryAuditRetentionDays: lookupInt("QUERY_AUDIT_RETENTION_DAYS", 90),
 		OscarJavaBin:            lookup("OSCAR_JAVA_BIN", ""),
