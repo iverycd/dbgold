@@ -179,16 +179,38 @@ func openSchemaCompareDB(conn *store.Connection, namespace string) (*sql.DB, err
 	return sql.Open(driverName, buildDSN(&selected))
 }
 
-func readSchemaCompareCatalogs(ctx context.Context, src, dst *sql.DB, srcConn, dstConn *store.Connection, req schemaCompareRequest) (diff.Catalog, diff.Catalog, error) {
+type schemaCatalogTimeout struct {
+	message string
+	cause   error
+}
+
+func (e *schemaCatalogTimeout) Error() string { return e.message }
+func (e *schemaCatalogTimeout) Unwrap() error { return e.cause }
+
+func schemaCatalogReadError(role, product, namespace string, limit time.Duration, err error) error {
+	stage, ok := errors.AsType[*diff.CatalogStageError](err)
+	if !ok || !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("读取%s结构: %w", role, err)
+	}
+	if product == "mysql" {
+		product = "MySQL"
+	}
+	return &schemaCatalogTimeout{
+		message: fmt.Sprintf("%s %s「%s」在「%s」阶段超时。本次请求的总时限为 %d 秒。", role, product, namespace, stage.Stage, int(limit.Seconds())),
+		cause:   err,
+	}
+}
+
+func readSchemaCompareCatalogs(ctx context.Context, src, dst *sql.DB, srcConn, dstConn *store.Connection, req schemaCompareRequest, limit time.Duration) (diff.Catalog, diff.Catalog, error) {
 	// The planner needs the whole inventory for mapped-name collisions,
 	// target-only tables and foreign keys that reference unselected tables.
 	sourceCatalog, err := diff.ReadCatalog(ctx, src, srcConn.DBType, req.Source.Namespace, nil)
 	if err != nil {
-		return diff.Catalog{}, diff.Catalog{}, fmt.Errorf("读取源库结构: %w", err)
+		return diff.Catalog{}, diff.Catalog{}, schemaCatalogReadError("源库", srcConn.DBType, req.Source.Namespace, limit, err)
 	}
 	targetCatalog, err := diff.ReadCatalog(ctx, dst, dstConn.DBType, req.Target.Namespace, nil)
 	if err != nil {
-		return diff.Catalog{}, diff.Catalog{}, fmt.Errorf("读取目标库结构: %w", err)
+		return diff.Catalog{}, diff.Catalog{}, schemaCatalogReadError("目标库", dstConn.DBType, req.Target.Namespace, limit, err)
 	}
 	return sourceCatalog, targetCatalog, nil
 }
@@ -272,7 +294,7 @@ func CompareTableSchemas(c *gin.Context) {
 		return
 	}
 	defer dst.Close()
-	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, req)
+	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, req, schemaCompareTimeout)
 	if err != nil {
 		schemaCompareError(c, err, srcConn, dstConn)
 		return

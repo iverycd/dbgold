@@ -9,7 +9,7 @@ import { parse } from '@vue/compiler-sfc'
 const { descriptor } = parse(readFileSync(new URL('../src/views/SchemaCompareView.vue', import.meta.url), 'utf8'))
 const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
   export { form, plan, planUsed, rows, selectedKeys, missingDependencies, selectedChanges, canPreview,
-    previewVisible, applyResults, applyError, loadSetup, selectConnection, runCompare, openPreview,
+    previewVisible, compareError, canCompare, applyResults, applyError, loadSetup, selectConnection, runCompare, openPreview,
     selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 })
@@ -41,6 +41,7 @@ function setup(t, options = {}) {
           getSchemaComparePairs: async () => ({ data: [{ source: 'mysql', target: 'postgres' }] }),
           compareSchema: async request => {
             compareCalls.push(JSON.parse(JSON.stringify(request)))
+            if (options.compareError) throw options.compareError
             return { data: { plan_id: 'plan', expires_at: new Date(Date.now() + 60_000).toISOString(), changes } }
           },
           applySchemaChanges: async (planID, ids) => {
@@ -63,11 +64,11 @@ function setup(t, options = {}) {
   return { view: context.exports, compareCalls, applyCalls }
 }
 
-async function compare(view) {
+async function compare(view, tableInput = 'MixedCaseTable') {
   await view.loadSetup()
   await view.selectConnection('source', 1)
   await view.selectConnection('target', 2)
-  view.form.tableInput = 'MixedCaseTable'
+  view.form.tableInput = tableInput
   await view.runCompare()
 }
 
@@ -95,6 +96,34 @@ test('preview and execution preserve scope and apply only selected changes in de
   assert.deepEqual(applyCalls, [{ planID: 'plan', ids: ['table', 'index', 'later-table', 'fk'] }])
   assert.deepEqual(Array.from(view.applyResults.value, result => result.status), ['applied', 'failed'])
   assert.equal(view.canPreview.value, false)
+})
+
+test('a catalog timeout displays the server stage, invalidates the old plan and allows retry', async t => {
+  const options = {}
+  const { view, compareCalls, applyCalls } = setup(t, options)
+  await compare(view, '')
+  view.selectedKeys.value = ['table']
+  view.openPreview()
+  assert.equal(view.previewVisible.value, true)
+
+  const message = '源库 MySQL「Src」在「读取外键引用规则」阶段超时。本次请求的总时限为 90 秒。'
+  options.compareError = { message: 'Request failed with status code 504', response: { status: 504, data: { error: message } } }
+  await view.runCompare()
+  assert.equal(view.compareError.value, message)
+  assert.equal(view.plan.value, null)
+  assert.equal(view.selectedKeys.value.length, 0)
+  assert.equal(view.previewVisible.value, false)
+  assert.equal(view.canPreview.value, false)
+  await view.runApply()
+  assert.equal(applyCalls.length, 0)
+
+  delete options.compareError
+  assert.equal(view.canCompare.value, true)
+  await view.runCompare()
+  assert.equal(compareCalls.length, 3)
+  assert.deepEqual(compareCalls[2], compareCalls[1])
+  assert.equal(view.compareError.value, '')
+  assert.equal(view.plan.value.plan_id, 'plan')
 })
 
 test('changing scope clears the comparison and an apply failure requires a new plan', async t => {

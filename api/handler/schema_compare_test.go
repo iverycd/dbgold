@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,11 +13,38 @@ import (
 	"time"
 
 	"dbgold/diff"
+	"dbgold/store"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSchemaCompareCatalogErrors(t *testing.T) {
+	for _, tc := range []struct {
+		role, stage string
+		limit       time.Duration
+		cause       error
+		status      int
+		want        string
+	}{
+		{"源库", "读取外键和检查约束清单", schemaCompareTimeout, context.DeadlineExceeded, 504, "源库 MySQL「app-9.4.1-sp1」在「读取外键和检查约束清单」阶段超时。本次请求的总时限为 90 秒。"},
+		{"目标库", "读取外键引用规则", schemaCompareTimeout, context.DeadlineExceeded, 504, "目标库 MySQL「app-9.4.1-sp1」在「读取外键引用规则」阶段超时。本次请求的总时限为 90 秒。"},
+		{"源库", "读取外键列映射", schemaApplyTimeout, context.DeadlineExceeded, 504, "源库 MySQL「app-9.4.1-sp1」在「读取外键列映射」阶段超时。本次请求的总时限为 180 秒。"},
+		{"目标库", "读取外键列映射", schemaCompareTimeout, errors.New("access denied (private-value)"), 502, "读取目标库结构: 读取 mysql 的 app-9.4.1-sp1 结构: 读取外键列映射: access denied (***)"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			cause := fmt.Errorf("读取 mysql 的 app-9.4.1-sp1 结构: %w", &diff.CatalogStageError{Stage: tc.stage, Err: tc.cause})
+			err := schemaCatalogReadError(tc.role, "mysql", "app-9.4.1-sp1", tc.limit, cause)
+			require.ErrorIs(t, err, tc.cause)
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			schemaCompareError(c, err, &store.Connection{Password: "private-value"})
+			require.Equal(t, tc.status, response.Code)
+			require.JSONEq(t, fmt.Sprintf(`{"error":%q}`, tc.want), response.Body.String())
+		})
+	}
+}
 
 func TestSchemaCompareEmptyTableSelectionUsesWholeSchema(t *testing.T) {
 	req := schemaCompareRequest{

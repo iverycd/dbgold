@@ -158,7 +158,7 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 		return
 	}
 	defer dst.Close()
-	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, plan.request)
+	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, plan.request, schemaApplyTimeout)
 	if err != nil {
 		schemaCompareError(c, err, srcConn, dstConn)
 		return

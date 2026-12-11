@@ -50,19 +50,28 @@ func catalogSelected(selected map[string]bool, table string) bool {
 	return selected == nil || selected[table]
 }
 
+// CatalogStageError identifies the metadata query that failed.
+type CatalogStageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *CatalogStageError) Error() string { return e.Stage + ": " + e.Err.Error() }
+func (e *CatalogStageError) Unwrap() error { return e.Err }
+
 func catalogRows(ctx context.Context, q Queryer, stage, query string, scan func(*sql.Rows) error, args ...any) error {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("%s: %w", stage, err)
+		return &CatalogStageError{stage, err}
 	}
 	defer rows.Close()
 	for rows.Next() {
 		if err := scan(rows); err != nil {
-			return fmt.Errorf("%s: %w", stage, err)
+			return &CatalogStageError{stage, err}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("%s: %w", stage, err)
+		return &CatalogStageError{stage, err}
 	}
 	return nil
 }

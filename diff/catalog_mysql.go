@@ -3,7 +3,6 @@ package diff
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 )
 
@@ -12,7 +11,7 @@ func readMySQLCatalog(ctx context.Context, q Queryer, c *Catalog, selected map[s
 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME=BINARY ?`
 	var host, port, server, version, charset, collation string
 	if err := q.QueryRowContext(ctx, profile, c.Namespace).Scan(&host, &port, &server, &version, &c.CaseMode, &c.Mode, &charset, &collation); err != nil {
-		return fmt.Errorf("确认数据库及大小写策略: %w", err)
+		return &CatalogStageError{"确认数据库及大小写策略", err}
 	}
 	c.Identity = strings.Join([]string{host, port, server, version, charset, collation}, "\n")
 	c.IdentifierLimit = 64
@@ -88,7 +87,7 @@ func readMySQLKeys(ctx context.Context, q Queryer, c *Catalog) error {
 	const supported = `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='information_schema' AND TABLE_NAME='STATISTICS' AND COLUMN_NAME='IS_VISIBLE'`
 	var visibleField int
 	if err := q.QueryRowContext(ctx, supported).Scan(&visibleField); err != nil {
-		return fmt.Errorf("读取索引目录能力: %w", err)
+		return &CatalogStageError{"读取索引目录能力", err}
 	}
 	visible := "'YES'"
 	if visibleField > 0 {
@@ -152,52 +151,100 @@ FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY ? ORDER BY B
 	return nil
 }
 
+type mySQLConstraintID struct{ table, name string }
+
 func readMySQLForeignKeys(ctx context.Context, q Queryer, c *Catalog) error {
-	const query = `SELECT tc.TABLE_NAME,tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,ku.COLUMN_NAME,ku.REFERENCED_TABLE_SCHEMA,ku.REFERENCED_TABLE_NAME,
-ku.REFERENCED_COLUMN_NAME,rc.UPDATE_RULE,rc.DELETE_RULE
-FROM information_schema.TABLE_CONSTRAINTS tc
-LEFT JOIN information_schema.KEY_COLUMN_USAGE ku ON ku.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND ku.TABLE_NAME=tc.TABLE_NAME AND ku.CONSTRAINT_NAME=tc.CONSTRAINT_NAME
-AND BINARY ku.CONSTRAINT_SCHEMA=BINARY tc.CONSTRAINT_SCHEMA AND BINARY ku.TABLE_NAME=BINARY tc.TABLE_NAME AND BINARY ku.CONSTRAINT_NAME=BINARY tc.CONSTRAINT_NAME
-LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND rc.TABLE_NAME=tc.TABLE_NAME AND rc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME
-AND BINARY rc.CONSTRAINT_SCHEMA=BINARY tc.CONSTRAINT_SCHEMA AND BINARY rc.TABLE_NAME=BINARY tc.TABLE_NAME AND BINARY rc.CONSTRAINT_NAME=BINARY tc.CONSTRAINT_NAME
-WHERE BINARY tc.TABLE_SCHEMA=BINARY ? AND tc.CONSTRAINT_TYPE IN ('FOREIGN KEY','CHECK')
-ORDER BY BINARY tc.TABLE_NAME,BINARY tc.CONSTRAINT_NAME,ku.ORDINAL_POSITION`
-	type constraintID struct{ table, name string }
-	fks := make(map[constraintID]*Key)
-	var order []constraintID
-	err := catalogRows(ctx, q, "读取外键和检查约束", query, func(rows *sql.Rows) error {
-		var id constraintID
+	// Read each catalog separately. Joining these system views is slow on large schemas.
+	const query = `SELECT TABLE_NAME,CONSTRAINT_NAME,CONSTRAINT_TYPE
+FROM information_schema.TABLE_CONSTRAINTS
+WHERE TABLE_SCHEMA=? AND BINARY TABLE_SCHEMA=BINARY ? AND CONSTRAINT_TYPE IN ('FOREIGN KEY','CHECK')
+ORDER BY BINARY TABLE_NAME,BINARY CONSTRAINT_NAME,CONSTRAINT_TYPE`
+	type tableKey struct {
+		table *Table
+		key   *Key
+	}
+	var ordered []tableKey
+	foreign := make(map[mySQLConstraintID]*Key)
+	err := catalogRows(ctx, q, "读取外键和检查约束清单", query, func(rows *sql.Rows) error {
+		var id mySQLConstraintID
 		var kind string
-		var column, refNamespace, refTable, refColumn, onUpdate, onDelete sql.NullString
-		if err := rows.Scan(&id.table, &id.name, &kind, &column, &refNamespace, &refTable, &refColumn, &onUpdate, &onDelete); err != nil {
+		if err := rows.Scan(&id.table, &id.name, &kind); err != nil {
 			return err
 		}
-		if c.Tables[id.table] == nil {
+		table := c.Tables[id.table]
+		if table == nil {
 			return nil
 		}
-		key := fks[id]
-		if key == nil {
-			key = &Key{Name: id.name, Kind: "foreign", RefNamespace: refNamespace.String, RefTable: refTable.String, OnUpdate: onUpdate.String, OnDelete: onDelete.String}
-			if kind == "CHECK" {
-				key.Kind, key.Unsupported = "check", "检查约束需要手工处理"
-			}
-			fks[id] = key
-			order = append(order, id)
+		key := &Key{Name: id.name, Kind: "foreign"}
+		if kind == "CHECK" {
+			key.Kind, key.Unsupported = "check", "检查约束需要手工处理"
+		} else {
+			foreign[id] = key
 		}
-		if key.Kind == "foreign" {
-			if !column.Valid || !refColumn.Valid || !refTable.Valid || !refNamespace.Valid || !onUpdate.Valid || !onDelete.Valid {
-				key.Unsupported = "外键定义不可见或不完整"
-			}
-			key.Columns = append(key.Columns, column.String)
-			key.RefColumns = append(key.RefColumns, refColumn.String)
-		}
+		ordered = append(ordered, tableKey{table, key})
 		return nil
-	}, c.Namespace)
+	}, c.Namespace, c.Namespace)
 	if err != nil {
 		return err
 	}
-	for _, id := range order {
-		catalogAppendKey(c.Tables[id.table], *fks[id])
+	if len(foreign) > 0 {
+		if err := readMySQLForeignKeyDetails(ctx, q, c.Namespace, foreign); err != nil {
+			return err
+		}
+	}
+	for _, item := range ordered {
+		key := item.key
+		if key.Kind == "foreign" && (len(key.Columns) == 0 || key.OnUpdate == "" || key.OnDelete == "") {
+			key.Unsupported = "外键定义不可见或不完整"
+		}
+		catalogAppendKey(item.table, *key)
 	}
 	return nil
+}
+
+func readMySQLForeignKeyDetails(ctx context.Context, q Queryer, namespace string, foreign map[mySQLConstraintID]*Key) error {
+	const rules = `SELECT TABLE_NAME,CONSTRAINT_NAME,UPDATE_RULE,DELETE_RULE
+FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA=? AND BINARY CONSTRAINT_SCHEMA=BINARY ?`
+	if err := catalogRows(ctx, q, "读取外键引用规则", rules, func(rows *sql.Rows) error {
+		var id mySQLConstraintID
+		var onUpdate, onDelete sql.NullString
+		if err := rows.Scan(&id.table, &id.name, &onUpdate, &onDelete); err != nil {
+			return err
+		}
+		if key := foreign[id]; key != nil {
+			key.OnUpdate, key.OnDelete = onUpdate.String, onDelete.String
+		}
+		return nil
+	}, namespace, namespace); err != nil {
+		return err
+	}
+
+	const columns = `SELECT TABLE_NAME,CONSTRAINT_NAME,COLUMN_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME,ORDINAL_POSITION
+FROM information_schema.KEY_COLUMN_USAGE
+WHERE TABLE_SCHEMA=? AND BINARY TABLE_SCHEMA=BINARY ? AND REFERENCED_TABLE_NAME IS NOT NULL
+ORDER BY BINARY TABLE_NAME,BINARY CONSTRAINT_NAME,ORDINAL_POSITION`
+	return catalogRows(ctx, q, "读取外键列映射", columns, func(rows *sql.Rows) error {
+		var id mySQLConstraintID
+		var column, refNamespace, refTable, refColumn sql.NullString
+		var ordinal sql.NullInt64
+		if err := rows.Scan(&id.table, &id.name, &column, &refNamespace, &refTable, &refColumn, &ordinal); err != nil {
+			return err
+		}
+		key := foreign[id]
+		if key == nil {
+			return nil
+		}
+		if len(key.Columns) == 0 {
+			key.RefNamespace, key.RefTable = refNamespace.String, refTable.String
+		}
+		if !column.Valid || !refColumn.Valid || !refNamespace.Valid || !refTable.Valid ||
+			!ordinal.Valid || ordinal.Int64 != int64(len(key.Columns)+1) ||
+			key.RefNamespace != refNamespace.String || key.RefTable != refTable.String {
+			key.Unsupported = "外键定义不可见或不完整"
+		}
+		key.Columns = append(key.Columns, column.String)
+		key.RefColumns = append(key.RefColumns, refColumn.String)
+		return nil
+	}, namespace, namespace)
 }
