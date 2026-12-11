@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Exercise deployment orchestration without SSH, Java, or a running dbgold."""
 
-import json
+import fcntl
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
 
 
@@ -28,14 +32,23 @@ import sys
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["DEPLOY_TEST_LOG"], "a") as log:
-    log.write(json.dumps({{"command": name, "args": args}}) + "\n")
+    entry = {{"command": name, "args": args}}
+    if name == "go":
+        entry.update((key, os.environ.get(key)) for key in ("GOOS", "GOARCH", "CGO_ENABLED"))
+    log.write(json.dumps(entry) + "\n")
+if name in ("javac", "jar") and args in (["--version"], ["-version"]):
+    sys.exit(1 if os.environ.get("NO_LOCAL_JDK") else 0)
 if name == "go":
+    if args == ["version"]:
+        print("go version go1.27.4 darwin/arm64")
+        sys.exit()
     output = Path(args[args.index("-o") + 1])
     output.write_text("fake backend\n")
     output.chmod(0o755)
 elif name == "npm":
-    Path("dist").mkdir(exist_ok=True)
-    Path("dist/index.html").write_text("<html>test</html>\n")
+    if args == ["run", "build"]:
+        Path("dist").mkdir(exist_ok=True)
+        Path("dist/index.html").write_text("<html>test</html>\n")
 elif name == "javac":
     if os.environ.get("FAIL_JAVAC"):
         sys.exit(1)
@@ -72,8 +85,21 @@ elif name == "ssh":
         sys.exit(1 if os.environ.get("FAIL_ACTIVATE") else 0)
     if any(token in command for token in ["pgrep", "nohup", "kill "]):
         raise SystemExit("test refused to run process control over mock SSH")
+    # Exercise the public no-argument command inside the fixture.
+    if "/opt/dbgold" in command:
+        import shlex
+        command = " ".join(shlex.quote(arg.replace("/opt/dbgold", os.environ["DEPLOY_TEST_REMOTE"]))
+                           for arg in shlex.split(command))
     result = subprocess.run(command, input=payload, shell=True)
     sys.exit(result.returncode)
+elif name == "flock":
+    # Darwin has flock(2), but does not ship the util-linux flock executable.
+    import fcntl
+    assert args[0] == "-n" and len(args) == 2, args
+    try:
+        fcntl.flock(int(args[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(1)
 elif name == "scp":
     if os.environ.get("FAIL_UPLOAD"):
         sys.exit(1)
@@ -108,13 +134,14 @@ class DeployFixture(unittest.TestCase):
         self.log.touch()
         self.captures = self.base / "captures"
         self.captures.mkdir()
-        for relative in ["deploy.sh", "deploy/remote-deploy.sh", "jdbcbridge/java/build.sh"]:
+        for relative in ["deploy.sh", "deploy/remote-deploy.sh", "jdbcbridge/java/build.sh",
+                         "jdbcbridge/java/src/com/dbgold/oscar/BridgeMain.java",
+                         "frontend/package.json", "frontend/package-lock.json"]:
             source = ROOT / relative
             target = self.repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.is_file():
                 shutil.copy2(source, target)
-        (self.repo / "frontend").mkdir()
         vendor = self.repo / "third_party/oscar"
         vendor.mkdir(parents=True)
         (vendor / "oscarJDBC8.jar").write_text("vendor JDBC driver\n")
@@ -127,16 +154,24 @@ class DeployFixture(unittest.TestCase):
             command = self.bin / name
             command.write_text(FAKE_COMMAND.format(python=PYTHON))
             command.chmod(0o755)
+        if not shutil.which("flock"):
+            command = self.bin / "flock"
+            command.write_text(FAKE_COMMAND.format(python=PYTHON))
+            command.chmod(0o755)
+        if not shutil.which("sha256sum"):
+            command = self.bin / "sha256sum"
+            command.write_text('#!/bin/sh\nexec shasum -a 256 "$@"\n')
+            command.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         GO_BIN=str(self.bin / "go"), DEPLOY_TEST_LOG=str(self.log),
-                        DEPLOY_TEST_CAPTURE=str(self.captures))
+                        DEPLOY_TEST_CAPTURE=str(self.captures), DEPLOY_TEST_REMOTE=str(self.remote))
 
     def events(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def run_deploy(self, extra_args=(), **variables):
-        return subprocess.run([BASH, str(self.repo / "deploy.sh"), "-h", "example.invalid",
-                               "-u", "test", "-p", "unused", "-d", str(self.remote), *extra_args],
+    def run_deploy(self, extra_args=(), defaults=False, **variables):
+        target = [] if defaults else ["-h", "example.invalid", "-u", "test", "-d", str(self.remote)]
+        return subprocess.run([BASH, str(self.repo / "deploy.sh"), *target, *extra_args],
                               cwd=self.repo, env=dict(self.env, **variables), text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -155,6 +190,8 @@ class LocalDeploymentTests(DeployFixture):
         commands = [event["command"] for event in self.events()]
         self.assertIn("javac", commands)
         self.assertIn("jar", commands)
+        build = next(event for event in self.events() if event["command"] == "go" and "build" in event["args"])
+        self.assertEqual((build["GOOS"], build["GOARCH"], build["CGO_ENABLED"]), ("linux", "amd64", "0"))
         archives = list(self.captures.iterdir())
         self.assertEqual(len(archives), 1, self.log.read_text())
         with tarfile.open(archives[0]) as archive:
@@ -181,16 +218,52 @@ class LocalDeploymentTests(DeployFixture):
         # A second deployment must rebuild even though the first JAR is present.
         result = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(sum(event["command"] == "jar" for event in self.events()), 2)
+        self.assertEqual(sum(event["command"] == "jar" and "--file" in event["args"]
+                             for event in self.events()), 2)
 
-    def test_missing_jdk_is_rejected_before_build_or_ssh(self):
-        (self.bin / "javac").unlink()
-        for command in ["bash", "dirname"]:
-            (self.bin / command).symlink_to(shutil.which(command))
-        result = self.run_deploy(PATH=str(self.bin))
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("javac", result.stdout)
-        self.assertEqual(self.events(), [])
+    def test_no_local_jdk_sends_verified_build_inputs_instead_of_stale_jar(self):
+        result = self.run_deploy(NO_LOCAL_JDK="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        with tarfile.open(self.captures / "bundle.tar.gz") as archive:
+            files = {member.name.removeprefix("./"): member for member in archive.getmembers()}
+            self.assertNotIn("lib/dbgold-oscar-bridge.jar", files)
+            manifest = archive.extractfile(files["SHA256SUMS"]).read().decode()
+            for path in ["jdbcbridge/java/build.sh", "jdbcbridge/java/src/com/dbgold/oscar/BridgeMain.java"]:
+                self.assertEqual(archive.extractfile(files[path]).read(), (self.repo / path).read_bytes())
+                self.assertIn(hashlib.sha256((self.repo / path).read_bytes()).hexdigest(), manifest)
+
+    def test_zero_arguments_deploy_to_s208_using_keys_and_verify_proxy(self):
+        result = self.run_deploy(defaults=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        ssh = [entry["args"] for entry in self.events() if entry["command"] == "ssh"]
+        self.assertTrue(ssh)
+        for args in ssh:
+            self.assertIn("root@s208", args)
+            self.assertIn("BatchMode=yes", args)
+            self.assertNotIn("StrictHostKeyChecking=no", args)
+        self.assertFalse(any(entry["command"] == "sshpass" for entry in self.events()))
+        self.assertTrue(any("/opt/dbgold" in entry["text"] for entry in self.remote_calls()))
+        activation = next(call for call in self.remote_calls() if "activate" in call["text"])
+        self.assertEqual(shlex.split(activation["text"])[-1], "81")
+        self.assertFalse(list(self.remote.glob(".deploy.*")))
+
+    def test_password_option_uses_password_compatibility_mode(self):
+        result = self.run_deploy(extra_args=["-p", "unused"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        calls = [entry for entry in self.events() if entry["command"] == "sshpass"]
+        self.assertTrue(calls)
+        self.assertTrue(all("-e" in call["args"] and "unused" not in call["args"] for call in calls))
+
+    def test_check_uploads_and_preflights_then_removes_only_temporary_stage(self):
+        sentinel = self.remote / "dbgold"
+        sentinel.write_text("live binary")
+        result = self.run_deploy(extra_args=["--check"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any(call["upload"] for call in self.remote_calls()))
+        self.assertTrue(any("preflight" in call["text"] for call in self.remote_calls()))
+        self.assert_no_activation()
+        self.assertEqual(list(self.remote.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_text(), "live binary")
 
     def test_missing_jdbc_driver_is_rejected_before_ssh(self):
         (self.repo / "third_party/oscar/oscarJDBC8.jar").unlink()
@@ -217,13 +290,15 @@ class LocalDeploymentTests(DeployFixture):
         result = self.run_deploy(FAIL_UPLOAD="1")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assert_no_activation()
+        self.assertFalse(list(self.remote.glob(".deploy.*")))
         self.assertFalse(any("preflight" in event["text"] or "preflight" in event["stdin"]
                              for event in self.remote_calls()))
 
     def test_remote_preflight_failure_leaves_old_service_running(self):
-        result = self.run_deploy(FAIL_PREFLIGHT="1")
+        result = self.run_deploy(extra_args=["--check"], FAIL_PREFLIGHT="1")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assert_no_activation()
+        self.assertFalse(list(self.remote.glob(".deploy.*")))
 
     def test_explicit_java_path_reaches_both_remote_phases(self):
         java = "/opt/custom java/bin/java"
@@ -242,7 +317,8 @@ class LocalDeploymentTests(DeployFixture):
 
 class RemoteDeploymentTests(DeployFixture):
     def run_helper(self, script, **variables):
-        return subprocess.run([BASH, "-c", 'set -euo pipefail\nsource "$DEPLOY_HELPER"\n' + script],
+        # Isolate the Linux process list even when a developer runs dbgold locally.
+        return subprocess.run([BASH, "-c", 'set -euo pipefail\nsource "$DEPLOY_HELPER"\npgrep() { return 1; }\n' + script],
                               env=dict(self.env, DEPLOY_HELPER=str(ROOT / "deploy/remote-deploy.sh"),
                                        TEST_DEPLOY_DIR=str(self.remote), **variables),
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -263,6 +339,9 @@ class RemoteDeploymentTests(DeployFixture):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("test artifact " + relative + "\n")
         (stage / "dbgold").write_text("""#!/bin/sh
+if [ "${1:-}" = help ]; then
+  exit 0
+fi
 if [ "${1:-}" = healthcheck ]; then
   printf '%s\\n' "$*" >> "$DEPLOY_TEST_LOG"
   exit "${TEST_HEALTH_EXIT:-0}"
@@ -350,6 +429,54 @@ timeout() { shift; "$@"; }
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("OSCAR-JDBC-LICENSE", (stage / "SHA256SUMS").read_text())
 
+    def remote_compile_stage(self):
+        stage = self.make_stage()
+        (stage / "lib/dbgold-oscar-bridge.jar").unlink()
+        for name in ["build.sh", "src/com/dbgold/oscar/BridgeMain.java"]:
+            dest = stage / "jdbcbridge/java" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "jdbcbridge/java" / name, dest)
+        self.write_checksums(stage)
+        return stage
+
+    def test_remote_compiles_and_tests_current_sources_before_activation(self):
+        stage = self.remote_compile_stage()
+        java = self.make_java("bin/java")
+        java.write_text('#!/bin/sh\ngrep -q "fresh bridge" "${2%%:*}"\n')
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+preflight "$STAGE" "$JAVA" 8082 ""
+''', STAGE=str(stage), JAVA=str(java))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any(event["command"] == "jar" and "--file" in event["args"]
+                            for event in self.events()))
+        self.assertFalse((self.remote / "dbgold").exists())
+
+    def test_remote_compiler_failure_leaves_service_running(self):
+        stage = self.remote_compile_stage()
+        java = self.make_java("bin/java")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+stop_instance() { touch "$TEST_DEPLOY_DIR/stop"; }
+activate "$STAGE" "$JAVA" 8082 ""
+''', STAGE=str(stage), JAVA=str(java), FAIL_JAVAC="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(any(event["command"] == "javac" and "-d" in event["args"]
+                            for event in self.events()))
+        self.assertFalse((self.remote / "stop").exists())
+        self.assertFalse((self.remote / "dbgold").exists())
+
+    def test_activation_rejects_remote_compiled_jar_changed_after_preflight(self):
+        stage = self.remote_compile_stage()
+        self.make_java("bin/java")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+preflight "$STAGE" "" 8082 ""
+printf 'corrupt' > "$STAGE/lib/dbgold-oscar-bridge.jar"
+stop_instance() { touch "$TEST_DEPLOY_DIR/stop"; }
+activate "$STAGE" "" 8082 ""
+''', STAGE=str(stage))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("FAILED", result.stdout)
+        self.assertFalse((self.remote / "stop").exists())
+
     def test_corrupt_upload_fails_before_old_service_is_stopped(self):
         stage = self.make_stage()
         self.make_java("bin/java")
@@ -375,6 +502,19 @@ activate "$STAGE" "" 18089
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("driver class not found", result.stdout)
         self.assertFalse(stop_marker.exists(), result.stdout)
+
+    def test_incompatible_binary_aborts_before_old_service_is_stopped(self):
+        stage = self.make_stage()
+        (stage / "dbgold").write_text("#!/bin/sh\necho 'binary cannot run on host' >&2\nexit 1\n")
+        self.write_checksums(stage)
+        self.make_java("bin/java")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+stop_instance() { touch "$TEST_DEPLOY_DIR/stop"; }
+activate "$STAGE" "" 8082 ""
+''', STAGE=str(stage))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.remote / "stop").exists())
+        self.assertFalse((self.remote / "dbgold").exists())
 
     def test_pid_matching_excludes_other_installations(self):
         result = self.run_helper('''
@@ -408,6 +548,49 @@ stop_instance "$TEST_DEPLOY_DIR"
 ''', SIGNAL_LOG=str(signal_log))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(signal_log.read_text().splitlines(), ["-TERM 101"])
+
+    def test_process_query_failure_blocks_preflight_and_stop_poll(self):
+        stage = self.make_stage()
+        java = self.make_java("bin/java")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+pgrep() { return 3; }
+preflight "$STAGE" "$JAVA" 8082
+''', STAGE=str(stage), JAVA=str(java))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("pgrep", result.stdout)
+
+        result = self.run_helper('''
+pgrep() { if [[ -f "$SIGNALED" ]]; then return 3; fi; echo 101; }
+readlink() { echo "$TEST_DEPLOY_DIR/dbgold"; }
+kill() { touch "$SIGNALED"; }
+stop_instance "$TEST_DEPLOY_DIR"
+''', SIGNALED=str(self.base / "sent-term"))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("pgrep", result.stdout)
+        self.assertTrue((self.base / "sent-term").exists())
+
+    def test_pidfile_identity_with_missing_process_permissions_or_stale_pid(self):
+        proc = self.base / "proc"
+        entry = proc / "101"
+        entry.mkdir(parents=True)
+        (self.remote / "dbgold.pid").write_text("101\n")
+        (entry / "comm").write_text("dbgold\n")
+        lookup = 'kill() { echo "Operation not permitted" >&2; return 1; }; instance_pids "$TEST_DEPLOY_DIR" "$PROC"'
+        result = self.run_helper(lookup, PROC=str(proc))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("101", result.stdout)
+
+        (entry / "stat").write_text("101 (dbgold) Z 1 2 3\n")
+        result = self.run_helper(lookup, PROC=str(proc))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        (entry / "stat").unlink()
+        (entry / "exe").symlink_to("/another/installation/dbgold")
+        result = self.run_helper(lookup, PROC=str(proc))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        shutil.rmtree(entry)
+        result = self.run_helper('kill() { echo "No such process" >&2; return 1; }; '
+                                 'instance_pids "$TEST_DEPLOY_DIR" "$PROC"', PROC=str(proc))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_stop_escalates_only_current_instance_after_grace_period(self):
         signal_log = self.base / "signals"
@@ -479,7 +662,7 @@ sleep() { SECONDS=$((SECONDS + 31)); }
 verify_ready "$TEST_DEPLOY_DIR" 12345 18089
 ''', TEST_HEALTH_EXIT="1")
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("30", result.stdout)
+        self.assertIn("180", result.stdout)
         self.assertIn("readiness diagnostic", result.stdout)
         self.assertIn("healthcheck --url http://127.0.0.1:18089/api/health/ready --timeout 1s",
                       self.log.read_text())
@@ -556,8 +739,8 @@ verify_ready "$TEST_DEPLOY_DIR" 12345 18089
         if not with_license:
             (stage / "lib/OSCAR-JDBC-LICENSE").unlink()
             self.write_checksums(stage)
-        for relative in [".env", "dbgold.db", "uploads/user-file", "log/existing.log", "lib/other-driver.jar",
-                         "lib/OSCAR-JDBC-LICENSE"]:
+        for relative in [".env", "dbgold", "dist/index.html", "lib/oscarJDBC8.jar", "dbgold.db", "dbgold.out",
+                         "uploads/user-file", "log/existing.log", "lib/other-driver.jar", "lib/OSCAR-JDBC-LICENSE"]:
             path = self.remote / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("preserve " + relative + "\n")
@@ -565,26 +748,153 @@ verify_ready "$TEST_DEPLOY_DIR" 12345 18089
         environment = self.base / "new-process-env"
         actions = self.base / "activation-actions"
         java = self.make_java("custom java/bin/java")
-        result = self.run_helper('''
-preflight() { SELECTED_JAVA="$SELECTED_JAVA_TEST"; echo preflight >> "$ACTIONS"; }
-stop_instance() { echo stop >> "$ACTIONS"; }
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+stop_instance() {
+  test "$(cat "$TEST_DEPLOY_DIR"/backups/*/dbgold)" = "preserve dbgold" || return 1
+  echo stop >> "$ACTIONS"
+}
 verify_ready() { wait "$2"; echo ready >> "$ACTIONS"; }
-activate "$STAGE" "" 18123
+activate "$STAGE" "$SELECTED_JAVA_TEST" 18123 ""
 ''', STAGE=str(stage), ACTIONS=str(actions), SELECTED_JAVA_TEST=str(java),
                                  DEPLOY_TEST_ENV=str(environment), OSCAR_JAVA_BIN="/old/java",
                                  OSCAR_BRIDGE_JAR="/old/bridge.jar", OSCAR_JDBC_JAR="/old/jdbc.jar",
                                  STATIC_DIR="/old/dist")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(actions.read_text().splitlines(), ["preflight", "stop", "ready"])
+        self.assertEqual(actions.read_text().splitlines(), ["stop", "ready"])
         self.assertEqual(environment.read_text().splitlines(), [
             "18123", str(self.remote / "dist"), str(java),
             str(self.remote / "lib/dbgold-oscar-bridge.jar"), str(self.remote / "lib/oscarJDBC8.jar")])
         self.assertTrue((self.remote / "dbgold.pid").read_text().strip().isdigit())
         for relative in ["dbgold.db", "uploads/user-file", "log/existing.log", "lib/other-driver.jar"]:
             self.assertEqual((self.remote / relative).read_text(), "preserve " + relative + "\n")
+        self.assertIn("preserve dbgold.out", (self.remote / "dbgold.out").read_text())
+        backup, = (self.remote / "backups").iterdir()
+        for relative in ["dbgold", "dist/index.html", "lib/oscarJDBC8.jar"]:
+            self.assertEqual((backup / relative).read_text(), "preserve " + relative + "\n")
+        for excluded in [".env", "dbgold.db", "dbgold.out", "lib/other-driver.jar", "uploads", "log"]:
+            self.assertFalse((backup / excluded).exists())
         self.assertIn("/old/bridge.jar", (self.remote / ".env").read_text())
         expected_license = ("test artifact " if with_license else "preserve ") + "lib/OSCAR-JDBC-LICENSE\n"
         self.assertEqual((self.remote / "lib/OSCAR-JDBC-LICENSE").read_text(), expected_license)
+
+    def test_failed_backup_aborts_before_stopping_or_switching_artifacts(self):
+        stage = self.make_stage()
+        (self.remote / "dbgold").write_text("old version")
+        self.make_java("bin/java")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+cp() { echo "backup disk full" >&2; return 1; }
+stop_instance() { touch "$TEST_DEPLOY_DIR/stop"; }
+activate "$STAGE" "" 8082 ""
+''', STAGE=str(stage))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("backup disk full", result.stdout)
+        self.assertFalse((self.remote / "stop").exists())
+        self.assertEqual((self.remote / "dbgold").read_text(), "old version")
+        self.assertTrue((stage / "dist/index.html").is_file())
+
+    def test_failed_stop_leaves_old_artifacts_in_place(self):
+        stage = self.make_stage()
+        self.make_java("bin/java")
+        (self.remote / "dbgold").write_text("old version")
+        (self.remote / "dist").mkdir()
+        (self.remote / "dist/index.html").write_text("old frontend")
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+stop_instance() { echo "still running" >&2; return 1; }
+activate "$STAGE" "" 8082 ""
+''', STAGE=str(stage))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("still running", result.stdout)
+        self.assertEqual((self.remote / "dbgold").read_text(), "old version")
+        self.assertEqual((self.remote / "dist/index.html").read_text(), "old frontend")
+
+    def test_concurrent_activation_aborts_before_backup_or_stop(self):
+        stage = self.make_stage()
+        self.make_java("bin/java")
+        lock_fd = os.open(self.remote, os.O_RDONLY)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_helper(self.linux_preflight_mocks() + '''
+stop_instance() { touch "$TEST_DEPLOY_DIR/stop"; }
+activate "$STAGE" "" 8082 ""
+''', STAGE=str(stage))
+        finally:
+            os.close(lock_fd)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.remote / "stop").exists())
+        self.assertFalse((self.remote / "backups").exists())
+        self.assertFalse((self.remote / "dbgold").exists())
+
+    def test_remote_dotenv_supplies_port_and_java_without_shell_evaluation(self):
+        stage = self.make_stage()
+        java = self.make_java("custom java/bin/java")
+        environment = self.base / "service-env"
+        marker = self.base / "injected-command"
+        (self.remote / ".env").write_text(
+            f'PORT=8082        # existing service port\nOSCAR_JAVA_BIN="{java}"\n'
+            f'UNRELATED=$(touch "{marker}")\n')
+        result = self.run_helper(self.linux_preflight_mocks() + '''
+instance_pids() { :; }
+verify_ready() { wait "$2"; }
+activate "$STAGE" "" "" ""
+''', STAGE=str(stage), DEPLOY_TEST_ENV=str(environment))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(environment.read_text().splitlines()[0:3], ["8082", str(self.remote / "dist"), str(java)])
+        self.assertFalse(marker.exists())
+
+    def test_readiness_failure_displays_only_new_output_from_appended_log(self):
+        output = self.remote / "dbgold.out"
+        previous = b"diagnostic from old service\n"
+        output.write_bytes(previous + b"this startup failed\n")
+        result = self.run_helper('''
+pid_alive() { return 1; }
+verify_ready "$TEST_DEPLOY_DIR" 12345 8082 "$PREVIOUS_BYTES"
+''', PREVIOUS_BYTES=str(len(previous)))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("this startup failed", result.stdout)
+        self.assertNotIn("diagnostic from old service", result.stdout)
+
+    def test_proxy_must_serve_current_frontend_and_healthy_upstream(self):
+        stage = self.make_stage()
+        expected = b"<!doctype html><html>new dbgold</html>"
+        (self.remote / "dist").mkdir()
+        (self.remote / "dist/index.html").write_bytes(expected)
+        (stage / "dist/index.html").write_bytes(expected)
+        responses = {}
+        visited = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                visited.append(self.path)
+                code, body = responses[self.path]
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for html, health, ok in [
+                    (expected, (200, b'{"status":"ok"}'), True),
+                    (b"old frontend", (200, b'{"status":"ok"}'), False),
+                    (expected, (200, b"<html>upstream error</html>"), False),
+                    (expected, (503, b'{"status":"error"}'), False),
+                ]:
+                    with self.subTest(html=html, health=health):
+                        responses.update({"/": (200, html), "/api/health/ready": health})
+                        visited.clear()
+                        result = self.run_helper('verify_proxy "$STAGE" "$TEST_DEPLOY_DIR" "$PROXY_PORT"',
+                                                 STAGE=str(stage), PROXY_PORT=str(server.server_port),
+                                                 http_proxy="http://127.0.0.1:1", no_proxy="")
+                        self.assertEqual(result.returncode == 0, ok, result.stdout)
+                        if ok:
+                            self.assertCountEqual(visited, responses)
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == "__main__":

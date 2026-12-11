@@ -118,42 +118,35 @@ VITE_API_TARGET=http://localhost:18089
 
 ## 测试/开发服务器一键部署
 
-`deploy.sh` 用于把当前工作区快速部署到可直接运行 Linux/amd64 二进制的测试或开发服务器。每次部署都会构建后端、前端和 Oscar Java 桥接程序，并一起发布 JDBC 驱动及存在的许可文件，避免新后端仍加载旧桥接 JAR。
+从仓库根目录运行。默认使用 SSH 互信连接 `root@s208`，更新 `/opt/dbgold` 中直接运行的 Linux/amd64 实例。
 
-本机需要 Go 1.27.4、Node/npm、`sshpass`（macOS：`brew install sshpass`）及包含 `javac`、`jar` 的 JDK 9 或更高版本，前端依赖需提前安装。`GO_BIN` 默认为 `/Users/kay/sdk/go1.27.4/bin/go`，可通过环境变量覆盖。本机还必须有 `third_party/oscar/oscarJDBC8.jar` 和 `third_party/oscar/README.md`。`third_party/oscar/LICENSE` 为可选文件：存在时随包上传并校验，缺失不影响测试环境部署，也不会删除远程已有的许可文件。
+| 命令 | 用途 |
+|---|---|
+| `./deploy.sh --check` | 构建并上传到独立的临时目录，校验文件、Java 和部署权限，随后清理临时文件。现有服务持续运行。 |
+| `./deploy.sh` | 预检通过后备份程序、停止旧进程、替换前后端和驱动，启动并验证新版。 |
 
-远程服务器需要允许密码 SSH 登录，提供 Java 8 或更高版本及 `sha256sum`、`readlink`、`pgrep`、`nohup`、`timeout` 等 Linux 工具。使用 `-j` 指定远程 Java 的绝对路径；未指定时依次查找 `<部署目录>/runtime/bin/java` 和远程 `PATH` 中的 `java`。脚本不会自动安装 Java。
+本机需要项目指定的 Go 1.27.4、Node/npm 和 OpenSSH，`GO_BIN` 可指定 Go 可执行文件。脚本按 `frontend/package-lock.json` 安装依赖，并从当前工作区构建 Linux 后端、前端和 Oscar JDBC 桥接程序。桥接程序优先用本机 JDK 构建，本机缺少可用的 `javac` 或 `jar` 时，会将源码送到远程临时目录，使用目标 JDK 构建。两种方式都会在远端校验 SHA-256 并用实际 Java 加载桥接程序和 JDBC 驱动。当前 s208 使用 `/opt/jdk-17.0.20.1/bin/java`。
 
-```bash
-bash deploy.sh -h <主机或IP> -u <远程账号> -p <远程密码> [-P <SSH端口>] [-d <部署目录>] [-r <服务端口>] [-j <远程Java绝对路径>]
-```
+| 可选参数 | 用途 |
+|---|---|
+| `-h 主机`、`-u 账号`、`-P SSH端口` | 指定 SSH 目标。默认主机为 `s208`，账号为 `root`。 |
+| `-d 绝对路径` | 指定部署目录，默认 `/opt/dbgold`。 |
+| `-r 服务端口`、`-j Java绝对路径` | 显式指定后端监听端口或远程 Java。默认沿用目标实例配置。 |
+| `-p 密码` | 兼容密码登录，此模式需要本机安装 `sshpass`。命令行密码可能出现在终端历史中。 |
 
-- `-h`：远程主机或 IP，必填。
-- `-u`：远程账号，必填。
-- `-p`：远程密码，必填。
-- `-P`：SSH 端口，默认 `22`。
-- `-d`：远程部署目录，默认 `/opt/dbgold`。
-- `-r`：远程 dbgold 服务端口，默认 `18089`。
-- `-j`：远程 Java 可执行文件的绝对路径，可选，例如 `/usr/lib/jvm/java-17/bin/java`。
-
-示例：
+在另一台测试服务器上执行预检时，先确认 SSH 已信任目标主机密钥，再指定目标参数。
 
 ```bash
-bash deploy.sh -h 192.168.1.10 -u root -p 'secret' -P 22 -d /opt/dbgold -r 18089
-
-# 使用其他本机 Go 路径，并指定远程 Java
-GO_BIN=/path/to/go bash deploy.sh -h 192.168.1.10 -u root -p 'secret' -j /usr/lib/jvm/java-17/bin/java
+./deploy.sh --check -h test-host -u deploy -d /srv/dbgold -r 18089
 ```
 
-脚本先把全部产物上传到远程暂存目录，校验 SHA-256，并检查所选 Java 能加载桥接程序和 JDBC 驱动；构建、上传或这些预检失败时，旧服务继续运行。全部通过后才停止本部署目录对应的 dbgold 实例，最多等待 20 秒优雅退出，再替换产物并启动新进程。
+正式部署期间，远端用独占锁保护备份、替换和验证。旧的 `dbgold`、`dist/` 及本次更新的 `lib/` 文件先备份到 `backups/<时间戳>/`。脚本按可执行文件路径识别本目录的进程，发送 `SIGTERM`，最多等待 20 秒后才对仍在运行的旧实例发送 `SIGKILL`。确认退出后替换程序，从部署目录启动新版，并将本次输出追加到 `dbgold.out`。
 
-启动时显式设置 `STATIC_DIR`、`OSCAR_JAVA_BIN`、`OSCAR_BRIDGE_JAR`、`OSCAR_JDBC_JAR` 的绝对路径，确保加载本次发布的前端和 JAR，覆盖 `.env` 中可能遗留的旧路径。脚本会在最多 30 秒内检查新进程和 `/api/health/ready`，通过后才报告部署完成；失败时输出启动日志并返回非零状态。
+脚本最多等待 180 秒，核对新 PID 持有的监听端口并访问 `/api/health/ready`。在 s208，后端沿用 `8082`，还会通过 Nginx 的 `81` 端口比对新版首页内容并访问代理后的健康接口。验收失败时脚本返回非零状态，显示诊断信息和程序备份位置。
 
-远程 `dbgold.db`、`.env`、上传文件及应用日志会保留。部署完成后，可通过 `http://服务器IP:服务端口/` 访问服务；远程启动日志位于 `<部署目录>/dbgold.out`，应用日志默认位于 `<部署目录>/log/`。
+需要手动恢复程序时，先确认当前实例已退出，再从脚本输出的备份目录恢复 `dbgold`、整份 `dist/` 和对应的 `lib/` 文件，从原部署目录按原配置启动。远端 `.env`、`dbgold.db`、上传目录、日志和 Nginx 配置由现有实例管理。新版启动时可能更新 SQLite 表结构，程序备份无法撤销数据库变更。
 
-可执行 `python3 deploy/tests/test_deploy.py` 验证部署流程；测试使用模拟命令，不会连接真实服务器或终止真实进程。
-
-> 注意：脚本会通过命令行传递密码，密码可能短暂出现在本机进程列表中；同时为便于首次连接，脚本使用 `StrictHostKeyChecking=no` 放宽 SSH 主机密钥校验。此方式仅适用于直接运行二进制的测试/开发服务器，不能替代下文的 Docker 容器化生产安装或升级流程。
+运行 `python3 deploy/tests/test_deploy.py` 可在隔离环境中测试部署流程。
 
 ## 生成离线发布包
 
