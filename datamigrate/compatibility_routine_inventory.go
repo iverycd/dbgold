@@ -2,6 +2,7 @@ package datamigrate
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -16,11 +17,16 @@ type compatibilityRoutineInventory struct {
 }
 
 func (m *Migrator) readCompatibilityRoutineInventory(ctx context.Context) compatibilityRoutineInventory {
-	if m.isMySQLXugu() && m.xuguRoutineInventory != nil {
+	if m.isXuguMigration() && m.xuguRoutineInventory != nil {
 		return *m.xuguRoutineInventory
 	}
 	var inventory compatibilityRoutineInventory
 	if ctx.Err() != nil {
+		return inventory
+	}
+	if m.isPGXugu() {
+		inventory = m.readPGXuguRoutineInventory(ctx)
+		m.xuguRoutineInventory = &inventory
 		return inventory
 	}
 	inventory.names.Functions, inventory.functionErr = source.ListFunctionNames(ctx, m.reader)
@@ -38,6 +44,46 @@ func (m *Migrator) readCompatibilityRoutineInventory(ctx context.Context) compat
 		m.xuguRoutineInventory = &inventory
 	}
 	return inventory
+}
+
+func (m *Migrator) readPGXuguRoutineInventory(ctx context.Context) (inventory compatibilityRoutineInventory) {
+	reader, ok := pgXuguOriginalReader(m.reader).(interface {
+		ListPGXuguRoutineNames(context.Context, string) ([]string, error)
+	})
+	if !ok {
+		err := errors.New("源库缺少按类型读取 PG 例程清单的能力")
+		inventory.functionErr, inventory.procedureErr = err, err
+		return inventory
+	}
+	inventory.names.Functions, inventory.functionErr = reader.ListPGXuguRoutineNames(ctx, "function")
+	if inventory.functionErr != nil {
+		inventory.names.Functions = nil
+	}
+	if ctx.Err() != nil {
+		return inventory
+	}
+	procedures, err := reader.ListPGXuguRoutineNames(ctx, "procedure")
+	if err != nil {
+		inventory.procedureErr = err
+		return inventory
+	}
+	// PostgreSQL preset installation already uses this target name. Feed it
+	// through the existing Xugu source selector, even when both names exist.
+	inventory.names.Procedures = slices.Clone(procedures)
+	for i, name := range inventory.names.Procedures {
+		if strings.EqualFold(name, "getqingdanrcjgl_proc") {
+			inventory.names.Procedures[i] = "getqingdanrcjgl"
+		}
+	}
+	return inventory
+}
+
+func (m *Migrator) preparePGXuguCompatibilityFunctions(ctx context.Context, relations []string) error {
+	names := make([]string, len(relations))
+	for i, relation := range relations {
+		names[i] = m.objName(relation)
+	}
+	return m.prepareCompatibilityFunctions(ctx, names...)
 }
 
 func (m *Migrator) mySQLXuguViewFunctionName(ctx context.Context, schema, name string) (string, bool) {

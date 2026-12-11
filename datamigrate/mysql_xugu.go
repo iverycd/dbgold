@@ -35,6 +35,12 @@ func (m *Migrator) mySQLXuguTableCoversIndex(ctx context.Context, index source.I
 	if err != nil || info == nil {
 		return false
 	}
+	if m.isMySQLXugu() {
+		info, err = m.mySQLXuguTargetTable(ctx, info)
+		if err != nil {
+			return false
+		}
+	}
 	for _, column := range info.Columns {
 		if column.Name == index.Columns[0] && column.XuguIdentityNext != "" {
 			if m.isPGXugu() && !index.IsPrimary {
@@ -123,65 +129,126 @@ type mysqlXuguTablePreparer interface {
 	PrepareMySQLXugu(context.Context, *source.TableDDLInfo, dialect.NameFunc, bool) error
 }
 
+type mysqlXuguIdentityCheck struct {
+	plainColumns []string
+	err          error
+}
+
+// Partition planning, table creation and index creation share one source probe per table.
+func (m *Migrator) mySQLXuguTargetTable(ctx context.Context, info *source.TableDDLInfo) (*source.TableDDLInfo, error) {
+	if info == nil || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 || !slices.ContainsFunc(info.Columns, source.ColumnInfo.NeedsMySQLXuguIdentityProbe) {
+		return info, nil
+	}
+	check, ok := m.xuguIdentityChecks[info.TableName]
+	if !ok {
+		reader, ok := m.reader.(interface {
+			MySQLXuguDuplicateIdentityColumns(context.Context, *source.TableDDLInfo) ([]string, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("表 %s 的 MySQL Reader 缺少自增列历史值查重能力", info.TableName)
+		}
+		check.plainColumns, check.err = reader.MySQLXuguDuplicateIdentityColumns(ctx, info)
+		if m.xuguIdentityChecks == nil {
+			m.xuguIdentityChecks = make(map[string]mysqlXuguIdentityCheck)
+		}
+		m.xuguIdentityChecks[info.TableName] = check
+	}
+	if check.err != nil {
+		return nil, check.err
+	}
+	return withMySQLXuguPlainColumns(info, check.plainColumns), nil
+}
+
+func withMySQLXuguPlainColumns(info *source.TableDDLInfo, columns []string) *source.TableDDLInfo {
+	if len(columns) == 0 {
+		return info
+	}
+	mapped := cloneSourceTableDDLInfo(info)
+	for i := range mapped.Columns {
+		c := &mapped.Columns[i]
+		if !slices.Contains(columns, c.Name) {
+			continue
+		}
+		extra := slices.DeleteFunc(strings.Fields(c.Extra), func(attr string) bool {
+			return strings.EqualFold(attr, "auto_increment")
+		})
+		c.Extra = strings.Join(extra, " ")
+		c.XuguIdentityNext, c.XuguIdentityIncrement = "", 0
+		c.XuguIdentityUnique, c.XuguIdentityPrimaryKey, c.XuguIdentityKeyName = false, false, ""
+	}
+	return mapped
+}
+
 // Register the same source columns for regular and partitioned batch writes.
 // Preparation runs serially, before workers start writing.
-func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) error {
+func (m *Migrator) prepareMySQLXuguTable(ctx context.Context, table string) (err error) {
 	if m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
 		return nil
 	}
 	if cached, ok := m.xuguPrepared[table]; ok {
 		return cached
 	}
+	if m.xuguPrepared == nil {
+		m.xuguPrepared = make(map[string]error)
+	}
+	defer func() { m.xuguPrepared[table] = err }()
 	w, ok := m.writer.(mysqlXuguTablePreparer)
 	if !ok {
 		return fmt.Errorf("虚谷 Writer 缺少表结构与列值映射能力")
 	}
 	info, err := m.sourceTableDDLInfo(ctx, table)
-	if err == nil && (info == nil || len(info.Columns) == 0) {
-		err = fmt.Errorf("表 %s 缺少列元数据", table)
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		err = w.PrepareMySQLXugu(m.targetConstraintContext(ctx), info, m.objName, m.cfg.Content == "data_only")
+	if info == nil || len(info.Columns) == 0 {
+		return fmt.Errorf("表 %s 缺少列元数据", table)
 	}
-	if err == nil && m.cfg.Content != "schema_only" {
-		err = m.validateMySQLXuguData(ctx, info)
+	mapped, err := m.mySQLXuguTargetTable(ctx, info)
+	if err != nil {
+		return err
 	}
-	if err == nil && m.cfg.Content != "schema_only" {
+	if err := w.PrepareMySQLXugu(m.targetConstraintContext(ctx), mapped, m.objName, m.cfg.Content == "data_only"); err != nil {
+		return err
+	}
+	if m.cfg.Content != "schema_only" {
+		if err := m.validateMySQLXuguNumericData(ctx, info); err != nil {
+			return err
+		}
 		if reader, ok := m.reader.(interface{ PrepareMySQLXuguRead(*source.TableDDLInfo) }); ok {
 			reader.PrepareMySQLXuguRead(info)
 		}
 	}
-	if m.xuguPrepared == nil {
-		m.xuguPrepared = make(map[string]error)
+	if m.partitionState != nil {
+		p := m.partitionState.preflight
+		for _, c := range info.Columns {
+			if !slices.Contains(m.xuguIdentityChecks[table].plainColumns, c.Name) {
+				continue
+			}
+			targetType, _ := typemap.MySQLToXugu(c) // Already checked by the writer.
+			reason := fmt.Sprintf("%s.%s 存在重复历史值，目标使用普通 %s 列，后续新增行需显式提供该列值", table, c.Name, targetType)
+			p.Issues = append(p.Issues, CompatibilityIssue{Object: tableRef(table), Column: c.Name, Severity: "warning", Reason: reason})
+		}
 	}
-	m.xuguPrepared[table] = err
-	return err
+	return nil
 }
 
-func (m *Migrator) validateMySQLXuguData(ctx context.Context, info *source.TableDDLInfo) error {
+func (m *Migrator) validateMySQLXuguNumericData(ctx context.Context, info *source.TableDDLInfo) error {
 	var limits []source.MySQLXuguNumericLimit
 	for _, c := range info.Columns {
 		if limit, narrowed := typemap.MySQLXuguNumericLimit(c); narrowed {
 			limits = append(limits, limit)
 		}
 	}
-	if len(limits) > 0 {
-		validator, ok := m.reader.(interface {
-			ValidateMySQLXuguNumericData(context.Context, string, []source.MySQLXuguNumericLimit) error
-		})
-		if !ok {
-			return fmt.Errorf("表 %s 的 MySQL Reader 缺少虚谷数字列范围检查能力", info.TableName)
-		}
-		if err := validator.ValidateMySQLXuguNumericData(ctx, info.TableName, limits); err != nil {
-			return err
-		}
+	if len(limits) == 0 {
+		return nil
 	}
-	if validator, ok := m.reader.(interface {
-		ValidateMySQLXuguIdentityData(context.Context, *source.TableDDLInfo) error
-	}); ok {
-		return validator.ValidateMySQLXuguIdentityData(ctx, info)
+	validator, ok := m.reader.(interface {
+		ValidateMySQLXuguNumericData(context.Context, string, []source.MySQLXuguNumericLimit) error
+	})
+	if !ok {
+		return fmt.Errorf("表 %s 的 MySQL Reader 缺少虚谷数字列范围检查能力", info.TableName)
 	}
-	return nil
+	return validator.ValidateMySQLXuguNumericData(ctx, info.TableName, limits)
 }
 
 func (m *Migrator) prepareXuguRun(ctx context.Context, tables []string, report *MigrationReport) {

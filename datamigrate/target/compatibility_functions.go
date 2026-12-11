@@ -52,6 +52,9 @@ type CompatibilityExtensionResult struct {
 type CompatibilityRoutineNames struct {
 	Functions  []string
 	Procedures []string
+	// ReservedRelations contains mapped target relation names for a PG→Xugu
+	// job. An unsuccessful relation DDL must leave its name available for retry.
+	ReservedRelations []string
 }
 
 // Optional capability: existing Writer implementations and third-party writers

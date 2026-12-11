@@ -260,6 +260,13 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 			columns[i].TargetType = col.DataType
 		}
 	default:
+		if m.isMySQLXugu() {
+			info = withMySQLXuguPlainColumns(info, savedMySQLXuguPlainColumns(obj, baseline))
+			info, err = m.mySQLXuguTargetTable(ctx, info)
+			if err != nil {
+				return obj, nil, err
+			}
+		}
 		opt.TargetColumnTypes = remapRepairTableTypes(overrides, targetNames)
 		statements, err = w.Dialect().CreateTableStatements(obj.Schema, mapRepairTableInfo(info, obj.TargetName, targetNames), m.reader.DBType(), opt, preserveRepairName)
 	}
@@ -316,6 +323,20 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 }
 
 func preserveRepairName(s string) string { return s }
+
+// Retain the original target's plain column even if the source duplicates have
+// since been removed. Older records without a target mapping use a fresh probe.
+func savedMySQLXuguPlainColumns(obj repair.Object, mapping map[string]string) []string {
+	var plain []string
+	for _, c := range obj.SourceColumns {
+		if c.XuguIdentityNext != "" && slices.ContainsFunc(obj.Columns, func(target source.ColumnInfo) bool {
+			return target.Name == mapping[c.Name] && target.XuguIdentityNext == "" && !strings.Contains(strings.ToLower(target.Extra), "auto_increment")
+		}) {
+			plain = append(plain, c.Name)
+		}
+	}
+	return plain
+}
 
 func repairTableColumnTypes(columns map[string]source.ColumnInfo, types map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(types))

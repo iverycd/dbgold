@@ -296,7 +296,7 @@ func (w *XuguWriter) EnsureCompatibilityFunctions(ctx context.Context, names Com
 		item := CompatibilityFunctionResult{Name: spec.name, Kind: spec.kind, Schema: w.schema, Signature: spec.signature, DDL: spec.ddl}
 		err := caseErr
 		if err == nil {
-			err = w.ensureXuguRoutine(ctx, &item, spec, sensitive)
+			err = w.ensureXuguRoutine(ctx, &item, spec, sensitive, names.ReservedRelations)
 		}
 		if err != nil {
 			err = fmt.Errorf("虚谷兼容例程 %s.%s: %w", w.schema, spec.name, err)
@@ -349,7 +349,7 @@ func (w *XuguWriter) inspectXuguRoutine(ctx context.Context, spec xuguRoutineSpe
 	return existing, nil
 }
 
-func (w *XuguWriter) ensureXuguRoutine(ctx context.Context, item *CompatibilityFunctionResult, spec xuguRoutineSpec, sensitive bool) error {
+func (w *XuguWriter) ensureXuguRoutine(ctx context.Context, item *CompatibilityFunctionResult, spec xuguRoutineSpec, sensitive bool, reservedRelations []string) error {
 	current, err := w.inspectXuguRoutine(ctx, spec, sensitive)
 	if err == nil {
 		item.Status, item.DDL = "reused", current
@@ -357,6 +357,11 @@ func (w *XuguWriter) ensureXuguRoutine(ctx context.Context, item *CompatibilityF
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	for _, relation := range reservedRelations {
+		if relation == spec.name || !sensitive && strings.EqualFold(relation, spec.name) {
+			return fmt.Errorf("目标名称与本次选择的表或视图 %q 冲突", relation)
+		}
 	}
 
 	// Xugu commits CREATE PROCEDURE/FUNCTION independently of the surrounding

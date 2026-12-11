@@ -277,25 +277,30 @@ func (r *MySQLReader) ValidateMySQLXuguNumericData(ctx context.Context, table st
 	return nil
 }
 
-// ValidateMySQLXuguIdentityData checks uniqueness for columns that will acquire
-// an IDENTITY constraint. Numeric capacity is checked together with ordinary columns.
-func (r *MySQLReader) ValidateMySQLXuguIdentityData(ctx context.Context, info *TableDDLInfo) error {
+// NeedsMySQLXuguIdentityProbe reports whether the source keys allow duplicates
+// in a column that would acquire a unique constraint from XuGu IDENTITY.
+func (c ColumnInfo) NeedsMySQLXuguIdentityProbe() bool {
+	return c.XuguIdentityNext != "" && !c.XuguIdentityUnique && !c.XuguIdentityPrimaryKey
+}
+
+// MySQLXuguDuplicateIdentityColumns finds AUTO_INCREMENT columns whose historical
+// values cannot satisfy the unique constraint that XuGu adds to IDENTITY.
+func (r *MySQLReader) MySQLXuguDuplicateIdentityColumns(ctx context.Context, info *TableDDLInfo) ([]string, error) {
 	table := mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(info.TableName)
+	var columns []string
 	for _, c := range info.Columns {
-		if c.XuguIdentityNext == "" {
+		if !c.NeedsMySQLXuguIdentityProbe() {
 			continue
 		}
 		column := mysqlOracleIdent(c.Name)
-		if !c.XuguIdentityUnique {
-			var duplicates bool
-			query := "SELECT EXISTS(SELECT 1 FROM " + table + " GROUP BY " + column + " HAVING COUNT(*) > 1)"
-			if err := r.queryRowContext(ctx, query).Scan(&duplicates); err != nil {
-				return fmt.Errorf("检查 %s.%s 自增列的历史重复值: %w", info.TableName, c.Name, err)
-			}
-			if duplicates {
-				return fmt.Errorf("%s.%s 自增列存在重复历史值，无法写入具有唯一值约束的虚谷 IDENTITY", info.TableName, c.Name)
-			}
+		var duplicates bool
+		query := "SELECT EXISTS(SELECT 1 FROM " + table + " GROUP BY " + column + " HAVING COUNT(*) > 1)"
+		if err := r.queryRowContext(ctx, query).Scan(&duplicates); err != nil {
+			return nil, fmt.Errorf("检查 %s.%s 自增列的历史重复值: %w", info.TableName, c.Name, err)
+		}
+		if duplicates {
+			columns = append(columns, c.Name)
 		}
 	}
-	return nil
+	return columns, nil
 }

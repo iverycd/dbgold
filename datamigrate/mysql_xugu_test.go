@@ -236,19 +236,19 @@ type xuguCountFixture struct{ *partialMigrationReader }
 
 type xuguPartitionPreflightReader struct {
 	*partialMigrationReader
-	rootCalls       int
-	batchCalls      int
-	valueScans      int
-	pageReads       int
-	pkReads         int
-	indexReads      int
-	fkReads         int
-	prepared        []string
-	specs           map[string]*source.PartitionSpec
-	onPrepare       func()
-	readForeignKeys func(context.Context) ([]source.FKInfo, error)
-	identityCheck   func(*source.TableDDLInfo) error
-	numericCheck    func(string, []source.MySQLXuguNumericLimit) error
+	rootCalls           int
+	batchCalls          int
+	valueScans          int
+	pageReads           int
+	pkReads             int
+	indexReads          int
+	fkReads             int
+	prepared            []string
+	specs               map[string]*source.PartitionSpec
+	onPrepare           func()
+	readForeignKeys     func(context.Context) ([]source.FKInfo, error)
+	duplicateIdentities func(*source.TableDDLInfo) ([]string, error)
+	numericCheck        func(string, []source.MySQLXuguNumericLimit) error
 }
 
 func (r *xuguPartitionPreflightReader) PartitionRoots(context.Context) (map[string]string, error) {
@@ -309,11 +309,11 @@ func (r *xuguPartitionPreflightReader) PrepareMySQLXuguRead(info *source.TableDD
 	}
 }
 
-func (r *xuguPartitionPreflightReader) ValidateMySQLXuguIdentityData(_ context.Context, info *source.TableDDLInfo) error {
-	if r.identityCheck != nil {
-		return r.identityCheck(info)
+func (r *xuguPartitionPreflightReader) MySQLXuguDuplicateIdentityColumns(_ context.Context, info *source.TableDDLInfo) ([]string, error) {
+	if r.duplicateIdentities != nil {
+		return r.duplicateIdentities(info)
 	}
-	return nil
+	return nil, nil
 }
 
 func (r *xuguPartitionPreflightReader) ValidateMySQLXuguNumericData(_ context.Context, table string, limits []source.MySQLXuguNumericLimit) error {
@@ -486,54 +486,188 @@ func TestMySQLXuguForeignKeyCacheProtectsMetadataAndHonorsCancellation(t *testin
 }
 
 func TestMySQLXuguIdentityPreflight(t *testing.T) {
+	for _, content := range []string{"both", "schema_only"} {
+		t.Run(content, func(t *testing.T) {
+			r, w, m := newXuguPartitionPreflightFixture()
+			m.reader = &xuguCopyPageReader{xuguPartitionPreflightReader: r}
+			m.cfg.Content, m.cfg.CaptureRepair = content, true
+			r.views, r.foreign, r.primary = nil, nil, nil
+			delete(r.pk, "Broken")
+			r.rows["Broken"] = [][]any{{10}, {10}}
+			r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "900"}
+			r.ddl["Broken"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "901"}
+			var probes []string
+			r.duplicateIdentities = func(info *source.TableDDLInfo) ([]string, error) {
+				probes = append(probes, info.TableName)
+				if info.TableName == "Broken" {
+					return []string{"Id"}, nil
+				}
+				return nil, nil
+			}
+
+			p := m.PreflightPartitions(t.Context())
+			require.True(t, p.Ready)
+			require.True(t, p.CanStart)
+			require.Len(t, p.Issues, 1)
+			issue := p.Issues[0]
+			require.Equal(t, "warning", issue.Severity)
+			require.Equal(t, "Broken", issue.Object.Name)
+			require.Contains(t, issue.Reason, "Id")
+			require.Contains(t, issue.Reason, "重复")
+			requireNoXuguTargetWrites(t, w)
+			require.ElementsMatch(t, []string{"A", "Broken"}, probes)
+			probes = nil
+
+			report := m.Run(t.Context())
+			require.False(t, report.HasFailures(), "%+v", report)
+			require.ElementsMatch(t, []string{"A", "Broken"}, probes)
+			require.Equal(t, 3, report.Tables.Success)
+			require.Len(t, report.Warnings, 1)
+			warning := report.Warnings[0]
+			require.Equal(t, "Broken", warning.Table)
+			require.Equal(t, "Id", warning.Column)
+			require.Contains(t, warning.Reason, "重复")
+			require.Equal(t, 1, strings.Count(strings.Join(drainLogs(m.job), "\n"), issue.Reason))
+
+			statements := strings.Join(w.attempts, "\n")
+			require.Contains(t, statements, `"id" BIGINT IDENTITY(900,1)`)
+			require.Contains(t, statements, "\"broken\" (\n  \"id\" BIGINT NOT NULL\n)")
+			require.Equal(t, "auto_increment", r.ddl["Broken"].Columns[0].Extra)
+			require.NotNil(t, report.RepairManifest)
+			var tableSeen, indexSeen bool
+			for _, object := range report.RepairManifest.Objects {
+				if object.SourceTable != "Broken" {
+					continue
+				}
+				switch object.Kind {
+				case "table":
+					tableSeen = true
+					require.Contains(t, object.DDL, `"id" BIGINT NOT NULL`)
+					require.NotContains(t, object.DDL, "IDENTITY")
+					require.Equal(t, "auto_increment", object.SourceColumns[0].Extra)
+					require.NotContains(t, object.Columns[0].Extra, "auto_increment")
+				case "index":
+					indexSeen = true
+					require.Contains(t, object.DDL, "CREATE INDEX")
+					require.Equal(t, "succeeded", object.Status)
+				}
+			}
+			require.True(t, tableSeen && indexSeen)
+			if content == "both" {
+				require.Equal(t, 3, report.Data.Success)
+				require.EqualValues(t, 2, w.counts["broken"])
+			} else {
+				require.Empty(t, w.copied)
+			}
+		})
+	}
+}
+
+func TestMySQLXuguIdentityPreflightErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name, content, seed, failure string
-		checkBrokenData              bool
+		name, seed, reason string
+		probeErr           error
 	}{
-		{name: "duplicate rows", content: "both", seed: "901", failure: "自增列包含重复值", checkBrokenData: true},
-		{name: "seed out of range", content: "both", seed: "9223372036854775808", failure: "超出虚谷自增范围"},
-		{name: "schema only", content: "schema_only", seed: "901"},
+		{"probe failed", "901", "历史值不可见", fmt.Errorf("历史值不可见")},
+		{"seed out of range", "9223372036854775808", "超出虚谷自增范围", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, w, m := newXuguPartitionPreflightFixture()
-			m.cfg.Content = tc.content
-			r.views = nil
-			r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "900"}
+			r.views, r.foreign = nil, nil
 			r.ddl["Broken"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: tc.seed}
-			var checks []string
-			r.identityCheck = func(info *source.TableDDLInfo) error {
-				checks = append(checks, info.TableName)
-				if info.TableName == "Broken" {
-					return fmt.Errorf("自增列包含重复值")
-				}
-				return nil
-			}
+			r.duplicateIdentities = func(*source.TableDDLInfo) ([]string, error) { return nil, tc.probeErr }
 			report := m.Run(t.Context())
-			statements := strings.Join(w.attempts, "\n")
-			require.Contains(t, statements, `"id" BIGINT IDENTITY(900,1)`)
-			require.Contains(t, statements, "\"z\" (\n  \"id\" INT NOT NULL\n)")
-			if tc.content == "schema_only" {
-				require.False(t, report.HasFailures())
-				require.Empty(t, checks)
-				require.Empty(t, w.copied)
-				require.Contains(t, statements, `"id" BIGINT IDENTITY(901,1)`)
+			require.Len(t, report.Tables.Items, 1)
+			failure := report.Tables.Items[0]
+			require.Equal(t, "Broken", failure.Name)
+			require.Equal(t, "preflight", failure.Stage)
+			require.Contains(t, failure.Error, tc.reason)
+			require.Empty(t, report.Warnings)
+			require.NotContains(t, strings.Join(w.attempts, "\n"), `"broken"`)
+			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+		})
+	}
+}
+
+func TestMySQLXuguDuplicateIdentityPartitionPlan(t *testing.T) {
+	r, recording, m := newXuguPartitionPreflightFixture()
+	reader := &xuguCopyPageReader{xuguPartitionPreflightReader: r}
+	writer := &xuguCopyPageWriter{xuguPartitionPreflightWriter: &xuguPartitionPreflightWriter{xuguRecordingWriter: recording}, limit: 100}
+	m.reader, m.writer = reader, writer
+	m.cfg.Mode, m.cfg.Filter, m.cfg.CaptureRepair = "include", "A", true
+	r.foreign, r.views, r.primary = nil, nil, nil
+	delete(r.pk, "A")
+	r.specs = map[string]*source.PartitionSpec{"A": partitionFlowSpec()}
+	writer.actual = func() *source.PartitionSpec { return m.partitionState.tables["A"].Plan.Target }
+	r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "40"}
+	r.rows["A"] = [][]any{{1}, {1}, {15}}
+	r.duplicateIdentities = func(*source.TableDDLInfo) ([]string, error) { return []string{"Id"}, nil }
+
+	p := m.PreflightPartitions(t.Context())
+	require.True(t, p.Ready, "%+v", p.Issues)
+	require.Len(t, p.Tables, 1)
+	require.NotNil(t, p.Tables[0].Plan)
+	planned := dialect.JoinSQL(p.Tables[0].Plan.Statements)
+	require.Contains(t, planned, `"id" BIGINT NOT NULL`)
+	require.Contains(t, planned, "PARTITION BY")
+	require.NotContains(t, planned, "IDENTITY")
+	requireNoXuguTargetWrites(t, recording)
+
+	report := m.Run(t.Context())
+	require.False(t, report.HasFailures(), "%+v", report)
+	for _, statement := range p.Tables[0].Plan.Statements {
+		require.Contains(t, writer.attempts, statement.SQL)
+	}
+	require.Len(t, report.RowCounts, 1)
+	require.True(t, report.RowCounts[0].Match)
+	require.EqualValues(t, 3, report.RowCounts[0].Dst)
+	require.Len(t, report.Warnings, 1)
+}
+
+type xuguExistingIdentityFixture struct {
+	*xuguPartitionPreflightWriter
+	identity bool
+}
+
+func (w *xuguExistingIdentityFixture) PrepareMySQLXugu(ctx context.Context, info *source.TableDDLInfo, name dialect.NameFunc, existing bool) error {
+	if !existing {
+		return fmt.Errorf("仅数据追加应核对现有表")
+	}
+	if strings.Contains(info.Columns[0].Extra, "auto_increment") != w.identity {
+		return fmt.Errorf("自增属性不一致")
+	}
+	return w.xuguRecordingWriter.PrepareMySQLXugu(ctx, info, name, existing)
+}
+
+func TestMySQLXuguDuplicateIdentityAppend(t *testing.T) {
+	for _, identity := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing identity=%t", identity), func(t *testing.T) {
+			r, recording, m := newXuguPartitionPreflightFixture()
+			m.reader = &xuguCopyPageReader{xuguPartitionPreflightReader: r}
+			m.writer = &xuguExistingIdentityFixture{xuguPartitionPreflightWriter: &xuguPartitionPreflightWriter{
+				xuguRecordingWriter: recording, actual: func() *source.PartitionSpec { return nil },
+			}, identity: identity}
+			m.cfg.Mode, m.cfg.Filter, m.cfg.Content = "include", "A", "data_only"
+			r.views, r.foreign = nil, nil
+			r.rows["A"] = [][]any{{10}, {10}}
+			recording.counts["a"] = 5
+			r.ddl["A"].Columns[0] = source.ColumnInfo{Name: "Id", DataType: "bigint", Extra: "auto_increment", XuguIdentityNext: "11"}
+			r.duplicateIdentities = func(*source.TableDDLInfo) ([]string, error) { return []string{"Id"}, nil }
+
+			report := m.Run(t.Context())
+			require.Empty(t, recording.attempts)
+			if identity {
+				require.True(t, report.HasFailures())
+				require.Empty(t, recording.copied)
+				require.EqualValues(t, 5, recording.counts["a"])
 				return
 			}
-			if tc.checkBrokenData {
-				require.ElementsMatch(t, []string{"A", "Broken", "Z"}, checks)
-			} else {
-				require.ElementsMatch(t, []string{"A", "Z"}, checks)
-			}
-			require.True(t, report.HasFailures())
-			require.Equal(t, 3, report.Tables.Total)
-			require.Equal(t, 2, report.Tables.Success)
-			require.Equal(t, 1, report.Tables.Failed)
-			require.Len(t, report.Tables.Items, 1)
-			require.Equal(t, "Broken", report.Tables.Items[0].Name)
-			require.Equal(t, "preflight", report.Tables.Items[0].Stage)
-			require.Contains(t, report.Tables.Items[0].Error, tc.failure)
-			require.NotContains(t, statements, `"broken"`)
-			require.ElementsMatch(t, []string{"a", "z"}, w.copied)
+			require.False(t, report.HasFailures(), "%+v", report)
+			require.Equal(t, 1, report.Data.Success)
+			require.Len(t, report.RowCounts, 1)
+			require.True(t, report.RowCounts[0].Match)
+			require.EqualValues(t, 2, report.RowCounts[0].Dst)
+			require.EqualValues(t, 7, recording.counts["a"])
 		})
 	}
 }

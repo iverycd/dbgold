@@ -3,7 +3,60 @@ package source
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 )
+
+// ListPGXuguRoutineNames inventories standalone routines in the migration
+// schema. It needs only catalog names and kinds, regardless of routine grants
+// or how the source implements the routine.
+func (r *PostgresReader) ListPGXuguRoutineNames(ctx context.Context, kind string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var pgKind string
+	switch kind {
+	case "function":
+		pgKind = "f"
+	case "procedure":
+		pgKind = "p"
+	default:
+		return nil, fmt.Errorf("未知的 PG 例程类型 %q", kind)
+	}
+	if r.profile.Catalog == "" {
+		return nil, fmt.Errorf("无法识别 PG 例程系统目录")
+	}
+
+	fields := r.profile.Fields
+	filters := []string{"n.nspname=$1"}
+	args := []any{r.schema}
+	if fields["pg_proc.prokind"] {
+		filters = append(filters, "p.prokind=$2")
+		args = append(args, pgKind)
+	} else {
+		// Native PostgreSQL before 11 has no procedures. A fork with the
+		// same legacy flags may still support procedures through its own DDL.
+		if r.profile.Product != "postgres" || !fields["pg_proc.proisagg"] || !fields["pg_proc.proiswindow"] {
+			return nil, fmt.Errorf("源库 %s 的例程目录缺少可识别的类型标记", r.profile.Product)
+		}
+		if kind == "procedure" {
+			return nil, nil
+		}
+	}
+	if fields["pg_proc.proisagg"] {
+		filters = append(filters, "NOT p.proisagg")
+	}
+	if fields["pg_proc.proiswindow"] {
+		filters = append(filters, "NOT p.proiswindow")
+	}
+	if fields["pg_proc.propackageid"] {
+		filters = append(filters, "COALESCE(p.propackageid,0)=0")
+	}
+	query := "SELECT DISTINCT p.proname FROM " + r.qcat("pg_proc") + " p JOIN " +
+		r.qcat("pg_namespace") + " n ON n.oid=p.pronamespace WHERE " +
+		strings.Join(filters, " AND ") + " ORDER BY p.proname"
+	return scanRoutineNames(r.db.QueryContext(ctx, query, args...))
+}
 
 // ListProcedureNames reads names from the migration scope without requiring
 // access to procedure bodies. The catalog spelling is preserved for callers.

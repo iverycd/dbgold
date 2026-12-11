@@ -125,7 +125,7 @@ func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress
 	m.resetSourceTableDDLCache()
 	defer m.clearSourceTableDDLCache()
 	m.partitionState = nil
-	m.xuguPrepared = nil
+	m.xuguPrepared, m.xuguIdentityChecks = nil, nil
 	m.dmPlans, m.dmUsable, m.dmBlocked = nil, nil, nil
 	p := m.preparePartitionsWithProgress(ctx, progress)
 	if m.canPlanDamengDataNumbers() && p.CanStart {
@@ -1282,17 +1282,17 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 	if s == nil || m.isDamengNative() {
 		return
 	}
+	if m.isXuguMigration() {
+		for _, issue := range s.preflight.Issues {
+			if issue.Severity == "warning" {
+				report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: issue.Object.Name, Column: issue.Column, Reason: issue.Reason, Count: 1})
+			}
+		}
+	}
 	if !m.isPGXugu() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
 		return
 	}
 	report.PartitionMigration = s.preflight
-	if m.isPGXugu() {
-		for _, issue := range s.preflight.Issues {
-			if issue.Severity == "warning" {
-				report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: issue.Object.Name, Reason: issue.Reason, Count: 1})
-			}
-		}
-	}
 	if s.preflight.FatalError != "" {
 		report.Tables.Total++
 		report.Tables.Failed++

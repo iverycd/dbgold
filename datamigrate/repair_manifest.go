@@ -281,6 +281,12 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			info, e = m.sqlServerTable(ctx, info)
 		}
 		if e == nil && info != nil {
+			o.SourceColumns = slices.Clone(info.Columns)
+			if m.isMySQLXugu() {
+				info, e = m.mySQLXuguTargetTable(ctx, info)
+			}
+		}
+		if e == nil && info != nil {
 			if m.writer.DBType() == "dameng" {
 				_, _ = m.planDamengTable(ctx, t)
 			}
@@ -288,7 +294,6 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				// Nullable keys need the same filtered UNIQUE DDL in the initial manifest.
 				d.Tables[o.Table] = m.sqlServerTargetTable(info)
 			}
-			o.SourceColumns = slices.Clone(info.Columns)
 			if m.partitionState != nil {
 				if t := m.partitionState.tables[t]; t != nil {
 					o.PartitionPlan = t.Plan

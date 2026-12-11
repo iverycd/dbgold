@@ -82,15 +82,15 @@ func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 	const column = "`Id``Value`"
 	const duplicateQuery = "SELECT EXISTS(SELECT 1 FROM " + table + " GROUP BY " + column + " HAVING COUNT(*) > 1)"
 	for _, tc := range []struct {
-		name, formatted, reason string
-		unique                  bool
-		duplicate               bool
-		readErr                 error
+		name, formatted               string
+		unique, primaryKey, duplicate bool
+		readErr                       error
 	}{
 		{name: "single-column key skips duplicate probe", formatted: "bigint", unique: true},
+		{name: "single-column primary key skips duplicate probe", formatted: "int", primaryKey: true},
 		{name: "ordinary index without duplicates", formatted: "bigint"},
-		{name: "duplicates", formatted: "bigint", duplicate: true, reason: "自增列存在重复历史值"},
-		{name: "duplicate probe error", formatted: "bigint", readErr: errors.New("source read failed"), reason: "历史重复值"},
+		{name: "duplicates", formatted: "bigint", duplicate: true},
+		{name: "duplicate probe error", formatted: "bigint", readErr: errors.New("source read failed")},
 		{name: "unsigned single-column key skips duplicate probe", formatted: "bigint(20) unsigned", unique: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,9 +98,9 @@ func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 			r := &MySQLReader{db: db, dbName: "Inv`entory", xuguTarget: true}
 			info := &TableDDLInfo{TableName: "Or`ders", Columns: []ColumnInfo{
 				{Name: "ordinary", DataType: "bigint", FormattedType: "bigint unsigned"},
-				{Name: "Id`Value", DataType: "bigint", FormattedType: tc.formatted, Extra: "auto_increment", XuguIdentityNext: "7", XuguIdentityUnique: tc.unique},
+				{Name: "Id`Value", DataType: "bigint", FormattedType: tc.formatted, Extra: "auto_increment", XuguIdentityNext: "7", XuguIdentityUnique: tc.unique, XuguIdentityPrimaryKey: tc.primaryKey},
 			}}
-			if !tc.unique {
+			if !tc.unique && !tc.primaryKey {
 				query := mock.ExpectQuery(regexp.QuoteMeta(duplicateQuery))
 				if tc.readErr != nil {
 					query.WillReturnError(tc.readErr)
@@ -108,15 +108,20 @@ func TestXuguSourceValidatesHistoricalIdentityValues(t *testing.T) {
 					query.WillReturnRows(sqlmock.NewRows([]string{"duplicates"}).AddRow(tc.duplicate))
 				}
 			}
-			err := r.ValidateMySQLXuguIdentityData(t.Context(), info)
-			if tc.reason == "" {
-				require.NoError(t, err)
-			} else {
-				require.ErrorContains(t, err, tc.reason)
-			}
+			columns, err := r.MySQLXuguDuplicateIdentityColumns(t.Context(), info)
 			if tc.readErr != nil {
 				require.ErrorIs(t, err, tc.readErr)
+				require.ErrorContains(t, err, "Or`ders.Id`Value 自增列的历史重复值")
+			} else {
+				require.NoError(t, err)
 			}
+			if tc.duplicate {
+				require.Equal(t, []string{"Id`Value"}, columns)
+			} else {
+				require.Empty(t, columns)
+			}
+			require.Equal(t, "7", info.Columns[1].XuguIdentityNext)
+			require.Equal(t, "auto_increment", info.Columns[1].Extra)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

@@ -32,6 +32,7 @@ func (e *pgObjectError) Unwrap() error { return e.Err }
 
 type CompatibilityIssue struct {
 	Object     ObjectRef `json:"object"`
+	Column     string    `json:"column,omitempty"`
 	Severity   string    `json:"severity"`
 	Reason     string    `json:"reason"`
 	Suggestion string    `json:"suggestion"`

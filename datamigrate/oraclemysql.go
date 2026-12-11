@@ -356,6 +356,12 @@ func (m *Migrator) baseCreateTableStatements(ctx context.Context, table string, 
 		}
 		return slices.Clone(p.Statements), nil
 	}
+	if m.isMySQLXugu() {
+		info, err = m.mySQLXuguTargetTable(ctx, info)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return m.writer.Dialect().CreateTableStatements(m.cfg.TargetSchema, info, m.reader.DBType(), opt, m.objName)
 }
 

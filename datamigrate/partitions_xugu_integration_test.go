@@ -61,15 +61,16 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	_, err = targetDB.ExecContext(ctx, `INSERT INTO `+retained+` ("sentinel") VALUES (?)`, "keep-existing-target")
 	require.NoError(t, err)
 	create(good, `(id INT NOT NULL, event_day DATE NOT NULL, amount DECIMAL(65,30), whole DECIMAL(65,0),
-		single_value FLOAT, double_value DOUBLE, flags BIT(64)) ENGINE=InnoDB
+		single_value FLOAT, double_value DOUBLE, flags BIT(64), ticket_no BIGINT NOT NULL AUTO_INCREMENT,
+		KEY by_ticket_no (ticket_no)) ENGINE=InnoDB
 		PARTITION BY RANGE (YEAR(event_day)) SUBPARTITION BY HASH(id) SUBPARTITIONS 1
 		(PARTITION past VALUES LESS THAN (2024), PARTITION future VALUES LESS THAN MAXVALUE)`)
 	const amount = "-99999999.123456789012345678901234567890"
 	const whole = "99999999999999999999999999999999999999"
 	bits := "B'" + strings.Repeat("10", 32) + "'"
 	single, double := math.Nextafter32(1, 2), math.Nextafter(1, 2)
-	_, err = db.ExecContext(ctx, "INSERT INTO "+good+" VALUES (1,'2023-12-31',?,?,?, ?,"+bits+"),"+
-		"(2,'2024-01-01',NULL,NULL,NULL,NULL,NULL),(3,'2024-02-29',0,0,0,0,NULL)", amount, whole, single, double)
+	_, err = db.ExecContext(ctx, "INSERT INTO "+good+" VALUES (1,'2023-12-31',?,?,?, ?,"+bits+",77),"+
+		"(2,'2024-01-01',NULL,NULL,NULL,NULL,NULL,77),(3,'2024-02-29',0,0,0,0,NULL,78)", amount, whole, single, double)
 	require.NoError(t, err)
 	cfg := Config{TargetDBType: "xugu", TargetSchema: schema, Mode: "include", Filter: bad + "," + good, Content: "both", PageSize: 1, MaxParallel: 1, IntraTableParallel: 1}
 	run := func(cfg Config) MigrationReport {
@@ -82,6 +83,13 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	require.Equal(t, "keep-existing-target", marker)
 	var gotSingle, gotDouble float64
 	qualified := w.Dialect().QualifyTable(schema, good)
+	var identity bool
+	require.NoError(t, targetDB.QueryRowContext(ctx, `SELECT COALESCE(c.IS_SERIAL,FALSE) FROM ALL_COLUMNS c
+		 JOIN ALL_TABLES t ON t.DB_ID=c.DB_ID AND t.TABLE_ID=c.TABLE_ID
+		 JOIN ALL_SCHEMAS s ON s.DB_ID=t.DB_ID AND s.SCHEMA_ID=t.SCHEMA_ID
+		 WHERE s.DB_ID=CURRENT_DB_ID AND s.SCHEMA_NAME=? AND t.TABLE_NAME=? AND c.COL_NAME='ticket_no'`,
+		schema, good).Scan(&identity))
+	require.False(t, identity)
 	match := ` WHERE "amount"=CAST(? AS NUMERIC(38,30)) AND "whole"=CAST(? AS NUMERIC(38,0)) AND "flags"=` + bits
 	require.NoError(t, targetDB.QueryRowContext(ctx, `SELECT "single_value","double_value" FROM `+qualified+match, amount, whole).Scan(&gotSingle, &gotDouble))
 	require.Equal(t, float64(single), gotSingle)
@@ -100,19 +108,19 @@ func TestMySQLXuguPartitionIntegration(t *testing.T) {
 	require.Equal(t, map[string]int64{schema + ".past": 1, schema + ".future": 2}, success.TargetRows)
 	for _, leaf := range []struct {
 		name string
-		ids  []int
-	}{{"past", []int{1}}, {"future", []int{2, 3}}} {
-		rows, e := targetDB.QueryContext(ctx, `SELECT "id" FROM `+w.Dialect().QualifyTable(schema, good)+` PARTITION (`+w.Dialect().QuoteIdent(leaf.name)+`) ORDER BY "id"`)
+		rows [][2]int
+	}{{"past", [][2]int{{1, 77}}}, {"future", [][2]int{{2, 77}, {3, 78}}}} {
+		rows, e := targetDB.QueryContext(ctx, `SELECT "id","ticket_no" FROM `+qualified+` PARTITION (`+w.Dialect().QuoteIdent(leaf.name)+`) ORDER BY "id"`)
 		require.NoError(t, e)
-		var ids []int
+		var actual [][2]int
 		for rows.Next() {
-			var id int
-			require.NoError(t, rows.Scan(&id))
-			ids = append(ids, id)
+			var row [2]int
+			require.NoError(t, rows.Scan(&row[0], &row[1]))
+			actual = append(actual, row)
 		}
 		require.NoError(t, rows.Err())
 		require.NoError(t, rows.Close())
-		require.Equal(t, leaf.ids, ids)
+		require.Equal(t, leaf.rows, actual)
 	}
 	cfg.Filter, cfg.Content = good, "data_only"
 	report = run(cfg)

@@ -3,6 +3,8 @@ package datamigrate
 import (
 	"testing"
 
+	"dbgold/datamigrate/repair"
+	"dbgold/datamigrate/source"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,4 +47,42 @@ func TestMySQLXuguInlineIdentityKeysRepairManifest(t *testing.T) {
 	}
 	require.True(t, tableSeen)
 	require.True(t, deferredPKSeen)
+}
+
+func TestMySQLXuguRepairTypePreviewKeepsDuplicateIdentityPlain(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		savedPlain bool
+	}{
+		{name: "historical report probes duplicates"},
+		{name: "saved plain column survives source cleanup", savedPlain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, m := newXuguPartitionPreflightFixture()
+			m.cfg.Content, m.cfg.TargetSchema = "schema_only", "dst"
+			id := source.ColumnInfo{Name: "Id", DataType: "int", Extra: "auto_increment", XuguIdentityNext: "11"}
+			r.ddl["A"].Columns[0] = id
+			obj := repair.Object{Kind: "table", Schema: "dst", SourceTable: "A", TargetName: "a", ColumnMapping: map[string]string{"Id": "id"}}
+			if tc.savedPlain {
+				obj.SourceColumns = []source.ColumnInfo{id}
+				obj.Columns = []source.ColumnInfo{{Name: "id", DataType: "INT"}}
+			}
+			probes := 0
+			r.duplicateIdentities = func(info *source.TableDDLInfo) ([]string, error) {
+				probes++
+				require.False(t, tc.savedPlain, "the recorded target column mapping should be reused")
+				require.Equal(t, "A", info.TableName)
+				return []string{"Id"}, nil
+			}
+			plan, _, err := PreviewRepairTableTypes(t.Context(), r, w, m.cfg, obj, nil, map[string]string{"Id": "BIGINT"})
+			require.NoError(t, err)
+			require.Len(t, plan.Units, 1)
+			require.Contains(t, plan.Units[0].SQL, `"id" BIGINT NOT NULL`)
+			require.NotContains(t, plan.Units[0].SQL, "IDENTITY")
+			require.Equal(t, []source.ColumnInfo{id}, plan.SourceColumns)
+			if !tc.savedPlain {
+				require.Equal(t, 1, probes)
+			}
+		})
+	}
 }

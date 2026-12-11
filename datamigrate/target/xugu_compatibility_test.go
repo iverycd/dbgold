@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +58,47 @@ AUTHID CURRENT_USER AS BEGIN NULL; END;`
 		{`CREATE FUNCTION "Is"."p"(p_input VARCHAR) RETURN VARCHAR IS BEGIN RETURN 'x'; END;`, false},
 	} {
 		require.Equal(t, test.ok, xuguRoutineSignaturesMatch(proc, test.ddl), test.ddl)
+	}
+}
+
+func TestXuguCompatibilityReservedRelationNames(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		relation  string
+		sensitive bool
+		conflict  bool
+	}{
+		{"exact", "get_uuid", true, true},
+		{"case folded", "Get_UUID", false, true},
+		{"distinct spelling", "Get_UUID", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w, mock := newXuguRebuildMock(t)
+			mock.ExpectQuery("SHOW cata_case_sensitive").
+				WillReturnRows(sqlmock.NewRows([]string{"sensitive"}).AddRow(test.sensitive))
+			columns := []string{"schema", "name", "ret", "valid", "system", "pipelined", "definition"}
+			mock.ExpectQuery(xuguRoutineCatalogSQL).WithArgs(w.schema, "get_uuid").
+				WillReturnRows(sqlmock.NewRows(columns))
+			if !test.conflict {
+				spec := xuguCompatibilityFunctions(w.schema)[0]
+				require.Equal(t, "get_uuid", spec.name)
+				mock.ExpectExec(spec.ddl).WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectQuery(xuguRoutineCatalogSQL).WithArgs(w.schema, "get_uuid").
+					WillReturnRows(sqlmock.NewRows(columns).AddRow(w.schema, spec.name, "VARCHAR", true, false, false, spec.ddl))
+			}
+			report, err := EnsureCompatibilityFunctions(t.Context(), w, CompatibilityRoutineNames{
+				Functions:         []string{"get_uuid"},
+				ReservedRelations: []string{test.relation},
+			})
+			if test.conflict {
+				require.ErrorContains(t, err, "目标名称与本次选择的表或视图")
+				require.Equal(t, 1, report.Failed)
+				require.Zero(t, report.Created)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, report.Created)
+			}
+		})
 	}
 }
 
@@ -115,6 +157,27 @@ func TestXuguCompatibilityConflictSQLIntegration(t *testing.T) {
 	require.Equal(t, 1, report.Failed)
 	var got int
 	require.NoError(t, w.db.QueryRowContext(ctx, "SELECT "+name+"() FROM DUAL").Scan(&got))
+	require.Equal(t, 76, got)
+}
+
+func TestXuguCompatibilityRelationDriverErrorSQLIntegration(t *testing.T) {
+	w := newXuguRoutineIntegrationWriter(t, t.Context())
+	name := w.Dialect().QualifyTable(w.schema, "get_uuid")
+	businessExec(t, t.Context(), w.db, "CREATE TABLE "+name+" (id INT)")
+	businessExec(t, t.Context(), w.db, "INSERT INTO "+name+" VALUES (76)")
+	report, err := EnsureCompatibilityFunctions(t.Context(), w, CompatibilityRoutineNames{
+		Functions:  []string{"get_uuid"},
+		Procedures: []string{"abs_date_diff"},
+	})
+	require.Error(t, err)
+	require.Equal(t, 1, report.Failed)
+	require.Equal(t, 1, report.Created)
+	require.Equal(t, "get_uuid", report.Items[0].Name)
+	require.NotNil(t, report.Items[0].DriverError)
+	require.NotEmpty(t, report.Items[0].DriverError.Code)
+	require.Contains(t, report.Items[0].Error, report.Items[0].DriverError.Message)
+	var got int
+	require.NoError(t, w.db.QueryRowContext(t.Context(), "SELECT id FROM "+name).Scan(&got))
 	require.Equal(t, 76, got)
 }
 

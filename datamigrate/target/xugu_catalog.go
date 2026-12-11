@@ -142,7 +142,10 @@ func xuguColumnCompatible(src xuguColumn, dst xuguPhysicalColumn, deferConstrain
 	}
 	identity := strings.Contains(strings.ToLower(src.source.Extra), "auto_increment")
 	if identity != (dst.Extra == "auto_increment") {
-		return fmt.Errorf("自增属性不一致")
+		if identity {
+			return fmt.Errorf("自增属性不一致，迁移需要 IDENTITY 列，已有目标列为普通列")
+		}
+		return fmt.Errorf("自增属性不一致，迁移需要普通列，已有目标列为 IDENTITY")
 	}
 	if identity {
 		next, err := strconv.ParseInt(src.source.XuguIdentityNext, 10, 64)

@@ -241,7 +241,7 @@ func TestMySQLXuguIntegration(t *testing.T) {
 		require.Equal(t, 1, retained)
 	})
 
-	t.Run("duplicate identity blocks only its source table", func(t *testing.T) {
+	t.Run("duplicate identity migrates original values into an ordinary column", func(t *testing.T) {
 		createSource(t, "TABLE", duplicate, `(pk INT PRIMARY KEY, id BIGINT NOT NULL AUTO_INCREMENT,
 			KEY by_identity (id)) ENGINE=InnoDB`)
 		createSource(t, "TABLE", healthy, "(id DOUBLE NOT NULL PRIMARY KEY, tag VARCHAR(8)) ENGINE=InnoDB")
@@ -249,27 +249,64 @@ func TestMySQLXuguIntegration(t *testing.T) {
 		require.NoError(t, err)
 		_, err = src.ExecContext(ctx, "INSERT INTO "+healthy+" VALUES (33,'kept')")
 		require.NoError(t, err)
-		_, err = dst.ExecContext(ctx, "CREATE TABLE "+qualified(duplicate)+` ("sentinel" INT NOT NULL)`)
+		_, err = dst.ExecContext(ctx, "CREATE TABLE "+qualified(duplicate)+` ("pk" INT NOT NULL PRIMARY KEY, "id" BIGINT IDENTITY(101,1))`)
 		require.NoError(t, err)
 		cleanup(t, dst, "DROP TABLE IF EXISTS "+qualified(duplicate))
-		_, err = dst.ExecContext(ctx, "INSERT INTO "+qualified(duplicate)+" VALUES (42)")
+		_, err = dst.ExecContext(ctx, "INSERT INTO "+qualified(duplicate)+` ("pk","id") VALUES (42,42)`)
 		require.NoError(t, err)
 		cleanup(t, dst, "DROP TABLE IF EXISTS "+qualified(healthy))
 
 		local := cfg
-		local.Filter = duplicate + "," + healthy
+		local.Filter, local.Content = duplicate, "data_only"
 		report := newMigrator(local).Run(ctx)
 		require.True(t, report.HasFailures())
-		require.Equal(t, 1, report.Tables.Success)
-		require.Equal(t, 1, report.Tables.Failed)
-		require.Equal(t, 1, report.Data.Success)
 		require.Len(t, report.Tables.Items, 1)
-		require.Equal(t, duplicate, report.Tables.Items[0].Name)
-		require.Equal(t, "preflight", report.Tables.Items[0].Stage)
-		require.Contains(t, report.Tables.Items[0].Error, "重复")
-		var sentinel int
-		require.NoError(t, dst.QueryRowContext(ctx, `SELECT "sentinel" FROM `+qualified(duplicate)).Scan(&sentinel))
-		require.Equal(t, 42, sentinel)
+		failure := report.Tables.Items[0]
+		require.Equal(t, "preflight", failure.Stage)
+		require.Contains(t, failure.Error, duplicate)
+		require.Contains(t, failure.Error, "id")
+		require.Contains(t, failure.Error, "IDENTITY")
+		require.Zero(t, report.Data.Success)
+		var count int
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+qualified(duplicate)+` WHERE "pk"=42 AND "id"=42`).Scan(&count))
+		require.Equal(t, 1, count)
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+qualified(duplicate)).Scan(&count))
+		require.Equal(t, 1, count)
+
+		local.Filter, local.Content = duplicate+","+healthy, "both"
+		report = newMigrator(local).Run(ctx)
+		require.False(t, report.HasFailures(), "%+v", report)
+		require.Equal(t, 2, report.Tables.Success)
+		require.Equal(t, 2, report.Data.Success)
+		require.Len(t, report.Warnings, 1)
+		require.Equal(t, duplicate, report.Warnings[0].Table)
+		require.Equal(t, "id", report.Warnings[0].Column)
+		require.Contains(t, report.Warnings[0].Reason, "重复")
+		ddl := recordedTableDDL(t, report, duplicate)
+		require.Contains(t, ddl, `"id" BIGINT NOT NULL`)
+		require.NotContains(t, ddl, "IDENTITY")
+		checkCopied := func() {
+			t.Helper()
+			require.NoError(t, dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+qualified(duplicate)+` WHERE "pk" IN (1,2) AND "id"=10`).Scan(&count))
+			require.Equal(t, 2, count)
+		}
+		checkCopied()
+		var primaryKey string
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT c.CONS_NAME
+			 FROM ALL_CONSTRAINTS c JOIN ALL_TABLES t ON t.DB_ID=c.DB_ID AND t.TABLE_ID=c.TABLE_ID
+			 JOIN ALL_SCHEMAS s ON s.DB_ID=t.DB_ID AND s.SCHEMA_ID=t.SCHEMA_ID
+			 WHERE s.DB_ID=CURRENT_DB_ID AND s.SCHEMA_NAME=? AND t.TABLE_NAME=? AND c.CONS_TYPE='P'`,
+			schema, duplicate).Scan(&primaryKey))
+		require.Equal(t, "PK_"+duplicate, primaryKey)
+		_, err = dst.ExecContext(ctx, "INSERT INTO "+qualified(duplicate)+` ("pk","id") VALUES (1,99)`)
+		require.Error(t, err, "source primary key on pk must reject a duplicate even when id is new")
+		var unique bool
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT i.IS_UNIQUE FROM ALL_INDEXES i
+			 JOIN ALL_TABLES t ON t.DB_ID=i.DB_ID AND t.TABLE_ID=i.TABLE_ID
+			 JOIN ALL_SCHEMAS s ON s.DB_ID=t.DB_ID AND s.SCHEMA_ID=t.SCHEMA_ID
+			 WHERE s.DB_ID=CURRENT_DB_ID AND s.SCHEMA_NAME=? AND t.TABLE_NAME=? AND i.INDEX_NAME=?`,
+			schema, duplicate, duplicate+"_by_identity").Scan(&unique))
+		require.False(t, unique)
 		healthyDDL := recordedTableDDL(t, report, healthy)
 		require.Contains(t, healthyDDL, `"id" DOUBLE NOT NULL`)
 		require.NotContains(t, healthyDDL, "IDENTITY")
@@ -278,6 +315,18 @@ func TestMySQLXuguIntegration(t *testing.T) {
 		require.Equal(t, "kept", tag)
 		_, err = dst.ExecContext(ctx, "INSERT INTO "+qualified(healthy)+` ("tag") VALUES ('noid')`)
 		require.Error(t, err)
+
+		local.Filter, local.Content = duplicate, "schema_only"
+		report = newMigrator(local).Run(ctx)
+		require.False(t, report.HasFailures(), "%+v", report)
+		require.NotContains(t, recordedTableDDL(t, report, duplicate), "IDENTITY")
+		require.NoError(t, dst.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+qualified(duplicate)).Scan(&count))
+		require.Zero(t, count)
+		local.Content = "data_only"
+		report = newMigrator(local).Run(ctx)
+		require.False(t, report.HasFailures(), "%+v", report)
+		require.Equal(t, 1, report.Data.Success)
+		checkCopied()
 	})
 
 	t.Run("empty values, bits, interval year and enum constraint", func(t *testing.T) {

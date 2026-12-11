@@ -111,6 +111,27 @@ func TestMySQLXuguSourceIntegration(t *testing.T) {
 		return nil
 	}))
 	require.ElementsMatch(t, []any{MySQLXuguEnumOrdinal(1), MySQLXuguEnumOrdinal(0), nil, MySQLXuguEnumOrdinal(2)}, streamed)
+	t.Run("duplicate identity across partitions", func(t *testing.T) {
+		name := prefix + "_identity"
+		create(t, name, `(FIELDID INT NOT NULL AUTO_INCREMENT, Bucket INT NOT NULL, PRIMARY KEY (FIELDID, Bucket))
+			ENGINE=InnoDB PARTITION BY RANGE COLUMNS(Bucket)
+			(PARTITION p_low VALUES LESS THAN (10), PARTITION p_high VALUES LESS THAN (MAXVALUE))`)
+		insert := "INSERT INTO " + mysqlOracleIdent(name) + " (FIELDID, Bucket) VALUES "
+		_, err := conn.ExecContext(ctx, insert+"(7,1),(8,11)")
+		require.NoError(t, err)
+		info, err := r.GetTableDDLInfo(ctx, name)
+		require.NoError(t, err)
+		require.True(t, info.Columns[0].NeedsMySQLXuguIdentityProbe())
+		columns, err := r.MySQLXuguDuplicateIdentityColumns(ctx, info)
+		require.NoError(t, err)
+		require.Empty(t, columns)
+
+		_, err = conn.ExecContext(ctx, insert+"(7,11)")
+		require.NoError(t, err)
+		columns, err = r.MySQLXuguDuplicateIdentityColumns(ctx, info)
+		require.NoError(t, err)
+		require.Equal(t, []string{"FIELDID"}, columns)
+	})
 	t.Run("range column bounds and physical counts", func(t *testing.T) {
 		name := prefix + "_range"
 		create(t, name, `(Bucket INT NOT NULL, Payload INT, Choice ENUM('','ok')) ENGINE=InnoDB PARTITION BY RANGE COLUMNS(Bucket)

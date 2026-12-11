@@ -119,6 +119,7 @@ type Migrator struct {
 	oscarMySQLViewsError   error
 	oscarAppendCounts      map[string]int64
 	xuguPrepared           map[string]error
+	xuguIdentityChecks     map[string]mysqlXuguIdentityCheck
 	xuguAppendCounts       map[string]int64
 	xuguRebuild            *mysqlXuguRebuild
 	xuguPageSize           int
@@ -698,8 +699,10 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 
 	// 仅对象迁移模式:跳过建表、数据迁移、行数对比,只执行 Post-DDL
 	if m.cfg.objectMode() {
-		if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
-			return report
+		if !m.isPGXugu() {
+			if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+				return report
+			}
 		}
 		m.log.Infof("开始对象迁移任务,共 %d 张表,对象类型: %s", len(tables), strings.Join(m.cfg.Objects, ", "))
 		report.Tables.Total = len(tables)
@@ -707,6 +710,11 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		m.log.Info("=== 创建所选对象 ===")
 		m.createPostDDL(ctx, &report, tables, allTables, nil)
 		m.createMySQLPGTriggers(ctx, &report)
+		if m.isPGXugu() {
+			if err := m.preparePGXuguCompatibilityFunctions(ctx, tables); err != nil && ctx.Err() != nil {
+				return report
+			}
+		}
 		elapsed := time.Since(start).Round(time.Second)
 		m.log.Donef("对象迁移完成,耗时 %s", elapsed)
 		return report
@@ -781,8 +789,10 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		m.log.Error("迁移预检后没有可执行的表")
 		return report
 	}
-	if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
-		return report
+	if !m.isPGXugu() {
+		if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+			return report
+		}
 	}
 	m.logPreparationComplete(ctx)
 	if skipSchema {
@@ -1088,6 +1098,11 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		m.cfg.Objects = original
 	}
 	m.createMySQLPGTriggers(ctx, &report)
+	if m.isPGXugu() {
+		if err := m.preparePGXuguCompatibilityFunctions(ctx, tables); err != nil && ctx.Err() != nil {
+			return report
+		}
+	}
 	elapsed := time.Since(start).Round(time.Second)
 	m.logMigrationCompletion("迁移完成：成功 %d 张，失败 %d 张，耗时 %s",
 		report.Data.Success, report.Tables.Failed+report.Data.Failed, elapsed)
@@ -1957,7 +1972,7 @@ func (m *Migrator) createOneView(ctx context.Context, v source.ViewInfo) (string
 // MigrateViews 按名称批量创建视图,返回每个视图的结果(复用 createOneView)。
 // viewNames 以源库原始大小写匹配 ViewInfo.ViewName。
 func (m *Migrator) MigrateViews(ctx context.Context, viewNames []string) []ObjectResult {
-	if m.isMySQLXugu() {
+	if m.isXuguMigration() {
 		m.resetViewMigrationState()
 		defer m.clearSourceTableDDLCache()
 	}
@@ -1977,7 +1992,11 @@ func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []Objec
 	if m.isOscarMySQL() {
 		return m.migrateOscarMySQLViews(ctx, viewNames)
 	}
-	if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+	if !m.isPGXugu() {
+		if err := m.prepareCompatibilityFunctions(ctx); err != nil && ctx.Err() != nil {
+			return []ObjectResult{}
+		}
+	} else if ctx.Err() != nil {
 		return []ObjectResult{}
 	}
 	if m.writer.DBType() == "dameng" && len(m.cfg.StripViewSchemas) > 0 && (m.isSQLServerDameng() || m.isOracleDameng()) {
@@ -2057,6 +2076,13 @@ func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []Objec
 			found[name] = true
 		}
 	}
+	if m.isPGXugu() && len(selected) != 0 {
+		names := make([]string, len(selected))
+		for i, view := range selected {
+			names[i] = view.ViewName
+		}
+		_ = m.preparePGXuguCompatibilityFunctions(ctx, names)
+	}
 	return results
 }
 
@@ -2065,13 +2091,13 @@ func (m *Migrator) CompatibilityFunctions() *target.CompatibilityFunctionsReport
 	return m.compatibilityFunctions
 }
 
-func (m *Migrator) prepareCompatibilityFunctions(ctx context.Context) error {
+func (m *Migrator) prepareCompatibilityFunctions(ctx context.Context, reservedRelations ...string) error {
 	if ctx.Err() != nil {
 		m.compatibilityFunctions = nil
 		m.log.Warn("任务已取消")
 		return ctx.Err()
 	}
-	if (m.writer.DBType() == "xugu" && !m.isMySQLXugu()) || !target.SupportsCompatibilityFunctions(m.writer) {
+	if (m.writer.DBType() == "xugu" && !m.isXuguMigration()) || !target.SupportsCompatibilityFunctions(m.writer) {
 		return nil
 	}
 	inventory := m.readCompatibilityRoutineInventory(ctx)
@@ -2079,6 +2105,7 @@ func (m *Migrator) prepareCompatibilityFunctions(ctx context.Context) error {
 		m.log.Warn("任务已取消")
 		return ctx.Err()
 	}
+	inventory.names.ReservedRelations = reservedRelations
 	report, err := target.EnsureCompatibilityFunctions(ctx, m.writer, inventory.names)
 	for _, discovery := range []struct {
 		kind, label string
@@ -2107,7 +2134,11 @@ func (m *Migrator) prepareCompatibilityFunctions(ctx context.Context) error {
 	}
 	m.compatibilityFunctions = report
 	if err != nil {
-		m.log.Errorf("兼容项初始化失败，继续迁移，依赖失败函数或存储过程的对象以实际执行结果为准: %v", err)
+		if m.isPGXugu() {
+			m.log.Errorf("兼容例程初始化失败，详见迁移报告：%v", err)
+		} else {
+			m.log.Errorf("兼容项初始化失败，继续迁移，依赖失败函数或存储过程的对象以实际执行结果为准: %v", err)
+		}
 		return err
 	}
 	if report != nil {
