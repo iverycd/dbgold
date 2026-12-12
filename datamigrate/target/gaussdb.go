@@ -16,6 +16,7 @@ import (
 // GaussDBWriter 实现 Writer 接口，写入到 GaussDB 数据库
 // GaussDB 与 PostgreSQL 语法完全兼容，仅驱动不同
 type GaussDBWriter struct {
+	pgFamilyCatalog
 	db        *sql.DB
 	schema    string
 	srcType   string
@@ -190,6 +191,6 @@ func (w *GaussDBWriter) SchemaExists(ctx context.Context, schema string) (bool, 
 
 func (w *GaussDBWriter) ChangeOwner(ctx context.Context, objType, name, owner string) error {
 	_, err := execObserved(ctx, w.db,
-		fmt.Sprintf(`ALTER %s %s OWNER TO "%s"`, objType, w.qualifiedTable(name), owner))
+		fmt.Sprintf(`ALTER %s %s OWNER TO %s`, objType, w.qualifiedTable(name), source.QuotePGIdent(owner)))
 	return err
 }

@@ -100,8 +100,10 @@ func (r *PostgresReader) ReadPGXuguSnapshot(ctx context.Context, tables, views [
 	return snap, nil
 }
 
-func (r *PostgresReader) loadPGColumnSequences(ctx context.Context, snap *PGSnapshot, tables []string) error {
-	needsState := false
+func (r *PostgresReader) loadPGColumnSequences(ctx context.Context, snap *PGSnapshot, tables []string, pgFamily bool) error {
+	// PG can reproduce arbitrary static DEFAULT expressions and independently
+	// owned sequences. They need not match the simple AUTO_INCREMENT pattern.
+	needsState := pgFamily
 	for _, t := range snap.Tables {
 		for _, c := range t.Info.Columns {
 			if c.Extra == "auto_increment" {

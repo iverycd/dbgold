@@ -41,6 +41,7 @@ func (c ConnPoolConfig) applyTo(db *sql.DB) {
 
 // PostgresWriter 实现 Writer 接口，写入到 PostgreSQL 数据库
 type PostgresWriter struct {
+	pgFamilyCatalog
 	db        *sql.DB
 	schema    string
 	dbType    string
@@ -78,10 +79,7 @@ func NewPostgresCompatible(dsn, schema, dbType string, pool ConnPoolConfig) (*Po
 
 // qualifiedTable 返回带 schema 前缀的表名，schema 为空时直接返回表名
 func (w *PostgresWriter) qualifiedTable(table string) string {
-	if w.schema == "" {
-		return fmt.Sprintf(`"%s"`, table)
-	}
-	return fmt.Sprintf(`"%s"."%s"`, w.schema, table)
+	return dialect.NewPostgres(w.DBType()).QualifyTable(w.schema, table)
 }
 
 func (w *PostgresWriter) Close() error   { return w.db.Close() }
@@ -106,7 +104,7 @@ func (w *PostgresWriter) CopyData(ctx context.Context, table string, cols []stri
 	// pq.CopyIn 直接拼表名进 SQL，必须用带引号的 qualified 形式保证大小写正确
 	quotedCols := make([]string, len(cols))
 	for i, c := range cols {
-		quotedCols[i] = fmt.Sprintf(`"%s"`, c)
+		quotedCols[i] = source.QuotePGIdent(c)
 	}
 	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, w.qualifiedTable(table), strings.Join(quotedCols, ", "))
 	stmt, err := prepareTargetWrite(ctx, tx, copySQL)
@@ -218,6 +216,6 @@ func (w *PostgresWriter) SchemaExists(ctx context.Context, schema string) (bool,
 
 func (w *PostgresWriter) ChangeOwner(ctx context.Context, objType, name, owner string) error {
 	_, err := execObserved(ctx, w.db,
-		fmt.Sprintf(`ALTER %s %s OWNER TO "%s"`, objType, w.qualifiedTable(name), owner))
+		fmt.Sprintf(`ALTER %s %s OWNER TO %s`, objType, w.qualifiedTable(name), source.QuotePGIdent(owner)))
 	return err
 }

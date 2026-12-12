@@ -48,6 +48,9 @@ func resolveChangeOwner(targetType string, requested *bool) bool {
 }
 
 func resolveOwnerAndDistribution(src, dst string, changeOwner, distributed bool) (bool, bool) {
+	if isPGFamilyPair(src, dst) {
+		return changeOwner, false
+	}
 	if dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
 		return false, false
 	}
@@ -112,7 +115,7 @@ func resolveTriggerMigration(src, dst, content string, requested *bool) bool {
 	if requested != nil {
 		return *requested
 	}
-	return src == "mysql" && supportsTriggerMigration(src, dst) && content != "data_only"
+	return (src == "mysql" || isPGFamilyPair(src, dst)) && supportsTriggerMigration(src, dst) && content != "data_only"
 }
 
 // Only newly submitted ordinary data loads receive this default. Saved empty

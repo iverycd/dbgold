@@ -17,6 +17,8 @@ import (
 type PGMySQLSnapshotOptions = PGSnapshotOptions
 
 type PGSnapshotOptions struct {
+	pgFamily              bool
+	pgFamilyObjects       []string
 	columnSequencesOnly   bool
 	Tables                []string
 	Strict                bool

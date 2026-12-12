@@ -95,6 +95,9 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		if frozen.err == nil && m.isOracleDameng() && m.hasDamengDataNumbers(table) && !m.hasPartitionPlan(table) {
 			m.freezeExistingAppendContent(ctx, &frozen, m.dmPlans[table].numberBaseline)
 		}
+		if frozen.err == nil && m.pgFamilyPlan != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
+			m.freezeExistingAppendContent(ctx, &frozen, m.pgFamilyPlan.baseline[table])
+		}
 		m.validationTables = append(m.validationTables, frozen)
 	}
 }

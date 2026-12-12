@@ -83,7 +83,9 @@ func recoverPartitionRows(ctx context.Context, r source.Reader, w target.Writer,
 		return nil
 	}
 	var err error
-	if pgMySQL {
+	if source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType()) {
+		err = r.(*source.PostgresReader).StreamPGFamily(ctx, &source.TableDDLInfo{TableName: p.SourceTable, Columns: p.SourceColumns}, size, consume)
+	} else if pgMySQL {
 		err = streamPGMySQLPartitionRows(ctx, reader, p.SourceTable, size, p.SourceColumns, consume)
 	} else {
 		err = reader.StreamPartitionRows(ctx, p.SourceTable, size, consume)
@@ -150,7 +152,8 @@ type partitionRecoveryValidation struct {
 // column mapping, so bind that exact mapping instead of deriving object casing.
 func freezePartitionRecoveryValidation(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview) (*partitionRecoveryValidation, error) {
 	pgOracle := source.IsPGFamily(r.DBType()) && w.DBType() == "oracle"
-	if !cfg.ValidateData || p.PartitionPlan == nil && !pgOracle {
+	pgFamily := source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType())
+	if !cfg.ValidateData || p.PartitionPlan == nil && !pgOracle && !pgFamily {
 		return nil, nil
 	}
 	src, sourceOK := validationSource(r)

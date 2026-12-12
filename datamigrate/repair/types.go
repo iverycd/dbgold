@@ -40,6 +40,8 @@ func AttemptUnits(units []Unit) []Unit {
 }
 
 type Object struct {
+	PGFamily                 bool                   `json:"pg_family,omitempty"`
+	PGFamilyFingerprint      string                 `json:"pg_family_fingerprint,omitempty"`
 	TableTypePlan            *TableTypePlan         `json:"table_type_plan,omitempty"`
 	TableTypeEditable        bool                   `json:"table_type_editable,omitempty"` // Response capability only.
 	TableTypeBlocker         string                 `json:"table_type_blocker,omitempty"`  // Response capability only.
@@ -234,6 +236,9 @@ func (o *Object) NormalizeLegacyExecution() bool {
 
 // CanEditDDL requires an object identity, not just a report category label.
 func (o Object) CanEditDDL() bool {
+	if o.PGFamily {
+		return false
+	}
 	if o.ManualSQL {
 		return true
 	}
@@ -265,6 +270,9 @@ func (o Object) CanEditDDL() bool {
 // Generated MySQL trigger programs can be retried as a complete immutable
 // transaction, while remaining unavailable to the general SQL draft editor.
 func (o Object) CanExecuteDDL() bool {
+	if o.PGFamily {
+		return o.TrustedPGFamily()
+	}
 	if o.ManualSQL {
 		return true
 	}
@@ -402,4 +410,25 @@ func ObserveEvent(ctx context.Context, event Event) error {
 		return fn(event)
 	}
 	return nil
+}
+
+// Bind each PG retry to its immutable scope and complete SQL program, excluding
+// execution status so checkpoints never invalidate the original definition.
+func (o Object) PGFamilyDigest() string {
+	statements := make([]string, len(o.Units))
+	for i, u := range o.Units {
+		statements[i] = u.OriginalSQL
+	}
+	return Hash([]any{o.ID, o.Kind, o.Table, o.TargetName, o.Schema, statements})
+}
+func (o Object) TrustedPGFamily() bool {
+	if !o.PGFamily || o.ManualSQL || o.DiagnosticOnly || o.Schema == "" || o.TargetName == "" || len(o.Units) == 0 || o.PGFamilyFingerprint != o.PGFamilyDigest() {
+		return false
+	}
+	for _, u := range o.Units {
+		if u.SQL == "" || u.SQL != u.OriginalSQL || u.Destructive {
+			return false
+		}
+	}
+	return true
 }

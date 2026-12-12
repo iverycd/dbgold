@@ -28,12 +28,13 @@ type SupportedPair struct {
 	Source                   string `json:"source"`
 	Target                   string `json:"target"`
 	SupportsTriggers         bool   `json:"supports_triggers"`
+	SupportsRoutines         bool   `json:"supports_routines,omitempty"`
 	SupportsFullSchema       bool   `json:"supports_full_schema"`
 	SupportsViewMigration    bool   `json:"supports_view_migration"`
 }
 
 // supportedPairs 列出后端已实现的迁移组合，新增实现时在此追加
-var supportedPairs = []SupportedPair{
+var supportedPairs = withPGFamilyPairs([]SupportedPair{
 	{Source: "mysql", Target: "mongodb"},
 	{Source: "oracle", Target: "mongodb"},
 	{Source: "sqlserver", Target: "mongodb"},
@@ -132,7 +133,7 @@ var supportedPairs = []SupportedPair{
 	{Source: "sqlserver", Target: "oscar"},
 	{Source: "oracle", Target: "oscar"},
 	{Source: "dameng", Target: "oscar"},
-}
+})
 
 // GetSupportedPairs 返回支持的迁移组合列表
 func GetSupportedPairs(c *gin.Context) {
@@ -152,7 +153,7 @@ func isOraclePGSQLServerPair(src, dst string) bool {
 }
 
 func supportsTriggerMigration(src, dst string) bool {
-	return src == "mysql" && (source.IsPGFamily(dst) || dst == "dameng") || isDamengNativePair(src, dst)
+	return src == "mysql" && (source.IsPGFamily(dst) || dst == "dameng") || isDamengNativePair(src, dst) || isPGFamilyPair(src, dst)
 }
 
 func validateTriggerMigration(src, dst, content string, enabled bool) error {
@@ -160,7 +161,7 @@ func validateTriggerMigration(src, dst, content string, enabled bool) error {
 		return nil
 	}
 	if !supportsTriggerMigration(src, dst) {
-		return fmt.Errorf("触发器迁移仅支持 MySQL → PG 内核目标、MySQL → 达梦或达梦 → 达梦")
+		return fmt.Errorf("触发器迁移仅支持 MySQL → PG 内核目标、MySQL → 达梦、达梦 → 达梦或 PG 内核互迁")
 	}
 	if content == "data_only" {
 		return fmt.Errorf("仅迁移数据时不能启用触发器迁移")
@@ -177,9 +178,11 @@ func validateDataValidationMode(content string, enabled bool) error {
 }
 
 type startDataMigrationRequest struct {
-	MigrateObjects []string `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments"`
-	TableNames     []string `json:"table_names"`
-	ViewNames      []string `json:"view_names"`
+	MigrateObjects  []string `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments triggers functions procedures"`
+	TableNames      []string `json:"table_names"`
+	RoutineNames    []string `json:"routine_names"`
+	MigrateRoutines *bool    `json:"migrate_routines"`
+	ViewNames       []string `json:"view_names"`
 
 	MongoExpectedTarget     *mongoExpectedTarget                 `json:"mongo_expected_target,omitempty"`
 	MongoWriteMode          string                               `json:"mongo_write_mode"`
@@ -204,7 +207,7 @@ type startDataMigrationRequest struct {
 	CharInLength       bool                    `json:"char_in_length"`
 	UseNvarchar2       bool                    `json:"use_nvarchar2"`
 	Distributed        bool                    `json:"distributed"`
-	ChangeOwner        *bool                   `json:"change_owner"`       // nil: PG 兼容目标 true，其他目标 false
+	ChangeOwner        *bool                   `json:"change_owner"`       // nil: 异构迁移至 PG 兼容目标默认开启，PG 互迁默认关闭
 	SrcDatabase        string                  `json:"src_database"`       // 可选，覆盖连接中的默认数据库
 	TargetSchema       string                  `json:"target_schema"`      // 可选，目标库 schema，为空时使用连接默认 search_path
 	StripViewSchemas   string                  `json:"strip_view_schemas"` // 逗号分隔的模式名，迁移视图时从定义中剥离前缀(忽略大小写)
@@ -242,6 +245,10 @@ func StartDataMigration(c *gin.Context) {
 		return
 	}
 
+	if err := req.resolvePGFamilyOptions(srcConn.DBType, dstConn.DBType, false); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := req.resolveMongoOptions(srcConn, dstConn); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -278,7 +285,7 @@ func StartDataMigration(c *gin.Context) {
 			return
 		}
 	}
-	changeOwner := resolveChangeOwner(dstConn.DBType, req.ChangeOwner)
+	changeOwner := migrationChangeOwner(srcConn.DBType, dstConn.DBType, req.ChangeOwner)
 	changeOwner, req.Distributed = resolveOwnerAndDistribution(srcConn.DBType, dstConn.DBType, changeOwner, req.Distributed)
 
 	// 校验迁移组合是否支持
@@ -289,6 +296,7 @@ func StartDataMigration(c *gin.Context) {
 		return
 	}
 
+	migrateRoutines := resolveRoutineMigration(srcConn.DBType, dstConn.DBType, req.MigrateContent, req.MigrateRoutines)
 	migrateTriggers := resolveTriggerMigration(srcConn.DBType, dstConn.DBType, req.MigrateContent, req.MigrateTriggers)
 	if err := validateTriggerMigration(srcConn.DBType, dstConn.DBType, req.MigrateContent, migrateTriggers); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -301,7 +309,7 @@ func StartDataMigration(c *gin.Context) {
 
 	// 持久化任务记录
 	srcConnDatabase := migrationSourceDisplayDatabase(srcConn, req.SrcDatabase)
-	if isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) ||
+	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) ||
 		dstConn.DBType == "mongodb" && (source.IsPGFamily(srcConn.DBType) || srcConn.DBType == "oracle" || srcConn.DBType == "dameng") {
 		srcConnDatabase = srcConn.Database
 	}
@@ -312,6 +320,8 @@ func StartDataMigration(c *gin.Context) {
 
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
+		MigrateRoutines:    migrateRoutines,
+		OverwriteExisting:  req.OverwriteExisting,
 		ExcludedObjects:    encodeExcludedObjects(req.ExcludedObjects),
 		OwnerID:            middleware.GetCurrentUserID(c),
 		JobID:              jobID,
@@ -319,6 +329,7 @@ func StartDataMigration(c *gin.Context) {
 		DstConnID:          req.DstConnID,
 		SrcDBType:          srcConn.DBType,
 		DstDBType:          dstConn.DBType,
+		MigrateContent:     req.MigrateContent,
 		MigrateMode:        req.MigrateMode,
 		TableFilter:        req.TableFilter,
 		PageSize:           req.PageSize,
@@ -341,7 +352,7 @@ func StartDataMigration(c *gin.Context) {
 		DstConnDatabase:    dstConn.Database,
 		DstConnUsername:    dstConn.Username,
 	}
-	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
@@ -360,6 +371,7 @@ func StartDataMigration(c *gin.Context) {
 		OverwriteExisting:  req.OverwriteExisting,
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
+		MigrateRoutines:    migrateRoutines,
 		ExcludedObjects:    req.ExcludedObjects,
 		MigrateMode:        req.MigrateMode,
 		TableFilter:        req.TableFilter,
@@ -404,6 +416,7 @@ type migrationParams struct {
 	OverwriteExisting bool
 	ValidateData      bool
 	MigrateTriggers   bool
+	MigrateRoutines   bool
 	ExcludedObjects   []datamigrate.ObjectRef
 	MigrateMode       string
 	TableFilter       string
@@ -510,6 +523,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		OverwriteExisting:    p.OverwriteExisting,
 		ValidateData:         p.ValidateData,
 		MigrateTriggers:      p.MigrateTriggers,
+		MigrateRoutines:      p.MigrateRoutines,
 		PreparationStartedAt: startup.startedAt,
 		ExcludedObjects:      p.ExcludedObjects,
 		PageSize:             p.PageSize,
@@ -595,12 +609,13 @@ type startObjectMigrationRequest struct {
 	ExcludedObjects    []datamigrate.ObjectRef `json:"excluded_objects"`
 	SrcConnID          uint                    `json:"src_conn_id" binding:"required"`
 	DstConnID          uint                    `json:"dst_conn_id" binding:"required"`
-	MigrateObjects     []string                `json:"migrate_objects" binding:"required,min=1,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments triggers"`
-	TableNames         []string                `json:"table_names" binding:"required,min=1"`
+	MigrateObjects     []string                `json:"migrate_objects" binding:"required,min=1,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments triggers functions procedures"`
+	TableNames         []string                `json:"table_names"`
+	RoutineNames       []string                `json:"routine_names"`
 	SrcDatabase        string                  `json:"src_database"`
 	TargetSchema       string                  `json:"target_schema"`
 	LowerCaseNames     bool                    `json:"lower_case_names"`
-	ChangeOwner        *bool                   `json:"change_owner"` // nil: PG 兼容目标 true，其他目标 false
+	ChangeOwner        *bool                   `json:"change_owner"` // nil: 异构迁移至 PG 兼容目标默认开启，PG 互迁默认关闭
 	Distributed        bool                    `json:"distributed"`
 	SrcMaxOpenConns    int                     `json:"src_max_open_conns"`
 	SrcMaxIdleConns    int                     `json:"src_max_idle_conns"`
@@ -641,7 +656,7 @@ func StartObjectMigration(c *gin.Context) {
 		req.LowerCaseNames = false
 		req.Distributed = false
 	}
-	changeOwner := resolveChangeOwner(dstConn.DBType, req.ChangeOwner)
+	changeOwner := migrationChangeOwner(srcConn.DBType, dstConn.DBType, req.ChangeOwner)
 	changeOwner, req.Distributed = resolveOwnerAndDistribution(srcConn.DBType, dstConn.DBType, changeOwner, req.Distributed)
 	if !isSupportedPair(srcConn.DBType, dstConn.DBType) {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -651,6 +666,10 @@ func StartObjectMigration(c *gin.Context) {
 	}
 
 	if err := validateTriggerMigration(srcConn.DBType, dstConn.DBType, "schema_only", slices.Contains(req.MigrateObjects, "triggers")); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validateMigrationSelection(srcConn.DBType, dstConn.DBType, req.MigrateObjects, req.TableNames, req.RoutineNames); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -664,11 +683,13 @@ func StartObjectMigration(c *gin.Context) {
 	job := datamigrate.Registry.Register(jobID, cancel)
 
 	srcConnDatabase := migrationSourceDisplayDatabase(srcConn, req.SrcDatabase)
-	if isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
 		MigrateTriggers: slices.Contains(req.MigrateObjects, "triggers"),
+		MigrateRoutines: selectsRoutines(req.MigrateObjects),
+		RoutineNames:    req.RoutineNames,
 		ExcludedObjects: encodeExcludedObjects(req.ExcludedObjects),
 		OwnerID:         middleware.GetCurrentUserID(c),
 		JobID:           jobID,
@@ -677,6 +698,7 @@ func StartObjectMigration(c *gin.Context) {
 		SrcDBType:       srcConn.DBType,
 		DstDBType:       dstConn.DBType,
 		MigrateMode:     "all",
+		MigrateContent:  "schema_only",
 		MigrateObjects:  strings.Join(req.MigrateObjects, ","),
 		LowerCaseNames:  req.LowerCaseNames,
 		DstSchema:       req.TargetSchema,
@@ -693,7 +715,10 @@ func StartObjectMigration(c *gin.Context) {
 		DstConnDatabase: dstConn.Database,
 		DstConnUsername: dstConn.Username,
 	}
-	if srcConn.DBType == "oscar" || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
+		dbJob.TableFilter = strings.Join(req.TableNames, ",")
+	}
+	if srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
@@ -765,6 +790,8 @@ func StartObjectMigration(c *gin.Context) {
 
 		cfg := datamigrate.Config{
 			MigrateTriggers:      slices.Contains(req.MigrateObjects, "triggers"),
+			MigrateRoutines:      selectsRoutines(req.MigrateObjects),
+			RoutineNames:         req.RoutineNames,
 			PreparationStartedAt: startup.startedAt,
 			ExcludedObjects:      req.ExcludedObjects,
 			Mode:                 "all",
@@ -775,6 +802,9 @@ func StartObjectMigration(c *gin.Context) {
 			TargetSchema:         req.TargetSchema,
 			ChangeOwner:          changeOwner,
 			TargetDBType:         dstConn.DBType,
+		}
+		if isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
+			cfg.Content = "schema_only"
 		}
 		started, proceed = startup.begin("初始化迁移准备信息")
 		if !proceed {
@@ -908,6 +938,9 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "dameng" {
 		return source.NewMySQLForDameng(dsn, db, pool)
 	}
+	if len(targetTypes) > 0 && isPGFamilyPair(conn.DBType, targetTypes[0]) {
+		return source.NewPostgresProductForPGFamilyContext(ctx, conn.DBType, pgCompatibleDriverName(conn.DBType), dsn, srcDatabase, pool)
+	}
 	if source.IsPGFamily(conn.DBType) && len(targetTypes) > 0 && (targetTypes[0] == "oracle" || targetTypes[0] == "mysql" || targetTypes[0] == "xugu") {
 		driverName := pgCompatibleDriverName(conn.DBType)
 		if conn.DBType == "gaussdb" {
@@ -995,7 +1028,7 @@ func migrationSourceDisplayDatabase(conn *store.Connection, override string) str
 }
 
 func resolvedMigrationSourceScope(reader source.Reader, srcType, dstType, requested string) string {
-	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isPGXuguPair(srcType, dstType) || isDamengNativePair(srcType, dstType) || isOraclePGSQLServerPair(srcType, dstType) {
+	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isPGXuguPair(srcType, dstType) || isPGFamilyPair(srcType, dstType) || isDamengNativePair(srcType, dstType) || isOraclePGSQLServerPair(srcType, dstType) {
 		if scoped, ok := reader.(interface{ MigrationSchema() string }); ok {
 			return scoped.MigrationSchema()
 		}
@@ -1075,6 +1108,9 @@ func ListConnectionViews(c *gin.Context) {
 		return
 	}
 	ctx, targetType := c.Request.Context(), c.Query("target_type")
+	if targetType == "" && source.IsPGFamily(conn.DBType) {
+		targetType = conn.DBType
+	}
 	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, targetType)
 	if err != nil {
 		c.Error(err)
@@ -1085,7 +1121,7 @@ func ListConnectionViews(c *gin.Context) {
 	var names []string
 	if listing, ok := reader.(interface {
 		ListViewNames(context.Context) ([]string, error)
-	}); targetType == "mysql" && ok {
+	}); ok && (targetType == "mysql" || isPGFamilyPair(conn.DBType, targetType)) {
 		names, err = listing.ListViewNames(ctx)
 	} else {
 		var views []source.ViewInfo
@@ -1119,14 +1155,28 @@ func ListConnectionTables(c *gin.Context) {
 		listMongoCollections(c, conn)
 		return
 	}
-	reader, err := buildSrcReaderContext(c.Request.Context(), conn, c.Query("database"), source.ConnPoolConfig{}, c.Query("target_type"))
+	ctx, targetType := c.Request.Context(), c.Query("target_type")
+	if targetType == "" && source.IsPGFamily(conn.DBType) {
+		targetType = conn.DBType
+	}
+	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, targetType)
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
 	defer reader.Close()
-	tables, err := reader.ListTables(c.Request.Context())
+	var tables []string
+	if pg, ok := reader.(*source.PostgresReader); ok && isPGFamilyPair(conn.DBType, targetType) {
+		tables, err = pg.ListPGFamilyTables(ctx, nil)
+		if err == nil && len(tables) > 0 {
+			var roots map[string]string
+			roots, err = pg.PartitionRootsForTables(ctx, tables)
+			tables = slices.DeleteFunc(tables, func(name string) bool { return roots[name] != "" && roots[name] != name })
+		}
+	} else {
+		tables, err = reader.ListTables(ctx)
+	}
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
@@ -1146,7 +1196,7 @@ type migrateViewsRequest struct {
 	SrcDatabase             string                               `json:"src_database"`
 	TargetSchema            string                               `json:"target_schema"`
 	LowerCaseNames          bool                                 `json:"lower_case_names"`
-	ChangeOwner             *bool                                `json:"change_owner"` // nil: PG 兼容目标 true，其他目标 false
+	ChangeOwner             *bool                                `json:"change_owner"` // nil: 异构迁移至 PG 兼容目标默认开启，PG 互迁默认关闭
 	StripViewSchemas        string                               `json:"strip_view_schemas"`
 }
 
@@ -1191,7 +1241,7 @@ func MigrateViews(c *gin.Context) {
 	if dstConn.DBType == "oracle" {
 		req.LowerCaseNames = false
 	}
-	changeOwner := resolveChangeOwner(dstConn.DBType, req.ChangeOwner)
+	changeOwner := migrationChangeOwner(srcConn.DBType, dstConn.DBType, req.ChangeOwner)
 	changeOwner, _ = resolveOwnerAndDistribution(srcConn.DBType, dstConn.DBType, changeOwner, false)
 	reader, err := buildSrcReaderContext(c.Request.Context(), srcConn, req.SrcDatabase, source.ConnPoolConfig{}, dstConn.DBType)
 	if err != nil {
@@ -1222,7 +1272,7 @@ func MigrateViews(c *gin.Context) {
 		}
 	}
 
-	if isPGXuguPair(srcConn.DBType, dstConn.DBType) {
+	if isPGXuguPair(srcConn.DBType, dstConn.DBType) || isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
 		req.StripViewSchemas = ""
 	}
 	var stripSchemas []string
@@ -1263,7 +1313,7 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 	dbJob := &store.DataMigrationJob{
 		OwnerID: middleware.GetCurrentUserID(c), JobID: uuid.NewString(), Status: "running",
 		SrcConnID: srcConn.ID, DstConnID: dstConn.ID, SrcDBType: srcConn.DBType, DstDBType: dstConn.DBType,
-		MigrateMode: cfg.Mode, MigrateObjects: "views", LowerCaseNames: cfg.LowerCaseNames, ChangeOwner: cfg.ChangeOwner, DstSchema: cfg.TargetSchema,
+		MigrateMode: cfg.Mode, MigrateContent: cfg.Content, MigrateObjects: "views", LowerCaseNames: cfg.LowerCaseNames, ChangeOwner: cfg.ChangeOwner, DstSchema: cfg.TargetSchema,
 		SrcConnName: srcConn.Name, SrcConnHost: srcConn.Host, SrcConnPort: srcConn.Port, SrcConnDatabase: srcConn.Database, SrcConnUsername: srcConn.Username,
 		DstConnName: dstConn.Name, DstConnHost: dstConn.Host, DstConnPort: dstConn.Port, DstConnDatabase: dstConn.Database, DstConnUsername: dstConn.Username,
 	}

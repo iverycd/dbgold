@@ -115,6 +115,9 @@ func manualTriggerTable(o repair.Object) string {
 
 // Only persisted objects already exposed by the repair editor can enter manual SQL mode.
 func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
+	if o.PGFamily || isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		return false
+	}
 	if j.DstDBType == "xugu" {
 		return canEditXuguManualDDL(j, o)
 	}
@@ -134,6 +137,14 @@ func canSaveManualSQL(j *store.DataMigrationJob, o repair.Object) bool {
 }
 
 func repairObjectResponse(j *store.DataMigrationJob, o repair.Object) repair.Object {
+	if isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		// A blocked or report-only record must never enter the manual editor.
+		// An existing table can still use data recovery without a CREATE unit.
+		o.PGFamily = true
+		if o.Schema == "" || o.TargetName == "" || o.Kind != "data" && !(o.Kind == "table" && o.Status == "succeeded") && !o.TrustedPGFamily() {
+			o.DiagnosticOnly = true
+		}
+	}
 	if o.Kind == "table" || o.Kind == "tables" {
 		o.TableTypeBlocker = tableTypeRepairBlocker(j, o)
 		o.TableAlterBlocker = tableAlterBlocker(j, o)

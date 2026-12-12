@@ -57,9 +57,12 @@ type Config struct {
 	// 为空时保持完整迁移流程(建表+数据+全部 Post-DDL);非空时只执行所列对象类型的 Post-DDL,
 	// 跳过建表、数据迁移、行数对比。
 	Objects []string
-	// MigrateTriggers opts ordinary MySQL -> PG/Dameng schema jobs into trigger conversion.
+	// MigrateTriggers enables trigger migration for supported ordinary schema jobs.
 	// CDC and old saved jobs leave this false; object mode selects "triggers" explicitly.
-	MigrateTriggers bool
+	MigrateTriggers      bool
+	MigrateRoutines      bool     `json:"MigrateRoutines,omitempty"`
+	RoutineNames         []string `json:"RoutineNames,omitempty"`
+	PGFamilySameEndpoint bool     `json:"-"`
 	// TableNames 精确表名列表(源库原始大小写)。仅对象迁移模式下作为迁移表集合,
 	// 与 ListTables 结果取交集;为空则回退到 Mode+Filter 过滤。
 	TableNames []string
@@ -85,6 +88,7 @@ func (c Config) requiresMatchingTables() bool {
 
 // Migrator 串联三阶段迁移：DDL → 数据 → Post-DDL
 type Migrator struct {
+	pgFamilyPlan           *PGFamilyPreflight
 	sqlServerMySQLKeyLimit int
 	sqlServerMySQLCopies   map[string]*sqlServerMySQLCopy
 	sqlServerMySQLVersion  string
@@ -434,6 +438,10 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 		m.validateDataContent(ctx, &report)
 		m.validatePartitionContent(ctx, &report)
 	}
+	if m.pgFamilyPlan != nil {
+		m.finishPGFamilyTriggers(ctx, &report)
+		m.pgFamilyPlan = nil
+	}
 	m.createMySQLDamengTriggers(ctx, &report)
 	m.finishDamengBusinessFunctions(ctx, &report)
 	m.finalizeDamengNativeEvents(ctx, &report)
@@ -455,6 +463,9 @@ func (m *Migrator) logPreparationComplete(ctx context.Context) {
 }
 
 func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
+	if m.isPGFamilyMigration() {
+		return m.runPGFamily(ctx)
+	}
 	if m.isPGOracle() {
 		return m.runPGOracle(ctx)
 	}
@@ -2064,6 +2075,13 @@ func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []Objec
 	m.compatibilityFunctions = nil
 	if len(viewNames) == 0 {
 		return []ObjectResult{{Name: "视图范围", Error: "必须选择视图"}}
+	}
+	if m.isPGFamilyMigration() {
+		saved := m.cfg.ViewNames
+		m.cfg.ViewNames = viewNames
+		defer func() { m.cfg.ViewNames = saved }()
+		_, result := m.RunSelectedViews(ctx)
+		return result
 	}
 	if m.isOscarMySQL() {
 		return m.migrateOscarMySQLViews(ctx, viewNames)

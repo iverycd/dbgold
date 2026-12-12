@@ -7,7 +7,7 @@
   >
     <div ref="content" class="recovery-content" :inert="submitting">
       <p class="table-route">源表 <strong>{{ preview?.source_table || object.source_table || object.source_name || object.table || object.name }}</strong> → 目标 <strong>{{ preview?.qualified_target || qualifiedRepairName(object) }}</strong></p>
-      <a-alert type="warning">接续读取当前源数据，请在执行期间保持源表和目标表停写。导入中断会保留已提交数据，目标表非空时需确认清空重导。</a-alert>
+      <a-alert type="warning">接续读取当前源数据，请在执行期间保持源表和目标表停写。导入中断会保留已提交数据，目标表非空时需确认清空重导。<template v-if="object.pg_family">PG 内核互迁沿用原列映射。仅迁移数据时，非空目标表不支持接续重导。</template></a-alert>
 
       <details ref="mappingDetails" class="mapping-details">
         <summary>列映射 · 共 {{ sources.length }} 列</summary>
@@ -15,7 +15,7 @@
           <div v-for="(source, index) in pageItems(sources, pages.mapping)" :key="source" class="mapping-row">
             <code>{{ source }}</code><span aria-hidden="true">→</span>
             <div :data-target="'mapping-' + index">
-              <a-input v-model="form.mapping[source]" size="small" :input-attrs="{ 'aria-label': source + ' 的目标列' }" placeholder="目标列原始名称" @input="emit('invalidate')" />
+              <a-input :readonly="!!object.pg_family" v-model="form.mapping[source]" size="small" :input-attrs="{ 'aria-label': source + ' 的目标列' }" placeholder="目标列原始名称" @input="emit('invalidate')" />
             </div>
           </div>
           <a-pagination v-if="sources.length > 10" v-model:current="pages.mapping" :page-size="10" :total="sources.length" size="small" simple aria-label="列映射分页" />
@@ -58,7 +58,7 @@
               <summary>{{ repairKind(item.kind) }} · {{ qualifiedRepairName(item) }}</summary>
               <pre>{{ (item.units || []).map(unit => unit.sql).join('\n\n') || item.ddl }}</pre>
             </details>
-            <div v-if="item.requires_review" :data-target="'reviewDDL-' + index">
+            <div v-if="item.requires_review && !item.pg_family" :data-target="'reviewDDL-' + index">
               <a-button size="small" @click="emit('review', item.id)">编辑并复核</a-button>
             </div>
           </div>

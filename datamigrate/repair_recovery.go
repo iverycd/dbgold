@@ -47,6 +47,16 @@ func PreviewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	return previewRecovery(ctx, r, w, cfg, obj, related, mapping, defaultRecoveryOps())
 }
 func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, obj repair.Object, related []repair.Object, mapping map[string]string, ops recoveryOps) (repair.RecoveryPreview, error) {
+	pgFamily := source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType())
+	if pgFamily {
+		if err := CheckPGFamilyScope(ctx, r, w, cfg); err != nil {
+			return repair.RecoveryPreview{}, err
+		}
+		if cfg.skipTargetConstraintChecks() {
+			ctx = target.WithDeferredConstraintChecks(ctx)
+		}
+		ops.inspect = target.PGFamilyRecoveryColumns
+	}
 	sqlServerMySQL := r.DBType() == "sqlserver" && w.DBType() == "mysql"
 	if base, ok := r.(*source.SQLServerReader); ok && sqlServerMySQL {
 		r = source.WrapSQLServerForMySQL(base)
@@ -107,7 +117,16 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 			return p, fmt.Errorf("源表 %s 的身份不唯一或已不存在，无法安全补迁", p.SourceTable)
 		}
 	}
-	info, err := r.GetTableDDLInfo(ctx, p.SourceTable)
+	var info *source.TableDDLInfo
+	var pgTable *source.PGTable
+	if pgFamily {
+		pgTable, _, err = r.(*source.PostgresReader).ReadPGFamilyTable(ctx, p.SourceTable, true, !cfg.skipTargetConstraintChecks())
+		if err == nil {
+			info = &pgTable.Info
+		}
+	} else {
+		info, err = r.GetTableDDLInfo(ctx, p.SourceTable)
+	}
 	if err != nil {
 		return p, fmt.Errorf("读取源表结构: %w", err)
 	}
@@ -208,7 +227,31 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		}
 	}
 	skipConstraints := sqlServerMySQL && cfg.skipTargetConstraintChecks()
-	if err = validateRecoveryColumns(p.SourceColumns, p.TargetColumns, p.ColumnMapping, skipConstraints); err != nil {
+	p.DataRequired = cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus != "succeeded"
+	if pgFamily {
+		m := &Migrator{reader: r, writer: w, cfg: cfg}
+		if p.TargetTable != m.objName(p.SourceTable) {
+			return p, fmt.Errorf("PG 互迁补迁必须沿用原目标表名")
+		}
+		for _, c := range info.Columns {
+			if p.ColumnMapping[c.Name] != m.objName(c.Name) {
+				return p, fmt.Errorf("PG 互迁补迁必须沿用原列映射 %s", c.Name)
+			}
+		}
+		if p.DataRequired {
+			profile, e := target.InspectPGFamily(ctx, w)
+			if e != nil {
+				return p, e
+			}
+			mapped, e := m.pgFamilyMappedTable(&PGFamilyPreflight{Source: r.(*source.PostgresReader).PGProfile(), Target: profile}, pgTable)
+			if e != nil {
+				return p, e
+			}
+			if e = target.CheckPGFamilyAppend(ctx, w, p.TargetTable, &mapped.Info, mapped); e != nil {
+				return p, e
+			}
+		}
+	} else if err = validateRecoveryColumns(p.SourceColumns, p.TargetColumns, p.ColumnMapping, skipConstraints); err != nil {
 		return p, err
 	}
 	p.TableTypePlan = recoveryTableTypes(obj, p.QualifiedTarget, p.ColumnMapping)
@@ -343,7 +386,10 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	if err != nil {
 		return p, fmt.Errorf("读取目标表行数: %w", err)
 	}
-	p.DataRequired = cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus != "succeeded"
+
+	if pgFamily && p.DataRequired && cfg.Content == "data_only" && p.TargetRows > 0 {
+		return p, fmt.Errorf("追加目标非空，无法区分原有数据和已提交数据，请核对基线后另建迁移任务")
+	}
 	if sqlServerMySQL && p.DataRequired {
 		if load, ok := w.(interface {
 			CheckSQLServerMySQLLoad(context.Context, string) error
@@ -361,14 +407,14 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 			return p, err
 		}
 	}
-	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(cfg.Content == "data_only" && (oscarDameng || sqlServerMySQL && p.TargetRows >= p.SourceRows)) {
+	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(cfg.Content == "data_only" && (oscarDameng || (sqlServerMySQL || pgFamily) && p.TargetRows >= p.SourceRows)) {
 		return p, fmt.Errorf("已完成的数据行数发生变化，请核对后另行恢复数据")
 	}
 	for _, o := range related {
 		if o.Status == "succeeded" {
 			continue
 		}
-		if o.ManualSQL {
+		if o.ManualSQL || pgFamily {
 			p.Related = append(p.Related, o)
 			continue
 		}
@@ -630,6 +676,10 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	if p.TargetRows > 0 && !truncate {
 		return finish(fmt.Errorf("目标表非空，必须单独确认清空本表后完整重导"))
 	}
+	pgFamily := source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType())
+	if pgFamily && cfg.skipTargetConstraintChecks() {
+		ctx = target.WithDeferredConstraintChecks(ctx)
+	}
 	pgMySQL := source.IsPGFamily(r.DBType()) && w.DBType() == "mysql"
 	if pgMySQL {
 		p.SourceColumns = fresh.PGMySQLColumns
@@ -664,11 +714,28 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	for i := range mapped {
 		mapped[i].Name = p.ColumnMapping[mapped[i].Name]
 	}
-	if e = ops.prepare(ctx, w, p.TargetTable, mapped); e != nil {
+	if pgFamily {
+		// The preview just verified all columns, including generated expressions.
+		// The native COPY stream must omit generated columns.
+		p.SourceColumns = slices.DeleteFunc(slices.Clone(p.SourceColumns), func(c source.ColumnInfo) bool { return c.Generated != "" })
+		ops.truncate = func(ctx context.Context, w target.Writer, table string) error {
+			if err := target.CheckPGFamilyTriggers(ctx, w, table); err != nil {
+				return err
+			}
+			return target.ExecPGFamily(ctx, w, pgFamilySQL("TRUNCATE TABLE "+p.QualifiedTarget))
+		}
+	} else if e = ops.prepare(ctx, w, p.TargetTable, mapped); e != nil {
 		return finish(e)
 	}
 	if p.PartitionPlan != nil {
 		if e = recoverPartitionRows(ctx, r, w, cfg, p, truncate, progress, ops, &res); e != nil {
+			return finish(e)
+		}
+	} else if pgFamily {
+		stream := func(ctx context.Context, name string, size int, consume func([]string, []string, [][]any) error) error {
+			return r.(*source.PostgresReader).StreamPGFamily(ctx, &source.TableDDLInfo{TableName: name, Columns: p.SourceColumns}, size, consume)
+		}
+		if e = recoverStreamRows(ctx, stream, w, cfg, p, truncate, progress, ops, &res); e != nil {
 			return finish(e)
 		}
 	} else if r.DBType() == "sqlserver" && w.DBType() == "mysql" {
@@ -800,6 +867,12 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 		return finish(e)
 	}
 	res.DataStatus = "succeeded"
+	if pgFamily {
+		if _, e = target.AdvancePGFamilySequences(ctx, w, p.TargetTable); e != nil {
+			return finish(fmt.Errorf("数据已导入并核验，PG 序列校准失败: %w", e))
+		}
+		return finish(nil)
+	}
 	if source.IsPGFamily(r.DBType()) && w.DBType() == "oracle" {
 		plans := fresh.PGOracleSequences[:0]
 		for _, plan := range fresh.PGOracleSequences {
@@ -836,6 +909,9 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	return finish(nil)
 }
 func RecoverySequences(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview) ([]source.SequenceInfo, error) {
+	if source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType()) {
+		return nil, nil
+	}
 	if r.DBType() == "oscar" && w.DBType() == "dameng" {
 		var sequences []source.SequenceInfo
 		for _, col := range p.SourceColumns {

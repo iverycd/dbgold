@@ -57,7 +57,7 @@ export function matchesRepairFilter(object: RepairObject, filter: RepairFilter, 
 }
 
 function canonicalRepairKind(kind: string): string {
-  return ({ tables: 'table', data: 'table', primary_keys: 'primary_key', primaryKeys: 'primary_key', indexes: 'index', unique: 'index', foreign_keys: 'foreign_key', constraints: 'foreign_key', sequences: 'sequence', views: 'view', comments: 'comment', triggers: 'trigger' } as Record<string, string>)[kind] || kind
+  return ({ tables: 'table', data: 'table', primary_keys: 'primary_key', primaryKeys: 'primary_key', indexes: 'index', unique: 'index', foreign_keys: 'foreign_key', constraints: 'foreign_key', sequences: 'sequence', views: 'view', comments: 'comment', triggers: 'trigger', functions: 'function', procedures: 'procedure', check_constraints: 'check' } as Record<string, string>)[kind] || kind
 }
 
 // Match recorded identifiers exactly; case folding can select a different object.
@@ -110,9 +110,18 @@ export function canRetryNative(object: RepairObject): boolean {
 export function canRetryManualTrigger(object: RepairObject): boolean {
   return object.kind === 'trigger' && !!object.manual_trigger && !isManualPGTrigger(object) && object.manual_trigger.revision > 0 && !object.diagnostic_only && object.status === 'unknown' && !!object.schema?.trim() && !!object.table?.trim() && !!object.target_name?.trim() && !!object.units?.length && object.units.some(unit => unit.sql === object.manual_trigger!.sql) && object.units.every(unit => !!unit.original_sql?.trim() && unit.sql === unit.original_sql && !unit.destructive)
 }
-export const canExecuteRepairDDL = (object: RepairObject) => canEditRepairDDL(object) || !object.manual_sql && (canRetryMySQLPGTrigger(object) || canRetryMySQLDamengTrigger(object) || canRetryNative(object) || canRetryManualTrigger(object))
+const pgFamilyRetryable = (status: string) => ['failed', 'pending', 'blocked', 'cancelled', 'rolled_back'].includes(status)
+export function canRetryPGFamily(object: RepairObject): boolean {
+  return !!object.pg_family && !!object.pg_family_fingerprint && !object.manual_sql && !object.diagnostic_only && !!object.schema && !!object.target_name &&
+    pgFamilyRetryable(object.status) && !!object.units?.length &&
+    object.units.every(unit => !!unit.id && unit.selected && !unit.destructive && !!unit.original_sql?.trim() &&
+      unit.sql === unit.original_sql && pgFamilyRetryable(unit.status))
+}
+export const canExecuteRepairDDL = (object: RepairObject) => object.pg_family ? canRetryPGFamily(object)
+  : canEditRepairDDL(object) || !object.manual_sql && (canRetryMySQLPGTrigger(object) || canRetryMySQLDamengTrigger(object) || canRetryNative(object) || canRetryManualTrigger(object))
 
 export function canEditRepairDDL(object: RepairObject): boolean {
+  if (object.pg_family) return false
   if (object.manual_sql) {
     const readOnly = (status: string) => ['unknown', 'unverified', 'needs_verification', 'running', 'queued'].includes(status)
     return !readOnly(object.status) && !object.units?.some(unit => readOnly(unit.status))
@@ -167,6 +176,7 @@ export function qualifiedRepairName(object: RepairObject) {
 }
 
 export function recoveryUnavailableReason(object: RepairObject) {
+  if (object.pg_family && !canRetryPGFamily(object)) return '缺少可完整重试的 PG 内核互迁原始计划'
   if (object.manual_sql && object.native) return '请在对象修复弹窗中执行达梦原生对象的手工 SQL'
   if (isManualPGTrigger(object)) return '请在对象修复弹窗单独提交手工触发器'
   if (['unknown', 'unverified', 'running'].includes(object.status)) return repairStatus(object.status)
@@ -192,7 +202,7 @@ export function firstRecoveryIssue(form: RecoveryForm, preview?: RecoveryPreview
   const mapping = inspectMapping(form.mapping)
   if (mapping) return { field: 'mapping', message: mapping.detail, index: mapping.index }
   if (!preview) return
-  const reviewIndex = preview.related?.findIndex(object => object.requires_review) ?? -1
+  const reviewIndex = preview.related?.findIndex(object => object.requires_review && !object.pg_family) ?? -1
   if (reviewIndex >= 0) return { field: 'reviewDDL', message: `请先复核关联对象 ${qualifiedRepairName(preview.related[reviewIndex])} 的 DDL`, index: reviewIndex }
   if (preview.data_required && preview.target_rows > 0) {
     if (!form.truncate) return { field: 'truncate', message: '请确认清空目标表后完整重导' }

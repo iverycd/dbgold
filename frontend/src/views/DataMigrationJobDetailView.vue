@@ -43,7 +43,7 @@
         :src-conn="job.src_conn"
         :dst-conn="job.dst_conn"
         :src-database="isMongo ? job.source_database || job.src_conn?.database : job.src_conn?.database"
-        :src-schema="isMongo || job.src_db_type === 'oscar' ? job.source_schema : undefined"
+        :src-schema="isMongo || pgFamilyJob || job.src_db_type === 'oscar' ? job.source_schema : undefined"
         :dst-database="report?.mongo_preflight?.database || job.dst_conn?.database"
         :dst-schema="isMongo ? undefined : job.dst_schema"
         :mode-label="migrationModeText"
@@ -257,7 +257,8 @@
                 <dl class="info-grid">
                   <div><dt>迁移类型</dt><dd>{{ migrationTypeText }}</dd></div>
                   <div><dt>迁移模式</dt><dd>{{ migrationModeText }}</dd></div>
-                  <div class="full"><dt>表过滤条件</dt><dd class="mono-value">{{ job.table_filter || '全部表' }}</dd></div>
+                  <div v-if="pgFamilyJob && job.migrate_content"><dt>迁移内容</dt><dd>{{ job.migrate_objects ? '指定对象' : job.migrate_content === 'data_only' ? '仅迁移数据行' : job.migrate_content === 'schema_only' ? '仅创建表结构' : '表结构 + 数据行' }}</dd></div>
+                  <div v-if="!pgFamilyJob || !job.migrate_objects || job.table_filter" class="full"><dt>表过滤条件</dt><dd class="mono-value">{{ job.table_filter || '全部表' }}</dd></div>
                   <div><dt>目标 Schema</dt><dd>{{ job.dst_schema || '使用连接默认值' }}</dd></div>
                   <div><dt>所属批次</dt><dd>{{ job.batch_id || '单任务' }}</dd></div>
                 </dl>
@@ -267,14 +268,19 @@
                 <dl class="info-grid">
                   <div v-if="job.src_db_type === 'mysql' && job.dst_db_type === 'dameng' && !job.migrate_objects && (!job.batch_id || job.dameng_write_strategy)"><dt>达梦普通表写入方式</dt><dd>{{ job.dameng_write_strategy === 'batch' ? '批量写入' : '逐行写入' }}</dd></div>
                   <div v-if="job.src_db_type === 'mysql' && job.dst_db_type === 'gaussdb' && !job.batch_id && !job.migrate_objects"><dt>MySQL 普通表读取方式</dt><dd>{{ job.mysql_read_strategy === 'stream' ? '单次扫描（静态源库）' : '分页读取（OFFSET）' }}</dd></div>
-                  <div><dt>{{ job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
+                  <div><dt>{{ pgFamilyJob || job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
                   <div><dt>最大并行</dt><dd>{{ job.max_parallel || '—' }}</dd></div>
                   <div><dt>表内并行</dt><dd>{{ job.intra_table_parallel || '—' }}</dd></div>
                   <div><dt>数据内容校验</dt><dd>{{ yesNo(job.validate_data) }}</dd></div>
                   <div><dt>触发器迁移</dt><dd>{{ yesNo(job.migrate_triggers) }}</dd></div>
+                  <template v-if="pgFamilyJob">
+                    <div><dt>函数和存储过程</dt><dd>{{ yesNo(job.migrate_routines) }}</dd></div>
+                    <div v-if="job.routine_names?.length"><dt>例程签名</dt><dd>{{ job.routine_names.join('、') }}</dd></div>
+                    <div v-if="!job.migrate_objects && job.migrate_content !== 'data_only'"><dt>覆盖同名表</dt><dd>{{ yesNo(job.overwrite_existing) }}</dd></div>
+                  </template>
                   <div><dt>名称转小写</dt><dd>{{ yesNo(job.lower_case_names) }}</dd></div>
-                  <div><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
-                  <div><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
+                  <div v-if="!pgFamilyJob"><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
+                  <div v-if="!pgFamilyJob"><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
                   <div><dt>修改对象 Owner</dt><dd>{{ yesNo(job.change_owner) }}</dd></div>
                 </dl>
               </section>
@@ -307,7 +313,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { isPGFamilyJob, formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
@@ -336,6 +342,7 @@ watch(repairPanel, panel => {
 }, { flush: 'post' })
 const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
+const pgFamilyJob = computed(() => isPGFamilyJob(job.value))
 const isMongo = computed(() => job.value?.dst_db_type === 'mongodb' || !!report.value?.mongo_preflight)
 const savedPGPreflight = computed(() => migrationPGPreflight(report.value))
 const reportPreflightPanel = computed(() => migrationReportPreflightPanel(report.value))
@@ -391,8 +398,12 @@ async function showRowDifference(table?: string) {
   if (id === jobID.value) await rowPanel.value?.focusTable(table)
 }
 
-const migrationTypeText = computed(() => job.value?.migrate_objects ? '仅对象迁移' : '单次迁移')
+const migrationTypeText = computed(() => job.value?.migrate_objects === 'views' ? '视图迁移' : job.value?.migrate_objects ? '仅对象迁移' : job.value?.batch_id ? '批量迁移' : '单次迁移')
 const migrationModeText = computed(() => {
+  if (pgFamilyJob.value && job.value?.migrate_objects) {
+    const labels: Record<string, string> = { primary_keys: '主键', indexes: '索引', sequences: '序列', foreign_keys: '外键', check_constraints: 'CHECK 约束', comments: '注释', triggers: '触发器', functions: '函数', procedures: '存储过程', views: '指定视图' }
+    return job.value.migrate_objects.split(',').map(kind => labels[kind] || kind).join('、')
+  }
   if (job.value?.migrate_objects) return '对象迁移'
   return ({ all: '全部表', include: '仅包含指定表', exclude: '排除指定表' } as Record<string, string>)[job.value?.migrate_mode || ''] || job.value?.migrate_mode || '单次迁移'
 })
@@ -404,7 +415,7 @@ const reportHealthText = computed(() => {
   if (!report.value) return job.value?.status === 'running' ? '生成中' : '暂无报告'
   const plan = report.value.preflight
   const mysqlTaskFailed = plan && !reportPreflightPanel.value && (plan.can_start === false || job.value?.status === 'failed')
-  if (mysqlTaskFailed || nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || preparationFailures.value.length || rowIssueCount.value || contentValidationAttention.value) return '需要处理'
+  if (mysqlTaskFailed || report.value.pg_family_preflight && (!report.value.pg_family_preflight.ready || job.value?.status === 'failed') || nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || preparationFailures.value.length || rowIssueCount.value || contentValidationAttention.value) return '需要处理'
   if (pendingTriggerCount.value) return '尚未完成'
   return '全部通过'
 })

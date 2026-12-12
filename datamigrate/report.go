@@ -98,7 +98,10 @@ func recordMetadataFailure(category *CategoryReport, err error) {
 
 // MigrationReport 完整迁移报告
 type MigrationReport struct {
-	MongoPreflight *MongoPreflight `json:"mongo_preflight,omitempty"`
+	PGFamilyPreflight *PGFamilyPreflight `json:"pg_family_preflight,omitempty"`
+	Functions         *CategoryReport    `json:"functions,omitempty"`
+	Procedures        *CategoryReport    `json:"procedures,omitempty"`
+	MongoPreflight    *MongoPreflight    `json:"mongo_preflight,omitempty"`
 	// Preserved when reading reports from the earlier Xugu opt-in trim mode.
 	XuguTrimTrailingSpaces  bool                                 `json:"xugu_trim_trailing_spaces,omitempty"`
 	SpatialCapabilities     *target.PGSpatialCapabilities        `json:"spatial_capabilities,omitempty"`
@@ -306,6 +309,9 @@ func (r MigrationReport) HasFailures() bool {
 		return true
 	}
 	if r.CompatibilityFunctions != nil && r.CompatibilityFunctions.Failed > 0 {
+		return true
+	}
+	if r.PGFamilyPreflight != nil && !r.PGFamilyPreflight.Ready || r.Functions != nil && r.Functions.Failed > 0 || r.Procedures != nil && r.Procedures.Failed > 0 {
 		return true
 	}
 	if r.Preflight != nil && !r.Preflight.Ready {

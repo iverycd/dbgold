@@ -18,7 +18,7 @@ function page(preflight, starts, errors, options = {}) {
   const helpers = load(readFileSync(new URL('../src/utils/migrationOptions.ts', import.meta.url), 'utf8'), () => {})
   const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
   return load(`${descriptor.scriptSetup.content}
-    export { connections, supportedPairs, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, isPGPreflightSelection, runPGCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
+    export { connections, supportedPairs, omCanMigrate, pgRequest, objectTypeOptions, objectSupportsChecks, dataMigrate, viewMigrate, vmCompatibilityGroups, objMigrate, pgChecks, pgBusy, pgExclusions, isPGPreflightSelection, runPGCheck, excludePGObject, restorePGObject, startDataMigration, handleMigrateViews, startObjectMigration, pgTaskSummaries, onPGReportLoaded, resetDataMigration, resetObjectMigration, showPGTaskResult, dataMigrateResultTab, objMigrateResultTab, dataReportPanel, objectReportPanel };`, id => {
     switch (id) {
       case 'vue': return { ...Vue, provide() {}, onMounted() {}, onUnmounted() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -32,6 +32,7 @@ function page(preflight, starts, errors, options = {}) {
       case '@/api/connections': return { listConnectionViews: async () => ({ data: ['MixedObject'] }) }
       case '@/api/migration': return {
         listConnectionTables: async () => ({ data: ['MixedObject'] }),
+        listConnectionRoutines: options.listConnectionRoutines ?? (async () => ({ data: [] })),
         preflightDataMigration: preflight,
         startDataMigration: options.start ?? (async request => { starts.push(request); return { data: { job_id: 'job' } } }),
         startObjectMigration: options.start ?? (async request => { starts.push(request); return { data: { job_id: 'job' } } }),
@@ -303,16 +304,32 @@ test('batch request serializes exclusions under the intended Excel row', () => {
   assert.deepEqual(JSON.parse(requests[0].data.get('excluded_objects_by_row')), exclusions)
 })
 
-test('PG to MySQL batch exclusion menu does not offer routines', () => {
+test('batch exclusion menu limits routine signatures to PG family rows', () => {
   const { descriptor } = parse(readFileSync(new URL('../src/views/BatchMigrationView.vue', import.meta.url), 'utf8'))
   const scope = Vue.effectScope()
   try {
-    const page = scope.run(() => load(`${descriptor.scriptSetup.content}\nexport { exclusionKinds };`, id => {
+    const page = scope.run(() => load(`${descriptor.scriptSetup.content}\nexport { exclusionKinds, rowExclusionKinds, validateResult, batchObjectDraft, options, addBatchObjectExclusion };`, id => {
       if (id === 'vue') return { ...Vue, onUnmounted() {} }
+      if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
       if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({}) }
       return {}
     }))
     const kinds = new Set(page.exclusionKinds.map(option => option.value))
+    page.validateResult.value = { rows: [
+      { row_num: 2, src_db_type: 'postgres', dst_db_type: 'mysql', supported: true },
+      { row_num: 3, src_db_type: 'kingbase', dst_db_type: 'gaussdb', supported: true },
+    ] }
+    page.batchObjectDraft.row = 3
+    assert.equal(page.rowExclusionKinds.value.some(kind => kind.value === 'function'), true)
+    assert.equal(page.rowExclusionKinds.value.some(kind => kind.value === 'procedure'), true)
+    assert.equal(page.rowExclusionKinds.value.some(kind => kind.value === 'view'), false)
+    Object.assign(page.batchObjectDraft, { kind: 'function', name: 'Calc(integer, text)' })
+    page.addBatchObjectExclusion()
+    assert.equal(page.options.excluded_objects_by_row[3][0].name, 'Calc(integer, text)')
+    assert.equal(page.options.excluded_objects_by_row[2], undefined)
+    page.batchObjectDraft.row = 2
+    assert.equal(page.batchObjectDraft.kind, 'table')
+    assert.equal(page.rowExclusionKinds.value.some(kind => kind.value === 'function'), false)
     assert.equal(kinds.has('routine'), false)
     assert.equal(kinds.has('view'), true)
     assert.equal(kinds.has('table'), true)
@@ -631,4 +648,127 @@ test('PG to Oracle view-only preflight opens a repair job for selected view erro
     await p.handleMigrateViews()
     assert.equal(starts.length, 1)
   } finally { scope.stop() }
+})
+
+test('PG family object selection preserves overloaded signatures and does not include previous table selections', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const checks = [], starts = [], requests = []
+    const signatures = ['Calc(integer, text)', 'Calc(text)']
+    const result = { kind: 'pg_family', can_start: true, ready: true, check_scope: 'structure', issues: [] }
+    const p = scope.run(() => page(async request => { checks.push(request); return { data: result } }, starts, undefined, {
+      listConnectionRoutines: async (id, schema, kinds) => {
+        requests.push([id, schema, [...kinds]])
+        return { data: signatures }
+      },
+    }))
+    p.connections.value = [{ id: 1, db_type: 'highgo' }, { id: 2, db_type: 'gaussdb' }]
+    p.supportedPairs.value = [{ source: 'highgo', target: 'gaussdb', supports_routines: true, supports_triggers: true }]
+    Object.assign(p.objMigrate, { srcConnId: 1, srcDatabase: 'MixedSchema', dstConnId: 2, dstSchema: 'dst', selected: ['OldTable'], objects: ['functions'] })
+    await Vue.nextTick()
+    assert.equal(p.isPGPreflightSelection('objects'), true)
+    assert.equal(p.omCanMigrate.value, false)
+    await p.runPGCheck('objects')
+    assert.equal(checks.length, 0)
+    assert.deepEqual(requests, [[1, 'MixedSchema', ['functions']]])
+    assert.deepEqual([...p.objMigrate.routines], signatures)
+    p.objMigrate.routineNames = [signatures[0]]
+    p.objMigrate.dstSchema = 'AnotherSchema'
+    await Vue.nextTick()
+    assert.equal(p.omCanMigrate.value, true)
+    assert.deepEqual([...p.pgRequest('objects').table_names], [])
+    p.objMigrate.objects.push('indexes')
+    assert.deepEqual([...p.pgRequest('objects').table_names], ['OldTable'])
+    p.objMigrate.objects.pop()
+    await p.runPGCheck('objects')
+    await p.startObjectMigration()
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 1)
+    for (const request of [checks[0], starts[0]]) {
+      assert.deepEqual([...request.table_names], [])
+      assert.deepEqual([...request.migrate_objects], ['functions'])
+      assert.deepEqual([...request.routine_names], ['Calc(integer, text)'])
+      assert.equal(request.lower_case_names, false)
+      assert.equal(request.change_owner, false)
+    }
+    p.onPGReportLoaded('objects', 'job', { pg_family_preflight: result })
+    assert.equal(p.pgTaskSummaries.value.objects.preflight.kind, 'pg_family')
+  } finally { scope.stop() }
+})
+
+test('PG family routine list discards late responses and drops unsupported options after a target change', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const pending = []
+    const p = scope.run(() => page(undefined, [], undefined, {
+      listConnectionRoutines: (id, schema, kinds) => new Promise(resolve => pending.push({ schema, kinds, resolve })),
+    }))
+    p.connections.value = [{ id: 1, db_type: 'postgres' }, { id: 2, db_type: 'mysql' }]
+    p.supportedPairs.value = [{ source: 'postgres', target: 'postgres', supports_routines: true }, { source: 'postgres', target: 'mysql' }]
+    Object.assign(p.objMigrate, { srcConnId: 1, dstConnId: 1, srcDatabase: 'public', dstSchema: 'archive', objects: ['procedures'] })
+    await Vue.nextTick()
+    p.objMigrate.srcDatabase = 'other'
+    await Vue.nextTick()
+    assert.equal(pending[1].schema, 'other')
+    pending[1].resolve({ data: ['NewProc()'] })
+    await Vue.nextTick()
+    pending[0].resolve({ data: ['OldProc()'] })
+    await Vue.nextTick()
+    assert.deepEqual([...p.objMigrate.routines], ['NewProc()'])
+    p.objMigrate.routineNames = ['NewProc()']
+    p.objMigrate.dstConnId = 2
+    await Vue.nextTick()
+    assert.deepEqual([...p.objMigrate.objects], [])
+    assert.deepEqual([...p.objMigrate.routineNames], [])
+    assert.equal(p.pgRequest('objects').routine_names, undefined)
+  } finally { scope.stop() }
+})
+
+test('PG family preview and launch preserve explicit ordinary views and historical report categories', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const checks = [], starts = []
+    const result = { kind: 'pg_family', can_start: true, ready: true, check_scope: 'structure', issues: [] }
+    const p = scope.run(() => page(async request => { checks.push(request); return { data: result } }, starts))
+    p.connections.value = [{ id: 1, db_type: 'seabox' }, { id: 2, db_type: 'vastbase' }]
+    p.supportedPairs.value = [{ source: 'seabox', target: 'vastbase', supports_view_migration: true }]
+    Object.assign(p.viewMigrate, { srcConnId: 1, srcDatabase: 'public', dstConnId: 2, dstSchema: 'dst' })
+    await Vue.nextTick()
+    await p.runPGCheck('views')
+    assert.equal(checks.length, 0)
+    p.viewMigrate.selected = ['OneView']
+    await p.handleMigrateViews()
+    assert.equal(checks.length, 1)
+    assert.equal(starts.length, 1)
+    for (const request of [checks[0], starts[0]]) {
+      assert.deepEqual([...request.view_names], ['OneView'])
+      assert.equal(request.strip_view_schemas, undefined)
+      assert.equal(request.change_owner, false)
+      assert.equal(request.lower_case_names, false)
+    }
+    const category = { total: 1, success: 1, failed: 0, items: [] }
+    const report = { pg_family_preflight: result, functions: category, procedures: category }
+    assert.equal(migrationReportUtils.migrationReportPreflightPanel(report), result)
+    assert.equal(migrationReportUtils.migrationPGPreflight(report), result)
+    const labels = migrationReportUtils.reportCategories(report).map(entry => entry.label)
+    assert.equal(labels.includes('函数'), true)
+    assert.equal(labels.includes('存储过程'), true)
+    assert.equal(migrationReportUtils.reportCategories({}).some(entry => entry.key === 'functions'), false)
+  } finally { scope.stop() }
+})
+
+test('mixed PG batch options stay independent and data-only upload suppresses structural flags', () => {
+  const requests = []
+  const api = load(readFileSync(new URL('../src/api/migration.ts', import.meta.url), 'utf8'), () => ({ default: { post: (url, data) => requests.push(data) } }))
+  const options = { pg_family_overwrite_existing: true, pg_family_change_owner: true, pg_family_lower_case_names: false, pg_family_migrate_triggers: true, migrate_routines: true, migrate_triggers: false, lower_case_names: true, change_owner: false }
+  for (const content of ['both', 'schema_only', 'data_only']) {
+    api.startBatch(new Blob(['fixture']), [], { ...options, migrate_content: content })
+    const request = requests.at(-1)
+    for (const key of ['pg_family_overwrite_existing', 'pg_family_change_owner', 'pg_family_migrate_triggers', 'migrate_routines']) {
+      assert.equal(request.get(key), String(content !== 'data_only'))
+    }
+    assert.equal(request.get('migrate_triggers'), 'false')
+    assert.equal(request.get('pg_family_lower_case_names'), 'false')
+    assert.equal(request.get('lower_case_names'), 'true')
+  }
 })

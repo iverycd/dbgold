@@ -95,6 +95,7 @@ import { Message } from '@arco-design/web-vue'
 import IncrementalHistoryPanel from './IncrementalHistoryPanel.vue'
 import MigrationRouteCell, { type MigrationRouteEndpoint } from '@/components/MigrationRouteCell.vue'
 import TaskListToolbar, { type TaskStatusOption } from '@/components/TaskListToolbar.vue'
+import { isPGFamilyJob } from '@/utils/migrationReport'
 import { listDataMigrationJobs, type DataMigrationJob, type DataMigrationListQuery } from '@/api/migration'
 
 type PageSize = 20 | 50 | 100
@@ -268,7 +269,7 @@ function dataSource(record: DataMigrationJob): MigrationRouteEndpoint {
     host: record.src_conn?.host,
     port: record.src_conn?.port,
     database: record.dst_db_type === 'mongodb' ? record.source_database || record.src_conn?.database : record.src_conn?.database,
-    schema: record.dst_db_type === 'mongodb' || record.src_db_type === 'oscar' ? record.source_schema : undefined,
+    schema: record.dst_db_type === 'mongodb' || record.src_db_type === 'oscar' || isPGFamilyJob(record) ? record.source_schema : undefined,
     username: record.src_conn?.username,
   }
 }

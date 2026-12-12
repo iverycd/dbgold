@@ -1404,7 +1404,7 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 					o.Error += "数据核验未通过: " + reason
 				}
 			}
-			if len(o.Units) == 0 && (m.cfg.Content == "data_only" || m.cfg.objectMode()) {
+			if !o.PGFamily && len(o.Units) == 0 && (m.cfg.Content == "data_only" || m.cfg.objectMode()) {
 				o.Status = "unknown"
 			}
 		}
@@ -1429,6 +1429,10 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 					legacy.SourceColumns = t.SourceColumns
 					legacy.Columns = t.Columns
 					legacy.ColumnMapping = t.ColumnMapping
+					if t.PGFamily {
+						legacy.PGFamily = true
+						legacy.PartitionPlan = t.PartitionPlan
+					}
 					legacy.Legacy = false
 					legacy.RequiresReview = false
 					legacy.DataStatus = "failed"
@@ -1461,7 +1465,7 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 			if legacy.SourceDDL != "" {
 				o.SourceDDL = legacy.SourceDDL
 			}
-			if legacy.Status != "blocked" && o.MySQLPGTrigger == nil && o.MySQLDamengTrigger == nil {
+			if !o.PGFamily && legacy.Status != "blocked" && o.MySQLPGTrigger == nil && o.MySQLDamengTrigger == nil {
 				o.DiagnosticOnly = legacy.DiagnosticOnly
 			}
 			if o.Status == "pending" || o.Status == "blocked" {
@@ -1579,7 +1583,8 @@ func LegacyRepairObjects(report MigrationReport, schema string) []repair.Object 
 			}
 			o := repair.Object{ID: repair.Hash([]any{c.kind, i, item.Name, item.DDL, item.Error})[:32], Kind: c.kind, Name: item.Name, SourceName: item.Name, TargetName: item.Name, Schema: schema, DDL: item.DDL, SuggestedDDL: item.SuggestedDDL, Error: item.Error, Status: "failed", Legacy: true, OriginalStatus: "failed", OriginalError: item.Error, RequiresReview: true, Dependencies: []string{}, Units: []repair.Unit{}}
 			o.OriginalDriverError = item.DriverError
-			if item.ObjectKind != "" && report.PGOraclePreflight != nil {
+			o.PGFamily = report.PGFamilyPreflight != nil
+			if item.ObjectKind != "" && (report.PGOraclePreflight != nil || report.PGFamilyPreflight != nil) {
 				o.Kind = item.ObjectKind
 			}
 			o.SourceDDL = item.SourceDDL
@@ -1618,7 +1623,7 @@ func LegacyRepairObjects(report MigrationReport, schema string) []repair.Object 
 			}
 			// Only import a trivially single SQL unit. Complex legacy text must be explicitly arranged.
 			trimmed := strings.TrimSuffix(strings.TrimSpace(item.DDL), ";")
-			if trimmed != "" && !strings.Contains(trimmed, ";") && !destructiveRepairUnit(trimmed) {
+			if !o.PGFamily && trimmed != "" && !strings.Contains(trimmed, ";") && !destructiveRepairUnit(trimmed) {
 				o.Units = unitsFor([]dialect.Statement{{SQL: trimmed}})
 				o.Units[0].Status = "failed"
 			}

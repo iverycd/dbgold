@@ -111,6 +111,7 @@ func TestGenericPartitionPreflightAcceptsSupportedPairWithoutCreatingJob(t *test
 func TestBatchOptionalSourceSchemaDoesNotReadFirstColumn(t *testing.T) {
 	for _, input := range []struct{ label, dbType, port, database, target, targetPort string }{
 		{"postgres", "postgres", "5432", "app", "mysql", "3306"},
+		{"postgres", "postgres", "5432", "app", "kingbase", "54321"},
 		{"ShenTong", "oscar", "2003", "OSRDB", "mysql", "3306"},
 		{"ShenTong", "oscar", "2003", "OSRDB", "dameng", "5236"},
 	} {

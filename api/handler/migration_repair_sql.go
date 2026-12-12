@@ -139,6 +139,12 @@ func isDamengCommentRepair(obj repair.Object, dbType string) bool {
 // generated blocks (with optional numeric-literal edits), or blocks consisting
 // entirely of statically scoped literal DDL, can pass this boundary.
 func validateRepairObjectScope(obj repair.Object, units []repair.Unit, dbType string) error {
+	if obj.PGFamily {
+		if !source.IsPGFamily(dbType) {
+			return fmt.Errorf("PG 内核互迁修复必须使用原 PG 内核目标")
+		}
+		return target.ValidatePGFamilyRepair(obj, units)
+	}
 	if obj.Sequence != nil && obj.Sequence.Native != nil && obj.Sequence.Native.OracleCross {
 		if dbType != "oracle" || !obj.TrustedCrossOracleSequence() || len(units) != len(obj.Units) {
 			return fmt.Errorf("跨库 Oracle 序列修复缺少完整冻结计划")

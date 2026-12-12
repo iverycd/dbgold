@@ -25,6 +25,13 @@ func TestTableTypeRepairSupportedDirectionDeclarations(t *testing.T) {
 			job := &store.DataMigrationJob{SrcDBType: pair.Source, DstDBType: pair.Target, Status: "failed"}
 			object := repair.Object{Kind: "table", SourceName: "T", TargetName: "T", Status: "failed"}
 			response := repairObjectResponse(job, object)
+			if isPGFamilyPair(pair.Source, pair.Target) {
+				require.False(t, response.TableTypeEditable)
+				require.False(t, response.TableAlterEditable)
+				require.Contains(t, response.TableTypeBlocker, "原始计划")
+				require.Contains(t, response.TableAlterBlocker, "原始计划")
+				return
+			}
 			if pair.Target == "mongodb" {
 				require.False(t, response.TableTypeEditable)
 				require.False(t, response.TableAlterEditable)

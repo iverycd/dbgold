@@ -63,6 +63,11 @@
             Oscar 源库的 source_database 填连接数据库。可用 source_schema 列指定迁移 Schema，留空时使用连接的当前 Schema。
           </a-alert>
 
+          <a-alert v-if="pgFamilyRows.length" type="info">
+            本批有 {{ pgFamilyRows.length }} 个 PG 内核互迁任务。source_database 填连接数据库，source_schema 留空时使用 public。目标 Schema 需要提前创建。
+            每行写入前自动预检。请暂停源库和目标库写入及结构变更，直至迁移和校验结束。
+          </a-alert>
+
           <a-table
             :data="validateResult.rows"
             row-key="row_num"
@@ -76,7 +81,7 @@
                   <a-tag :color="getDbTypeColor(record.src_db_type)">
                     {{ getDbTypeLabel(record.src_db_type) }}
                   </a-tag>
-                  <span class="conn-text">{{ record.src_host }}:{{ record.src_port }}/{{ record.src_database }}<template v-if="record.src_db_type === 'oscar' && record.src_schema"> · {{ record.src_schema }}</template></span>
+                  <span class="conn-text">{{ record.src_host }}:{{ record.src_port }}/{{ record.src_database }}<template v-if="(record.src_db_type === 'oscar' || isPostgresDatabase(record.src_db_type)) && record.src_schema"> · {{ record.src_schema }}</template></span>
                 </template>
               </a-table-column>
               <a-table-column title="目标库" :width="220">
@@ -125,12 +130,12 @@
                       <a-input-number v-model="options.max_parallel" :min="1" :max="50" style="width:160px" />
                     </a-form-item>
                   </a-col>
-                  <a-col v-if="!onlyPGXuguRows" :span="8">
+                  <a-col v-if="!onlyPGXuguRows && !onlyPGFamilyRows" :span="8">
                     <a-form-item :label="onlySQLServerMySQLRows ? '表内写入并发数' : '表内并发 intraTableParallel'">
                       <a-input-number v-model="options.intra_table_parallel" :min="1" :max="20" style="width:160px" />
                     </a-form-item>
                   </a-col>
-                  <a-col v-if="!onlyPGXuguRows" :span="16">
+                  <a-col v-if="!onlyPGXuguRows && !onlyPGFamilyRows" :span="16">
                     <a-form-item label="视图剥离 schema 前缀（逗号分隔，可选）">
                       <a-input v-model="options.strip_view_schemas" placeholder="如 dbo,public" allow-clear />
                     </a-form-item>
@@ -148,18 +153,34 @@
                 <a-space wrap>
                   <a-checkbox v-if="nativeDamengRows.length" v-model="options.overwrite_existing">达梦同库：覆盖目标同名对象（删除重建，默认关闭）</a-checkbox>
                   <a-checkbox v-model="options.validate_data" :disabled="options.migrate_content === 'schema_only' || hasXuguRows">迁移后校验数据内容</a-checkbox>
-                  <a-select v-if="!onlyXuguRows && !onlySQLServerMySQLRows" v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
+                  <a-select v-if="!onlyXuguRows && !onlySQLServerMySQLRows && !onlyPGFamilyRows" v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
                     <a-option value="default">MySQL 触发器：支持的目标默认开启</a-option>
                     <a-option value="on">MySQL 触发器：支持的目标全部开启</a-option>
                     <a-option value="off">MySQL 触发器：全部关闭</a-option>
                   </a-select>
-                  <a-checkbox v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写）</a-checkbox>
-                  <a-checkbox v-if="!omitBatchOwnerAndDistribution" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle、虚谷）</a-checkbox>
+                  <a-checkbox v-if="!onlyPGFamilyRows" v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写，PG 互迁单独设置）</a-checkbox>
+                  <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle、虚谷和 PG 互迁）</a-checkbox>
                   <a-checkbox v-if="validateResult.rows.some(row => row.supported && row.dst_db_type === 'oscar')" v-model="options.oscar_change_owner">Oscar：更改对象 owner 为 Schema 同名角色</a-checkbox>
-                  <a-checkbox v-if="!onlyXuguRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
-                  <a-checkbox v-if="!onlyXuguRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
-                  <a-checkbox v-if="!omitBatchOwnerAndDistribution" v-model="options.distributed">分布式模式（Oracle、虚谷不适用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
+                  <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.distributed">分布式模式（Oracle、虚谷和 PG 互迁不适用）</a-checkbox>
                 </a-space>
+                <a-form-item v-if="pgFamilyRows.length" label="PG 内核互迁专用选项" style="margin-top: 16px">
+                  <a-space wrap>
+                    <a-checkbox v-model="options.pg_family_lower_case_names">对象名转小写</a-checkbox>
+                    <template v-if="options.migrate_content !== 'data_only'">
+                      <a-checkbox v-model="options.pg_family_change_owner">更改 owner 为 Schema 同名角色</a-checkbox>
+                      <a-checkbox v-model="options.pg_family_migrate_triggers">迁移触发器</a-checkbox>
+                      <a-checkbox v-model="options.migrate_routines">迁移函数和存储过程</a-checkbox>
+                      <a-checkbox v-model="options.pg_family_overwrite_existing">覆盖目标同名表</a-checkbox>
+                    </template>
+                  </a-space>
+                  <template #extra>
+                    <span v-if="options.migrate_content === 'data_only'">追加到已有表并校准相关序列，重复执行可能导致数据重复。</span>
+                    <strong v-else-if="options.pg_family_overwrite_existing" style="color:rgb(var(--danger-6))">同名目标表将删除重建，已有数据会丢失。请确认已完成备份。</strong>
+                    <span v-else>保留已有同名表，跳过冲突表，其余可执行表继续迁移。</span>
+                  </template>
+                </a-form-item>
                 <a-alert v-if="hasXuguRows" type="info" style="margin-top: 12px">虚谷目标自动核对行数。逐行内容校验仅能在所有目标均支持时启用。</a-alert>
                 <a-alert v-if="options.validate_data && !onlySQLServerMySQLRows" type="info" style="margin-top: 12px">全量读取各迁移对的源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</a-alert>
               </a-form>
@@ -172,15 +193,15 @@
             <template v-if="options.validate_data">内容校验会全量读取两端数据<span v-if="options.migrate_content === 'data_only'">，包括目标表原有数据</span>，会增加耗时。</template>
             请暂停源库和目标库的业务写入，直到迁移和校验结束。
           </a-alert>
-          <a-alert v-if="!onlyXuguRows && !onlySQLServerMySQLRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
+          <a-alert v-if="!onlyXuguRows && !onlySQLServerMySQLRows && !onlyPGFamilyRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
           <a-alert v-if="nativeDamengRows.length" type="info">达梦同库行执行整个 Schema 的全部对象与数据迁移，自动保留原生定义与大小写。共享转换选项对这些行不生效；每行执行前重新预检，阻止项会记录到任务报告。源库需停写，目标 Schema 需提前创建。</a-alert>
-          <a-card v-if="pgMySQLRows.length" title="PG → MySQL 对象排除（按 Excel 行生效）" size="small">
+          <a-card v-if="pgExclusionRows.length" title="PG 互迁和 PG → MySQL 对象排除（按 Excel 行生效）" size="small">
             <a-alert type="info">上传校验只检查迁移组合。每行任务的兼容性问题会记录在迁移报告中，可根据报告排除对象或整表后重新提交。源 Schema 可在 Excel 的 source_schema 列指定，默认使用 public。</a-alert>
             <a-space wrap style="margin: 12px 0">
-              <a-select v-model="batchObjectDraft.row" placeholder="Excel 行" style="width:120px"><a-option v-for="row in pgMySQLRows" :key="row.row_num" :value="row.row_num">第 {{ row.row_num }} 行</a-option></a-select>
-              <a-select v-model="batchObjectDraft.kind" style="width:140px"><a-option v-for="kind in exclusionKinds" :key="kind.value" :value="kind.value">{{ kind.label }}</a-option></a-select>
-              <a-input v-if="['index', 'primary_key', 'foreign_key', 'check', 'constraint', 'trigger'].includes(batchObjectDraft.kind)" v-model="batchObjectDraft.table" placeholder="源表名（原始大小写）" style="width:210px" />
-              <a-input v-model="batchObjectDraft.name" placeholder="源对象名（原始大小写）" style="width:210px" />
+              <a-select v-model="batchObjectDraft.row" placeholder="Excel 行" style="width:120px"><a-option v-for="row in pgExclusionRows" :key="row.row_num" :value="row.row_num">第 {{ row.row_num }} 行</a-option></a-select>
+              <a-select v-model="batchObjectDraft.kind" style="width:140px"><a-option v-for="kind in rowExclusionKinds" :key="kind.value" :value="kind.value">{{ kind.label }}</a-option></a-select>
+              <a-input v-if="exclusionNeedsTable" v-model="batchObjectDraft.table" placeholder="源表名（原始大小写）" style="width:210px" />
+              <a-input v-model="batchObjectDraft.name" :placeholder="['function', 'procedure'].includes(batchObjectDraft.kind) ? '完整签名，如 Calc(integer, text)' : '源对象名（原始大小写）'" style="width:210px" />
               <a-button @click="addBatchObjectExclusion">明确排除</a-button>
             </a-space>
             <div v-for="(objects, row) in options.excluded_objects_by_row" :key="row">
@@ -235,7 +256,7 @@
                 <a-tag :color="getDbTypeColor(record.src_db_type)">
                   {{ getDbTypeLabel(record.src_db_type) }}
                 </a-tag>
-                <span class="conn-text">{{ record.src_conn?.host }}/{{ record.src_conn?.database }}<template v-if="record.src_db_type === 'oscar' && record.source_schema"> · {{ record.source_schema }}</template></span>
+                <span class="conn-text">{{ record.src_conn?.host }}/{{ record.src_conn?.database }}<template v-if="(record.src_db_type === 'oscar' || isPostgresDatabase(record.src_db_type)) && record.source_schema"> · {{ record.source_schema }}</template></span>
               </template>
             </a-table-column>
             <a-table-column title="目标库" :width="200">
@@ -319,6 +340,11 @@ const validateResult = ref<BatchValidateResult | null>(null)
 const options = reactive<BatchOptions>({
   migrate_content: 'both',
   overwrite_existing: false,
+  pg_family_overwrite_existing: false,
+  pg_family_lower_case_names: false,
+  pg_family_change_owner: false,
+  pg_family_migrate_triggers: true,
+  migrate_routines: true,
   migrate_triggers: undefined,
   validate_data: false,
   page_size: 20000,
@@ -345,6 +371,8 @@ const exclusionKinds = [
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const pgFamilyRows = computed(() => supportedRows.value.filter(row => isPostgresDatabase(row.src_db_type) && isPostgresDatabase(row.dst_db_type)))
+const onlyPGFamilyRows = computed(() => pgFamilyRows.value.length > 0 && pgFamilyRows.value.length === supportedRows.value.length)
 const sqlServerMySQLRows = computed(() => supportedRows.value.filter(row => row.src_db_type === 'sqlserver' && row.dst_db_type === 'mysql'))
 const onlySQLServerMySQLRows = computed(() => sqlServerMySQLRows.value.length > 0 && sqlServerMySQLRows.value.length === supportedRows.value.length)
 const hasXuguRows = computed(() => supportedRows.value.some(row => row.dst_db_type === 'xugu'))
@@ -363,17 +391,29 @@ watch(canSelectDamengWriteStrategy, enabled => {
   options.dameng_write_strategy = enabled ? 'batch' : undefined
 }, { flush: 'sync' })
 watch(nativeDamengRows, rows => { if (rows.length) options.migrate_content = 'both' })
-const pgMySQLRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.dst_db_type === 'mysql' && ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase'].includes(row.src_db_type)))
+const pgExclusionRows = computed(() => supportedRows.value.filter(row =>
+  isPostgresDatabase(row.src_db_type) && (row.dst_db_type === 'mysql' || isPostgresDatabase(row.dst_db_type))))
 const batchObjectDraft = reactive({ row: undefined as number | undefined, kind: 'table', table: '', name: '' })
+const rowExclusionKinds = computed(() => pgFamilyRows.value.some(row => row.row_num === batchObjectDraft.row) ? [
+  ...exclusionKinds.filter(kind => !['view', 'constraint'].includes(kind.value)),
+  { value: 'function', label: '函数' }, { value: 'procedure', label: '存储过程' }, { value: 'comment', label: '注释' },
+] : exclusionKinds)
+const exclusionNeedsTable = computed(() => ['index', 'primary_key', 'foreign_key', 'check', 'constraint', 'trigger', 'comment'].includes(batchObjectDraft.kind))
+watch(rowExclusionKinds, options => {
+  if (!options.some(option => option.value === batchObjectDraft.kind)) batchObjectDraft.kind = 'table'
+}, { flush: 'sync' })
 watch(() => options.migrate_content, content => {
-  if (content === 'data_only') options.migrate_triggers = false
+  if (content === 'data_only') {
+    options.migrate_triggers = false
+    options.pg_family_overwrite_existing = false
+  }
   if (content === 'schema_only') options.validate_data = false
 })
-watch(selectedFile, () => { options.excluded_objects_by_row = {}; batchObjectDraft.row = undefined })
+watch(selectedFile, () => { options.pg_family_overwrite_existing = false; options.excluded_objects_by_row = {}; batchObjectDraft.row = undefined })
 function addBatchObjectExclusion() {
   const draft = batchObjectDraft
-  const needsTable = ['index', 'primary_key', 'foreign_key', 'check', 'constraint', 'trigger'].includes(draft.kind)
-  if (!draft.row || !pgMySQLRows.value.some(row => row.row_num === draft.row) || !draft.name || (needsTable && !draft.table)) {
+  const needsTable = exclusionNeedsTable.value
+  if (!draft.row || !pgExclusionRows.value.some(row => row.row_num === draft.row) || !draft.name || (needsTable && !draft.table)) {
     Message.warning('请选择 Excel 行并填写完整的源对象身份'); return
   }
   const object: MigrationObjectRef = { kind: draft.kind, name: draft.name, ...(needsTable ? { table: draft.table } : {}) }
@@ -435,11 +475,11 @@ async function handleValidate() {
 }
 
 async function handleStart() {
-  if (!selectedFile.value || !validateResult.value) return
+  if (!selectedFile.value || !validateResult.value || starting.value) return
   starting.value = true
   try {
     // 不支持的行后端会自动排除，这里无需传 exclude_rows
-    const resolved = onlyPGXuguRows.value ? { ...options, intra_table_parallel: 1, strip_view_schemas: '' } : options
+    const resolved = onlyPGXuguRows.value || onlyPGFamilyRows.value ? { ...options, intra_table_parallel: 1, strip_view_schemas: '' } : options
     const { data } = await startBatch(selectedFile.value, [], resolved)
     batchId.value = data.batch_id
     batchStatus.value = 'running'

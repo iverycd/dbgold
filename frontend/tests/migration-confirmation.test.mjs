@@ -21,7 +21,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
     export { connections, dataMigrate, supportedPairs, dataTargetConnections, srcConnections, pgConnections,
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
-      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu, isPGMySQLData,
+      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
@@ -250,8 +250,12 @@ test('task detail renders saved MySQL stream settings and legacy OFFSET configur
   const render = new Function('Vue', compile(params, { mode: 'function' }).code)(Vue)
   const job = { src_db_type: 'mysql', dst_db_type: 'gaussdb' }
   async function html(fields) {
-    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, yesNo: () => '否' }, []) }))
+    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, pgFamilyJob: migrationReportUtils.isPGFamilyJob({ ...job, ...fields }), yesNo: () => '否' }, []) }))
   }
+  const pgDetails = await html({ src_db_type: 'kingbase', dst_db_type: 'highgo', migrate_objects: 'functions', routine_names: ['Calc(integer, text)', 'Calc(text)'] })
+  assert.match(pgDetails, /Calc\(integer, text\)、Calc\(text\)/)
+  assert.doesNotMatch(pgDetails, /覆盖同名表|字符按长度映射/)
+  assert.match(await html({ src_db_type: 'gaussdb', dst_db_type: 'postgres', migrate_content: 'both' }), /覆盖同名表/)
   assert.match(await html({ dst_db_type: 'dameng', dameng_write_strategy: 'batch' }), /批量写入/)
   assert.match(await html({ dst_db_type: 'dameng' }), /逐行写入/)
   assert.doesNotMatch(await html({ dst_db_type: 'dameng', src_db_type: 'dameng' }), /达梦普通表写入方式/)
@@ -612,4 +616,70 @@ test('MongoDB confirms the selected write mode and reserves the destructive warn
   assert.equal(checks.length, 0)
   assert.equal(starts.length, 1)
   assert.equal(starts[0].mongo_write_mode, 'overwrite')
+})
+
+test('PG family table confirmation protects existing tables and submits once without a separate preflight', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, starts, checks } = scope.run(() => page())
+    p.connections.value[0].db_type = 'kingbase'
+    p.supportedPairs.value = [{ source: 'kingbase', target: 'postgres', supports_triggers: true, supports_routines: true }]
+    await Vue.nextTick()
+    p.requestDataMigration()
+    const initial = await renderConfirmation(p)
+    assert.equal(initial.modalProps.okButtonProps.status, 'normal')
+    assert.match(initial.html, /保留并跳过冲突表/)
+    assert.doesNotMatch(initial.html, /现有数据会丢失/)
+    assert.equal(p.dataMigrationRequest().migrate_triggers, true)
+    assert.equal(p.dataMigrationRequest().migrate_routines, true)
+    assert.equal(p.dataMigrationRequest().change_owner, false)
+    assert.equal(p.dataMigrationRequest().lower_case_names, false)
+    p.dataMigrationConfirmVisible.value = false
+    p.dataMigrate.overwriteExisting = true
+    p.requestDataMigration()
+    const overwrite = await renderConfirmation(p)
+    assert.equal(overwrite.modalProps.okButtonProps.status, 'danger')
+    assert.match(overwrite.html, /现有数据会丢失/)
+    p.dataMigrate.dstSchema = 'another_schema'
+    await Vue.nextTick()
+    assert.equal(p.dataMigrate.overwriteExisting, false)
+    assert.equal(p.dataMigrationConfirmVisible.value, false)
+    Object.assign(p.dataMigrate, { mode: 'include', filter: 'Orders', overwriteExisting: true, migrateTriggers: false, migrateRoutines: false, changeOwner: true, lowerCaseNames: true })
+    p.requestDataMigration()
+    await Promise.all([p.confirmDataMigration(), p.confirmDataMigration()])
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 0)
+    assert.equal(starts[0].migrate_mode, 'include')
+    assert.equal(starts[0].table_filter, 'Orders')
+    assert.equal(starts[0].target_schema, 'another_schema')
+    assert.equal(starts[0].overwrite_existing, true)
+    assert.equal(starts[0].migrate_routines, false)
+    assert.equal(starts[0].migrate_triggers, false)
+    assert.equal(starts[0].change_owner, true)
+    assert.equal(starts[0].lower_case_names, true)
+  } finally { scope.stop() }
+})
+
+test('PG family data-only mode clears structural options and describes append and sequence calibration', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p } = scope.run(() => page())
+    p.connections.value[0].db_type = 'postgres'
+    p.supportedPairs.value = [{ source: 'postgres', target: 'postgres', supports_triggers: true, supports_routines: true }]
+    await Vue.nextTick()
+    Object.assign(p.dataMigrate, { overwriteExisting: true, changeOwner: true, distributed: true, content: 'data_only' })
+    await Vue.nextTick()
+    const request = p.dataMigrationRequest()
+    for (const key of ['overwrite_existing', 'change_owner', 'distributed', 'migrate_routines', 'migrate_triggers']) assert.equal(request[key], false, key)
+    p.requestDataMigration()
+    const { html, modalProps } = await renderConfirmation(p)
+    assert.match(html, /追加到目标表/)
+    assert.match(html, /序列.*校准/)
+    assert.equal(modalProps.okButtonProps.status, 'normal')
+    p.dataMigrate.content = 'schema_only'
+    await Vue.nextTick()
+    assert.equal(p.dataMigrationRequest().migrate_routines, true)
+    assert.equal(p.dataMigrationRequest().migrate_triggers, true)
+    assert.equal(p.dataMigrationRequest().overwrite_existing, false)
+  } finally { scope.stop() }
 })

@@ -81,6 +81,7 @@ func NewRouterWithOptions(options RouterOptions) (*gin.Engine, error) {
 		authed.GET("/connections/:id/schemas", handler.ListConnectionSchemas)
 		authed.GET("/connections/:id/views", handler.ListConnectionViews)
 		authed.GET("/connections/:id/tables", handler.ListConnectionTables)
+		authed.GET("/connections/:id/routines", handler.ListConnectionRoutines)
 
 		authed.GET("/query/capabilities", handler.ListQueryCapabilities)
 		authed.GET("/query/connections/:id/catalogs", handler.ListQueryCatalogs)

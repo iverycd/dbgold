@@ -14,6 +14,9 @@ import (
 
 func validateRepairTriggerConfig(j *store.DataMigrationJob, cfg datamigrate.Config) error {
 	for _, kind := range cfg.Objects {
+		if isPGFamilyPair(j.SrcDBType, j.DstDBType) && (kind == "functions" || kind == "procedures" || kind == "check_constraints") {
+			continue
+		}
 		if !slices.Contains([]string{"primary_keys", "indexes", "sequences", "foreign_keys", "comments", "triggers"}, kind) {
 			return fmt.Errorf("不支持的对象迁移类型 %s", kind)
 		}
@@ -157,7 +160,10 @@ func validateMigrationRepairDependencies(jobID string, object repair.Object) err
 	if object.ManualTrigger != nil {
 		return validateManualTriggerDependencies(jobID, object)
 	}
-	if object.Native == nil {
+	if object.PGFamily && len(object.Dependencies) == 0 {
+		return nil
+	}
+	if object.Native == nil && !object.PGFamily {
 		return validateMySQLPGTriggerDependencies(jobID, object)
 	}
 	rows, err := store.ListMigrationRepairObjects(jobID)

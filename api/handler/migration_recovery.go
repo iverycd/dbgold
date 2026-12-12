@@ -45,6 +45,14 @@ func openRecovery(ctx context.Context, src, dst *store.Connection, b *store.Migr
 		r.Close()
 		return nil, nil, tableTypeStageError{"连接目标库", e}
 	}
+	if isPGFamilyPair(src.DBType, dst.DBType) {
+		cfg := datamigrate.Config{TargetSchema: b.TargetSchema, TargetDBType: dst.DBType, PGFamilySameEndpoint: pgFamilySameEndpoint(src, dst)}
+		if err := datamigrate.CheckPGFamilyScope(ctx, r, w, cfg); err != nil {
+			r.Close()
+			w.Close()
+			return nil, nil, err
+		}
+	}
 	if setter, ok := w.(interface{ SetSourceType(string) }); ok {
 		setter.SetSourceType(src.DBType)
 	}
@@ -92,6 +100,14 @@ func recoveryRelated(job *store.DataMigrationJob, o repair.Object, ids []string)
 		}
 		if item.Status == "succeeded" {
 			continue
+		}
+		if isPGFamilyPair(job.SrcDBType, job.DstDBType) {
+			if !item.PGFamily || item.Schema == "" || item.Schema != o.Schema {
+				return nil, nil, fmt.Errorf("关联对象 %s 的目标 Schema 或原计划与 PG 互迁任务不一致", item.Name)
+			}
+			if err := validateRepairObjectScope(item, item.Units, job.DstDBType); err != nil {
+				return nil, nil, err
+			}
 		}
 		if item.ManualSQL && ids == nil {
 			continue // A saved script runs in recovery only when explicitly selected.
@@ -334,6 +350,19 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			repairError(c, store.ErrRepairConflict)
 			return
 		}
+		// PG programs are immutable and execute as one transaction. Validate the
+		// complete saved program, including procedural bodies and dependencies.
+		if isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+			if !related.PGFamily || related.Schema != b.TargetSchema {
+				repairError(c, fmt.Errorf("关联对象 %s 与 PG 内核互迁任务不一致", related.Name))
+				return
+			}
+			if e = validateRepairObjectScope(related, related.Units, j.DstDBType); e != nil {
+				repairError(c, e)
+				return
+			}
+			continue
+		}
 		if related.RequiresReview {
 			repairError(c, fmt.Errorf("关联对象 %s 的候选 SQL 需先人工审阅并保存", related.Name))
 			return
@@ -452,7 +481,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			return
 		}
 		for _, item := range all {
-			if item.Status == "succeeded" {
+			if item.Status == "succeeded" && (!item.PGFamily || item.DataStatus == "" || item.DataStatus == "succeeded" || item.DataStatus == "not_required") {
 				completed[item.ID] = true
 			}
 		}
@@ -486,7 +515,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 				selectedUnits := nativeRecoveryPhaseUnits(item, "install")
 				units, executeErr := item.Units, error(nil)
 				if item.Native == nil || nativeRecoveryHasSelected(selectedUnits) {
-					if !item.ManualSQL && !functionNamesLoaded && pgCompatibilityRepairView(w.DBType(), item) {
+					if !item.PGFamily && !item.ManualSQL && !functionNamesLoaded && pgCompatibilityRepairView(w.DBType(), item) {
 						functionNames = repairCompatibilityFunctionNames(ctx, r, j.JobID)
 						functionNamesLoaded = true
 					}
@@ -556,7 +585,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			}
 		}
 		pgOracleRecovery := source.IsPGFamily(r.DBType()) && w.DBType() == "oracle"
-		if ctx.Err() == nil && cfg.Content != "schema_only" && (len(sequenceColumns) > 0 || pgOracleRecovery) {
+		if ctx.Err() == nil && !isPGFamilyPair(r.DBType(), w.DBType()) && cfg.Content != "schema_only" && (len(sequenceColumns) > 0 || pgOracleRecovery) {
 			var calibrationErr error
 			if pgOracleRecovery {
 				plans, planErr := datamigrate.PGOracleRecoveryPlans(ctx, r, w, fresh, orderedRelated)

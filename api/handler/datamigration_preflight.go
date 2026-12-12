@@ -63,6 +63,10 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的源库与目标库迁移组合"})
 		return
 	}
+	if err := req.resolvePGFamilyOptions(src.DBType, dst.DBType, true); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := req.resolveMongoOptions(src, dst); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -134,6 +138,8 @@ func PreflightDataMigration(c *gin.Context) {
 		DamengWriteStrategy:     req.DamengWriteStrategy,
 		MySQLReadStrategy:       req.MySQLReadStrategy,
 		MigrateTriggers:         resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
+		MigrateRoutines:         resolveRoutineMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateRoutines),
+		RoutineNames:            req.RoutineNames,
 		OverwriteExisting:       req.OverwriteExisting,
 		Mode:                    req.MigrateMode,
 		Filter:                  req.TableFilter,
@@ -143,7 +149,7 @@ func PreflightDataMigration(c *gin.Context) {
 		LowerCaseNames:          req.LowerCaseNames,
 		CharInLength:            req.CharInLength,
 		UseNvarchar2:            req.UseNvarchar2,
-		ChangeOwner:             resolveChangeOwner(dst.DBType, req.ChangeOwner),
+		ChangeOwner:             migrationChangeOwner(src.DBType, dst.DBType, req.ChangeOwner),
 		Distributed:             req.Distributed,
 		PageSize:                req.PageSize,
 		MaxParallel:             req.MaxParallel,
@@ -164,7 +170,20 @@ func PreflightDataMigration(c *gin.Context) {
 		}
 	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
+	if isPGFamilyPair(src.DBType, dst.DBType) {
+		schema, err := target.ResolveRepairSchema(c.Request.Context(), writer)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		cfg.TargetSchema = schema
+		cfg.PGFamilySameEndpoint = pgFamilySameEndpoint(src, dst)
+	}
 	m := datamigrate.NewMigrator(reader, writer, &datamigrate.Job{LogCh: make(chan string, 16)}, cfg)
+	if isPGFamilyPair(src.DBType, dst.DBType) {
+		c.JSON(http.StatusOK, m.PreflightPGFamily(c.Request.Context()))
+		return
+	}
 	if (src.DBType == "dameng" && (dst.DBType == "oracle" || dst.DBType == "sqlserver")) || src.DBType == "sqlserver" && dst.DBType == "oracle" {
 		schema, e := target.ResolveRepairSchema(c.Request.Context(), writer)
 		if e != nil {

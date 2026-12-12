@@ -64,6 +64,9 @@ func tableTypeRepairError(c *gin.Context, err error) {
 }
 
 func tableTypeRepairBlocker(j *store.DataMigrationJob, o repair.Object) string {
+	if o.PGFamily || isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		return "PG 内核互迁只支持原始计划重试，不支持修改列类型"
+	}
 	if j.Status == "running" {
 		return "原迁移仍在运行"
 	}

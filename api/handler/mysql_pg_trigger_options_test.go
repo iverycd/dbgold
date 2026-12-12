@@ -32,7 +32,7 @@ func TestMySQLPGTriggerCapabilityAndValidation(t *testing.T) {
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &pairs))
 	enabled := 0
 	for _, pair := range pairs {
-		if pair.SupportsTriggers {
+		if pair.SupportsTriggers && !isPGFamilyPair(pair.Source, pair.Target) {
 			enabled++
 			require.True(t, pair.Source == "mysql" || isDamengNativePair(pair.Source, pair.Target))
 		}

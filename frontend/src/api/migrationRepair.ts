@@ -33,6 +33,8 @@ interface TableAlterPlan {
   units?: RepairUnit[]
 }
 export interface RepairObject {
+  pg_family?: boolean
+  pg_family_fingerprint?: string
   manual_sql?: boolean
   table_type_editable?: boolean
   table_type_blocker?: string

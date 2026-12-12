@@ -514,6 +514,8 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		}
 		cfg := *req.Config
 		cfg.MigrateTriggers = cfg.MigrateTriggers || j.MigrateTriggers
+		cfg.MigrateRoutines = cfg.MigrateRoutines || j.MigrateRoutines
+		cfg.RoutineNames = j.RoutineNames
 		if cfg.Content != "both" && cfg.Content != "schema_only" && cfg.Content != "data_only" {
 			repairError(c, fmt.Errorf("请显式补齐原迁移内容"))
 			return
@@ -616,6 +618,12 @@ func resolveRepairConnections(c *gin.Context, j *store.DataMigrationJob, b *stor
 	}
 	if b.TargetSchema == "" {
 		return nil, nil, fmt.Errorf("请先绑定明确的原目标 Schema")
+	}
+	if isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		original := &store.Connection{DBType: j.SrcDBType, Host: j.SrcConnHost, Port: j.SrcConnPort, Database: b.SourceDatabase}
+		if b.SourceSchema == b.TargetSchema && pgFamilySameEndpoint(original, dst) {
+			return nil, nil, fmt.Errorf("源和目标是同一数据库的同一 Schema，禁止修复写入")
+		}
 	}
 	if !needSource {
 		return nil, dst, nil
@@ -741,6 +749,10 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 	}
 	if req.Version != row.Version {
 		repairError(c, store.ErrRepairConflict)
+		return
+	}
+	if o.PGFamily || isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		repairError(c, fmt.Errorf("PG 内核互迁仅能重试原任务保存的完整 SQL，不允许修改执行单元"))
 		return
 	}
 	if req.Mode == "table_types" {
@@ -1196,6 +1208,15 @@ func recordAttemptDriverError(a *store.MigrationRepairAttempt, diagnostic *failu
 	}
 }
 func prepareRepairExecution(j *store.DataMigrationJob, b *store.MigrationRepairBinding, o *repair.Object) error {
+	if o.PGFamily || isPGFamilyPair(j.SrcDBType, j.DstDBType) {
+		if !o.PGFamily || !isPGFamilyPair(j.SrcDBType, j.DstDBType) || b.TargetSchema == "" || b.TargetSchema != o.Schema {
+			return fmt.Errorf("PG 内核互迁修复计划与原迁移任务不一致")
+		}
+		if err := validateRepairObjectScope(*o, o.Units, j.DstDBType); err != nil {
+			return err
+		}
+		return validateMigrationRepairDependencies(j.JobID, *o)
+	}
 	if o.TableTypePlan != nil {
 		if o.TableTypePlan.BindingVersion != b.Version {
 			return store.ErrRepairConflict
@@ -1345,7 +1366,7 @@ func ExecuteMigrationRepair(c *gin.Context) {
 			return
 		}
 	}
-	viewCompatibility := !o.ManualSQL && pgCompatibilityRepairView(j.DstDBType, o)
+	viewCompatibility := !o.ManualSQL && !isPGFamilyPair(j.SrcDBType, j.DstDBType) && pgCompatibilityRepairView(j.DstDBType, o)
 	if viewCompatibility && src == nil && b.SrcConnID != 0 && sourceOverride(b, j.SrcDBType) != "" {
 		// A view can be repaired with the target connection alone. Only consult
 		// the source when its original scope and connection can be validated.
@@ -1472,6 +1493,7 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 		return nil, e
 	}
 	cfg.TargetSchema = schema
+	cfg.PGFamilySameEndpoint = pgFamilySameEndpoint(src, dst)
 	cfg.CaptureRepair = true
 	cfg.XuguIndexRepair = src.DBType == "mysql" && dst.DBType == "xugu"
 	j.DstSchema = schema

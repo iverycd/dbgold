@@ -658,6 +658,11 @@ func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableR
 			return err
 		}
 	}
+	return m.compilePartitionBase(ctx, t, inspector, info, base, opt)
+}
+
+func (m *Migrator) compilePartitionBase(ctx context.Context, t *PartitionTableResult, inspector target.PartitionInspector, info *source.TableDDLInfo, base []dialect.Statement, opt partition.Options) error {
+	var err error
 	t.Plan, err = partition.Compile(info, base, m.partitionState.profile, opt)
 	if err != nil {
 		return err
@@ -1180,7 +1185,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		m.stopMigrationTask(ctx, e)
 		return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", e)}
 	}
-	if (m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL()) && m.cfg.Content == "data_only" {
+	if (m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && m.cfg.Content == "data_only" {
 		counts, err := inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
 		if err != nil {
 			m.stopMigrationTask(ctx, err)
@@ -1193,6 +1198,11 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 				return dataCheckError{verificationError, fmt.Errorf("目标分区 %s 追加前行数已变化或无法核对", mapping.TargetName)}
 			}
 		}
+	}
+	if m.isPGFamilyMigration() {
+		err := m.copyPGFamilyRows(ctx, table, &t.committed)
+		t.dataExecuted = err == nil
+		return err
 	}
 	if m.isSQLServerMySQL() {
 		err := m.copySQLServerMySQLTable(ctx, table)
@@ -1344,7 +1354,7 @@ func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTable
 	if p := m.dmPlans[t.SourceTable]; p != nil && len(p.numbers) != 0 && check.mismatch == "" && p.numberCommitted != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, p.numberCommitted, check.count.Dst)
 	}
-	if (m.isPGXugu() || m.isSQLServerMySQL()) && check.mismatch == "" && t.committed != check.count.Src {
+	if (m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && check.mismatch == "" && t.committed != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, t.committed, check.count.Dst)
 	}
 	check.count.Match = check.mismatch == ""

@@ -1,13 +1,18 @@
 import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult, DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
 import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
+import { isPostgresDatabase } from './connectionDatabase'
 
-// Historical PG/MySQL reports keep their original field and wire shape.
-export function migrationPGPreflight(report?: Pick<MigrationReport, 'preflight' | 'pg_oracle_preflight' | 'cross_preflight'> | null) {
-  return report?.cross_preflight ?? report?.pg_oracle_preflight ?? report?.preflight ?? null
+export function isPGFamilyJob(job?: Pick<DataMigrationJob, 'src_db_type' | 'dst_db_type'> | null) {
+  return !!job && isPostgresDatabase(job.src_db_type) && isPostgresDatabase(job.dst_db_type)
 }
 
-export function migrationReportPreflightPanel(report?: Pick<MigrationReport, 'pg_oracle_preflight' | 'cross_preflight'> | null) {
-  return report?.cross_preflight ?? report?.pg_oracle_preflight ?? null
+// Historical PG/MySQL reports keep their original field and wire shape.
+export function migrationPGPreflight(report?: Pick<MigrationReport, 'preflight' | 'pg_oracle_preflight' | 'pg_family_preflight' | 'cross_preflight'> | null) {
+  return report?.pg_family_preflight ?? report?.cross_preflight ?? report?.pg_oracle_preflight ?? report?.preflight ?? null
+}
+
+export function migrationReportPreflightPanel(report?: Pick<MigrationReport, 'pg_oracle_preflight' | 'pg_family_preflight' | 'cross_preflight'> | null) {
+  return report?.pg_family_preflight ?? report?.cross_preflight ?? report?.pg_oracle_preflight ?? null
 }
 
 // ready means every object passed. can_start also allows a healthy subset, and
@@ -95,7 +100,7 @@ export function describeFailure(item: ObjectResult, category?: string, dataIssue
     : stage === 'unsupported' ? '该对象暂不支持自动转换，未生成目标 DDL。'
     : stage === 'validation' ? '目标校验失败，报告未记录目标 DDL。'
     : stage === 'execute' ? 'DDL 执行失败，但报告未记录目标 DDL。' : '未记录 DDL。'
-  const sourceKind = category === 'triggers' ? '触发器' : category === 'views' ? '视图' : '表'
+  const sourceKind = category === 'functions' ? '函数' : category === 'procedures' ? '存储过程' : category === 'triggers' ? '触发器' : category === 'views' ? '视图' : '表'
   return { stageLabel, emptyDDLMessage, sourceDDLLabel: `源端${sourceKind}定义（仅供参考，需适配目标库）`, sourceDDLCopyLabel: `复制源端${sourceKind}定义`, showTargetDDL: category !== 'data' || !!item.ddl?.trim() }
 }
 
@@ -182,12 +187,14 @@ export function reportCategories(report: MigrationReport) {
     ['tables', '表'], ['data', '数据迁移'], ['primaryKeys', '主键'], ['views', '视图'],
     ['indexes', '索引'], ['constraints', '外键'], ['sequences', '序列'],
     ['comments', '注释'], ['triggers', '触发器'],
+    ...(report.functions ? [['functions', '函数'] as const] : []),
+    ...(report.procedures ? [['procedures', '存储过程'] as const] : []),
   ] as const
   const sources = [
     ...categories.map(([key, label]) => ({
       key, label: key === 'triggers' && report.pg_oracle_preflight ? '自动编号触发器'
         : key === 'triggers' && adaptation ? '源端触发器'
-        : key === 'constraints' && report.pg_oracle_preflight ? '外键与 CHECK 约束'
+        : key === 'constraints' && (report.pg_oracle_preflight || report.pg_family_preflight) ? '外键与 CHECK 约束'
         : key === 'constraints' && report.native_schema ? '约束' : label,
       category: report[key] ?? { total: 0, success: 0, failed: 0, items: [] },
       compatibilityReport: undefined as CompatibilityFunctionsReport | undefined,
@@ -233,7 +240,7 @@ export function reportCategories(report: MigrationReport) {
     const isCompatibility = !!compatibilityReport
     const items = category.items ?? []
     // View-only planners can record successful executions alongside failures.
-    const failureItems = key === 'views' ? items.filter(item => item.error || item.driver_error?.message) : items
+    const failureItems = key === 'views' || key === 'functions' || key === 'procedures' ? items.filter(item => item.error || item.driver_error?.message) : items
     return {
       autoIncrementItems: isTriggerAdaptation && adaptation?.mode === 'mysql_auto_increment' ? adaptation.items ?? [] : [],
       ...category, ...presentation, key, label, isTrigger, isTriggerAdaptation, isCompatibility,
@@ -251,7 +258,7 @@ export function reportCategories(report: MigrationReport) {
         ...item, ...describeFailure(item, key, dataIssues),
         driver_error: key === 'data' ? driverErrorForDataResult(dataIssues, item) : item.driver_error,
         suggestedDDLLabel: key === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（手动创建）',
-        repairKind: key.startsWith('native:') ? key.slice(7) : key,
+        repairKind: key.startsWith('native:') ? key.slice(7) : report.pg_family_preflight && item.object_kind ? item.object_kind : key,
         nameLabel: key === 'indexes' && failureStage(item) !== 'metadata' ? '索引名称：' : '',
         targetNameLabel: failureStage(item) === 'unsupported' ? '目标索引名称（计划）：' : '目标索引名称：',
         targetTableLabel: item.target_table ? [item.target_schema, item.target_table].filter(Boolean).join('.') : '',

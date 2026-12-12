@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -288,21 +289,26 @@ func ValidateBatch(c *gin.Context) {
 type batchOptions struct {
 	DamengWriteStrategy string
 
-	OverwriteExisting  bool
-	ValidateData       bool
-	MigrateTriggers    *bool
-	ExcludedObjects    map[int][]datamigrate.ObjectRef
-	MigrateContent     string // both / schema_only / data_only
-	PageSize           int
-	MaxParallel        int
-	IntraTableParallel int
-	LowerCaseNames     bool
-	CharInLength       bool
-	UseNvarchar2       bool
-	Distributed        bool
-	ChangeOwner        *bool
-	OscarChangeOwner   *bool
-	StripViewSchemas   string
+	OverwriteExisting   bool
+	ValidateData        bool
+	MigrateTriggers     *bool
+	MigrateRoutines     *bool
+	PGFamilyOverwrite   *bool
+	PGFamilyLowerCase   *bool
+	PGFamilyChangeOwner *bool
+	PGFamilyTriggers    *bool
+	ExcludedObjects     map[int][]datamigrate.ObjectRef
+	MigrateContent      string // both / schema_only / data_only
+	PageSize            int
+	MaxParallel         int
+	IntraTableParallel  int
+	LowerCaseNames      bool
+	CharInLength        bool
+	UseNvarchar2        bool
+	Distributed         bool
+	ChangeOwner         *bool
+	OscarChangeOwner    *bool
+	StripViewSchemas    string
 }
 
 func (o batchOptions) triggersFor(src, dst string) bool {
@@ -347,24 +353,63 @@ func parseBatchOptions(c *gin.Context) batchOptions {
 	if content == "" {
 		content = "both"
 	}
+	pgLowerCase := optionalBool("pg_family_lower_case_names")
+	if pgLowerCase == nil {
+		pgLowerCase = optionalBool("lower_case_names")
+	}
 	return batchOptions{
 		DamengWriteStrategy: c.PostForm("dameng_write_strategy"),
 
-		OverwriteExisting:  boolOr("overwrite_existing", false),
-		ValidateData:       boolOr("validate_data", false),
-		MigrateTriggers:    optionalBool("migrate_triggers"),
-		MigrateContent:     content,
-		PageSize:           intOr("page_size", 20000),
-		MaxParallel:        intOr("max_parallel", 10),
-		IntraTableParallel: intOr("intra_table_parallel", 8),
-		LowerCaseNames:     boolOr("lower_case_names", true),
-		CharInLength:       boolOr("char_in_length", false),
-		UseNvarchar2:       boolOr("use_nvarchar2", false),
-		Distributed:        boolOr("distributed", false),
-		ChangeOwner:        optionalBool("change_owner"),
-		OscarChangeOwner:   optionalBool("oscar_change_owner"),
-		StripViewSchemas:   c.PostForm("strip_view_schemas"),
+		OverwriteExisting:   boolOr("overwrite_existing", false),
+		ValidateData:        boolOr("validate_data", false),
+		MigrateTriggers:     optionalBool("migrate_triggers"),
+		MigrateRoutines:     optionalBool("migrate_routines"),
+		PGFamilyOverwrite:   optionalBool("pg_family_overwrite_existing"),
+		PGFamilyLowerCase:   pgLowerCase,
+		PGFamilyChangeOwner: optionalBool("pg_family_change_owner"),
+		PGFamilyTriggers:    optionalBool("pg_family_migrate_triggers"),
+		MigrateContent:      content,
+		PageSize:            intOr("page_size", 20000),
+		MaxParallel:         intOr("max_parallel", 10),
+		IntraTableParallel:  intOr("intra_table_parallel", 8),
+		LowerCaseNames:      boolOr("lower_case_names", true),
+		CharInLength:        boolOr("char_in_length", false),
+		UseNvarchar2:        boolOr("use_nvarchar2", false),
+		Distributed:         boolOr("distributed", false),
+		ChangeOwner:         optionalBool("change_owner"),
+		OscarChangeOwner:    optionalBool("oscar_change_owner"),
+		StripViewSchemas:    c.PostForm("strip_view_schemas"),
 	}
+}
+
+// PG rows have independent defaults in mixed batches. Explicit family options
+// win over shared fields, so a DM overwrite choice cannot affect PG rows.
+func (o batchOptions) forPGFamily(src, dst string) (batchOptions, error) {
+	if !isPGFamilyPair(src, dst) {
+		return o, nil
+	}
+	if o.PGFamilyOverwrite != nil {
+		o.OverwriteExisting = *o.PGFamilyOverwrite
+	}
+	if o.PGFamilyTriggers != nil {
+		o.MigrateTriggers = o.PGFamilyTriggers
+	}
+	if o.PGFamilyChangeOwner != nil {
+		o.ChangeOwner = o.PGFamilyChangeOwner
+	}
+	o.LowerCaseNames = o.PGFamilyLowerCase != nil && *o.PGFamilyLowerCase
+	req := startDataMigrationRequest{
+		MigrateContent: o.MigrateContent, MigrateTriggers: o.MigrateTriggers, MigrateRoutines: o.MigrateRoutines,
+		OverwriteExisting: o.OverwriteExisting, ChangeOwner: o.ChangeOwner, Distributed: o.Distributed,
+	}
+	if err := req.resolvePGFamilyOptions(src, dst, false); err != nil {
+		return o, err
+	}
+	owner := migrationChangeOwner(src, dst, req.ChangeOwner)
+	o.ChangeOwner, o.Distributed = &owner, req.Distributed
+	o.IntraTableParallel = req.IntraTableParallel
+	o.CharInLength, o.UseNvarchar2, o.StripViewSchemas = false, false, ""
+	return o, nil
 }
 
 // StartBatch 重新解析上传的 Excel，过滤掉不支持行与被排除行号，创建批次并启动串行 worker 执行。
@@ -424,6 +469,10 @@ func StartBatch(c *gin.Context) {
 		return
 	}
 	for _, row := range valid {
+		if _, err := opts.forPGFamily(row.SrcDBType, row.DstDBType); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
+			return
+		}
 		if err := validatePGXuguContent(row.SrcDBType, row.DstDBType, opts.MigrateContent); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
 			return
@@ -463,7 +512,7 @@ func StartBatch(c *gin.Context) {
 // runBatch 串行执行一个批次内的所有迁移对，一个完成后再执行下一个。
 func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) {
 	for _, r := range rows {
-		rowOpts := opts
+		rowOpts, _ := opts.forPGFamily(r.SrcDBType, r.DstDBType) // validated before creating the batch
 		if isPGXuguPair(r.SrcDBType, r.DstDBType) {
 			rowOpts.IntraTableParallel, rowOpts.StripViewSchemas = 1, ""
 		}
@@ -504,12 +553,15 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 		job := datamigrate.Registry.Register(jobID, cancel)
 
 		migrateTriggers := rowOpts.triggersFor(r.SrcDBType, r.DstDBType)
+		migrateRoutines := resolveRoutineMigration(r.SrcDBType, r.DstDBType, rowOpts.MigrateContent, rowOpts.MigrateRoutines)
 		changeOwner, distributed := resolveOwnerAndDistribution(r.SrcDBType, r.DstDBType, rowOpts.changeOwnerFor(r.DstDBType), rowOpts.Distributed)
 		dbJob := &store.DataMigrationJob{
 			DamengWriteStrategy: rowOpts.DamengWriteStrategy,
 
 			ValidateData:       rowOpts.ValidateData,
 			MigrateTriggers:    migrateTriggers,
+			MigrateRoutines:    migrateRoutines,
+			OverwriteExisting:  rowOpts.OverwriteExisting,
 			ExcludedObjects:    encodeExcludedObjects(rowOpts.ExcludedObjects[r.RowNum]),
 			OwnerID:            ownerID,
 			JobID:              jobID,
@@ -517,6 +569,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			SrcDBType:          r.SrcDBType,
 			DstDBType:          r.DstDBType,
 			MigrateMode:        "all",
+			MigrateContent:     rowOpts.MigrateContent,
 			PageSize:           rowOpts.PageSize,
 			MaxParallel:        rowOpts.MaxParallel,
 			IntraTableParallel: rowOpts.IntraTableParallel,
@@ -537,7 +590,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			DstConnDatabase:    r.DstDatabase,
 			DstConnUsername:    r.DstUsername,
 		}
-		if r.SrcDBType == "oscar" || isOraclePGSQLServerPair(r.SrcDBType, r.DstDBType) {
+		if r.SrcDBType == "oscar" || isPGFamilyPair(r.SrcDBType, r.DstDBType) || isOraclePGSQLServerPair(r.SrcDBType, r.DstDBType) {
 			migrationSourceLocation(dbJob, srcConn, r.SrcSchema)
 		}
 		if err := store.CreateDataMigrationJob(dbJob); err != nil {
@@ -556,6 +609,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			OverwriteExisting:  rowOpts.OverwriteExisting,
 			ValidateData:       rowOpts.ValidateData,
 			MigrateTriggers:    migrateTriggers,
+			MigrateRoutines:    migrateRoutines,
 			ExcludedObjects:    rowOpts.ExcludedObjects[r.RowNum],
 			SrcDatabase:        sourceSchema,
 			MigrateMode:        "all",
@@ -660,7 +714,8 @@ func DownloadBatchTemplate(c *gin.Context) {
 	const sheet = "db_config"
 	f.SetSheetName(f.GetSheetName(0), sheet)
 
-	for i, h := range batchHeaders {
+	// Keep source_schema optional when reading existing templates.
+	for i, h := range append(slices.Clone(batchHeaders), "source_schema") {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, fmt.Sprintf("%s1", col), h)
 	}

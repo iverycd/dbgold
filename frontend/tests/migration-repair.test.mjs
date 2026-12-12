@@ -2777,3 +2777,30 @@ test('native view exposes the frozen create and lets the operator replace the fa
   assert.deepEqual([...saved.units.map(u => u.sql)], [edited, first])
   assert.equal(utils.canEditRepairDDL({...obj.object, native_view_editable:false}),false)
 })
+
+test('PG family retries are read-only and require the complete uncommitted program', () => {
+  const procedure = 'CREATE PROCEDURE dst.p() LANGUAGE plpgsql AS $$ BEGIN NULL; END; $$'
+  const owner = 'ALTER PROCEDURE dst.p() OWNER TO dst'
+  const object = {
+    pg_family: true, pg_family_fingerprint: 'frozen', status: 'failed', kind: 'procedure', schema: 'dst', target_name: 'p()',
+    units: [
+      { id: 'definition', sql: procedure, original_sql: procedure, status: 'rolled_back', selected: true },
+      { id: 'owner', sql: owner, original_sql: owner, status: 'failed', selected: true },
+    ],
+  }
+  assert.equal(utils.canEditRepairDDL(object), false)
+  assert.equal(utils.canExecuteRepairDDL(object), true)
+  const units = utils.cloneRepairExecutionUnits(object)
+  assert.equal(units[0].selected, true)
+  assert.equal(units[1].selected, true)
+  for (const invalid of [{ diagnostic_only: true }, { pg_family_fingerprint: '' }, { target_name: '' }, { status: 'unknown' }, { manual_sql: true }, { units: [] }]) {
+    assert.equal(utils.canExecuteRepairDDL({ ...object, ...invalid }), false)
+  }
+  assert.equal(utils.recoveryUnavailableReason(object), '')
+  object.units[0].status = 'succeeded'
+  assert.equal(utils.canExecuteRepairDDL(object), false)
+  assert.match(utils.recoveryUnavailableReason(object), /原始计划/)
+  object.units[0].status = 'rolled_back'
+  object.units[1].sql = 'SELECT 1'
+  assert.equal(utils.canExecuteRepairDDL(object), false)
+})

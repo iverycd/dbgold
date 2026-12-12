@@ -43,6 +43,9 @@ type DataMigrationJob struct {
 	MySQLReadStrategy        string     `gorm:"column:mysql_read_strategy;not null;default:''" json:"mysql_read_strategy,omitempty"`
 	ValidateData             bool       `gorm:"not null;default:false" json:"validate_data"`
 	MigrateTriggers          bool       `json:"migrate_triggers"`
+	MigrateRoutines          bool       `gorm:"not null;default:false" json:"migrate_routines"`
+	RoutineNames             []string   `gorm:"type:text;serializer:json" json:"routine_names,omitempty"`
+	OverwriteExisting        bool       `gorm:"not null;default:false" json:"overwrite_existing"`
 	SourceDatabase           string     `json:"source_database"`
 	SourceConnectionDatabase string     `json:"source_connection_database"`
 	SourceSchema             string     `json:"source_schema"`
@@ -56,6 +59,7 @@ type DataMigrationJob struct {
 	DstConnID                uint       `json:"dst_conn_id"`
 	SrcDBType                string     `json:"src_db_type"`
 	DstDBType                string     `json:"dst_db_type"`
+	MigrateContent           string     `gorm:"not null;default:''" json:"migrate_content,omitempty"`
 	MigrateMode              string     `json:"migrate_mode"` // all / exclude / include
 	TableFilter              string     `json:"table_filter"`
 	MigrateObjects           string     `json:"migrate_objects"` // 仅对象迁移任务:逗号拼接的对象类型,空表示普通数据迁移

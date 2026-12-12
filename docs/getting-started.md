@@ -23,10 +23,11 @@ DBGold 是一款集迁移执行、过程查看与结果核对于一体的数据�
 | Oracle | PostgreSQL 内核系列、达梦、SQL Server、MySQL、神通 | 暂不支持 |
 | SQL Server | PostgreSQL 内核系列、达梦、Oracle、MySQL、神通 | 暂不支持 |
 | 达梦 | PostgreSQL 内核系列、Oracle、SQL Server、MySQL、达梦、神通 | 暂不支持 |
-| PostgreSQL 内核系列 | MySQL、Oracle、SQL Server、达梦、虚谷 | 暂不支持 |
+| PostgreSQL 内核系列 | [PostgreSQL 内核系列（含同产品）](pg-family.md)、MySQL、Oracle、SQL Server、达梦、虚谷 | 暂不支持 |
 | 神通（Oscar） | MySQL、达梦 | 暂不支持 |
 
 - **系列范围：** PostgreSQL 内核系列包括 PostgreSQL、GaussDB、SeaBox、HighGo（瀚高）、Vastbase（海量数据库）、GBase（PG 兼容）、Kingbase（人大金仓）。
+- [PG 内核数据库互迁](pg-family.md)支持单次和 Excel 批量迁移。可在同一数据库内跨 Schema 迁移。默认保留对象名大小写，遇到同名表时保留目标表并报告冲突。
 - [SQL Server → MySQL](sqlserver-mysql.md) 支持按表预检、流式复制和增量行数核对。仅迁移数据行时，开启内容校验也会核对原有数据。
 - **迁移到虚谷**时选择实际源库产品、源 Schema 和目标 Schema。单次迁移可选择表结构与数据、仅结构或仅数据追加，批量迁移沿用相同的迁移能力。手动预检会列出各表的兼容性问题。开始后自动复检，并将结果保存到任务报告。
 - **适用范围：** 具体可迁移对象以页面选项为准。使用增量迁移前，进入 **迁移生成 → 增量迁移**，点击 **运行预检**，按提示完成设置和权限准备，预检通过后再启动任务。
@@ -145,7 +146,7 @@ cd dbgold
 
 “迁移范围”选择 **全库迁移**，“迁移内容”选择 **表结构 + 数据行**。
 
-展开 **高级设置**，本教程取消勾选 **更改对象 owner 为 Schema 同名角色**，让新建对象归当前连接账号所有。该选项在 PG 系列默认开启，示例使用 `public` 时请务必取消；确需更改归属时再由管理员指导设置。
+展开 **高级设置**，本教程取消勾选 **更改对象 owner 为 Schema 同名角色**，让新建对象归当前连接账号所有。该选项在 MySQL 迁移到 PG 系列时默认开启，示例使用 `public` 时请务必取消；确需更改归属时再由管理员指导设置。
 
 其余参数先保持默认。想逐项比较两端数据，可勾选 **迁移后校验数据内容**；它会增加耗时，期间也需要保持两端停写。
 

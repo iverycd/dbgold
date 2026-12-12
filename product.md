@@ -93,13 +93,9 @@ dbgold 是面向异构数据库迁移与同步场景的可视化管理平台。�
 | SQL Server | PostgreSQL、GaussDB、SeaBox、HighGo、Vastbase、GBase、Kingbase、MySQL、Oscar |
 | 达梦 | PostgreSQL、GaussDB、SeaBox、HighGo、Vastbase、GBase、Kingbase、MySQL、Oscar |
 | Oracle | PostgreSQL、GaussDB、SeaBox、HighGo、Vastbase、GBase、Kingbase、MySQL、Oscar |
-| PostgreSQL | 达梦 |
-| GaussDB | 达梦 |
-| HighGo | 达梦 |
-| Vastbase | 达梦 |
-| GBase | 达梦 |
-| SeaBox | 达梦 |
-| Kingbase | 达梦 |
+| PostgreSQL、GaussDB、HighGo、Vastbase、GBase（PG 兼容）、SeaBox、Kingbase | 上述七种 PG 内核数据库（含同产品）、MySQL、Oracle、SQL Server、达梦、虚谷 |
+
+[PG 内核数据库互迁](docs/pg-family.md)提供 49 个有向组合的单次和 Excel 批量入口。对象兼容性由源、目标系统目录和实际权限决定。验证范围见互迁说明。
 
 ### 3.2 全库/全量迁移
 

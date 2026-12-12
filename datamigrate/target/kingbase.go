@@ -16,6 +16,7 @@ import (
 // KingbaseWriter 实现 Writer 接口，写入到人大金仓（KingbaseES）数据库
 // Kingbase 与 PostgreSQL 协议兼容，复用 lib/pq 驱动和 PostgreSQL 方言
 type KingbaseWriter struct {
+	pgFamilyCatalog
 	db        *sql.DB
 	schema    string
 	srcType   string
@@ -40,10 +41,7 @@ func NewKingbase(dsn, schema string, pool ConnPoolConfig) (*KingbaseWriter, erro
 }
 
 func (w *KingbaseWriter) qualifiedTable(table string) string {
-	if w.schema == "" {
-		return fmt.Sprintf(`"%s"`, table)
-	}
-	return fmt.Sprintf(`"%s"."%s"`, w.schema, table)
+	return dialect.NewPostgres(w.DBType()).QualifyTable(w.schema, table)
 }
 
 func (w *KingbaseWriter) Close() error   { return w.db.Close() }
@@ -65,7 +63,7 @@ func (w *KingbaseWriter) CopyData(ctx context.Context, table string, cols []stri
 
 	quotedCols := make([]string, len(cols))
 	for i, c := range cols {
-		quotedCols[i] = fmt.Sprintf(`"%s"`, c)
+		quotedCols[i] = source.QuotePGIdent(c)
 	}
 	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, w.qualifiedTable(table), strings.Join(quotedCols, ", "))
 	stmt, err := prepareTargetWrite(ctx, tx, copySQL)
@@ -176,6 +174,6 @@ func (w *KingbaseWriter) SchemaExists(ctx context.Context, schema string) (bool,
 
 func (w *KingbaseWriter) ChangeOwner(ctx context.Context, objType, name, owner string) error {
 	_, err := execObserved(ctx, w.db,
-		fmt.Sprintf(`ALTER %s %s OWNER TO "%s"`, objType, w.qualifiedTable(name), owner))
+		fmt.Sprintf(`ALTER %s %s OWNER TO %s`, objType, w.qualifiedTable(name), source.QuotePGIdent(owner)))
 	return err
 }

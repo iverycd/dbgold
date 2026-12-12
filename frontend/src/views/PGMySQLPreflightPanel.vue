@@ -15,7 +15,7 @@
     <template v-else>
     <div class="preflight-heading">
       <div>
-        <h3>PG → {{ targetLabel }} {{ readonly ? '兼容检查结果' : '兼容预检' }}</h3>
+        <h3>{{ isPGFamily ? 'PG 内核互迁' : 'PG → ' + targetLabel }} {{ readonly ? '兼容检查结果' : '兼容预检' }}</h3>
         <p>{{ readonly ? '本次迁移执行前保存的检查记录' : '检查对象结构兼容性，确认目标库执行计划' }}</p>
       </div>
       <a-space wrap>
@@ -44,7 +44,7 @@
       <div class="preflight-stat"><span>检查状态</span><strong :class="busy ? '' : statusClass">{{ busy ? '结构检查中' : result?.ready && preflightCanStart(result) && structureCheck ? '结构预检通过' : preflightStatusLabel(result) }}</strong></div>
       <div class="preflight-stat"><span>阻止项</span><strong :class="{ 'text-danger': errorCount > 0 }">{{ result ? errorCount : '—' }}</strong></div>
       <div class="preflight-stat"><span>提示项</span><strong>{{ result ? warningCount : '—' }}</strong></div>
-      <div class="preflight-stat"><span>{{ structureCheck ? '计划对象数' : '已检查行数' }}</span><strong>{{ result ? (structureCheck ? result.objects.length : result.rows_checked).toLocaleString() : '—' }}</strong></div>
+      <div class="preflight-stat"><span>{{ structureCheck ? '计划对象数' : '已检查行数' }}</span><strong>{{ result ? (structureCheck ? (result.objects?.length ?? 0) : (result.rows_checked ?? 0)).toLocaleString() : '—' }}</strong></div>
     </div>
     <template v-if="result">
       <a-alert v-if="!result.ready && preflightCanStart(result)" type="warning">部分可执行：将跳过受影响表及其依赖对象，其余表继续迁移。</a-alert>
@@ -52,7 +52,7 @@
         <a-collapse-item key="versions" header="数据库版本与兼容信息">
           <dl class="preflight-metadata">
             <template v-if="scopeNote"><dt>检查范围</dt><dd>{{ scopeNote }}</dd></template>
-            <dt>源库</dt><dd>{{ result.source.product }} · {{ result.source.version }} · {{ result.source.mode || '默认兼容模式' }}</dd>
+            <dt>源库</dt><dd>{{ result.source.product }} · {{ result.source.version }}<template v-if="isPGFamily"> / {{ result.source.schema }}</template> · {{ result.source.mode || '默认兼容模式' }}</dd>
             <dt>目标库</dt><dd>{{ targetDescription }}</dd>
             <dt>验证说明</dt><dd>{{ result.source.verification }}；{{ result.target.verification }}</dd>
           </dl>
@@ -83,7 +83,7 @@
             <template #empty><a-empty :description="sortedIssues.length ? '没有匹配的问题' : '未发现兼容问题'" /></template>
           </a-table>
         </a-tab-pane>
-        <a-tab-pane key="ddl" :title="`对象映射与 DDL（${result.objects.length}）`">
+        <a-tab-pane key="ddl" :title="`对象映射与 DDL（${(result.objects?.length ?? 0)}）`">
           <div class="preflight-ddl-browser">
             <aside class="preflight-object-list" aria-label="计划对象">
               <a-input v-model="objectSearch" placeholder="搜索对象或目标名称" allow-clear aria-label="搜索 DDL 对象"><template #prefix><icon-search /></template></a-input>
@@ -115,7 +115,8 @@ import { Message } from '@arco-design/web-vue'
 import { copyText } from '@/utils/clipboard'
 import { preflightCanStart, preflightStatusLabel } from '@/utils/migrationReport'
 import type { MigrationObjectRef, PGPreflight } from '@/api/migration'
-const props = withDefaults(defineProps<{ result?: PGPreflight | null; targetType?: 'mysql' | 'oracle' | 'sqlserver'; excluded?: MigrationObjectRef[]; busy?: boolean; disabled?: boolean; readonly?: boolean; compact?: boolean; summarySource?: 'page' | 'report' }>(), { excluded: () => [], summarySource: 'page' })
+const props = withDefaults(defineProps<{ result?: PGPreflight | null; targetType?: 'mysql' | 'oracle' | 'sqlserver' | 'pg_family'; excluded?: MigrationObjectRef[]; busy?: boolean; disabled?: boolean; readonly?: boolean; compact?: boolean; summarySource?: 'page' | 'report' }>(), { excluded: () => [], summarySource: 'page' })
+const isPGFamily = computed(() => props.result?.kind === 'pg_family' || (!props.result && props.targetType === 'pg_family'))
 const isOracle = computed(() => props.result?.kind === 'pg_oracle' || (props.result?.kind === 'cross' && props.result.target.product === 'oracle') || (!props.result && props.targetType === 'oracle'))
 const targetLabel = computed(() => isOracle.value ? 'Oracle' : props.result?.kind === 'cross' || props.targetType === 'sqlserver' ? 'SQL Server' : 'MySQL')
 const scopeNote = computed(() => {
@@ -125,11 +126,13 @@ const scopeNote = computed(() => {
 const targetDescription = computed(() => {
   const result = props.result
   if (!result) return ''
+  if (result.kind === 'pg_family' && !result.target.product) return '未读取到目标库信息'
+  if (result.kind === 'pg_family') return `${result.target.product} ${result.target.version} / ${result.target.schema} · ${result.target.mode || '默认兼容模式'}`
   if (result.kind === 'cross') return `${result.target.product} ${result.target.version} / ${result.target.schema} · ${result.target.charset || ''}`
   if (result.kind === 'pg_oracle') return `Oracle ${result.target.version} / ${result.target.schema} · ${result.target.charset} / ${result.target.ncharset}`
   return `MySQL ${result.target.version} / ${result.target.database} · ${result.target.target_charset || ''} / ${result.target.target_collation}`
 })
-const structureCheck = computed(() => props.result ? props.result.check_scope === 'structure' : !props.readonly)
+const structureCheck = computed(() => props.result ? isPGFamily.value || props.result.check_scope === 'structure' : !props.readonly)
 const statusClass = computed(() => !props.result ? '' : !preflightCanStart(props.result) ? 'text-danger' : props.result.ready ? 'text-success' : 'text-warning')
 const summaryStatus = computed(() => props.summarySource === 'report'
   ? `执行前${preflightStatusLabel(props.result)}`
@@ -149,7 +152,7 @@ const filteredIssues = computed(() => sortedIssues.value.filter(issue => (severi
 const filteredObjects = computed(() => (props.result?.objects || []).filter(object => `${objectLabel(object.object)} ${object.target}`.toLowerCase().includes(objectSearch.value.trim().toLowerCase())))
 const pagedObjects = computed(() => filteredObjects.value.slice((objectPage.value - 1) * 10, objectPage.value * 10))
 const selectedObject = computed(() => pagedObjects.value.find(object => objectKey(object.object) === selectedObjectKey.value))
-const selectedSQL = computed(() => selectedObject.value?.statements.map(statement => statement.SQL + ';').join('\n') || '')
+const selectedSQL = computed(() => selectedObject.value?.statements?.map(statement => statement.SQL + ';').join('\n') || '')
 watch([issueSearch, severity, () => props.result], () => { issuePage.value = 1 })
 watch([objectSearch, () => props.result], () => { objectPage.value = 1 })
 watch(pagedObjects, objects => {
@@ -173,7 +176,7 @@ async function copySQL() {
 }
 function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
-  const a = document.createElement('a'); a.href = url; a.download = isOracle.value ? 'pg-oracle-preflight.json' : 'pg-mysql-preflight.json'; a.click(); URL.revokeObjectURL(url)
+  const a = document.createElement('a'); a.href = url; a.download = isPGFamily.value ? 'pg-family-preflight.json' : isOracle.value ? 'pg-oracle-preflight.json' : 'pg-mysql-preflight.json'; a.click(); URL.revokeObjectURL(url)
 }
 </script>
 <style scoped>

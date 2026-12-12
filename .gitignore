@@ -16,6 +16,7 @@ docs
 !/docs/mysql-dameng-cdc.md
 !/docs/mysql-pg-spatial.md
 !/docs/pg-oracle.md
+!/docs/pg-family.md
 !/docs/dameng-sqlserver-oracle.md
 !/docs/getting-started.md
 !/docs/images/

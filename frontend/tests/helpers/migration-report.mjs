@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { connectionDatabaseUtils } from './connection-database.mjs'
 
 function loadUtility(name, require) {
   const source = readFileSync(new URL(`../../src/utils/${name}.ts`, import.meta.url), 'utf8')
@@ -10,6 +11,7 @@ function loadUtility(name, require) {
 }
 export const migrationDataIssueUtils = loadUtility('migrationDataIssues')
 export const migrationReportUtils = loadUtility('migrationReport', id => {
+  if (id === './connectionDatabase') return connectionDatabaseUtils
   if (id === './migrationDataIssues') return migrationDataIssueUtils
   throw new Error(`Unexpected report import ${id}`)
 })

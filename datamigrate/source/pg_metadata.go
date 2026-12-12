@@ -6,6 +6,7 @@ import (
 	"dbgold/datamigrate/failure"
 	"dbgold/datamigrate/sqlsyntax"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +47,8 @@ type PGTable struct {
 	Sequences      []PGSequence
 }
 type PGSequence struct {
+	OriginalStart int64
+	DataType      string
 	SequenceInfo
 	OID       int64
 	Name      string
@@ -96,13 +99,12 @@ type PGSnapshot struct {
 	Sequences []PGSequence
 }
 
-func IsPGFamily(s string) bool {
-	switch s {
-	case "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase":
-		return true
-	}
-	return false
-}
+var pgFamilyProducts = []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"}
+
+func PGFamilyProducts() []string { return slices.Clone(pgFamilyProducts) }
+
+func IsPGFamily(s string) bool { return slices.Contains(pgFamilyProducts, s) }
+
 func QuotePGIdent(s string) string             { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 func (r *PostgresReader) PGProfile() PGProfile { return r.profile }
 func (r *PostgresReader) qcat(name string) string {
@@ -116,6 +118,10 @@ func (r *PostgresReader) detectProfile(ctx context.Context, product string) erro
 	}
 	// Only fixed, trusted catalog identifiers are interpolated. Probe aliases too:
 	// some Kingbase versions expose their native catalog as sys_catalog.
+	fieldsRequired := []string{"pg_class.relname", "pg_attribute.attname", "pg_attribute.atttypid", "pg_type.typtype"}
+	if r.metadataMode != pgMetadataOptionalObjects {
+		fieldsRequired = append(fieldsRequired, "pg_index.indkey", "pg_constraint.conkey", "pg_constraint.confkey", "pg_depend.refobjid")
+	}
 	var last error
 	for _, catalog := range []string{"pg_catalog", "sys_catalog"} {
 		q := `SELECT c.relname, a.attname FROM ` + catalog + `.pg_attribute a JOIN ` + catalog + `.pg_class c ON c.oid=a.attrelid JOIN ` + catalog + `.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped`
@@ -138,25 +144,18 @@ func (r *PostgresReader) detectProfile(ctx context.Context, product string) erro
 		if err != nil {
 			return err
 		}
-		if fields["pg_class.relname"] && fields["pg_attribute.attname"] {
-			r.profile.Catalog = catalog
-			r.profile.Fields = fields
-			break
+		if missing := slices.IndexFunc(fieldsRequired, func(f string) bool { return !fields[f] }); missing >= 0 {
+			last = fmt.Errorf("%s 缺少必要元数据 %s", catalog, fieldsRequired[missing])
+			continue
 		}
+		r.profile.Catalog = catalog
+		r.profile.Fields = fields
+		break
 	}
 	if r.profile.Catalog == "" {
-		return fmt.Errorf("无法识别 PG 系统目录: %v", last)
+		return fmt.Errorf("无法识别 PG 系统目录: %w", last)
 	}
-	fieldsRequired := []string{"pg_attribute.atttypid", "pg_index.indkey", "pg_constraint.conkey", "pg_constraint.confkey", "pg_depend.refobjid", "pg_type.typtype"}
-	if r.metadataMode == pgMetadataOptionalObjects {
-		fieldsRequired = []string{"pg_attribute.atttypid", "pg_type.typtype"}
-	}
-	for _, f := range fieldsRequired {
-		if !r.profile.Fields[f] {
-			return fmt.Errorf("源库缺少必要元数据 %s", f)
-		}
-	}
-	funcRows, err := r.db.QueryContext(ctx, `SELECT p.proname,has_function_privilege(p.oid,'EXECUTE') FROM `+r.qcat("pg_proc")+` p JOIN `+r.qcat("pg_namespace")+` n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname IN ('pg_get_expr','pg_get_indexdef','pg_get_constraintdef','pg_get_triggerdef','pg_get_viewdef','col_description','obj_description','format_type','oidvectortypes','has_table_privilege')`, r.profile.Catalog)
+	funcRows, err := r.db.QueryContext(ctx, `SELECT p.proname,has_function_privilege(p.oid,'EXECUTE') FROM `+r.qcat("pg_proc")+` p JOIN `+r.qcat("pg_namespace")+` n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname IN ('pg_get_expr','pg_get_indexdef','pg_get_constraintdef','pg_get_triggerdef','pg_get_viewdef','pg_get_functiondef','col_description','obj_description','format_type','oidvectortypes','has_table_privilege','row_security_active')`, r.profile.Catalog)
 	if err != nil {
 		return fmt.Errorf("探测元数据函数权限: %w", err)
 	}
@@ -314,10 +313,10 @@ func (r *PostgresReader) pgIndexes(ctx context.Context) ([]IndexInfo, error) {
 }
 
 func (r *PostgresReader) pgIndexesForTarget(ctx context.Context, neutral bool) ([]IndexInfo, error) {
-	return r.pgIndexesForTables(ctx, neutral, nil, false)
+	return r.pgIndexesForTables(ctx, neutral, nil, false, false)
 }
 
-func (r *PostgresReader) pgIndexesForTables(ctx context.Context, neutral bool, tables []string, primaryOnly bool) ([]IndexInfo, error) {
+func (r *PostgresReader) pgIndexesForTables(ctx context.Context, neutral bool, tables []string, primaryOnly, pgFamily bool) ([]IndexInfo, error) {
 	if neutral && !r.pgMetadataFunction("pg_get_indexdef") {
 		return nil, fmt.Errorf("缺少元数据函数 pg_get_indexdef 或 EXECUTE 权限")
 	}
@@ -332,6 +331,10 @@ func (r *PostgresReader) pgIndexesForTables(ctx context.Context, neutral bool, t
 	}
 	if primaryOnly {
 		q = strings.Replace(q, " ORDER BY ", " AND ix.indisprimary ORDER BY ", 1)
+	} else if pgFamily {
+		// ADD CONSTRAINT ... EXCLUDE recreates its own physical index. Bind
+		// by catalog identity because its name need not identify its owner.
+		q = strings.Replace(q, " ORDER BY ", " AND NOT EXISTS (SELECT 1 FROM "+r.qcat("pg_constraint")+" ex WHERE ex.conindid=ix.indexrelid AND ex.contype='x') ORDER BY ", 1)
 	}
 	q, args := r.pgTableMetadataQuery(q, "t.relname", tables)
 	rows, err := r.db.QueryContext(ctx, q, args...)
@@ -508,7 +511,7 @@ func (r *PostgresReader) pgForeignKeysForTarget(ctx context.Context, neutral boo
 }
 
 func (r *PostgresReader) pgForeignKeysForTables(ctx context.Context, neutral bool, tables []string, relationshipsOnly bool) ([]FKInfo, error) {
-	if neutral && !r.pgMetadataFunction("pg_get_constraintdef") {
+	if neutral && !relationshipsOnly && !r.pgMetadataFunction("pg_get_constraintdef") {
 		return nil, fmt.Errorf("缺少元数据函数 pg_get_constraintdef 或 EXECUTE 权限")
 	}
 	projection := "c.conname,t.relname,rn.nspname,rt.relname"
@@ -516,7 +519,7 @@ func (r *PostgresReader) pgForeignKeysForTables(ctx context.Context, neutral boo
 		projection += ",c.conkey::text,c.confkey::text,c.confdeltype,c.confupdtype,c.condeferrable,c.confmatchtype,c.confrelid"
 	}
 	q := "SELECT " + projection + " FROM " + r.qcat("pg_constraint") + ` c JOIN ` + r.qcat("pg_class") + ` t ON t.oid=c.conrelid JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=t.relnamespace JOIN ` + r.qcat("pg_class") + ` rt ON rt.oid=c.confrelid JOIN ` + r.qcat("pg_namespace") + ` rn ON rn.oid=rt.relnamespace WHERE n.nspname=$1 AND c.contype='f' ORDER BY t.relname,c.conname`
-	if neutral {
+	if neutral && !relationshipsOnly {
 		q = strings.Replace(q, " FROM ", ",c.condeferred,c.convalidated,pg_get_constraintdef(c.oid) FROM ", 1)
 	}
 	q, args := r.pgTableMetadataQuery(q, "t.relname", tables)
@@ -697,7 +700,10 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		}
 		sort.Strings(tableScope)
 	}
-	rowsOnly := mysql != nil && mysql.DataOnly
+	pgFamily := mysql != nil && mysql.pgFamily
+	// An append can require complete FK/index/CHECK metadata while still
+	// needing no SELECT privilege on the source sequence relations.
+	rowsOnly := mysql != nil && mysql.DataOnly && !(pgFamily && mysql.ReadChecks)
 	partition := "false"
 	if r.profile.Fields["pg_class.parttype"] {
 		partition = "c.parttype IN ('p','s')"
@@ -709,13 +715,21 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	if r.profile.Fields["pg_class.relrowsecurity"] {
 		security = "c.relrowsecurity"
 	}
+	if pgFamily {
+		var err error
+		security, err = r.pgFamilyRowSecurity()
+		if err != nil {
+			return nil, err
+		}
+	}
 	q := `SELECT c.oid,c.relname,c.relkind,(` + partition + ` OR EXISTS(SELECT 1 FROM ` + r.qcat("pg_inherits") + ` h WHERE h.inhrelid=c.oid OR h.inhparent=c.oid)),obj_description(c.oid,'pg_class'),has_table_privilege(c.oid,'SELECT'),` + security + ` FROM ` + r.qcat("pg_class") + ` c JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p','f','m') ORDER BY c.relname`
 	if neutral && !r.pgMetadataFunction("obj_description") {
 		q = strings.Replace(q, "obj_description(c.oid,'pg_class')", "NULL::text", 1)
 	}
 	declarative := r.profile.Fields["pg_class.relispartition"] && r.profile.Fields["pg_class.relpartbound"] && r.profile.Fields["pg_partitioned_table.partstrat"]
 	nativePartitionCatalog := r.profile.Fields["pg_partition.partstrategy"] && r.profile.Fields["pg_partition.parentid"]
-	if declarative {
+	readChild := declarative || pgFamily && r.profile.Fields["pg_class.relispartition"]
+	if readChild {
 		q = strings.Replace(q, " FROM "+r.qcat("pg_class")+" c JOIN ", ",c.relispartition FROM "+r.qcat("pg_class")+" c JOIN ", 1)
 	}
 	q, args := r.pgTableMetadataQuery(q, "c.relname", tableScope)
@@ -726,10 +740,10 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	for rows.Next() {
 		var t PGTable
 		var comment sql.NullString
-		var readable, rowSecurity bool
-		values := []interface{}{&t.OID, &t.Info.TableName, &t.Kind, &t.Inherits, &comment, &readable, &rowSecurity}
-		if declarative {
-			values = append(values, &t.PartitionChild)
+		var inherits, child, readable, rowSecurity sql.NullBool
+		values := []interface{}{&t.OID, &t.Info.TableName, &t.Kind, &inherits, &comment, &readable, &rowSecurity}
+		if readChild {
+			values = append(values, &child)
 		}
 		if err = rows.Scan(values...); err != nil {
 			rows.Close()
@@ -738,18 +752,35 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		if selected != nil && !selected[t.Info.TableName] {
 			continue
 		}
+		if !inherits.Valid || readChild && !child.Valid || !readable.Valid || !rowSecurity.Valid {
+			rows.Close()
+			return nil, fmt.Errorf("源表 %s 的分区继承、SELECT 权限或行级安全状态为 NULL，无法确认可完整读取", t.Info.TableName)
+		}
+		t.Inherits, t.PartitionChild = inherits.Bool, child.Bool
 		found[t.Info.TableName] = true
 		t.Info.Comment = comment.String
-		if rowSecurity {
+		if rowSecurity.Bool {
 			t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Name: t.Info.TableName, Reason: "源表启用了行级安全策略，不能证明 SELECT 能读取完整数据"})
 		}
-		if !readable {
+		if !readable.Bool {
 			err := fmt.Errorf("缺少表 %s 的 SELECT 权限", t.Info.TableName)
 			if !partial {
 				rows.Close()
 				return nil, err
 			}
 			t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Table: t.Info.TableName, Name: t.Info.TableName, Reason: err.Error()})
+		}
+		if pgFamily {
+			switch {
+			case t.PartitionChild:
+				t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Name: t.Info.TableName, Reason: "物理分区不是独立的迁移单元，请选择逻辑根表"})
+			case t.Kind == "p" && !declarative:
+				t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Name: t.Info.TableName, Reason: "源库缺少完整声明式分区目录"})
+			case t.Kind == "r" && t.Inherits && !nativePartitionCatalog:
+				t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Name: t.Info.TableName, Reason: "普通表继承或缺少可核验的原生分区目录，不能确认逻辑表范围"})
+			case t.Kind != "r" && t.Kind != "p":
+				t.Unsupported = append(t.Unsupported, PGObject{Kind: "table", Name: t.Info.TableName, Reason: "外部表或物化视图不能作为普通表迁移"})
+			}
 		}
 		snap.Tables = append(snap.Tables, t)
 	}
@@ -771,20 +802,33 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 	if mysql != nil && mysql.columnSequencesOnly && len(snap.Tables) == 1 && pgTableMetadataBlocked(snap.Tables[0].Unsupported) {
 		return snap, nil
 	}
-	indexes, err := r.pgIndexesForTables(ctx, neutral, tableScope, rowsOnly && !mysql.ReadSecondaryIndexes)
-	if err != nil {
-		if !neutral || failure.IsTaskError(err) {
+	if pgFamily && !mysql.DataOnly && len(mysql.pgFamilyObjects) == 0 && len(snap.Tables) == 1 {
+		if err := r.checkPGFamilyCollation(ctx, &snap.Tables[0]); err != nil {
 			return nil, err
 		}
-		pgObjectMetadataFailure(snap, "index", "索引元数据", err)
-		pgObjectMetadataFailure(snap, "primary_key", "主键元数据", err)
 	}
-	fks, err := r.pgForeignKeysForTables(ctx, neutral, tableScope, rowsOnly)
-	if err != nil {
-		if !neutral || failure.IsTaskError(err) {
-			return nil, err
+	readIndexes := mysql.wantsPGFamilyObject("indexes") || mysql.wantsPGFamilyObject("primary_keys")
+	var indexes []IndexInfo
+	if readIndexes {
+		primaryOnly := rowsOnly && !mysql.ReadSecondaryIndexes || !mysql.wantsPGFamilyObject("indexes")
+		indexes, err = r.pgIndexesForTables(ctx, neutral, tableScope, primaryOnly, pgFamily)
+		if err != nil {
+			if !neutral || failure.IsTaskError(err) {
+				return nil, err
+			}
+			pgObjectMetadataFailure(snap, "index", "索引元数据", err)
+			pgObjectMetadataFailure(snap, "primary_key", "主键元数据", err)
 		}
-		pgObjectMetadataFailure(snap, "foreign_key", "外键元数据", err)
+	}
+	var fks []FKInfo
+	if mysql.wantsPGFamilyObject("foreign_keys") {
+		fks, err = r.pgForeignKeysForTables(ctx, neutral, tableScope, rowsOnly)
+		if err != nil {
+			if !neutral || failure.IsTaskError(err) {
+				return nil, err
+			}
+			pgObjectMetadataFailure(snap, "foreign_key", "外键元数据", err)
+		}
 	}
 	byName := map[string]*PGTable{}
 	for i := range snap.Tables {
@@ -838,7 +882,7 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		constraintQuery = strings.Replace(constraintQuery, " FROM ", ",c.condeferrable,c.condeferred,"+r.field("pg_constraint", "connoinherit", "c", "false")+" FROM ", 1)
 	}
 	rows = nil
-	if !rowsOnly || mysql.ReadChecks {
+	if (!rowsOnly || mysql.ReadChecks) && mysql.wantsPGFamilyObject("check_constraints") {
 		constraintQuery, args = r.pgTableMetadataQuery(constraintQuery, "t.relname", tableScope)
 		rows, err = r.pgOptionalObjectQuery(ctx, snap, neutral, "check", "检查/排除约束元数据", "pg_get_constraintdef", constraintQuery, args...)
 		if err != nil {
@@ -885,7 +929,7 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		}
 		pgObjectMetadataFailure(snap, "check", "检查/排除约束元数据", err)
 	}
-	if !rowsOnly {
+	if !rowsOnly && readIndexes {
 		if err := r.markPGOperatorClassesForTables(ctx, byName, neutral, tableScope); err != nil {
 			if !neutral || failure.IsTaskError(err) {
 				return nil, err
@@ -906,8 +950,8 @@ func (r *PostgresReader) readPGSnapshotForTarget(ctx context.Context, selected m
 		return nil, err
 	}
 	if mysql != nil && mysql.columnSequencesOnly {
-		if !mysql.DataOnly {
-			err = r.loadPGColumnSequences(ctx, snap, tableScope)
+		if !mysql.DataOnly && mysql.wantsPGFamilyObject("sequences") {
+			err = r.loadPGColumnSequences(ctx, snap, tableScope, pgFamily)
 		}
 	} else if neutral {
 		err = r.loadPGOracleSequences(ctx, snap, selected)

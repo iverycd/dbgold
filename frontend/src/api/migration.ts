@@ -7,6 +7,7 @@ export interface SupportedPair {
   supports_check_constraints?: boolean
   supports_full_schema?: boolean
   supports_triggers?: boolean
+  supports_routines?: boolean
   supports_view_migration?: boolean
   source: string
   target: string
@@ -60,6 +61,7 @@ export interface StartDataMigrationRequest {
   overwrite_existing?: boolean
   validate_data?: boolean
   migrate_triggers?: boolean
+  migrate_routines?: boolean
   excluded_objects?: MigrationObjectRef[]
   src_conn_id: number
   dst_conn_id: number
@@ -97,9 +99,12 @@ export interface ConnSnapshot {
 }
 
 export interface DataMigrationJob {
+  routine_names?: string[]
+  overwrite_existing?: boolean
   mongo_write_mode?: MongoWriteMode
   validate_data?: boolean
   migrate_triggers?: boolean
+  migrate_routines?: boolean
   id: number
   job_id: string
   src_conn_id: number
@@ -110,6 +115,7 @@ export interface DataMigrationJob {
   dst_db_type: string
   batch_id?: string
   migrate_mode: string
+  migrate_content?: 'both' | 'schema_only' | 'data_only'
   migrate_objects?: string
   table_filter: string
   page_size: number
@@ -331,6 +337,9 @@ export interface MigrationReport {
 	 warnings?: { table: string; column: string; reason: string; count: number; source_ddl?: string }[]
   preflight?: PGMySQLPreflight
   pg_oracle_preflight?: PGOraclePreflight
+  pg_family_preflight?: PGFamilyPreflight
+  functions?: CategoryReport
+  procedures?: CategoryReport
   cross_preflight?: CrossPreflight
   tables: CategoryReport
   data: CategoryReport
@@ -626,7 +635,7 @@ export const migrateViews = (data: MigrateViewsRequest) =>
 // ===== 对象迁移（主键/索引/序列/外键）=====
 
 // 对象迁移支持的对象类型
-export type MigrateObjectType = 'primary_keys' | 'indexes' | 'sequences' | 'foreign_keys' | 'check_constraints' | 'comments' | 'triggers'
+export type MigrateObjectType = 'primary_keys' | 'indexes' | 'sequences' | 'foreign_keys' | 'check_constraints' | 'comments' | 'triggers' | 'functions' | 'procedures'
 
 // listConnectionTables 列出源连接指定库下的全部表名
 export const listConnectionTables = (connId: number, database?: string, targetType?: string) =>
@@ -634,7 +643,13 @@ export const listConnectionTables = (connId: number, database?: string, targetTy
     params: { database, target_type: targetType },
   })
 
+export const listConnectionRoutines = (connId: number, database: string, kinds: string[]) =>
+  api.get<string[]>(`/connections/${connId}/routines`, {
+    params: { database, kinds: kinds.join(',') },
+  })
+
 export interface StartObjectMigrationRequest {
+  routine_names?: string[]
   excluded_objects?: MigrationObjectRef[]
   src_conn_id: number
   dst_conn_id: number
@@ -702,9 +717,14 @@ export const validateBatch = (file: File) => {
 
 // 批量迁移整批共用的迁移选项（对齐单任务默认值）
 export interface BatchOptions {
+  pg_family_overwrite_existing?: boolean
+  pg_family_lower_case_names?: boolean
+  pg_family_change_owner?: boolean
+  pg_family_migrate_triggers?: boolean
   overwrite_existing?: boolean
   validate_data?: boolean
   migrate_triggers?: boolean
+  migrate_routines?: boolean
   dameng_write_strategy?: 'batch' | 'row'
   excluded_objects_by_row?: Record<number, MigrationObjectRef[]>
   migrate_content: 'both' | 'schema_only' | 'data_only'
@@ -729,6 +749,11 @@ export const startBatch = (file: File, excludeRows: number[], opts: BatchOptions
   fd.append('migrate_content', opts.migrate_content)
   fd.append('overwrite_existing', String(!!opts.overwrite_existing))
   fd.append('validate_data', String(!!opts.validate_data))
+  for (const key of ['pg_family_overwrite_existing', 'pg_family_lower_case_names', 'pg_family_change_owner', 'pg_family_migrate_triggers', 'migrate_routines'] as const) {
+    if (opts[key] === undefined) continue
+    const enabled = opts.migrate_content !== 'data_only' || key === 'pg_family_lower_case_names'
+    fd.append(key, String(enabled && opts[key]))
+  }
   if (opts.migrate_triggers !== undefined) fd.append('migrate_triggers', String(opts.migrate_triggers))
   if (opts.dameng_write_strategy) fd.append('dameng_write_strategy', opts.dameng_write_strategy)
   fd.append('page_size', String(opts.page_size))
@@ -798,10 +823,16 @@ export interface PGOraclePreflight extends Omit<PGMySQLPreflight, 'kind' | 'targ
   target: { product: string; version: string; schema: string; charset: string; ncharset: string; verification: string }
 }
 export interface CrossPreflight extends Omit<PGOraclePreflight, 'kind'> { kind: 'cross' }
-export type PGPreflight = PGMySQLPreflight | PGOraclePreflight | CrossPreflight
+export interface PGFamilyPreflight extends Omit<PGMySQLPreflight, 'kind' | 'target' | 'rows_checked'> {
+  kind: 'pg_family'
+  target: PGMySQLPreflight['source']
+  rows_checked?: number
+}
+export type PGPreflight = PGMySQLPreflight | PGOraclePreflight | CrossPreflight | PGFamilyPreflight
 export type PGMySQLPreflightRequest = StartDataMigrationRequest & {
   migrate_objects?: MigrateObjectType[]
   table_names?: string[]
+  routine_names?: string[]
   view_names?: string[]
 }
 export type PGPreflightRequest = PGMySQLPreflightRequest

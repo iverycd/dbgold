@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { connectionDatabaseUtils } from './helpers/connection-database.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -24,6 +25,7 @@ test('Excel applies the selected DM writer only when supported MySQL to DM data 
     export { validateResult, selectedFile, options, canSelectDamengWriteStrategy, handleFileChange, handleStart };`, id => {
     if (id === 'vue') return { ...Vue, onUnmounted() {} }
     if (id === '@/api/migration') return { startBatch: api.startBatch, listBatchJobs: async () => ({ data: [] }) }
+    if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
     if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }
     if (id === '@arco-design/web-vue') return { Message: { error: text => assert.fail(text) } }
     return {}
@@ -62,5 +64,17 @@ test('Excel applies the selected DM writer only when supported MySQL to DM data 
     await expectForm(null)
     input([row('mysql', 'dameng')])
     await expectForm('batch')
+
+    input([row('mysql', 'dameng'), row('gaussdb', 'kingbase')])
+    await expectForm('batch')
+    assert.equal(forms.at(-1).get('pg_family_migrate_triggers'), 'true')
+    assert.equal(forms.at(-1).get('migrate_routines'), 'true')
+    assert.equal(forms.at(-1).get('pg_family_lower_case_names'), 'false')
+    assert.equal(forms.at(-1).get('pg_family_change_owner'), 'false')
+    assert.equal(forms.at(-1).get('pg_family_overwrite_existing'), 'false')
+    input([row('postgres', 'postgres')])
+    await expectForm(null)
+    assert.equal(forms.at(-1).get('intra_table_parallel'), '1')
+    assert.equal(forms.at(-1).get('strip_view_schemas') || '', '')
   } finally { scope.stop() }
 })
