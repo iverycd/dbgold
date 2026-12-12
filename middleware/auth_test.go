@@ -96,3 +96,22 @@ func TestAdminOnlyMiddleware_NonAdmin(t *testing.T) {
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
+
+func TestAuthUsesCurrentRoleAfterDemotion(t *testing.T) {
+	setupMiddlewareTest(t)
+	u, err := store.CreateUser("former-admin", "pass", "user")
+	if !assert.NoError(t, err) {
+		return
+	}
+	token := makeToken(u.ID, "admin", "test-secret", false)
+	r := gin.New()
+	r.GET("/admin", middleware.Auth(), middleware.AdminOnly(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	req := httptest.NewRequest("GET", "/admin", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	if claims, err := middleware.ValidateTokenString(token); assert.NoError(t, err) {
+		assert.Equal(t, "user", claims.Role)
+	}
+}

@@ -261,6 +261,9 @@ func (m *Migrator) executeNative(ctx context.Context, report *MigrationReport, o
 	if ctx.Err() != nil || t != nil && t.Status == "blocked" || o.Status == "reused" {
 		return
 	}
+	if o.stage == "table" {
+		defer MetricsFromContext(ctx).table(o.SourceName)()
+	}
 	for _, id := range o.Dependencies {
 		if err := n.failed[id]; err != nil {
 			m.failNativeObject(report, o, "dependency", fmt.Errorf("依赖对象未完成: %w", err))
@@ -382,6 +385,7 @@ func (m *Migrator) runNativeMySQL(ctx context.Context) MigrationReport {
 	}
 	n.started = true
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(usable))
 	tables := map[string]nativeMySQLObject{}
 	for _, o := range n.objects {
 		if o.stage == "table" {
@@ -401,6 +405,7 @@ func (m *Migrator) runNativeMySQL(ctx context.Context) MigrationReport {
 	if !m.cfg.objectMode() && m.cfg.Content != "schema_only" && len(m.cfg.ViewNames) == 0 {
 		m.copyNativeTables(ctx, &report)
 	}
+	MetricsFromContext(ctx).SetStage("objects")
 	for _, o := range n.objects {
 		if o.stage == "foreign_key" {
 			m.executeNative(ctx, &report, o)
@@ -457,6 +462,7 @@ func (m *Migrator) finishNativeMySQL(ctx context.Context, report *MigrationRepor
 }
 
 func (m *Migrator) copyNativeTable(ctx context.Context, t *nativeMySQLTable) error {
+	defer MetricsFromContext(ctx).table(t.SourceTable)()
 	name := t.SourceTable
 	if m.cfg.Content == "data_only" {
 		n := m.mysqlNative
@@ -528,6 +534,7 @@ func (m *Migrator) copyNativeTables(ctx context.Context, report *MigrationReport
 			remaining[name] = true
 		}
 	}
+	MetricsFromContext(ctx).plan("data", len(remaining))
 	for len(remaining) > 0 && ctx.Err() == nil {
 		var batch []*nativeMySQLTable
 		for _, name := range n.order {

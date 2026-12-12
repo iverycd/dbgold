@@ -648,6 +648,7 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 		w.ConfigureCrossOracle(p.info)
 	}
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(p.tableDropOrder))
 	schemaReady := map[string]bool{}
 	if !m.cfg.objectMode() && m.cfg.Content != "data_only" {
 		m.log.Info("=== 创建 Oracle 表结构 ===")
@@ -713,6 +714,7 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 	dataOK := map[string]bool{}
 	if !m.cfg.objectMode() && m.cfg.Content != "schema_only" {
 		m.log.Info("=== 写入 Oracle 数据 ===")
+		planCopyMetrics(ctx, p.tables, func(t string) bool { return !failed[m.objName(t)] })
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, max(1, m.cfg.MaxParallel))
@@ -761,6 +763,7 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 		return report
 	}
 	if m.cfg.Content != "data_only" {
+		MetricsFromContext(ctx).SetStage("objects")
 		m.log.Info("=== 创建 Oracle 主键、自增、索引、外键和注释 ===")
 		d := m.writer.Dialect().(*dialect.OracleDialect)
 		sourceTables := map[string]string{}
@@ -899,6 +902,9 @@ func (m *Migrator) runOracle(ctx context.Context) (report MigrationReport) {
 				m.stopMigrationTask(ctx, e)
 			}
 		}
+	}
+	if len(dataOK) > 0 {
+		MetricsFromContext(ctx).SetStage("validation")
 	}
 	for _, t := range p.tables {
 		if !dataOK[t] || ctx.Err() != nil {

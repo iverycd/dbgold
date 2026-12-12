@@ -30,6 +30,12 @@
           <p class="task-summary">{{ summaryText }}</p>
         </div>
         <div class="task-actions">
+          <a-button @click="router.push({ path: '/dashboard', query: { job_id: job.job_id } })">
+            <template #icon><icon-bar-chart /></template>监控趋势
+          </a-button>
+          <a-button v-if="job.status !== 'running' && !job.migrate_objects" @click="router.push({ path: '/data-compare', query: { migration: job.job_id } })">
+            <template #icon><icon-swap /></template>数据比对
+          </a-button>
           <a-button :disabled="!report" @click="exportReport"><template #icon><icon-download /></template>导出报告</a-button>
           <a-button :loading="refreshing" @click="load"><template #icon><icon-refresh /></template>刷新</a-button>
         </div>

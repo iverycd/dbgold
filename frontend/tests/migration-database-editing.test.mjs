@@ -12,6 +12,7 @@ import { connectionDatabaseUtils, loadConnectionDatabaseEditors } from './helper
 const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
 export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, canStartMigration,
+  supportedPairs, applyAssessment,
   loadSrcDatabases, loadDstSchemas, vmLoadSrcDatabases, vmLoadDstSchemas, omLoadSrcDatabases,
   refreshSchemas, schemaListLoading,
   vmLoadViews, omLoadTables, pgChecks, pgExclusions, runPGCheck, startDataMigration,
@@ -50,6 +51,7 @@ function page(overrides = {}) {
         case '@/utils/migrationReport': return migrationReportUtils
         case '@/utils/migrationOptions': return { applyTargetMigrationDefaults() {} }
         case '@/api/connections': return connectionAPI
+        case '@/api/analysis': return overrides.analysis
         case '@/api/schema': return { downloadRoutines: async (...args) => calls.exports.push(args) }
         case '@/api/migration': return {
           startDataMigration: submit, migrateViews: submit, startObjectMigration: submit,
@@ -707,3 +709,37 @@ for (const kind of ['data', 'objects']) {
     } finally { scope.stop() }
   })
 }
+
+test('assessment restores only reviewed table and view inputs without starting the migration', async () => {
+  const result = {
+    kind: 'assessment', status: 'done', source_type: 'mysql', target_type: 'postgres',
+    config: {
+      src_conn_id: 1, dst_conn_id: 2, src_database: 'SourceDb', target_schema: 'public',
+      source_catalog: 'SourceDb', target_catalog: 'TargetDb', migrate_content: 'schema_only',
+      migrate_mode: 'include', table_filter: 'customer*', lower_case_names: true,
+      migrate_triggers: false, view_names: ['View1'],
+    },
+    report: { ready: true },
+  }
+  const { p, calls } = page({ analysis: { getAnalysisJob: async (kind, id) => {
+    assert.equal(kind, 'assessment')
+    assert.equal(id, 'preview')
+    return { data: result }
+  } } })
+  p.supportedPairs.value = [{ source: 'mysql', target: 'postgres', supports_view_migration: true, supports_triggers: true }]
+  await p.applyAssessment('preview')
+  assert.equal(p.dataMigrate.mode, 'include')
+  assert.equal(p.dataMigrate.filter, 'customer*')
+  assert.equal(p.dataMigrate.content, 'schema_only')
+  assert.equal(p.dataMigrate.migrateTriggers, false)
+  assert.deepEqual([...p.viewMigrate.selected], ['View1'])
+  assert.equal(p.pgChecks.data, null)
+  assert.deepEqual(calls.starts, [])
+  assert.deepEqual(calls.errors, [])
+  result.config.target_schema = 'missing'
+  await p.applyAssessment('preview')
+  assert.equal(p.canStartMigration.value, false)
+  assert.equal(p.dataMigrate.srcConnId, undefined)
+  assert.equal(calls.errors.length, 1)
+  assert.deepEqual(calls.starts, [])
+})

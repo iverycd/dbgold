@@ -130,6 +130,9 @@ func (m *Migrator) executePGFamily(ctx context.Context, p *PGFamilyPreflight, re
 	if ctx.Err() != nil || p.blocked[ref] != nil {
 		return
 	}
+	if o.Stage == "table" {
+		defer MetricsFromContext(ctx).table(ref.Name)()
+	}
 	if err := p.dependencyError(ref); err != nil {
 		m.pgFamilyFailure(report, p, o, "dependency", err)
 		return
@@ -226,8 +229,10 @@ func (m *Migrator) runPGFamily(ctx context.Context) MigrationReport {
 		return report
 	}
 	m.pgFamilyPlan = p
-	m.freezeDataValidation(ctx, p.usable())
+	usable := p.usable()
+	m.freezeDataValidation(ctx, usable)
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(usable))
 	runStage := func(stage string) {
 		for _, o := range p.Objects {
 			if o.Stage == stage {
@@ -246,6 +251,7 @@ func (m *Migrator) runPGFamily(ctx context.Context) MigrationReport {
 	if m.cfg.Content != "schema_only" {
 		m.copyPGFamilyTables(ctx, p, &report)
 	}
+	MetricsFromContext(ctx).SetStage("objects")
 	for _, stage := range []string{"sequence", "program", "constraint", "foreign_key", "comment"} {
 		runStage(stage)
 	}
@@ -291,6 +297,7 @@ func (m *Migrator) copyPGFamilyRows(ctx context.Context, table string, committed
 		if err := m.writer.CopyData(ctx, m.objName(table), mapped, types, rows); err != nil {
 			return fmt.Errorf("表 %s 已提交 %d 行: %w", table, *committed, err)
 		}
+		MetricsFromContext(ctx).committed(rows)
 		*committed += int64(len(rows))
 		return nil
 	})
@@ -305,6 +312,7 @@ type pgFamilyCopyResult struct {
 }
 
 func (m *Migrator) copyPGFamilyTable(ctx context.Context, p *PGFamilyPreflight, name string) (res pgFamilyCopyResult) {
+	defer MetricsFromContext(ctx).table(name)()
 	res.table = name
 	to := m.objName(name)
 	if m.cfg.Content == "data_only" {
@@ -378,6 +386,7 @@ func (m *Migrator) copyPGFamilyTables(ctx context.Context, p *PGFamilyPreflight,
 			remaining[name] = true
 		}
 	}
+	MetricsFromContext(ctx).plan("data", len(remaining))
 	for len(remaining) > 0 && ctx.Err() == nil {
 		var batch []string
 		for _, name := range p.order {

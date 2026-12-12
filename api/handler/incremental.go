@@ -270,8 +270,10 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 		cdc.Registry.RequestCutover(j.JobID, cdc.Position{File: j.CutoverFile, Pos: j.CutoverPos, GTID: j.CutoverGTID})
 	}
 	go func() {
+		ctx, finishMetrics := datamigrate.TrackMetrics(ctx, j.JobID, j.OwnerID, "incremental")
 		var runErr error
 		if j.StartMode == "full_then_cdc" && !j.BootstrapDone {
+			datamigrate.MetricsFromContext(ctx).SetStage("snapshot")
 			cfg := configFromIncremental(j, src, dst)
 			if record, ok, e := cdc.LoadTargetBootstrapRecord(ctx, cfg); e != nil {
 				runErr = fmt.Errorf("读取目标 checkpoint 失败，已禁止重新全量: %w", e)
@@ -293,6 +295,8 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 		if runErr == nil && ctx.Err() == nil {
 			runErr = runCDCFromStart(ctx, j, src, dst, fresh && j.StartMode == "incremental_only")
 		}
+		// Publish before Remove allows a resume to reuse the same job ID.
+		finishMetrics()
 		action := cdc.Registry.Remove(j.JobID)
 		if errors.Is(runErr, cdc.ErrCutoverReady) {
 			fresh, loadErr := store.GetIncrementalJob(j.JobID)

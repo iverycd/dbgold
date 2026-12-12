@@ -50,7 +50,8 @@ func Auth() gin.HandlerFunc {
 		}
 
 		c.Set(userIDKey, claims.UserID)
-		c.Set(roleKey, claims.Role)
+		// Use the current role even for a token issued before a role change.
+		c.Set(roleKey, user.Role)
 		c.Next()
 	}
 }
@@ -90,5 +91,6 @@ func ValidateTokenString(tokenStr string) (*Claims, error) {
 	if err != nil || !user.Enabled {
 		return nil, fmt.Errorf("user not found or disabled")
 	}
+	claims.Role = user.Role
 	return claims, nil
 }

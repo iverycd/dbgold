@@ -101,3 +101,24 @@ func TestStaticSiteCannotFollowLinkToConfig(t *testing.T) {
 	r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/config-link", nil))
 	require.Equal(t, "<html>dbgold</html>", response.Body.String())
 }
+
+func TestAnalysisAndDashboardRequireAuthentication(t *testing.T) {
+	r, _ := setupRouterTest(t)
+	check := func(method, path string) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, httptest.NewRequest(method, "/api/"+path, nil))
+		require.Equal(t, http.StatusUnauthorized, res.Code, "%s %s", method, path)
+	}
+	for _, path := range []string{"data-compare/tables", "data-compare/from-migration/job", "migration/dashboard", "migration/dashboard/trends"} {
+		check(http.MethodGet, path)
+	}
+	for _, path := range []string{"data-compare/jobs", "assessment/jobs"} {
+		for _, suffix := range []string{"", "/job", "/job/export"} {
+			check(http.MethodGet, path+suffix)
+		}
+		for _, suffix := range []string{"", "/job/cancel", "/job/recheck"} {
+			check(http.MethodPost, path+suffix)
+		}
+	}
+}

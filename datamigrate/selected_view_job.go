@@ -30,6 +30,7 @@ func (m *Migrator) resetViewMigrationState() {
 // RunSelectedViews records a synchronous view migration without entering the
 // full-table pipeline. Dedicated planners own their view-only execution and SQL.
 func (m *Migrator) RunSelectedViews(ctx context.Context) (MigrationReport, []ObjectResult) {
+	MetricsFromContext(ctx).SetStage("objects")
 	report := newMigrationReport()
 	if len(m.cfg.ViewNames) == 0 {
 		r := ObjectResult{Name: "视图范围", Stage: "preflight", Error: "必须选择视图"}

@@ -103,6 +103,10 @@ func NewRouterWithOptions(options RouterOptions) (*gin.Engine, error) {
 		authed.POST("/schema/compare", handler.CompareTableSchemas)
 		authed.POST("/schema/compare/apply", handler.ApplyTableSchemaChanges)
 
+		handler.RegisterAnalysisRoutes(authed)
+		authed.GET("/migration/dashboard", handler.GetMigrationDashboard)
+		authed.GET("/migration/dashboard/trends", handler.GetMigrationTrends)
+
 		authed.GET("/migration/data-migrate/supported-pairs", handler.GetSupportedPairs)
 		authed.POST("/migration/data-migrate", handler.StartDataMigration)
 		authed.POST("/migration/data/preflight", handler.PreflightDataMigration)

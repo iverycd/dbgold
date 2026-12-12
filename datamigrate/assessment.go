@@ -1,0 +1,465 @@
+package datamigrate
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"dbgold/datamigrate/damengnative"
+	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
+)
+
+// PreviewMigration is the same read-only dispatch for a manual preview and an
+// independent assessment. The latter reduces the planner's in-memory evidence
+// to display records, never to an executable migration plan.
+func (m *Migrator) PreviewMigration(ctx context.Context, progress func(PartitionCheckProgress)) any {
+	switch {
+	case m.isPGFamilyMigration():
+		return m.PreflightPGFamily(ctx)
+	case m.isCrossMigration():
+		return m.PreflightCrossMigration(ctx)
+	case m.isDamengNative():
+		return m.PreflightDamengNative(ctx)
+	case m.isPGMySQL():
+		return m.PreflightPGMySQL(ctx)
+	case m.isPGOracle():
+		return m.PreflightPGOracle(ctx)
+	default:
+		return m.PreflightPartitionsWithProgress(ctx, progress)
+	}
+}
+
+type AssessmentFinding struct {
+	Group      string `json:"group"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Table      string `json:"table,omitempty"`
+	Column     string `json:"column,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+type AssessmentCounts struct {
+	Passed    int `json:"passed"`
+	Warning   int `json:"warning"`
+	Blocked   int `json:"blocked"`
+	Unchecked int `json:"unchecked"`
+	Total     int `json:"total"`
+}
+
+type AssessmentReport struct {
+	Counts AssessmentCounts    `json:"counts"`
+	Items  []AssessmentFinding `json:"items"`
+	Notes  []string            `json:"notes"`
+}
+
+type assessmentBuilder struct {
+	AssessmentReport
+	index             map[assessmentKey]int
+	scanSpecialValues bool
+}
+
+type assessmentKey struct {
+	ObjectRef
+	Column string
+}
+
+const (
+	assessmentEnv       = "基础环境"
+	assessmentStructure = "表结构与类型"
+	assessmentObjects   = "关联对象"
+	assessmentAdvanced  = "高级对象"
+	assessmentRisks     = "数据风险"
+)
+
+func assessmentGroup(kind string) string {
+	switch kind {
+	case "version", "settings", "permission", "schema", "metadata", "target", "config", "task", "instance", "driver":
+		return assessmentEnv
+	case "table", "column", "type", "name":
+		return assessmentStructure
+	case "view", "trigger", "function", "procedure", "partition", "routine", "package", "materialized_view", "db_link":
+		return assessmentAdvanced
+	case "data", "existing", "capacity", "values":
+		return assessmentRisks
+	default:
+		return assessmentObjects
+	}
+}
+
+func assessmentRank(status string) int {
+	switch status {
+	case "blocked":
+		return 3
+	case "warning":
+		return 2
+	case "unchecked":
+		return 1
+	}
+	return 0
+}
+
+// One object can have several DDL steps and the same diagnostic in both the
+// top-level and partition plans. Count its highest severity once and keep all
+// distinct diagnostics. Never persist the underlying SQL, literals or row data.
+func (b *assessmentBuilder) put(f AssessmentFinding) {
+	if b.index == nil {
+		b.index = make(map[assessmentKey]int)
+	}
+	if f.Group == "" {
+		f.Group = assessmentGroup(f.Kind)
+	}
+	if f.Kind == "table" {
+		f.Table = f.Name
+	}
+	if f.Kind == "column" && f.Column == "" {
+		f.Column = f.Name
+	}
+	if f.Name == "" {
+		f.Name = f.Table
+	}
+	if f.Name == "" {
+		f.Name = f.Group
+	}
+	k := assessmentKey{ObjectRef{Kind: f.Kind, Table: f.Table, Name: f.Name}, f.Column}
+	if f.Kind == "table" {
+		k.Column = ""
+	}
+	if f.Status != "passed" && f.Suggestion == "" {
+		switch f.Status {
+		case "unchecked":
+			f.Suggestion = "请在目标环境单独核实此项"
+		case "warning":
+			f.Suggestion = "请复核映射和业务影响后再迁移"
+		default:
+			f.Suggestion = "请处理该问题后重新评估，或调整迁移范围"
+		}
+	}
+	if i, exists := b.index[k]; exists {
+		old := &b.Items[i]
+		if f.Target != "" {
+			old.Target = f.Target
+		}
+		if f.Column != "" && old.Column == "" {
+			old.Column = f.Column
+		}
+		if f.Status == "passed" {
+			return
+		}
+		if old.Status == "passed" || old.Status == "unchecked" && f.Status != "unchecked" {
+			old.Status, old.Reason, old.Suggestion = f.Status, f.Reason, f.Suggestion
+			return
+		}
+		if assessmentRank(f.Status) > assessmentRank(old.Status) {
+			old.Status = f.Status
+		}
+		if !slices.Contains(strings.Split(old.Reason, "\n"), f.Reason) {
+			old.Reason += "\n" + f.Reason
+		}
+		if !slices.Contains(strings.Split(old.Suggestion, "\n"), f.Suggestion) {
+			old.Suggestion += "\n" + f.Suggestion
+		}
+		return
+	}
+	b.index[k] = len(b.Items)
+	b.Items = append(b.Items, f)
+}
+
+func (b *assessmentBuilder) add(kind, name, status, reason, suggestion string) {
+	b.put(AssessmentFinding{Kind: kind, Name: name, Status: status, Reason: reason, Suggestion: suggestion})
+}
+
+func (b *assessmentBuilder) finish() AssessmentReport {
+	slices.SortStableFunc(b.Items, func(a, c AssessmentFinding) int { return assessmentRank(c.Status) - assessmentRank(a.Status) })
+	for _, f := range b.Items {
+		b.Counts.Total++
+		switch f.Status {
+		case "passed":
+			b.Counts.Passed++
+		case "warning":
+			b.Counts.Warning++
+		case "blocked":
+			b.Counts.Blocked++
+		default:
+			b.Counts.Unchecked++
+		}
+	}
+	return b.AssessmentReport
+}
+
+func (b *assessmentBuilder) issues(issues []CompatibilityIssue) {
+	for _, issue := range issues {
+		status := "blocked"
+		if issue.Severity == "warning" {
+			status = "warning"
+		}
+		r := issue.Object
+		b.put(AssessmentFinding{Kind: r.Kind, Name: r.Name, Table: r.Table, Column: issue.Column, Status: status, Reason: issue.Reason, Suggestion: issue.Suggestion})
+	}
+}
+
+func (b *assessmentBuilder) blocked(table string) bool {
+	i, found := b.index[assessmentKey{ObjectRef: ObjectRef{Kind: "table", Name: table, Table: table}}]
+	return found && b.Items[i].Status == "blocked"
+}
+
+func (b *assessmentBuilder) plan(issues []CompatibilityIssue, objects []PlannedObject, partitions *PartitionPreflight) {
+	b.issues(issues)
+	if partitions != nil {
+		b.partitions(partitions)
+	}
+	for _, obj := range objects {
+		ref := obj.Object
+		if obj.Stage == "drop_dependency" || strings.HasPrefix(obj.Stage, "drop") || b.blocked(ref.Table) {
+			continue
+		}
+		if len(obj.Statements) == 0 && ref.Kind != "table" {
+			continue
+		}
+		b.put(AssessmentFinding{Kind: ref.Kind, Name: ref.Name, Table: ref.Table, Target: obj.Target, Status: "passed", Reason: "已生成目标对象计划"})
+	}
+}
+
+func (b *assessmentBuilder) partitions(p *PartitionPreflight) {
+	b.issues(p.Issues)
+	if p.FatalError != "" {
+		b.add("task", "迁移范围", "blocked", p.FatalError, "检查源表筛选条件和目录权限")
+	}
+	for _, t := range p.Tables {
+		if t.Status == "blocked" || t.Error != "" {
+			b.put(AssessmentFinding{Kind: "table", Name: t.SourceTable, Target: t.TargetTable, Status: "blocked", Reason: t.Error})
+		} else if t.Source != nil {
+			b.put(AssessmentFinding{Kind: "partition", Name: t.SourceTable, Table: t.SourceTable, Target: t.TargetTable, Status: "passed", Reason: "分区定义通过对应迁移方向的只读检查"})
+		}
+	}
+}
+
+func (b *assessmentBuilder) native(p *damengnative.Preflight) {
+	refs := map[string]damengnative.Object{}
+	for _, o := range p.Objects {
+		refs[o.ID] = o
+		if issue, found := p.Blocked[o.ID]; found {
+			b.put(AssessmentFinding{Kind: o.Kind, Name: o.Name, Table: o.Table, Status: "blocked", Reason: issue.Reason})
+			continue
+		}
+		b.put(AssessmentFinding{Kind: o.Kind, Name: o.Name, Table: o.Table, Target: o.Name, Status: "passed", Reason: "原生定义已完成映射与依赖检查"})
+	}
+	for _, x := range p.Issues {
+		o := refs[x.ObjectID]
+		status := "blocked"
+		if x.Severity == "warning" {
+			status = "warning"
+		}
+		b.put(AssessmentFinding{Kind: x.Kind, Name: x.Name, Table: o.Table, Status: status, Reason: x.Reason})
+	}
+	for _, o := range p.Drops {
+		b.put(AssessmentFinding{Kind: "existing", Name: o.Kind + " / " + o.Name, Table: o.Table, Status: "warning", Reason: "目标同名对象在覆盖计划内", Suggestion: "正式迁移前备份该对象及其数据"})
+	}
+	if p.Snapshot != nil {
+		for _, t := range p.Snapshot.Tables {
+			if b.blocked(t.Name) || t.Shadow {
+				continue
+			}
+			for _, c := range t.Columns {
+				if c.Writable {
+					b.column(t.Name, c.Name, c.Name, c.SQLType)
+				}
+			}
+		}
+	}
+}
+
+func AssessMongo(p *MongoPreflight) AssessmentReport {
+	b := assessmentBuilder{}
+	b.Notes = []string{"核对源表结构、字段到文档的映射、源行数和目标集合状态。文档体积、实际字段值及写入权限需在迁移时验证。"}
+	if p.Error != "" {
+		b.add("task", "集合预检", "blocked", p.Error, "请核对连接、写入策略和表筛选条件")
+	}
+	if len(p.Tables) > 0 {
+		b.add("schema", p.Database, "passed", "已连接目标数据库并检查拓扑", "")
+	}
+	for _, t := range p.Tables {
+		if t.Status != "ready" {
+			b.put(AssessmentFinding{Kind: "table", Name: t.Table, Target: t.Collection, Status: "blocked", Reason: t.Error})
+			continue
+		}
+		b.put(AssessmentFinding{Kind: "table", Name: t.Table, Target: t.Collection, Status: "passed", Reason: fmt.Sprintf("映射为 BSON 文档，源表 %d 行", t.SourceRows)})
+		if t.Baseline > 0 {
+			b.put(AssessmentFinding{Kind: "existing", Name: t.Table, Table: t.Table, Status: "warning", Reason: fmt.Sprintf("目标集合已有 %d 条文档", t.Baseline), Suggestion: "核对追加范围与重复键风险"})
+		}
+		for _, reason := range t.Warnings {
+			b.put(AssessmentFinding{Kind: "data", Name: t.Table, Table: t.Table, Status: "warning", Reason: reason})
+		}
+	}
+	b.add("values", "文档值与大小", "unchecked", "未逐行生成或写入 BSON 文档", "请检查大字段、非有限数值和目标集合校验规则")
+	b.add("permission", "目标写入权限", "unchecked", "评估未执行集合写入或替换", "请核对目标库角色和写入策略")
+	return b.finish()
+}
+
+func (b *assessmentBuilder) column(table, col, targetName, mapping string) {
+	b.put(AssessmentFinding{Kind: "column", Name: col, Table: table, Column: col, Target: targetName, Status: "passed", Reason: mapping})
+}
+
+type AssessmentOptions struct {
+	Views             []string
+	ScanSpecialValues bool
+}
+
+func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOptions, progress func(string, int, int)) AssessmentReport {
+	b := assessmentBuilder{scanSpecialValues: options.ScanSpecialValues}
+	b.Notes = []string{"结果仅反映评估时可读取的目录、迁移规则和数据探测。未执行 DDL 或试写。正式迁移将再次自动预检。"}
+	if m.cfg.skipTargetConstraintChecks() {
+		b.Notes = append(b.Notes, "仅迁移指定表时跳过目标已有约束和约束重名比对，执行时由目标数据库应用约束。")
+	}
+	if progress == nil {
+		progress = func(string, int, int) {}
+	}
+	progress("检查基础环境", 0, 0)
+	if !m.assessEnvironment(ctx, &b) {
+		return b.finish()
+	}
+	progress("执行只读预检", 0, 0)
+	result := m.PreviewMigration(ctx, func(p PartitionCheckProgress) { progress("检查表与分区", p.Checked, p.Total) })
+	var plans []source.PGTable
+	switch p := result.(type) {
+	case *PGFamilyPreflight:
+		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		for _, name := range p.order {
+			if t := p.tables[name]; t != nil {
+				plans = append(plans, *t)
+			}
+		}
+	case *PGMySQLPreflight:
+		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		plans = p.tables
+		if p.RowsChecked > 0 {
+			b.Notes = append(b.Notes, fmt.Sprintf("数值映射预检累计检查 %d 行次。", p.RowsChecked))
+		}
+		if p.ScopeNote != "" {
+			b.Notes = append(b.Notes, p.ScopeNote)
+		}
+	case *PGOraclePreflight:
+		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		plans = p.tables
+		if p.RowsChecked > 0 {
+			b.Notes = append(b.Notes, fmt.Sprintf("数值映射预检累计检查 %d 行次。", p.RowsChecked))
+		}
+	case *CrossPreflight:
+		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		for _, obj := range p.Objects {
+			if ctx.Err() != nil {
+				break
+			}
+			if obj.Object.Kind != "table" || b.blocked(obj.Object.Name) {
+				continue
+			}
+			name := obj.Object.Name
+			info, err := m.sourceTableDDLInfo(ctx, name)
+			if err != nil || info == nil {
+				b.put(AssessmentFinding{Kind: "type", Table: name, Name: name, Status: "unchecked", Reason: "未返回源列类型明细"})
+			} else {
+				for _, c := range info.Columns {
+					b.column(name, c.Name, m.targetColumn(name, c.Name), "源类型 "+c.DataType+"，已纳入交叉迁移计划")
+				}
+			}
+			m.assessExisting(ctx, &b, name, nil)
+		}
+	case *damengnative.Preflight:
+		b.native(p)
+	case *PartitionPreflight:
+		b.partitions(p)
+		if p.FatalError == "" {
+			m.assessOrdinaryTables(ctx, &b, p, progress)
+		}
+	}
+	for i, t := range plans {
+		if ctx.Err() != nil {
+			break
+		}
+		name := t.Info.TableName
+		if b.blocked(name) {
+			continue
+		}
+		progress("汇总表与类型映射", i+1, len(plans))
+		b.put(AssessmentFinding{Kind: "table", Name: name, Target: m.objName(name), Status: "passed", Reason: "通过专用迁移计划检查"})
+		for _, c := range t.Info.Columns {
+			typ := c.FormattedType
+			if typ == "" {
+				typ = c.DataType
+			}
+			b.column(name, c.Name, m.targetColumn(name, c.Name), "源类型 "+typ+"，已纳入专用计划")
+		}
+		m.assessExisting(ctx, &b, name, nil)
+		m.assessValues(ctx, &b, &t.Info)
+	}
+	if len(options.Views) > 0 {
+		m.assessViews(ctx, &b, options.Views)
+	} else if !m.isDamengNative() {
+		b.Notes = append(b.Notes, "本次未选择视图。表迁移不会自动纳入未选择的视图。")
+	}
+	if m.cfg.Content != "schema_only" {
+		if options.ScanSpecialValues {
+			b.Notes = append(b.Notes, "额外扫描仅覆盖可评估表的普通日期列及 PG 数值列，按账号可见行探测零日期、无穷值或 NaN。")
+		}
+		b.add("values", "特殊值与实际数据长度", "unchecked", "未对全部字段执行逐值转换或内容比对", "重点核对超长文本、日期边界、浮点特殊值及精度")
+	}
+	if !slices.ContainsFunc(b.Items, func(f AssessmentFinding) bool { return f.Kind == "table" }) &&
+		!slices.ContainsFunc(b.Items, func(f AssessmentFinding) bool { return f.Status == "blocked" }) && !m.isDamengNative() {
+		b.add("task", "迁移范围", "blocked", "所选范围没有匹配的源表", "检查源 Schema、表名及通配符")
+	}
+	return b.finish()
+}
+
+func (m *Migrator) assessEnvironment(ctx context.Context, b *assessmentBuilder) bool {
+	schema := m.cfg.TargetSchema
+	if schema == "" {
+		var err error
+		schema, err = target.ResolveRepairSchema(ctx, m.writer)
+		if err != nil {
+			b.add("schema", "目标 Schema", "blocked", err.Error(), "请指定目标 Schema")
+			return false
+		}
+		m.cfg.TargetSchema = schema
+	}
+	exists, err := m.writer.SchemaExists(ctx, schema)
+	if err != nil || !exists {
+		reason := "目标 Schema 不存在或当前账号不可见"
+		if err != nil {
+			reason = err.Error()
+		}
+		b.add("schema", schema, "blocked", reason, "请检查 Schema 名称及目录读取权限")
+		return false
+	}
+	b.add("schema", schema, "passed", "已确认目标 Schema 存在", "")
+	version := func(name, v string, e error) {
+		if e != nil || v == "" {
+			b.add("version", name, "unchecked", "未能确认版本", "请核对数据库版本和兼容模式")
+			return
+		}
+		b.add("version", name, "passed", v, "")
+	}
+	s, e := source.AssessmentSourceVersion(ctx, m.reader)
+	version("源库版本", s, e)
+	t, e := target.AssessmentTargetVersion(ctx, m.writer)
+	version("目标库版本", t, e)
+	if m.cfg.Content != "data_only" {
+		allowed, e := target.AssessmentCanCreate(ctx, m.writer, schema)
+		switch {
+		case e != nil:
+			b.add("permission", "目标建表权限", "unchecked", e.Error(), "请核对目标账号对该 Schema 的使用和建表权限")
+		case !allowed:
+			b.add("permission", "目标建表权限", "blocked", "缺少 Schema 使用或建表权限", "请为迁移账号配置必要权限")
+			return false
+		default:
+			b.add("permission", "目标建表权限", "passed", "已核对 Schema 使用和建表权限", "")
+		}
+	}
+	if m.cfg.Content != "schema_only" {
+		b.add("permission", "目标写入权限", "unchecked", "未执行写入测试", "请核对目标账号的写入权限")
+	}
+	return true
+}

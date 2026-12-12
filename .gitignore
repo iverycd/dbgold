@@ -19,6 +19,8 @@ docs
 !/docs/pg-family.md
 !/docs/dameng-sqlserver-oracle.md
 !/docs/getting-started.md
+!/docs/analysis-monitoring.md
+!/docs/migration-metrics.md
 !/docs/images/
 /docs/images/*
 !/docs/images/getting-started/

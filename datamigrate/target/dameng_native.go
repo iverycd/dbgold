@@ -641,6 +641,13 @@ func nativeComplexTypeName(sourceOwner, schema, name string) string {
 	return name
 }
 
+// DamengNativePostCommitError indicates a confirmed batch commit followed
+// by failed cleanup. The table copy still fails and needs recovery.
+type DamengNativePostCommitError struct{ Err error }
+
+func (e *DamengNativePostCommitError) Error() string { return e.Err.Error() }
+func (e *DamengNativePostCommitError) Unwrap() error { return e.Err }
+
 func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table damengnative.Table, rows [][]any) (retErr error) {
 	if table.Schema != "" && table.Schema != w.schema {
 		return fmt.Errorf("原生数据写入 schema 与目标不一致")
@@ -742,7 +749,12 @@ func (w *DaMengNativeWriter) CopyDamengNativeBatch(ctx context.Context, table da
 				return
 			}
 		}
-		retErr = errors.Join(retErr, defaults.restore(ctx, retErr == nil))
+		restoreErr := defaults.restore(ctx, retErr == nil)
+		if retErr == nil && restoreErr != nil {
+			retErr = &DamengNativePostCommitError{Err: restoreErr}
+			return
+		}
+		retErr = errors.Join(retErr, restoreErr)
 	}()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {

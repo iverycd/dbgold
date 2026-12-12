@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import vm from 'node:vm'
+import ts from 'typescript'
+import * as Vue from 'vue'
+import { parse } from '@vue/compiler-sfc'
+
+function load(source, context = {}) {
+  const js = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } }).outputText
+  const sandbox = { exports: {}, ...context }
+  vm.runInNewContext(js, sandbox)
+  return sandbox.exports
+}
+const readSource = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+const helpers = load(readSource('utils/assessment.ts'))
+const items = [
+  { kind: 'table', group: '表结构与类型', name: 'One', status: 'blocked' },
+  { kind: 'column', group: '表结构与类型', name: 'Email', table: 'Two', reason: 'varchar', status: 'passed' },
+  { kind: 'values', group: '数据风险', name: '特殊值', suggestion: '检查日期', status: 'unchecked' },
+]
+test('assessment summary reports the full counts and filters by independent risk, kind and text', () => {
+  assert.equal(helpers.groupFindings(items)[0][1].total, 2)
+  assert.equal(helpers.groupFindings(items)[1][1].unchecked, 1)
+  assert.deepEqual(helpers.filterFindings(items, 'passed', 'column', 'tWO'), [items[1]])
+  assert.deepEqual(helpers.filterFindings(items, '', '', '日期'), [items[2]])
+  assert.deepEqual(helpers.filterFindings(items, 'blocked', 'column'), [])
+})
+const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
+function assessmentForm() {
+  const submissions = []
+  const form = load(descriptor.scriptSetup.content +
+    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines };',
+  {
+    defineEmits: () => (_, cfg) => submissions.push(cfg), defineProps: () => ({}),
+    require(id) {
+      if (id === 'vue') return { ...Vue, onMounted() {} }
+      if (id === '@/utils/migrationOptions') return load(readSource('utils/migrationOptions.ts'))
+      if (id === '@/utils/connectionDatabase') return load(readSource('utils/connectionDatabase.ts'))
+      if (id === '@/utils/assessment') return helpers
+      if (id === '@/api/connections') return {
+        listConnectionDatabases: async () => ({ data: ['public'] }),
+        listConnectionSchemas: async () => ({ data: ['public'] }),
+      }
+      return {}
+    },
+  })
+  form.connections.value = [
+    { id: 1, db_type: 'postgres', database: 'src' },
+    { id: 2, db_type: 'postgres', database: 'dst' },
+    { id: 3, db_type: 'mongodb', database: 'dest' },
+    { id: 4, db_type: 'dameng', database: 'dm' },
+  ]
+  form.pairs.value = [
+    { source: 'postgres', target: 'postgres', supports_triggers: true, supports_routines: true },
+    { source: 'postgres', target: 'mongodb' },
+    { source: 'dameng', target: 'dameng', supports_triggers: true },
+  ]
+  return { form, submissions }
+}
+const flush = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
+
+test('assessment follows currently registered pairs, content and MongoDB write policy', async () => {
+  const { form, submissions } = assessmentForm()
+  form.ids.src = 1
+  await flush()
+  assert.equal(form.options.value.dst.some(c => c.id === 4), false)
+  form.ids.dst = 2
+  await flush()
+  assert.equal(form.triggers.value, true)
+  assert.equal(form.routines.value, true)
+  form.overwrite.value = true
+  form.content.value = 'data_only'
+  form.mode.value = 'include'
+  await flush()
+  form.submit()
+  assert.equal(submissions.length, 0)
+  form.filter.value = 'order_*'
+  form.submit()
+  assert.equal(submissions[0].migrate_triggers, false)
+  assert.equal(submissions[0].migrate_routines, false)
+  assert.equal(submissions[0].overwrite_existing, false)
+  form.ids.dst = 3
+  await flush()
+  form.writeMode.value = 'append'
+  form.submit()
+  assert.equal(submissions[1].mongo_write_mode, 'append')
+  assert.equal(submissions[1].target_schema, '')
+  assert.equal(submissions[1].lower_case_names, false)
+  assert.equal(submissions[1].migrate_content, 'both')
+  form.ids.src = 4
+  await flush()
+  form.ids.dst = 4
+  await flush()
+  form.submit()
+  assert.equal(submissions[2].migrate_mode, 'all')
+  assert.equal(submissions[2].table_filter, '')
+  assert.equal(submissions[2].migrate_triggers, true)
+})

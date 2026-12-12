@@ -260,6 +260,7 @@ func (m *Migrator) copyPGXuguTable(ctx context.Context, table string) error {
 		if err := m.writer.CopyData(ctx, t.TargetTable, mapped, types, rows); err != nil {
 			return fmt.Errorf("表 %s 已提交 %d 行，第 %d 批写入失败: %w", table, t.committed, batch, err)
 		}
+		MetricsFromContext(ctx).committed(rows)
 		t.committed += int64(len(rows))
 		return nil
 	})

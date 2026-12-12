@@ -84,6 +84,12 @@
       <a-tab-pane key="incremental" title="增量迁移">
         <IncrementalHistoryPanel :active="activeTab === 'incremental'" />
       </a-tab-pane>
+      <a-tab-pane key="data-compare" title="数据比对">
+        <AnalysisHistoryPanel v-if="activeTab === 'data-compare'" kind="data-compare" />
+      </a-tab-pane>
+      <a-tab-pane key="assessment" title="兼容性评估">
+        <AnalysisHistoryPanel v-if="activeTab === 'assessment'" kind="assessment" />
+      </a-tab-pane>
     </a-tabs>
   </div>
 </template>
@@ -92,6 +98,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
+import AnalysisHistoryPanel from './AnalysisHistoryPanel.vue'
 import IncrementalHistoryPanel from './IncrementalHistoryPanel.vue'
 import MigrationRouteCell, { type MigrationRouteEndpoint } from '@/components/MigrationRouteCell.vue'
 import TaskListToolbar, { type TaskStatusOption } from '@/components/TaskListToolbar.vue'
@@ -103,7 +110,10 @@ type DataOrigin = 'all' | 'single' | 'batch'
 
 const route = useRoute()
 const router = useRouter()
-const activeTab = ref(route.query.tab === 'incremental' ? 'incremental' : 'data')
+function normalizeTab(value: unknown) {
+  return typeof value === 'string' && ['incremental', 'data-compare', 'assessment'].includes(value) ? value : 'data'
+}
+const activeTab = ref(normalizeTab(route.query.tab))
 const dataJobs = ref<DataMigrationJob[]>([])
 const dataJobsLoading = ref(false)
 const dataTotal = ref(0)
@@ -225,8 +235,8 @@ async function loadDataJobs(silent = false) {
 }
 
 function handleTabChange(key: string | number) {
-  const tab = String(key) === 'incremental' ? 'incremental' : 'data'
-  void router.replace({ path: '/history', query: tab === 'incremental' ? { tab: 'incremental' } : {} })
+  const tab = normalizeTab(key)
+  void router.replace({ path: '/history', query: tab === 'data' ? {} : { tab } })
 }
 
 function handleDataPageChange(page: number) {
@@ -325,7 +335,7 @@ watch([dataKeyword, dataStatus, dataOrigin, dataPage, dataPageSize], () => {
 })
 
 watch(() => route.query, () => {
-  const nextTab = route.query.tab === 'incremental' ? 'incremental' : 'data'
+  const nextTab = normalizeTab(route.query.tab)
   if (activeTab.value !== nextTab) activeTab.value = nextTab
   if (nextTab !== 'data') return
   const nextKeyword = queryString(route.query.q)

@@ -86,6 +86,7 @@ func (m *Migrator) copyNativeMySQLTable(task context.Context, table string) (com
 				fail(n, "写入", err)
 				return
 			}
+			MetricsFromContext(ctx).committed(rows)
 			saved.Add(int64(len(rows)))
 			m.log.Dataf("迁移 %s: 第 %d 批 (%d 行) ... OK", table, n, len(rows))
 		})

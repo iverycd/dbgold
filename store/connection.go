@@ -14,19 +14,19 @@ var (
 )
 
 // Keep GORM's slow-query and error diagnostics, but never interpolate a
-// connection password into the logged INSERT or UPDATE statement.
-type connectionWriteLogger struct{ logger.Interface }
+// connection password or report sample into the logged INSERT or UPDATE statement.
+type sensitiveWriteLogger struct{ logger.Interface }
 
-func (connectionWriteLogger) ParamsFilter(_ context.Context, query string, _ ...any) (string, []any) {
+func (sensitiveWriteLogger) ParamsFilter(_ context.Context, query string, _ ...any) (string, []any) {
 	return query, nil
 }
 
-func connectionWrite(db *gorm.DB) *gorm.DB {
-	return db.Session(&gorm.Session{Logger: connectionWriteLogger{db.Logger}})
+func sensitiveWrite(db *gorm.DB) *gorm.DB {
+	return db.Session(&gorm.Session{Logger: sensitiveWriteLogger{db.Logger}})
 }
 
 func CreateConnection(c *Connection) error {
-	return connectionWrite(DB).Create(c).Error
+	return sensitiveWrite(DB).Create(c).Error
 }
 
 func ListConnections(ownerID uint, isAdmin bool) ([]Connection, error) {
@@ -94,7 +94,7 @@ func UpdateConnection(id uint, updates map[string]any) error {
 				return err
 			}
 		}
-		return connectionWrite(tx).Model(&Connection{}).Where("id = ?", id).Updates(updates).Error
+		return sensitiveWrite(tx).Model(&Connection{}).Where("id = ?", id).Updates(updates).Error
 	})
 }
 

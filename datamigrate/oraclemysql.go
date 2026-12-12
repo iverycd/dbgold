@@ -642,6 +642,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 	})
 	m.freezeDataValidation(ctx, validationTables)
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(validationTables))
 	for i := range s.dependencies {
 		if err := m.executeOracleMySQLDependency(ctx, target, i, false); err != nil {
 			report.Constraints.Total++
@@ -704,6 +705,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 		m.markOracleMySQLUnrestored()
 		return
 	}
+	MetricsFromContext(ctx).SetStage("objects")
 	m.log.Info("=== Phase 3: 创建主键、索引和外键 ===")
 	m.createPostDDL(ctx, &report, tables, all, createdTables)
 	if ctx.Err() != nil {
@@ -716,6 +718,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 
 func (m *Migrator) copyOracleMySQLTables(ctx context.Context, tables []string, report *MigrationReport) {
 	s := m.oracleMySQL
+	planCopyMetrics(ctx, tables, func(t string) bool { return s.postEligible[t] })
 	parallel := max(1, m.cfg.MaxParallel)
 	if m.cfg.PageSize <= 0 {
 		m.cfg.PageSize = 2000
@@ -750,6 +753,7 @@ func (m *Migrator) copyOracleMySQLTables(ctx context.Context, tables []string, r
 		}(table)
 	}
 	wg.Wait()
+	MetricsFromContext(ctx).SetStage("validation")
 	for _, table := range tables {
 		if !s.postEligible[table] {
 			continue

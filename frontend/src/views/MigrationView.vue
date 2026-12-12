@@ -13,7 +13,8 @@
         </header>
       </template>
       <a-tab-pane key="data-migrate" title="单次迁移">
-        <a-form :model="dataMigrate" layout="vertical" class="migration-form">
+        <a-alert v-if="assessmentLoading">正在核对评估配置及连接范围…</a-alert>
+        <a-form :model="dataMigrate" :disabled="assessmentLoading" layout="vertical" class="migration-form">
           <!-- 源库 / 目标库选择 -->
           <div class="migration-connections migration-connections-compact">
             <div class="migration-connection-side">
@@ -1166,6 +1167,7 @@ import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
 import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { createConnectionDatabaseEditors, CONNECTION_DATABASE_EDITORS_KEY } from '@/composables/connectionDatabaseEditors'
 import { isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
+import type { AssessmentConfig, AssessmentReport } from '@/api/assessment'
 import { listConnections, listConnectionDatabases, listConnectionSchemas, listConnectionViews, type Connection } from '@/api/connections'
 import { downloadRoutines } from '@/api/schema'
 import {
@@ -1438,7 +1440,9 @@ watch([() => dataMigrate.dstConnId, isPGFamilyData, isMySQLNative], ([newId, fam
   dataMigrate.charInLength = dst?.db_type === 'dameng' || dst?.db_type === 'oracle'
 })
 
+const assessmentLoading = ref(false)
 const canStartMigration = computed(() =>
+  !assessmentLoading.value &&
   dataMigrate.srcConnId !== undefined &&
   dataMigrate.dstConnId !== undefined &&
   dataMigrate.srcDatabase !== '' &&
@@ -1649,6 +1653,66 @@ onBeforeRouteLeave(() => {
   })
 })
 
+// Restore inputs only, never task state, planner output or prior approvals.
+async function applyAssessment(id: string) {
+  assessmentLoading.value = true
+  try {
+    const { getAnalysisJob } = await import('@/api/analysis')
+    const { data: job } = await getAnalysisJob<AssessmentReport, AssessmentConfig>('assessment', id)
+    if (job.kind !== 'assessment' || job.status !== 'done' || !job.config) throw new Error()
+    const cfg = job.config
+    const src = connections.value.find(c => c.id === cfg.src_conn_id)
+    const dst = connections.value.find(c => c.id === cfg.dst_conn_id)
+    if (!src || !dst || src.db_type !== job.source_type || dst.db_type !== job.target_type ||
+      src.database !== cfg.source_catalog || dst.database !== cfg.target_catalog ||
+      !supportedPairs.value.some(p => p.source === src.db_type && p.target === dst.db_type)) throw new Error()
+    dataMigrate.srcConnId = src.id
+    dataMigrate.dstConnId = dst.id
+    const loaded = await Promise.all([loadSchemas('data', 'source', src.id), loadSchemas('data', 'target', dst.id)])
+    if (!loaded.every(Boolean) || selectedSrc.value?.id !== src.id || selectedDst.value?.id !== dst.id ||
+      (sourceUsesSchema(src) ? !dataMigrate.srcDatabases.includes(cfg.src_database) : src.database !== cfg.src_database) ||
+      (dst.db_type === 'mysql' ? dst.database !== cfg.target_schema :
+        dst.db_type !== 'mongodb' && !dataMigrate.dstSchemas.includes(cfg.target_schema))) throw new Error()
+    Object.assign(dataMigrate, {
+      srcDatabase: cfg.src_database, dstSchema: cfg.target_schema, content: cfg.migrate_content,
+      mode: cfg.migrate_mode, filter: cfg.table_filter,
+    })
+    checkPairSupport()
+    // Let connection and content defaults run before restoring explicit choices.
+    await nextTick()
+    Object.assign(dataMigrate, {
+      lowerCaseNames: cfg.lower_case_names, useNvarchar2: cfg.use_nvarchar2, charInLength: cfg.char_in_length,
+      distributed: cfg.distributed, changeOwner: !!cfg.change_owner,
+      migrateTriggers: !!cfg.migrate_triggers, migrateRoutines: !!cfg.migrate_routines,
+      overwriteExisting: cfg.overwrite_existing, mongoWriteMode: cfg.mongo_write_mode || 'protect',
+    })
+    if (cfg.view_names?.length) {
+      Object.assign(viewMigrate, {
+        srcConnId: src.id, dstConnId: dst.id, srcDatabase: cfg.src_database, dstSchema: cfg.target_schema,
+        srcDatabases: [...dataMigrate.srcDatabases], dstSchemas: [...dataMigrate.dstSchemas],
+      })
+      vmCheckPairSupport()
+      await nextTick()
+      viewMigrate.lowerCaseNames = cfg.lower_case_names
+      viewMigrate.changeOwner = !!cfg.change_owner
+      await vmLoadViews()
+      if (cfg.view_names.every(name => viewMigrate.views.includes(name))) {
+        viewMigrate.selected = [...cfg.view_names]
+        Message.success('所选视图已带入视图迁移，请单独确认并提交')
+      } else {
+        Message.warning('视图清单已变化，请在视图迁移中重新选择')
+      }
+    }
+    Message.success('已带入评估设置，请核对迁移范围和覆盖策略。启动后将重新预检。')
+  } catch {
+    dataMigrate.srcConnId = undefined
+    dataMigrate.dstConnId = undefined
+    Message.error('无法带入评估设置，请核对任务权限、连接和 Schema 是否已变化')
+  } finally {
+    assessmentLoading.value = false
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   const [connsRes, pairsRes] = await Promise.all([
@@ -1657,6 +1721,10 @@ onMounted(async () => {
   ])
   connections.value = connsRes.data
   supportedPairs.value = pairsRes.data
+  if (typeof route.query.assessment === 'string' && route.query.assessment) {
+    await applyAssessment(route.query.assessment)
+    return
+  }
 
   // 从工单「一键迁移」跳转而来时，按 query 预选源/目标连接并触发与手动选择一致的联动。
   const srcQ = Number(route.query.src)

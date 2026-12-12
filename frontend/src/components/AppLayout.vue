@@ -12,21 +12,33 @@
         class="nav-menu"
         @menu-item-click="navigate"
       >
+        <a-menu-item key="/dashboard">
+          <template #icon><icon-dashboard /></template>
+          实时监控
+        </a-menu-item>
         <a-menu-item key="/connections">
           <template #icon><icon-link /></template>
           连接管理
+        </a-menu-item>
+        <a-menu-item key="/assessment">
+          <template #icon><icon-check-circle /></template>
+          兼容性评估
         </a-menu-item>
         <a-menu-item key="/migration">
           <template #icon><icon-thunderbolt /></template>
           迁移生成
         </a-menu-item>
+        <a-menu-item key="/batch-migration">
+          <template #icon><icon-import /></template>
+          批量迁移
+        </a-menu-item>
         <a-menu-item key="/schema-compare">
           <template #icon><icon-branch /></template>
           结构比对
         </a-menu-item>
-        <a-menu-item key="/batch-migration">
-          <template #icon><icon-import /></template>
-          批量迁移
+        <a-menu-item key="/data-compare">
+          <template #icon><icon-swap /></template>
+          数据比对
         </a-menu-item>
         <a-menu-item key="/history">
           <template #icon><icon-history /></template>
@@ -132,6 +144,9 @@ const buildTimeLocal = computed(() => {
 })
 
 const PAGE_TITLES: Record<string, string> = {
+  '/dashboard': '实时监控',
+  '/data-compare': '数据比对',
+  '/assessment': '兼容性评估',
   '/connections': '连接管理',
   '/query': '查询中心',
   '/migration': '迁移生成',
@@ -143,11 +158,11 @@ const PAGE_TITLES: Record<string, string> = {
   '/login-history': '登录历史',
 }
 
-const currentRoute = computed(() => route.path.startsWith('/history/') ? '/history' : route.path)
+const currentRoute = computed(() => '/' + route.path.split('/')[1])
 const pageTitle = computed(() => {
   if (route.path.startsWith('/history/incremental/')) return '增量迁移详情'
   if (route.path.startsWith('/history/data/')) return '单次迁移详情'
-  return PAGE_TITLES[route.path] ?? 'DBGold'
+  return PAGE_TITLES[currentRoute.value] ?? 'DBGold'
 })
 const userInitial = computed(() => auth.user?.username?.[0]?.toUpperCase() ?? 'U')
 

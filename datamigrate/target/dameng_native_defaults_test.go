@@ -84,12 +84,31 @@ func TestNativeCopyRequiresConfirmedSessionRollbackBeforeRestoringDDL(t *testing
 			}
 			err := w.CopyDamengNativeBatch(context.Background(), nativeDefaultTable(), [][]any{{int64(10)}})
 			require.Error(t, err)
+			var postCommit *DamengNativePostCommitError
+			require.False(t, errors.As(err, &postCommit))
 			if failure == "session_rollback_failed" {
 				require.ErrorContains(t, err, "默认值需随整表补迁恢复")
 			}
 			require.NoError(t, m.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestNativeCopyIdentifiesDefaultFailureAfterConfirmedCommit(t *testing.T) {
+	w, m := mockNativeDM(t)
+	expectCopyDefaultState(m, copyDefaultDDL, `"MixedOwner"."Seq".NEXTVAL`)
+	m.ExpectExec(`ALTER TABLE .* DROP DEFAULT`).WillReturnResult(sqlmock.NewResult(0, 0))
+	m.ExpectBegin()
+	m.ExpectPrepare(regexp.QuoteMeta(`INSERT INTO "MixedOwner"."T" ("V") VALUES (?)`)).ExpectExec().WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectCommit()
+	failure := errors.New("session lost after commit")
+	m.ExpectExec(`SET SCHEMA`).WillReturnError(failure)
+	m.ExpectClose()
+	err := w.CopyDamengNativeBatch(t.Context(), nativeDefaultTable(), [][]any{{int64(10)}})
+	var postCommit *DamengNativePostCommitError
+	require.ErrorAs(t, err, &postCommit)
+	require.ErrorIs(t, err, failure)
+	require.NoError(t, m.ExpectationsWereMet())
 }
 
 func TestNativeCopyRejectsChangedDefaultBeforeWrites(t *testing.T) {

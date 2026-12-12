@@ -74,12 +74,13 @@ type MongoTableResult struct {
 // The live, typed mapping and target identity are never accepted from clients.
 type mongoTablePlan struct {
 	*MongoTableResult
-	targetID string
-	meta     validation.Table
-	mapping  *mongoMapping
-	spec     *source.PartitionSpec
-	leaves   []mongoLeaf
-	cause    error
+	stagedBytes int64
+	targetID    string
+	meta        validation.Table
+	mapping     *mongoMapping
+	spec        *source.PartitionSpec
+	leaves      []mongoLeaf
+	cause       error
 }
 type mongoLeaf struct {
 	location validation.PartitionLocation
@@ -135,14 +136,18 @@ func (m *mongoRun) prepare(ctx context.Context) {
 		return
 	}
 	ready := 0
+	var totalRows int64
 	for _, plan := range m.plans {
 		if plan.Status == "ready" {
 			ready++
+			totalRows += plan.SourceRows
 		}
 	}
 	p.Ready = ready == len(p.Tables) && ready > 0
 	m.log.Infof("MongoDB 预检完成，可迁移 %d 张表，阻止 %d 张表", ready, len(p.Tables)-ready)
-	if ready == 0 {
+	if ready > 0 {
+		MetricsFromContext(ctx).planWithRows("data", ready, totalRows)
+	} else {
 		p.Error = "全部源表被预检阻止"
 		if len(p.Tables) == 0 {
 			p.Error = "所选范围没有匹配的源表"

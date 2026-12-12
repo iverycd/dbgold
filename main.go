@@ -231,6 +231,8 @@ func runServerWithReady(ctx context.Context, cfg *config.Config, onReady func())
 		return err
 	}
 
+	stopDashboard := handler.StartDashboard()
+	defer stopDashboard()
 	server := &http.Server{
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,

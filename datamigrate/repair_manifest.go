@@ -1010,6 +1010,7 @@ func (m *Migrator) captureRepairCall(ctx context.Context, o repair.Object, ss []
 	return err
 }
 func (m *Migrator) repairTable(ctx context.Context, t string, ss []dialect.Statement) error {
+	defer MetricsFromContext(ctx).table(t)()
 	if err := m.recheckPartitionSource(ctx, t); err != nil {
 		return err
 	}

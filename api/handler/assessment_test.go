@@ -1,0 +1,115 @@
+package handler
+
+import (
+	"encoding/json"
+	"testing"
+
+	"dbgold/datamigrate"
+	"dbgold/store"
+	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
+)
+
+func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
+	require.GreaterOrEqual(t, len(supportedPairs), 145)
+	for _, pair := range supportedPairs {
+		t.Run(pair.Source+"-"+pair.Target, func(t *testing.T) {
+			src := &store.Connection{DBType: pair.Source, Host: "127.0.0.1", Port: 3306, Database: "src"}
+			dst := &store.Connection{DBType: pair.Target, Host: "127.0.0.1", Port: 27017, Database: "dst"}
+			cfg := assessmentConfig{SrcConnID: 1, DstConnID: 2, SrcDatabase: "src", TargetSchema: "dst", MigrateMode: "all", MigrateContent: "both"}
+			if pair.Target == "mongodb" {
+				cfg.TargetSchema = ""
+			}
+			_, err := cfg.migrationPreview(src, dst)
+			require.NoError(t, err)
+			data, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			var next assessmentConfig
+			require.NoError(t, json.Unmarshal(data, &next))
+			_, err = next.migrationPreview(src, dst)
+			require.NoError(t, err)
+			require.Equal(t, cfg, next)
+		})
+	}
+}
+
+func TestAssessmentConfigAndRecheckAreOwnerScoped(t *testing.T) {
+	migrationHandlerTestDB(t)
+	for _, c := range []store.Connection{
+		{ID: 1, OwnerID: 12, Name: "source", DBType: "mysql", Database: "src", Password: "secret123"},
+		{ID: 2, OwnerID: 12, Name: "dest", DBType: "postgres", Database: "dst", Password: "secret456"},
+		{ID: 3, OwnerID: 15, Name: "foreign", DBType: "postgres", Database: "dst"},
+	} {
+		require.NoError(t, store.CreateConnection(&c))
+	}
+	cfg := assessmentConfig{SrcConnID: 1, DstConnID: 2, SrcDatabase: "src", TargetSchema: "public", MigrateMode: "include", TableFilter: "sales_*", MigrateContent: "both", ViewNames: []string{"v_sales"}}
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	work, err := prepareAssessment(raw, 12, false, nil)
+	require.NoError(t, err)
+	require.NotNil(t, work.Run)
+	saved, err := json.Marshal(work.Config)
+	require.NoError(t, err)
+	require.NotContains(t, string(saved), "secret")
+	parent := &store.AnalysisJob{ConfigJSON: string(saved)}
+	_, err = prepareAssessment(nil, 15, false, parent)
+	require.ErrorContains(t, err, "源库")
+	recheck, err := prepareAssessment(nil, 12, false, parent)
+	require.NoError(t, err)
+	require.Equal(t, work.Config, recheck.Config)
+	cfg.DstConnID = 3
+	raw, err = json.Marshal(cfg)
+	require.NoError(t, err)
+	_, err = prepareAssessment(raw, 12, false, nil)
+	require.ErrorContains(t, err, "目标库")
+	_, err = prepareAssessment(raw, 12, true, nil)
+	require.NoError(t, err)
+	require.NoError(t, store.DB.Model(&store.Connection{}).Where("id = ?", 1).Update("database", "renamed").Error)
+	_, err = prepareAssessment(nil, 12, false, parent)
+	require.ErrorContains(t, err, "数据库已变化")
+}
+
+func TestAssessmentRejectsUnsafeOrAmbiguousScope(t *testing.T) {
+	src, dst := &store.Connection{DBType: "mysql", Database: "src"}, &store.Connection{DBType: "postgres", Database: "dst"}
+	for _, tc := range []struct{ mode, filter string }{
+		{"all", "foo"}, {"include", ""}, {"include", "ab, "}, {"exclude", "["}, {"invalid", "*"},
+	} {
+		cfg := assessmentConfig{SrcDatabase: "src", TargetSchema: "public", MigrateMode: tc.mode, TableFilter: tc.filter}
+		_, err := cfg.migrationPreview(src, dst)
+		require.Error(t, err)
+	}
+	_, err := prepareAssessment(json.RawMessage(`{"src_conn_id":1,"dst_conn_id":2,"password":"secret"}`), 12, false, nil)
+	require.ErrorContains(t, err, "配置无效")
+}
+
+func TestAssessmentExcelIncludesAllAndRiskOnly(t *testing.T) {
+	report := datamigrate.AssessmentReport{
+		Items: []datamigrate.AssessmentFinding{
+			{Kind: "column", Name: "id", Status: "passed", Reason: "已映射"},
+			{Kind: "table", Name: "=1+1", Status: "blocked", Reason: "目标表不存在", Suggestion: "核对名称"},
+			{Kind: "permission", Name: "写入权限", Status: "unchecked", Reason: "未试写"},
+		},
+		Notes: []string{"未执行目标 DDL"},
+	}
+	data, err := json.Marshal(report)
+	require.NoError(t, err)
+	f, err := assessmentExcel(&store.AnalysisJob{ConfigJSON: `{"migrate_mode":"all","migrate_content":"both"}`, ReportJSON: string(data), JobID: "check-1"})
+	require.NoError(t, err)
+	defer f.Close()
+	buf, err := f.WriteToBuffer()
+	require.NoError(t, err)
+	xlsx, err := excelize.OpenReader(buf)
+	require.NoError(t, err)
+	defer xlsx.Close()
+	all, err := xlsx.GetRows("全部检查")
+	require.NoError(t, err)
+	require.Len(t, all, 4)
+	risks, err := xlsx.GetRows("风险清单")
+	require.NoError(t, err)
+	require.Len(t, risks, 3)
+	require.Equal(t, "=1+1", risks[1][2])
+	require.Equal(t, "未检查", risks[2][6])
+	formula, err := xlsx.GetCellFormula("风险清单", "C2")
+	require.NoError(t, err)
+	require.Empty(t, formula)
+}

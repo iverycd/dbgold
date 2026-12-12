@@ -527,6 +527,8 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 		}
 	}
 	m.logPreparationComplete(ctx)
+	metrics := MetricsFromContext(ctx)
+	metrics.SetStage("schema")
 	m.log.Info("=== 达梦原生迁移：覆盖与基础对象 ===")
 	for _, drop := range p.Drops {
 		if nativeDropBlocked(p, drop, states) {
@@ -554,6 +556,7 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 	}
 	m.syncNativeBlockedTables(p, states)
 	m.log.Info("=== 达梦原生迁移：复制原始数据 ===")
+	planCopyMetrics(ctx, p.Snapshot.Tables, func(t damengnative.Table) bool { return states[t.ObjectID] == nil })
 	type result struct {
 		table damengnative.Table
 		rows  int64
@@ -573,6 +576,7 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 		if states[t.ObjectID] != nil {
 			continue
 		}
+		metrics.knownTableRows(t.Rows)
 		wg.Add(1)
 		go func(t damengnative.Table) {
 			defer wg.Done()
@@ -583,12 +587,14 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 				results <- result{table: t, err: ctx.Err()}
 				return
 			}
+			defer metrics.table(nativeSourceTable(t))()
 			n, e := copyDamengNativeTable(ctx, r, w, t, p.Target.Schema, m.cfg.PageSize, nil)
 			m.stopMigrationTask(ctx, e)
 			results <- result{table: t, rows: n, err: e}
 		}(t)
 	}
 	wg.Wait()
+	metrics.SetStage("validation")
 	close(results)
 	for res := range results {
 		t := res.table
@@ -634,6 +640,7 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 		m.collectNativeResults(&report, p, states)
 		return report
 	}
+	metrics.SetStage("objects")
 	m.log.Info("=== 达梦原生迁移：依赖对象与原始状态 ===")
 	for _, phase := range []string{"after_data", "restore"} {
 		if err := m.executeNativePhase(ctx, w, p.Objects, phase, states); err != nil {
@@ -904,7 +911,8 @@ func copyDamengNativeTableWithTypes(ctx context.Context, r damengnative.Reader, 
 	if pageSize <= 0 || pageSize > 2000 {
 		pageSize = 1000
 	}
-	var count int64
+	metrics := MetricsFromContext(ctx)
+	var count, payload int64
 	bytes := 0
 	batch := make([][]any, 0, pageSize)
 	flush := func() error {
@@ -914,12 +922,19 @@ func copyDamengNativeTableWithTypes(ctx context.Context, r damengnative.Reader, 
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		if e := w.CopyDamengNativeBatch(ctx, targetTable, batch); e != nil {
-			return e
+		writeErr := w.CopyDamengNativeBatch(ctx, targetTable, batch)
+		if writeErr != nil {
+			var postCommit *target.DamengNativePostCommitError
+			if errors.As(writeErr, &postCommit) {
+				metrics.add(int64(len(batch)), payload)
+			}
+			return writeErr
 		}
+		metrics.add(int64(len(batch)), payload)
 		count += int64(len(batch))
 		batch = nil
 		bytes = 0
+		payload = 0
 		if progress != nil {
 			return progress(count)
 		}
@@ -934,12 +949,18 @@ func copyDamengNativeTableWithTypes(ctx context.Context, r damengnative.Reader, 
 			return count, e
 		}
 		size := 0
-		for _, v := range row {
+		var rowBytes int64
+		for i, v := range row {
 			n, e := target.DamengNativeValueSize(v)
 			if e != nil {
 				return count, e
 			}
 			size += n
+			// Reuse the existing size for driver objects (including LOBs).
+			// The trailing ROWID is used only to populate an internal map.
+			if metrics != nil && (!t.CaptureRowID || i < len(row)-1) {
+				rowBytes += estimateValueBytes(v, int64(n))
+			}
 		}
 		if len(batch) > 0 && (len(batch) >= pageSize || bytes+size > 8*1024*1024) {
 			if err = flush(); err != nil {
@@ -948,6 +969,7 @@ func copyDamengNativeTableWithTypes(ctx context.Context, r damengnative.Reader, 
 		}
 		batch = append(batch, row)
 		bytes += size
+		payload += rowBytes
 	}
 	if err = scan.Err(); err != nil {
 		return count, err

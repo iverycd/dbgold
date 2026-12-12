@@ -370,6 +370,8 @@ func (m *Migrator) stripViewSchemas(def string) string {
 
 // Run 执行完整的三阶段迁移，返回 MigrationReport；结束时不关闭 job.LogCh（由调用方关闭）
 func (m *Migrator) Run(ctx context.Context) MigrationReport {
+	metrics := MetricsFromContext(ctx)
+	metrics.SetStage("preflight")
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
 	m.resetViewMigrationState()
@@ -460,6 +462,7 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	report.SpatialCapabilities = m.mysqlPGSpatial.capabilities
 	m.finishPartitions(ctx, &report)
 	if dataValidation != nil {
+		metrics.SetStage("validation")
 		report.DataValidation = dataValidation
 		m.validateDataContent(ctx, &report)
 		m.validatePartitionContent(ctx, &report)
@@ -479,6 +482,7 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 		m.finishRepair(ctx, &report)
 	}
 	m.finishOracleMySQLAuto(&report)
+	metrics.finishCounts(report.RowCounts)
 	return report
 }
 
@@ -777,6 +781,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		m.log.Infof("开始对象迁移任务,共 %d 张表,对象类型: %s", len(tables), strings.Join(m.cfg.Objects, ", "))
 		report.Tables.Total = len(tables)
 		m.logPreparationComplete(ctx)
+		MetricsFromContext(ctx).SetStage("objects")
 		m.log.Info("=== 创建所选对象 ===")
 		m.createPostDDL(ctx, &report, tables, allTables, nil)
 		m.createMySQLPGTriggers(ctx, &report)
@@ -865,6 +870,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(preparedDDL))
 	if skipSchema {
 		m.log.Info("=== Phase 1: 跳过创建表结构（仅迁移数据行模式）===")
 	} else {
@@ -943,6 +949,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		m.log.Info("=== Phase 2: 跳过迁移数据（仅创建表结构模式）===")
 	} else {
 		m.log.Info("=== Phase 2: 迁移数据 ===")
+		planCopyMetrics(ctx, tables, func(name string) bool { return !tablesFailed[name] })
 		if m.observeDataCopy != nil {
 			m.observeDataCopy("", true)
 		}
@@ -1044,6 +1051,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 			m.calibrateOracleDameng(ctx, &report, tables)
 		}
 	} else {
+		MetricsFromContext(ctx).SetStage("objects")
 		m.log.Info("=== Phase 3: 创建序列、索引、外键、视图 ===")
 		m.createPostDDL(ctx, &report, tables, allTables, completed)
 	}
@@ -1055,6 +1063,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 	if skipData {
 		m.log.Info("=== Phase 4: 跳过行数对比（未迁移数据）===")
 	} else {
+		MetricsFromContext(ctx).SetStage("validation")
 		m.log.Info("=== Phase 4: 行数对比 ===")
 		var successTables []string
 		for _, table := range tables {
@@ -1228,6 +1237,7 @@ func (m *Migrator) buildCreateTableDDL(ctx context.Context, table string) ([]dia
 
 // migrateTableData retains the failing operation when a pre-copy check fails.
 func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
+	defer MetricsFromContext(ctx).table(table)()
 	if m.hasPartitionPlan(table) {
 		return m.migratePartitionData(ctx, table)
 	}
@@ -1288,6 +1298,7 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 		m.log.Errorf("获取行数失败 [%s]: %v", table, err)
 		return dataCheckError{rowCountError, countReadError(err, nil)}
 	}
+	MetricsFromContext(ctx).knownTableRows(totalRows)
 	return m.migrateTableDataParallel(ctx, table, pks, totalRows)
 }
 
@@ -1297,6 +1308,14 @@ func (m *Migrator) hasPartitionPlan(table string) bool {
 
 // Partition copies have their own writer call in migratePartitionData.
 func (m *Migrator) copyTableBatch(ctx context.Context, table string, cols, types []string, rows [][]interface{}) error {
+	if err := m.writeTableBatch(ctx, table, cols, types, rows); err != nil {
+		return err
+	}
+	MetricsFromContext(ctx).committed(rows)
+	return nil
+}
+
+func (m *Migrator) writeTableBatch(ctx context.Context, table string, cols, types []string, rows [][]interface{}) error {
 	strategy := m.cfg.DamengWriteStrategy
 	if strategy == "" || strategy == "row" || m.cfg.MigrationPurpose == "cdc" || !m.isMySQLDameng() {
 		return m.writer.CopyData(ctx, table, cols, types, rows)

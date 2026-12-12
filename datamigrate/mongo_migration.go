@@ -29,6 +29,8 @@ func MongoStartupFailure(database, mode, message string) MigrationReport {
 }
 
 func (m *mongoRun) run(ctx context.Context) MigrationReport {
+	metrics := MetricsFromContext(ctx)
+	metrics.SetStage("preflight")
 	m.prepare(ctx)
 	if m.preflight.Error == "" {
 		queue := make(chan *mongoTablePlan)
@@ -41,7 +43,9 @@ func (m *mongoRun) run(ctx context.Context) MigrationReport {
 					}
 					t.Status = "running"
 					w := len(t.Warnings)
+					finish := metrics.table(t.Table)
 					t.cause = m.copyTable(ctx, t)
+					finish()
 					for _, msg := range t.Warnings[w:] {
 						m.log.Warnf("%s: %s", t.Table, msg)
 					}
@@ -210,7 +214,13 @@ func (m *mongoRun) copyTable(ctx context.Context, t *mongoTablePlan) (err error)
 		return dataCheckError{verificationError, err}
 	}
 	if overwrite {
-		return t.publish(ctx, m.dst, id, t.targetID)
+		if err := t.publish(ctx, m.dst, id, t.targetID); err != nil {
+			return err
+		}
+		// Acknowledgements from the staging collection count only once
+		// its UUID has been published, including a verified lost reply.
+		MetricsFromContext(ctx).add(t.Committed, t.stagedBytes)
+		return nil
 	}
 	return checkMongoIdentity(ctx, m.dst, name, id)
 }
@@ -258,6 +268,18 @@ func (m *mongoRun) copyLeaf(ctx context.Context, t *mongoTablePlan, leaf mongoLe
 		*batch++
 		n, err := m.dst.insert(ctx, name, docs)
 		t.Committed += n
+		if n > 0 && n <= int64(len(docs)) {
+			// Ordered writes may commit a prefix before a later document fails.
+			ackBytes := size
+			for _, doc := range docs[n:] {
+				ackBytes -= len(doc)
+			}
+			if m.cfg.WriteMode == "overwrite" {
+				t.stagedBytes += int64(ackBytes)
+			} else {
+				MetricsFromContext(ctx).add(n, int64(ackBytes))
+			}
+		}
 		if err == nil && n != int64(len(docs)) {
 			err = fmt.Errorf("提交数异常，发送 %d，确认 %d", len(docs), n)
 		}

@@ -341,6 +341,9 @@ func inspectPGSpatialRepairColumn(ctx context.Context, db *sql.DB, schema, table
 			col.SpatialSRID = &v
 		}
 	}
+	if ConstraintChecksDeferred(ctx) {
+		return nil
+	}
 	rows, err := db.QueryContext(ctx, pgSpatialChecksSQL, schema, table, col.Name)
 	if err != nil {
 		return err

@@ -58,16 +58,7 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "目标库连接不存在"})
 		return
 	}
-	native := isDamengNativePair(src.DBType, dst.DBType)
-	if !isSupportedPair(src.DBType, dst.DBType) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的源库与目标库迁移组合"})
-		return
-	}
-	if err := req.resolveMigrationOptions(src.DBType, dst.DBType, true); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if err := req.resolveMongoOptions(src, dst); err != nil {
+	if err := validateMigrationPreview(&req, src, dst); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -75,63 +66,89 @@ func PreflightDataMigration(c *gin.Context) {
 		preflightMongoTask(c, src, dst, req)
 		return
 	}
+	status, err := withMigrationPreview(c.Request.Context(), middleware.GetCurrentUserID(c), src, dst, req, func(ctx context.Context, m *datamigrate.Migrator) {
+		if src.DBType == "mysql" && source.IsPGFamily(dst.DBType) && c.NegotiateFormat("application/json", "application/x-ndjson") == "application/x-ndjson" {
+			streamPartitionPreflight(c, m.PreflightPartitionsWithProgress)
+			return
+		}
+		result := m.PreviewMigration(ctx, nil)
+		if p, ok := result.(*datamigrate.PartitionPreflight); ok {
+			c.JSON(http.StatusOK, gin.H{"ready": p.Ready, "partition_preflight": p})
+			return
+		}
+		c.JSON(http.StatusOK, result)
+	})
+	if err != nil {
+		c.JSON(status, gin.H{"error": err.Error()})
+	}
+}
+
+// Manual checks and standalone assessments resolve exactly the same migration
+// settings. Neither path accepts executable plans or submits a migration job.
+func validateMigrationPreview(req *startDataMigrationRequest, src, dst *store.Connection) error {
+	native := isDamengNativePair(src.DBType, dst.DBType)
+	if !isSupportedPair(src.DBType, dst.DBType) {
+		return errors.New("不支持的源库与目标库迁移组合")
+	}
+	if err := req.resolveMigrationOptions(src.DBType, dst.DBType, true); err != nil {
+		return err
+	}
+	if err := req.resolveMongoOptions(src, dst); err != nil {
+		return err
+	}
+	if dst.DBType == "mongodb" {
+		return nil
+	}
 	if err := validateObjectMigrationOptions(src.DBType, dst.DBType, req.MigrateObjects); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return err
 	}
 	if len(req.MigrateObjects) > 0 && len(req.ViewNames) > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "对象和视图模式不能同时选择"})
-		return
+		return errors.New("对象和视图模式不能同时选择")
 	}
 	content := req.MigrateContent
 	if len(req.MigrateObjects) > 0 || len(req.ViewNames) > 0 {
 		content = "schema_only"
 	}
 	if err := req.resolveCopyStrategies(src.DBType, dst.DBType, content); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return err
 	}
 	if err := validatePGMySQLMigrationOptions(src.DBType, dst.DBType, content, req.CreateMissingOnly, req.OverwriteExisting, req.PGMySQLNumericOverrides); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return err
 	}
 	if req.CreateMissingOnly && len(req.MigrateObjects) > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "仅创建缺失对象适用于表或视图迁移"})
-		return
+		return errors.New("仅创建缺失对象适用于表或视图迁移")
 	}
 	if dst.DBType == "xugu" && req.MigrateTriggers != nil && *req.MigrateTriggers {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "虚谷目标暂不支持触发器迁移"})
-		return
+		return errors.New("虚谷目标暂不支持触发器迁移")
 	}
 	if native {
 		if len(req.MigrateObjects) > 0 || len(req.TableNames) > 0 || len(req.ViewNames) > 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "达梦同库迁移仅支持整个 Schema 的全部对象和数据"})
-			return
+			return errors.New("达梦同库迁移仅支持整个 Schema 的全部对象和数据")
 		}
-		if err := normalizeDamengNativeRequest(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+		if err := normalizeDamengNativeRequest(req); err != nil {
+			return err
 		}
 	}
 	if len(req.ViewNames) > 0 {
 		if err := validateViewMigration(src.DBType, dst.DBType); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+			return err
 		}
 	}
 	if isOscarDamengPair(src.DBType, dst.DBType) {
-		normalizeOscarDamengRequest(&req)
+		normalizeOscarDamengRequest(req)
 	}
-	reader, err := buildSrcReaderContext(c.Request.Context(), src, req.SrcDatabase, source.ConnPoolConfig{}, dst.DBType)
+	return nil
+}
+
+func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Connection, req startDataMigrationRequest, inspect func(context.Context, *datamigrate.Migrator)) (int, error) {
+	reader, err := buildSrcReaderContext(ctx, src, req.SrcDatabase, source.ConnPoolConfig{}, dst.DBType)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
+		return http.StatusBadGateway, err
 	}
 	defer reader.Close()
-	writer, err := buildDstWriter(dst, req.TargetSchema, target.ConnPoolConfig{}, src.DBType)
+	writer, err := buildDstWriterContext(ctx, dst, req.TargetSchema, target.ConnPoolConfig{}, src.DBType)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
+		return http.StatusBadGateway, err
 	}
 	defer writer.Close()
 	cfg := datamigrate.Config{
@@ -171,61 +188,26 @@ func PreflightDataMigration(c *gin.Context) {
 	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
 	if isPGFamilyPair(src.DBType, dst.DBType) {
-		schema, err := target.ResolveRepairSchema(c.Request.Context(), writer)
+		schema, err := target.ResolveRepairSchema(ctx, writer)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
+			return http.StatusBadGateway, err
 		}
 		cfg.TargetSchema = schema
 		cfg.PGFamilySameEndpoint = pgFamilySameEndpoint(src, dst)
 	}
+	if dst.DBType == "oracle" && (source.IsPGFamily(src.DBType) || src.DBType == "dameng" || src.DBType == "sqlserver") || src.DBType == "dameng" && dst.DBType == "sqlserver" {
+		schema, e := target.ResolveRepairSchema(ctx, writer)
+		if e != nil {
+			return http.StatusBadGateway, e
+		}
+		ctx, e = withPGOracleMigrationEvidence(ctx, owner, src, dst, resolvedMigrationSourceScope(reader, src.DBType, dst.DBType, req.SrcDatabase), schema)
+		if e != nil {
+			return http.StatusInternalServerError, e
+		}
+	}
 	m := datamigrate.NewMigrator(reader, writer, &datamigrate.Job{LogCh: make(chan string, 16)}, cfg)
-	if isPGFamilyPair(src.DBType, dst.DBType) {
-		c.JSON(http.StatusOK, m.PreflightPGFamily(c.Request.Context()))
-		return
-	}
-	if (src.DBType == "dameng" && (dst.DBType == "oracle" || dst.DBType == "sqlserver")) || src.DBType == "sqlserver" && dst.DBType == "oracle" {
-		schema, e := target.ResolveRepairSchema(c.Request.Context(), writer)
-		if e != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": e.Error()})
-			return
-		}
-		ctx, e := withCrossOracleMigrationEvidence(c.Request.Context(), middleware.GetCurrentUserID(c), src, dst, resolvedMigrationSourceScope(reader, src.DBType, dst.DBType, req.SrcDatabase), schema)
-		if e != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": e.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, m.PreflightCrossMigration(ctx))
-		return
-	}
-	if native {
-		c.JSON(http.StatusOK, m.PreflightDamengNative(c.Request.Context()))
-		return
-	}
-	if source.IsPGFamily(src.DBType) && dst.DBType == "mysql" {
-		c.JSON(http.StatusOK, m.PreflightPGMySQL(c.Request.Context()))
-		return
-	}
-	if source.IsPGFamily(src.DBType) && dst.DBType == "oracle" {
-		schema, err := target.ResolveRepairSchema(c.Request.Context(), writer)
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		ctx, err := withPGOracleMigrationEvidence(c.Request.Context(), middleware.GetCurrentUserID(c), src, dst, req.SrcDatabase, schema)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, m.PreflightPGOracle(ctx))
-		return
-	}
-	if src.DBType == "mysql" && source.IsPGFamily(dst.DBType) && c.NegotiateFormat("application/json", "application/x-ndjson") == "application/x-ndjson" {
-		streamPartitionPreflight(c, m.PreflightPartitionsWithProgress)
-		return
-	}
-	p := m.PreflightPartitions(c.Request.Context())
-	c.JSON(http.StatusOK, gin.H{"ready": p.Ready, "partition_preflight": p})
+	inspect(ctx, m)
+	return http.StatusOK, nil
 }
 
 func streamPartitionPreflight(c *gin.Context, check func(context.Context, func(datamigrate.PartitionCheckProgress)) *datamigrate.PartitionPreflight) {

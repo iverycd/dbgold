@@ -1272,6 +1272,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 			return fmt.Errorf("表 %s 已提交 %d 行，第 %d 批写入失败: %w", table, committed, page, err)
 		}
 		if err == nil {
+			MetricsFromContext(ctx).committed(rows)
 			committed += int64(len(rows))
 		}
 		return err

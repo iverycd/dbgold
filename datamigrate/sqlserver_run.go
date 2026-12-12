@@ -76,6 +76,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		}
 		if len(m.cfg.ViewNames) > 0 {
 			m.logPreparationComplete(ctx)
+			MetricsFromContext(ctx).SetStage("objects")
 			m.sqlServerViews(ctx, m.cfg.ViewNames, &report.Views, nil, nil)
 			return report
 		}
@@ -279,6 +280,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			}
 		}
 		m.logPreparationComplete(ctx)
+		m.planSchemaMetrics(ctx, len(selected))
 		if len(selected) > 0 {
 			if e = inspector.DropDependencies(ctx, drops); e != nil {
 				return failGlobal(e)
@@ -309,6 +311,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		}
 	} else if m.cfg.objectMode() {
 		m.logPreparationComplete(ctx)
+		MetricsFromContext(ctx).SetStage("objects")
 	}
 	dataFailed := map[string]bool{}
 	if !m.cfg.objectMode() && m.cfg.Content != "schema_only" {
@@ -344,11 +347,13 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			}
 		}
 		m.logPreparationComplete(ctx)
+		planCopyMetrics(ctx, dataTables, func(t string) bool { return !failed[t] && !m.migrationTableBlocked(t) })
 		migrateOne := func(t string) {
 			r := result{table: t, issueKind: copyError}
 			if ctx.Err() != nil {
 				return
 			}
+			finish := MetricsFromContext(ctx).table(t)
 			if m.cfg.Content == "data_only" {
 				r.before, r.err = m.writer.CountRows(ctx, m.objName(t))
 				if r.err == nil {
@@ -381,6 +386,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 					r.err = fmt.Errorf("%w；已停止该表，之前提交的数据可能保留", copyErr)
 				}
 			}
+			finish()
 			if r.err == nil {
 				m.markDataValidationCopied(t)
 				r.issueKind = rowCountError
@@ -445,6 +451,9 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 	}
 	if ctx.Err() != nil {
 		return report
+	}
+	if m.cfg.Content != "data_only" {
+		MetricsFromContext(ctx).SetStage("objects")
 	}
 	want := func(kind string) bool {
 		if m.cfg.objectMode() {

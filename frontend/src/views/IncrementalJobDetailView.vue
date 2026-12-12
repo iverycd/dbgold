@@ -33,6 +33,9 @@
         </div>
 
         <div class="task-actions">
+          <a-button @click="router.push({ path: '/dashboard', query: { job_id: job.job_id } })">
+            <template #icon><icon-bar-chart /></template>监控趋势
+          </a-button>
           <a-button v-if="pausable(job)" :loading="acting" @click="pause">暂停</a-button>
           <a-button v-if="resumable(job)" type="primary" :loading="acting" @click="resume">恢复任务</a-button>
           <a-button v-if="job.status === 'paused_ddl' && !legacyIncrementalSchema(job)" type="primary" :loading="acting" @click="ack">确认 DDL</a-button>

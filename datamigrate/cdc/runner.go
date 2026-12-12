@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"dbgold/datamigrate"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 )
@@ -26,6 +27,8 @@ type Runner struct {
 func NewRunner(cfg Config, hooks Hooks) *Runner { return &Runner{cfg: cfg, hooks: hooks} }
 
 func (r *Runner) Run(ctx context.Context) error {
+	metrics := datamigrate.MetricsFromContext(ctx)
+	metrics.BeginCDC()
 	if r.hooks.Status != nil {
 		r.hooks.Status("initializing", "initializing", "")
 	}
@@ -172,6 +175,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	lastStatsPublish := time.Time{}
 	lastStatus := ""
 	emitStatus := func(status, phase, summary string) {
+		metrics.CDCProgress(phase, totals.CaughtUp, totals.LagSeconds, totals.LastEventAt)
 		if r.hooks.Status != nil && status != lastStatus {
 			r.hooks.Status(status, phase, summary)
 			lastStatus = status
@@ -230,39 +234,35 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := publish(time.Time{}, false); err != nil {
 		return err
 	}
-	commit := func(eventTime time.Time, metadataOnly bool) error {
-		if PositionReached(applied, state.Position) {
-			// go-mysql may replay the most recently committed GTID after an
-			// internal reconnect. The target checkpoint is authoritative, so a
-			// replayed transaction (especially an INSERT into a no-PK table) must
-			// not be applied twice.
-			state.Changes = nil
-		} else {
-			var stats Stats
+	apply := func() (Stats, error) {
+		if r.cfg.TargetDBType == "dameng" {
 			var e error
-			if r.cfg.TargetDBType == "dameng" {
-				state.Changes, e = normalizeDamengTimestamps(eventCtx, src, state.Changes)
-				if e == nil {
-					state.Changes, e = normalizeDamengJSON(eventCtx, src, state.Changes)
-				}
-			}
-			if e == nil {
-				if r.cfg.ManagedCheckpoint {
-					stats, e = applyExistingCheckpoint(eventCtx, applier, state.Changes, applied, state.Position, snapshot.Hash)
-				} else {
-					stats, e = applier.Apply(eventCtx, state.Changes, state.Position)
-				}
-			}
+			state.Changes, e = normalizeDamengTimestamps(eventCtx, src, state.Changes)
 			if e != nil {
-				var conflict *RowConflictError
-				if errors.As(e, &conflict) && r.hooks.RowConflict != nil {
-					r.hooks.RowConflict(RowConflict{Table: conflict.Table, Action: conflict.Action, Position: state.Position, Error: conflict.Error(), BeforeHash: conflict.BeforeHash})
-				}
-				totals.Position, totals.SourceHead = applied, head
-				emitStats(true)
-				return e
+				return Stats{}, e
 			}
-			state.Changes = nil
+			state.Changes, e = normalizeDamengJSON(eventCtx, src, state.Changes)
+			if e != nil {
+				return Stats{}, e
+			}
+		}
+		if r.cfg.ManagedCheckpoint {
+			return applyExistingCheckpoint(eventCtx, applier, state.Changes, applied, state.Position, snapshot.Hash)
+		}
+		return applier.Apply(eventCtx, state.Changes, state.Position)
+	}
+	commit := func(eventTime time.Time, metadataOnly bool) error {
+		stats, advanced, e := state.applyPending(applied, metrics, apply)
+		if e != nil {
+			var conflict *RowConflictError
+			if errors.As(e, &conflict) && r.hooks.RowConflict != nil {
+				r.hooks.RowConflict(RowConflict{Table: conflict.Table, Action: conflict.Action, Position: state.Position, Error: conflict.Error(), BeforeHash: conflict.BeforeHash})
+			}
+			totals.Position, totals.SourceHead = applied, head
+			emitStats(true)
+			return e
+		}
+		if advanced {
 			if metadataOnly {
 				stats.LastEventAt = totals.LastEventAt
 			}
@@ -331,6 +331,42 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// applyPending gates both counters and writes on the same target checkpoint.
+// A reconnect can replay the last GTID, including INSERTs into no-PK tables.
+func (s *transactionState) applyPending(applied Position, metrics *datamigrate.RunMetrics, apply func() (Stats, error)) (Stats, bool, error) {
+	if PositionReached(applied, s.Position) {
+		s.Changes = nil
+		return Stats{}, false, nil
+	}
+	stats, err := apply()
+	if err != nil {
+		return Stats{}, false, err
+	}
+	recordCommittedChanges(metrics, s.Changes, stats)
+	s.Changes = nil
+	return stats, true, nil
+}
+
+func recordCommittedChanges(metrics *datamigrate.RunMetrics, changes []Change, stats Stats) {
+	count := stats.Inserts + stats.Updates + stats.Deletes
+	if metrics == nil || count == 0 {
+		return
+	}
+	var size int64
+	var table string
+	for _, ch := range changes {
+		row := ch.After
+		if ch.Action == "delete" {
+			row = ch.Before
+		}
+		size += datamigrate.EstimateRowBytes(row)
+		if ch.Table != nil {
+			table = ch.Table.Name
+		}
+	}
+	metrics.CDCCommit(table, count, size)
 }
 
 func tableNames(tables []TableInfo) []string {

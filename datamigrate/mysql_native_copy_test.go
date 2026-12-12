@@ -101,11 +101,14 @@ func TestNativeMySQLCopyCommittedPages(t *testing.T) {
 					return errors.New("third page should never be written")
 				}
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			parent, metrics := testMetrics(t, "data")
+			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			committed, page, err := m.copyNativeMySQLTable(ctx, "Mixed")
 			require.ErrorIs(t, err, duplicate)
 			require.EqualValues(t, 2, committed)
+			require.Equal(t, committed, metrics.snapshot().Rows)
+			require.EqualValues(t, 16, metrics.snapshot().Bytes)
 			require.Equal(t, 2, page)
 			require.EqualValues(t, 2, w.calls.Load())
 			require.Equal(t, test.strategy, r.strategy)

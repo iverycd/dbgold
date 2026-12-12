@@ -4,6 +4,8 @@
 
 同为 MySQL 时，请查看 [MySQL → MySQL 迁移](docs/mysql-mysql.md)，了解目标保护、批量复制、校验和补迁。
 
+迁移前可做兼容性评估，运行中可查看实时监控，完成后可独立比对两端数据。操作和统计口径见[数据比对、兼容性评估和实时监控](docs/analysis-monitoring.md)。
+
 要迁移到 MongoDB，请参阅[关系型数据库到 MongoDB 的全量迁移指南](docs/mongodb-migration.md)，提前安排停写窗口并备份目标集合。
 
 数据库迁移工具：后端 Go + Gin，前端 Vue 3 + Vite + Arco Design。

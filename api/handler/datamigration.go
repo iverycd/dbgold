@@ -450,6 +450,8 @@ type migrationParams struct {
 func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.DataMigrationJob,
 	srcConn, dstConn *store.Connection, p migrationParams) {
 
+	ctx, finishMetrics := datamigrate.TrackMetrics(ctx, dbJob.JobID, dbJob.OwnerID, "data")
+	defer finishMetrics()
 	if dstConn.DBType == "mongodb" {
 		runMongoTask(ctx, job, dbJob, srcConn, dstConn, p)
 		return
@@ -735,6 +737,8 @@ func StartObjectMigration(c *gin.Context) {
 			datamigrate.Registry.Remove(jobID)
 		}()
 
+		ctx, finishMetrics := datamigrate.TrackMetrics(ctx, dbJob.JobID, dbJob.OwnerID, "data")
+		defer finishMetrics()
 		startup := newMigrationStartup(ctx, job, dbJob)
 		started, proceed := startup.begin("连接源数据库")
 		if !proceed {
@@ -1335,6 +1339,8 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 		repairError(c, err)
 		return
 	}
+	ctx, finishMetrics := datamigrate.TrackMetrics(ctx, dbJob.JobID, dbJob.OwnerID, "data")
+	defer finishMetrics()
 	release, err := prepareMigrationRepair(ctx, dbJob, srcConn, dstConn, sourceSchema, &cfg, writer)
 	if err != nil {
 		updateJobStatus(dbJob, "failed", err.Error())

@@ -1,0 +1,152 @@
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"dbgold/datamigrate"
+	"dbgold/store"
+	"github.com/xuri/excelize/v2"
+)
+
+func assessmentExcel(job *store.AnalysisJob) (*excelize.File, error) {
+	var report datamigrate.AssessmentReport
+	var cfg assessmentConfig
+	if json.Unmarshal([]byte(job.ReportJSON), &report) != nil || json.Unmarshal([]byte(job.ConfigJSON), &cfg) != nil {
+		return nil, errors.New("无法读取评估报告")
+	}
+	f := excelize.NewFile()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+		}
+	}()
+	if err := f.SetSheetName("Sheet1", "评估概览"); err != nil {
+		return nil, err
+	}
+	header, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"}, Fill: excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"214B75"}}})
+	if err != nil {
+		return nil, err
+	}
+	body, err := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{Vertical: "center", WrapText: true}})
+	if err != nil {
+		return nil, err
+	}
+	statuses := map[string]string{"passed": "通过", "blocked": "阻止", "warning": "告警", "unchecked": "未检查"}
+	mode := map[string]string{"all": "全部表", "include": "仅迁移指定表", "exclude": "排除指定表"}[cfg.MigrateMode]
+	content := map[string]string{"both": "表结构及数据", "schema_only": "仅表结构", "data_only": "仅数据"}[cfg.MigrateContent]
+	options := []string{}
+	if cfg.LowerCaseNames {
+		options = append(options, "转小写")
+	}
+	if cfg.OverwriteExisting {
+		options = append(options, "覆盖重建")
+	}
+	if cfg.CharInLength {
+		options = append(options, "字符长度")
+	}
+	if cfg.UseNvarchar2 {
+		options = append(options, "NVARCHAR")
+	}
+	if cfg.ChangeOwner != nil && *cfg.ChangeOwner {
+		options = append(options, "移交所有权")
+	}
+	if cfg.Distributed {
+		options = append(options, "分布式")
+	}
+	if cfg.ScanSpecialValues {
+		options = append(options, "特殊值扫描")
+	}
+	if cfg.MigrateRoutines != nil && *cfg.MigrateRoutines {
+		options = append(options, "例程")
+	}
+	if cfg.MigrateTriggers != nil && *cfg.MigrateTriggers {
+		options = append(options, "触发器")
+	}
+	if cfg.MongoWriteMode != "" {
+		options = append(options, "MongoDB "+cfg.MongoWriteMode)
+		content = "源表数据写入集合"
+	}
+	endpoint := func(label, product, catalog, scope string) string {
+		if scope != "" && scope != catalog {
+			catalog += " / " + scope
+		}
+		return fmt.Sprintf("%s (%s) · %s", label, product, catalog)
+	}
+	summary := [][]string{
+		{"迁移兼容性评估", "检查结果"},
+		{"任务编号", job.JobID}, {"评估时间", job.CreatedAt.Format("2006-01-02 15:04:05")},
+		{"源端", endpoint(job.SourceName, job.SourceType, cfg.SourceCatalog, cfg.SrcDatabase)},
+		{"目标端", endpoint(job.TargetName, job.TargetType, cfg.TargetCatalog, cfg.TargetSchema)},
+		{"检查范围", strings.TrimSpace(mode + " " + cfg.TableFilter)}, {"迁移内容", content}, {"迁移选项", strings.Join(options, "、")},
+		{"指定视图", strings.Join(cfg.ViewNames, "、")}, {"结论", job.Summary},
+		{"检查说明", "未检查项缺少充分证据，需单独核实。正式迁移将重新预检。"},
+	}
+	for _, note := range report.Notes {
+		summary = append(summary, []string{"检查边界", note})
+	}
+	for _, sheet := range []string{"评估概览", "风险清单", "全部检查"} {
+		if sheet != "评估概览" {
+			if _, err = f.NewSheet(sheet); err != nil {
+				return nil, err
+			}
+		}
+		widths := []float64{18, 20, 25, 24, 24, 24, 12, 60, 52}
+		if sheet == "评估概览" {
+			widths = []float64{24, 100}
+		}
+		w, e := f.NewStreamWriter(sheet)
+		if e != nil {
+			return nil, e
+		}
+		for i, width := range widths {
+			if e = w.SetColWidth(i+1, i+1, width); e != nil {
+				return nil, e
+			}
+		}
+		if e = w.SetPanes(&excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"}); e != nil {
+			return nil, e
+		}
+		row := 0
+		write := func(values ...string) error {
+			row++
+			cells := make([]any, len(values))
+			for i, v := range values {
+				style := body
+				if row == 1 {
+					style = header
+				}
+				// Streamed string values never become Excel formulas.
+				cells[i] = excelize.Cell{StyleID: style, Value: v}
+			}
+			return w.SetRow(fmt.Sprintf("A%d", row), cells, excelize.RowOpts{Height: 36})
+		}
+		if sheet == "评估概览" {
+			for _, r := range summary {
+				if e = write(r...); e != nil {
+					return nil, e
+				}
+			}
+		} else {
+			if e = write("检查类别", "对象类型", "对象名称", "源表", "字段", "目标对象", "状态", "原因或检查结果", "处理建议"); e != nil {
+				return nil, e
+			}
+			for _, x := range report.Items {
+				if sheet == "风险清单" && x.Status == "passed" {
+					continue
+				}
+				if e = write(x.Group, x.Kind, x.Name, x.Table, x.Column, x.Target, statuses[x.Status], x.Reason, x.Suggestion); e != nil {
+					return nil, e
+				}
+			}
+		}
+		if e = w.Flush(); e != nil {
+			return nil, e
+		}
+	}
+	ok = true
+	return f, nil
+}

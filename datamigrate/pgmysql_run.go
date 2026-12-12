@@ -189,6 +189,8 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 		m.log.Warn("迁移计划部分可执行，将跳过受影响的表、对象及其依赖，继续执行其余部分")
 	}
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(plan.tables))
+	metrics := MetricsFromContext(ctx)
 	if dependencyTarget != nil {
 		for i := range m.oracleMySQL.dependencies {
 			if err := m.executeOracleMySQLDependency(ctx, dependencyTarget, i, false); err != nil {
@@ -203,6 +205,9 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 	copiedCounts := map[string]int64{}
 	autoMax := map[string]map[string]int64{}
 	execute := func(obj PlannedObject, sequence *source.SequenceInfo) error {
+		if obj.Stage == "table" {
+			defer metrics.table(obj.Object.Name)()
+		}
 		cat := pgCategory(&report, obj.Object.Kind)
 		if obj.Stage != "drop_dependency" && !(schemaRun && obj.Object.Kind == "table") {
 			cat.Total++
@@ -295,6 +300,9 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
+		planCopyMetrics(ctx, plan.tables, func(t source.PGTable) bool {
+			return !plan.objectBlocked(tableRef(t.Info.TableName))
+		})
 		for _, t := range plan.tables {
 			if plan.objectBlocked(tableRef(t.Info.TableName)) {
 				continue
@@ -308,6 +316,7 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 			copied := int64(0)
 			batch := 1
 			autoMax[t.Info.TableName] = map[string]int64{}
+			finish := metrics.table(t.Info.TableName)
 			err := m.eachPGPage(ctx, t, nil, func(cols []string, rows [][]any) error {
 				if err := checkPGCopyPacket(t, rows, plan.Target.MaxAllowedPacket); err != nil {
 					return err
@@ -324,6 +333,7 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 					}
 					return e
 				}
+				metrics.committed(rows)
 				copied += int64(len(rows))
 				copiedCounts[t.Info.TableName] = copied
 				for _, row := range rows {
@@ -339,6 +349,7 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 				batch++
 				return nil
 			})
+			finish()
 			if err != nil {
 				err = fmt.Errorf("表 %s，第 %d 批失败，已提交 %d 行：%w", t.Info.TableName, batch, copied, err)
 				report.addDataFailure(t.Info.TableName, m.objName(t.Info.TableName), copyIssueKind(err), err)
@@ -351,6 +362,7 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 			m.markDataValidationCopied(t.Info.TableName)
 		}
 	}
+	metrics.SetStage("objects")
 	for _, obj := range plan.Objects {
 		if obj.Stage == "drop_dependency" || obj.Stage == "table" {
 			continue
@@ -389,6 +401,7 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
+		metrics.SetStage("validation")
 		for _, t := range plan.tables {
 			if plan.objectBlocked(tableRef(t.Info.TableName)) {
 				continue

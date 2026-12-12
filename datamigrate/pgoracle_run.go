@@ -67,6 +67,8 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		return report
 	}
 	m.logPreparationComplete(ctx)
+	m.planSchemaMetrics(ctx, len(p.tables))
+	metrics := MetricsFromContext(ctx)
 	columns := map[string][]source.ColumnInfo{}
 	var validationTables []string
 	for _, t := range p.tables {
@@ -122,6 +124,9 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		return nil
 	}
 	execute := func(o PlannedObject) error {
+		if o.Stage == "table" {
+			defer metrics.table(o.Object.Name)()
+		}
 		if e := p.dependencyError(o.Object, map[ObjectRef]bool{}); e != nil {
 			stage := "dependency"
 			if p.blocked[o.Object] != nil {
@@ -186,6 +191,9 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	if !p.objectOnly && !p.viewOnly && m.cfg.Content != "schema_only" {
+		planCopyMetrics(ctx, p.tables, func(t source.PGTable) bool {
+			return !p.globalError && p.dependencyError(tableRef(t.Info.TableName), map[ObjectRef]bool{}) == nil
+		})
 		for _, t := range p.tables {
 			ref := tableRef(t.Info.TableName)
 			report.Data.Total++
@@ -202,11 +210,13 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 				report.Data.Items = append(report.Data.Items, ObjectResult{Name: ref.Name, Stage: "task", Error: err.Error()})
 				return report
 			}
+			finish := metrics.table(ref.Name)
 			baseline, e := m.writer.CountRows(ctx, m.objName(ref.Name))
 			if e == nil {
 				e = m.checkPartitionAppendBaseline(ref.Name, baseline)
 			}
 			if e != nil {
+				finish()
 				report.addDataIssue(ref.Name, m.objName(ref.Name), rowCountError, countReadError(nil, e).Error())
 				report.Data.Failed++
 				report.Data.Items = append(report.Data.Items, ObjectResult{Name: ref.Name, Error: e.Error()})
@@ -237,11 +247,13 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 					failedPage = page
 					return fmt.Errorf("第 %d 页失败，已提交 %d 行: %w", page, copied, e)
 				}
+				metrics.committed(rows)
 				copied += int64(len(rows))
 				page++
 				m.log.Dataf("%s 已提交 %d 行", ref.Name, copied)
 				return nil
 			})
+			finish()
 			if err == nil {
 				var rc TableRowCount
 				var readErr error
@@ -281,6 +293,7 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 			m.markDataValidationCopied(ref.Name)
 		}
 	}
+	metrics.SetStage("objects")
 	for _, o := range objects {
 		if o.Stage != "table" {
 			if e := execute(o); e != nil {
