@@ -274,6 +274,14 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 		}
 	}
 	if mysql, ok := w.(*MySQLWriter); ok && repairKind(obj.Kind) == "sequence" && obj.Sequence != nil {
+		if mysql.srcType == "sqlserver" {
+			s, err := mysql.sqlServerMySQLRecoverySequence(ctx, *obj.Sequence)
+			if err != nil {
+				return out, err
+			}
+			obj.Sequence = &s
+			return mysql.executeOracleMySQLAutoRepair(ctx, obj, out, onStep)
+		}
 		if mysql.srcType == "oscar" {
 			return mysql.ExecuteOscarMySQLAutoRepair(ctx, obj, out, onStep)
 		}
@@ -333,13 +341,17 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 	} else {
 		var conn *sql.Conn
 		var close func()
-		mysqlOscar := false
+		mysqlStrictSession := false
 		if sw, ok := w.(*SQLServerWriter); ok {
 			conn, close, err = sw.session(ctx)
-		} else if mw, ok := w.(*MySQLWriter); ok && mw.srcType == "oscar" {
-			mysqlOscar = true
+		} else if mw, ok := w.(*MySQLWriter); ok && (mw.srcType == "oscar" || mw.srcType == "sqlserver") {
+			mysqlStrictSession = true
 			var restore func()
-			conn, restore, err = mw.oscarSession(ctx)
+			if mw.srcType == "sqlserver" {
+				conn, _, restore, err = mw.sqlServerMySQLSession(ctx)
+			} else {
+				conn, restore, err = mw.oscarSession(ctx)
+			}
 			if err != nil {
 				return out, err
 			}
@@ -379,7 +391,7 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 		if savedComment.Table != "" {
 			sessionSQL = "SET SCHEMA " + damengnative.Quote(savedComment.Schema)
 		}
-		if a.family == "mysql" && !mysqlOscar {
+		if a.family == "mysql" && !mysqlStrictSession {
 			// pgSession restores session properties and may return the connection to the pool.
 			defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }()
 		}
@@ -390,7 +402,7 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 		}
 		// Generated MySQL comment candidates use standard doubled quotes while
 		// preserving literal backslashes from the complete SHOW CREATE definition.
-		if a.family == "mysql" && repairKind(obj.Kind) == "comment" && !mysqlOscar {
+		if a.family == "mysql" && repairKind(obj.Kind) == "comment" && !mysqlStrictSession {
 			if _, err = conn.ExecContext(ctx, "SET SESSION sql_mode=CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')"); err != nil {
 				return out, err
 			}

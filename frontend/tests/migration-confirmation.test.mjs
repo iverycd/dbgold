@@ -21,7 +21,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
     export { connections, dataMigrate, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu, isPGMySQLData,
-      canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      isSQLServerMySQL, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -125,6 +125,41 @@ test('invalid configuration is rejected before showing confirmation', () => {
     assert.equal(p.dataMigrationConfirmVisible.value, true, 'Oracle permits its default schema')
     assert.equal(starts.length, 0)
     assert.equal(checks.length, 0)
+  } finally { scope.stop() }
+})
+
+test('SQL Server to MySQL explains append checks and starts once without a separate preview or strategy flag', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, starts, checks } = scope.run(() => page())
+    p.connections.value[0].db_type = 'sqlserver'
+    p.connections.value[1].db_type = 'mysql'
+    Object.assign(p.dataMigrate, { content: 'schema_only', mode: 'include', filter: 'Orders', pageSize: 2000, intraTableParallel: 3 })
+    await Vue.nextTick()
+    const schema = await renderConfirmation(p)
+    assert.match(schema.html, /被删除重建/)
+    assert.doesNotMatch(schema.html, /暂停源库|追加到目标表/)
+    p.dataMigrate.content = 'both'
+    const both = await renderConfirmation(p)
+    assert.match(both.html, /被删除重建/)
+    assert.match(both.html, /暂停源库和目标库的业务写入/)
+    p.dataMigrate.content = 'data_only'
+    assert.doesNotMatch((await renderConfirmation(p)).html, /目标表原有数据/)
+    p.dataMigrate.validateData = true
+    p.requestDataMigration()
+    const { html } = await renderConfirmation(p)
+    assert.doesNotMatch(html, /被删除重建/)
+    assert.match(html, /追加到目标表，按新增行数校验/)
+    assert.match(html, /内容校验会核对新增数据和目标表原有数据/)
+    assert.match(html, /暂停源库和目标库的业务写入/)
+    await p.confirmDataMigration()
+    assert.equal(checks.length, 0)
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].page_size, 2000)
+    assert.equal(starts[0].intra_table_parallel, 3)
+    assert.equal(starts[0].validate_data, true)
+    assert.equal('mysql_read_strategy' in starts[0], false)
+    assert.equal('dameng_write_strategy' in starts[0], false)
   } finally { scope.stop() }
 })
 

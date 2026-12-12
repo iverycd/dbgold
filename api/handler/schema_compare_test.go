@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"dbgold/datamigrate/source"
 	"dbgold/diff"
 	"dbgold/store"
 
@@ -54,6 +56,46 @@ func TestSchemaCompareEmptyTableSelectionUsesWholeSchema(t *testing.T) {
 	}
 	require.NoError(t, validateSchemaCompareRequest(&req))
 	require.Nil(t, req.Tables)
+}
+
+func TestSchemaCompareResponseIncludesAlignedColumnsOutsideCachedPlan(t *testing.T) {
+	catalog := func(typ string) diff.Catalog {
+		return diff.Catalog{Product: "postgres", Tables: map[string]*diff.Table{
+			"orders": {Name: "orders", Columns: []diff.Column{
+				{ColumnInfo: source.ColumnInfo{Name: "id", DataType: "integer"}},
+				{ColumnInfo: source.ColumnInfo{Name: "amount", DataType: typ}},
+			}},
+		}}
+	}
+	changes, tables := diff.BuildComparison(catalog("integer"), catalog("bigint"), diff.Options{})
+	require.Len(t, changes, 1)
+	plan := &schemaComparePlan{ID: "preview", Changes: changes, sourceConfig: "private"}
+	body, err := json.Marshal(schemaCompareResponse{schemaComparePlan: plan, Tables: tables})
+	require.NoError(t, err)
+	var response struct {
+		ID      string        `json:"plan_id"`
+		Changes []diff.Change `json:"changes"`
+		Tables  []struct {
+			Columns []struct {
+				Status        string   `json:"status"`
+				ChangedFields []string `json:"changed_fields"`
+				ChangeIDs     []string `json:"change_ids"`
+			} `json:"columns"`
+		} `json:"tables"`
+	}
+	require.NoError(t, json.Unmarshal(body, &response))
+	require.NotContains(t, string(body), "private")
+	require.Equal(t, "preview", response.ID)
+	require.Len(t, response.Changes, 1)
+	require.Len(t, response.Tables, 1)
+	columns := response.Tables[0].Columns
+	require.Len(t, columns, 2)
+	require.Equal(t, "same", columns[0].Status)
+	require.Equal(t, []string{"type"}, columns[1].ChangedFields)
+	require.Equal(t, []string{response.Changes[0].ID}, columns[1].ChangeIDs)
+	cached, err := json.Marshal(plan)
+	require.NoError(t, err)
+	require.NotContains(t, string(cached), `"tables"`)
 }
 
 func TestSchemaComparePreviewRespectsOwnerExpiryAndSingleUse(t *testing.T) {

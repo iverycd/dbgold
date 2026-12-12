@@ -1,14 +1,46 @@
 <template>
   <div class="schema-workspace">
-    <section class="schema-surface" aria-label="比对范围">
-      <a-alert v-if="setupError" type="error">
+    <section v-if="plan && !editingScope" class="schema-surface route-summary" aria-label="当前比对范围">
+      <div class="route-path">
+        <template v-for="side in sides" :key="side.key">
+          <icon-arrow-right v-if="side.key === 'target'" class="route-arrow" aria-hidden="true" />
+          <div v-if="chosenConnections[side.key]" class="route-end">
+            <span class="muted">{{ side.title }}</span>
+            <a-tag :color="getDbTypeColor(chosenConnections[side.key]!.db_type)" size="small">
+              {{ getDbTypeLabel(chosenConnections[side.key]!.db_type) }}
+            </a-tag>
+            <strong :title="chosenConnections[side.key]?.name">{{ chosenConnections[side.key]?.name }}</strong>
+            <span class="separator">/</span>
+            <code :title="form[side.key].namespace">{{ form[side.key].namespace }}</code>
+          </div>
+        </template>
+      </div>
+      <div class="schema-actions route-controls">
+        <span class="muted">{{ form.tables.length ? '指定 ' + form.tables.length + ' 张表' : '全部表' }}</span>
+        <a-button :disabled="busy" @click="editingScope = true">
+          <template #icon><icon-settings /></template>
+          调整范围
+        </a-button>
+        <a-button type="primary" :disabled="!canCompare" @click="runCompare">
+          <template #icon><icon-refresh /></template>
+          重新比对
+        </a-button>
+      </div>
+    </section>
+    <section v-else class="schema-surface scope-form" aria-label="比对范围">
+      <a-alert v-if="setupError" type="error" class="schema-notice">
         {{ setupError }}
         <a-button type="text" size="small" @click="loadSetup">重新加载</a-button>
       </a-alert>
       <a-form :model="form" layout="vertical" :disabled="busy || initializing" @submit="runCompare">
         <div class="schema-route">
           <div v-for="side in sides" :key="side.key" class="schema-side">
-            <h2>{{ side.title }}</h2>
+            <header class="side-heading">
+              <h2><icon-storage aria-hidden="true" />{{ side.title }}</h2>
+              <a-tag v-if="chosenConnections[side.key]" :color="getDbTypeColor(chosenConnections[side.key]!.db_type)" size="small">
+                {{ getDbTypeLabel(chosenConnections[side.key]!.db_type) }}
+              </a-tag>
+            </header>
             <a-form-item label="连接" required>
               <a-select
                 :model-value="form[side.key].connectionId"
@@ -25,11 +57,6 @@
                 </a-option>
               </a-select>
             </a-form-item>
-            <p v-if="chosenConnections[side.key]" class="connection-meta">
-              <span>{{ chosenConnections[side.key]?.host }}:{{ chosenConnections[side.key]?.port }}</span>
-              <span v-if="chosenConnections[side.key]?.database">{{ chosenConnections[side.key]?.database }}</span>
-              <span>{{ chosenConnections[side.key]?.username }}</span>
-            </p>
             <a-form-item :label="chosenConnections[side.key]?.db_type === 'mysql' ? '数据库' : 'Schema'" required>
               <a-select
                 v-model="form[side.key].namespace"
@@ -41,11 +68,17 @@
                 <a-option v-for="name in namespaceOptions[side.key]" :key="name" :value="name">{{ name }}</a-option>
               </a-select>
             </a-form-item>
+            <p v-if="chosenConnections[side.key]" class="connection-meta">
+              <span>{{ chosenConnections[side.key]?.host }}:{{ chosenConnections[side.key]?.port }}</span>
+              <span v-if="chosenConnections[side.key]?.database">{{ chosenConnections[side.key]?.database }}</span>
+              <span>{{ chosenConnections[side.key]?.username }}</span>
+            </p>
             <a-alert v-if="namespaceErrors[side.key]" type="error">
               {{ namespaceErrors[side.key] }}
               <a-button type="text" size="small" @click="loadNamespaces(side.key)">重试</a-button>
             </a-alert>
           </div>
+          <span class="direction" aria-hidden="true"><icon-arrow-right /></span>
         </div>
 
         <a-form-item label="指定表">
@@ -69,33 +102,97 @@
           </a-space>
         </a-form-item>
 
-        <div class="schema-actions">
+        <div class="schema-actions scope-actions">
+          <span v-if="sameScope" class="muted">请选择不同的源端和目标端范围。</span>
+          <a-button v-if="plan" :disabled="busy" @click="editingScope = false">收起配置</a-button>
           <a-button type="primary" html-type="submit" :loading="comparing" :disabled="!canCompare">
             <template #icon><icon-search /></template>
             {{ plan || applyResults.length ? '重新比对' : '开始比对' }}
           </a-button>
-          <span v-if="sameScope" class="muted">请选择不同的源端和目标端范围。</span>
         </div>
       </a-form>
     </section>
 
     <a-alert v-if="compareError" type="error">{{ compareError }}</a-alert>
 
-    <section v-if="plan" class="schema-surface" aria-label="差异明细">
+    <a-alert v-if="planUsed" type="info">本次预览已提交。下方为应用前的结构，重新比对可查看目标库的最新结构。</a-alert>
+    <a-alert v-else-if="expired" type="warning">比对结果已过期，请重新比对。</a-alert>
+    <a-alert v-if="applyError" type="error">{{ applyError }}</a-alert>
+
+    <section v-if="applyResults.length" class="schema-surface" aria-label="应用结果">
       <div class="schema-heading">
-        <div>
-          <h2>差异明细</h2>
-          <span class="muted">共 {{ rows.length }} 项 · {{ applicableCount }} 项可应用 · {{ rows.length - applicableCount }} 项需人工处理</span>
+        <h2>应用结果</h2>
+        <div class="status-counts">
+          <span class="success">成功 <b>{{ appliedCount }}</b></span>
+          <span :class="{ failure: failedCount }">失败 <b>{{ failedCount }}</b></span>
+          <span>跳过 <b>{{ skippedCount }}</b></span>
+          <span :class="{ pending: unknownCount }">待核实 <b>{{ unknownCount }}</b></span>
         </div>
-        <a-button v-if="applicableCount" type="primary" :disabled="!canPreview" @click="openPreview">
-          预览并应用（{{ selectedChanges.length }}）
-        </a-button>
+      </div>
+      <a-table :data="applyResults" row-key="id" :pagination="{ pageSize: 10, showPageSize: false, showTotal: true }" :scroll="{ x: 680 }" size="small">
+        <template #columns>
+          <a-table-column title="表" :width="160">
+            <template #cell="{ record }"><code>{{ record.table }}</code></template>
+          </a-table-column>
+          <a-table-column title="对象" :width="140">
+            <template #cell="{ record }"><code>{{ record.object || '—' }}</code></template>
+          </a-table-column>
+          <a-table-column title="差异类型" :width="140">
+            <template #cell="{ record }">{{ kindLabel(record.kind) }}</template>
+          </a-table-column>
+          <a-table-column title="执行状态" :width="100">
+            <template #cell="{ record }">
+              <a-tag size="small" :color="resultBadge(record.status).color">{{ resultBadge(record.status).label }}</a-tag>
+            </template>
+          </a-table-column>
+          <a-table-column title="原因" data-index="error" />
+        </template>
+      </a-table>
+    </section>
+
+    <SchemaComparison
+      v-if="plan?.tables?.length"
+      :tables="plan.tables"
+      :source-label="getDbTypeLabel(sourceConnection?.db_type ?? '')"
+      :target-label="getDbTypeLabel(targetConnection?.db_type ?? '')"
+      :total-changes="rows.length"
+      :selected-count="selectedChanges.length"
+      @changes="openChangeList"
+    />
+    <section v-else-if="plan" class="schema-surface">
+      <a-button v-if="rows.length" @click="openChangeList()">变更清单（{{ rows.length }}）</a-button>
+      <a-empty v-else description="所选范围内没有可比对的表" />
+    </section>
+
+    <a-drawer
+      v-model:visible="listVisible"
+      width="min(1080px, 96vw)"
+      title="变更清单"
+      :footer="false"
+    >
+      <div class="schema-heading list-summary">
+        <div class="status-counts">
+          <h2>全部变更 {{ rows.length }} 项</h2>
+          <span class="success">可应用 <b>{{ applicableCount }}</b></span>
+          <span class="pending">需人工处理 <b>{{ rows.length - applicableCount }}</b></span>
+        </div>
+        <div v-if="applicableCount" class="schema-actions">
+          <span class="muted">跨表已选 <b>{{ selectedChanges.length }}</b> 项</span>
+          <a-button type="primary" :disabled="!canPreview" @click="openPreview">
+            <template #icon><icon-eye /></template>
+            预览并应用（{{ selectedChanges.length }}）
+          </a-button>
+        </div>
       </div>
       <a-alert v-if="planUsed" type="info" class="schema-notice">本次预览已提交。重新比对可查看目标库的最新结构。</a-alert>
       <a-alert v-else-if="expired" type="warning" class="schema-notice">比对结果已过期，请重新比对。</a-alert>
       <a-empty v-if="!rows.length" description="所选范围内未发现表结构差异" />
       <template v-else>
         <div class="schema-filters">
+          <a-radio-group v-if="listTable" v-model="listScope" type="button" aria-label="变更范围" @change="clearListFilters">
+            <a-radio value="current">当前表</a-radio>
+            <a-radio value="all">全部表</a-radio>
+          </a-radio-group>
           <a-input v-model="search" placeholder="搜索表名或对象名" allow-clear aria-label="搜索表名或对象名">
             <template #prefix><icon-search /></template>
           </a-input>
@@ -106,9 +203,17 @@
           </a-select>
           <a-button v-if="selectedKeys.length" size="small" :disabled="busy" @click="selectedKeys = []">清除选择</a-button>
         </div>
+        <div v-if="listTable && listScope === 'current'" class="schema-filters list-focus">
+          <strong class="list-name"><icon-storage aria-hidden="true" />{{ listTable.source_name || listTable.target_name || listTable.expected_name }}</strong>
+          <template v-if="focusedIDs.length">
+            <a-tag color="arcoblue" size="small">仅显示关联变更</a-tag>
+            <a-button type="text" size="small" @click="clearListFilters">查看本表全部</a-button>
+          </template>
+          <span class="muted">当前显示 {{ visibleRows.length }} 项</span>
+        </div>
         <a-alert v-if="missingDependencies.length" type="warning" class="schema-notice">
-          还需选择 {{ missingDependencies.length }} 项前置差异。可在差异详情中核对前置项。
-          <a-button type="text" size="small" :disabled="busy" @click="selectDependencies">一并选中前置差异</a-button>
+          还需选择 <strong>{{ missingDependencies.length }} 项前置差异</strong>。可在差异详情中核对前置项。
+          <a-button size="small" :disabled="busy" @click="selectDependencies">一并选中前置差异</a-button>
         </a-alert>
         <a-table
           v-model:selected-keys="selectedKeys"
@@ -121,16 +226,18 @@
           @page-change="page = $event"
         >
           <template #columns>
-            <a-table-column title="表" data-index="table" :width="180" />
+            <a-table-column title="表" :width="180">
+              <template #cell="{ record }"><code>{{ record.table }}</code></template>
+            </a-table-column>
             <a-table-column title="对象" :width="150">
-              <template #cell="{ record }">{{ record.object || '—' }}</template>
+              <template #cell="{ record }"><code>{{ record.object || '—' }}</code></template>
             </a-table-column>
             <a-table-column title="差异类型" :width="140">
               <template #cell="{ record }">{{ kindLabel(record.kind) }}</template>
             </a-table-column>
             <a-table-column title="处理方式" :width="130">
               <template #cell="{ record }">
-                <a-tag :color="record.status === 'applicable' ? 'green' : 'orange'">{{ record.status === 'applicable' ? '可应用' : '需人工处理' }}</a-tag>
+                <a-tag size="small" :color="record.status === 'applicable' ? 'green' : 'orange'">{{ record.status === 'applicable' ? '可应用' : '需人工处理' }}</a-tag>
               </template>
             </a-table-column>
             <a-table-column title="说明" data-index="reason" />
@@ -142,35 +249,7 @@
           </template>
         </a-table>
       </template>
-    </section>
-
-    <a-alert v-if="applyError" type="error">{{ applyError }}</a-alert>
-
-    <section v-if="applyResults.length" class="schema-surface" aria-label="应用结果">
-      <div class="schema-heading">
-        <div>
-          <h2>应用结果</h2>
-          <span class="muted">成功 {{ appliedCount }} 项 · 失败 {{ failedCount }} 项 · 跳过 {{ skippedCount }} 项 · 待核实 {{ unknownCount }} 项</span>
-        </div>
-      </div>
-      <a-table :data="applyResults" row-key="id" :pagination="{ pageSize: 10, showPageSize: false, showTotal: true }" :scroll="{ x: 680 }" size="small">
-        <template #columns>
-          <a-table-column title="表" data-index="table" :width="160" />
-          <a-table-column title="对象" :width="140">
-            <template #cell="{ record }">{{ record.object || '—' }}</template>
-          </a-table-column>
-          <a-table-column title="差异类型" :width="140">
-            <template #cell="{ record }">{{ kindLabel(record.kind) }}</template>
-          </a-table-column>
-          <a-table-column title="执行状态" :width="100">
-            <template #cell="{ record }">
-              <a-tag :color="resultBadge(record.status).color">{{ resultBadge(record.status).label }}</a-tag>
-            </template>
-          </a-table-column>
-          <a-table-column title="原因" data-index="error" />
-        </template>
-      </a-table>
-    </section>
+    </a-drawer>
 
     <a-drawer
       v-model:visible="detailVisible"
@@ -181,11 +260,11 @@
     >
       <template v-if="activeChange">
         <div class="schema-heading">
-          <h2>{{ changeTitle(activeChange) }}</h2>
-          <a-tag>{{ kindLabel(activeChange.kind) }}</a-tag>
+          <h2 class="list-name">{{ changeTitle(activeChange) }}</h2>
+          <a-tag size="small" :color="activeChange.status === 'applicable' ? 'green' : 'orange'">{{ kindLabel(activeChange.kind) }}</a-tag>
         </div>
         <a-alert v-if="activeChange.reason" :type="activeChange.status === 'manual' ? 'warning' : 'info'" class="schema-notice">{{ activeChange.reason }}</a-alert>
-        <p v-if="activeChange.depends_on?.length" class="notice-detail">依赖 {{ activeChange.depends_on.map(dependencyLabel).join('、') }}</p>
+        <p v-if="activeChange.depends_on?.length" class="notice-detail">依赖 <code>{{ activeChange.depends_on.map(dependencyLabel).join('、') }}</code></p>
         <div class="schema-definitions">
           <div v-for="definition in definitions" :key="definition.label">
             <h3>{{ definition.label }}</h3>
@@ -194,8 +273,8 @@
         </div>
         <template v-if="activeChange.sql?.length">
           <div class="schema-heading sql-heading">
-            <h3>目标库 DDL</h3>
-            <a-button type="text" size="small" @click="copySQL(activeChange.sql)">复制 SQL</a-button>
+            <h3><icon-code aria-hidden="true" />目标库 DDL</h3>
+            <a-button size="small" @click="copySQL(activeChange.sql)"><template #icon><icon-copy /></template>复制 SQL</a-button>
           </div>
           <pre>{{ sqlText(activeChange.sql) }}</pre>
         </template>
@@ -212,20 +291,23 @@
       :footer="false"
     >
       <div v-if="targetConnection" class="preview-target">
-        <strong>{{ targetConnection.name }}</strong>
-        <a-tag :color="getDbTypeColor(targetConnection.db_type)">{{ getDbTypeLabel(targetConnection.db_type) }}</a-tag>
-        <a-tag v-if="targetConnection.env">{{ targetConnection.env }}</a-tag>
-        <span>{{ targetConnection.host }}:{{ targetConnection.port }}</span>
-        <span v-if="targetConnection.db_type !== 'mysql' && targetConnection.database">{{ targetConnection.database }} / {{ form.target.namespace }}</span>
-        <span v-else>{{ form.target.namespace }}</span>
+        <div class="route-end">
+          <icon-storage aria-hidden="true" />
+          <strong>{{ targetConnection.name }}</strong>
+          <a-tag size="small" :color="getDbTypeColor(targetConnection.db_type)">{{ getDbTypeLabel(targetConnection.db_type) }}</a-tag>
+          <a-tag v-if="targetConnection.env" size="small">{{ targetConnection.env }}</a-tag>
+        </div>
+        <code>{{ targetConnection.host }}:{{ targetConnection.port }}</code>
+        <code v-if="targetConnection.db_type !== 'mysql' && targetConnection.database">{{ targetConnection.database }} / {{ form.target.namespace }}</code>
+        <code v-else>{{ form.target.namespace }}</code>
       </div>
-      <p class="notice-detail">将按下列顺序执行 {{ selectedChanges.length }} 项差异。请核对目标库及 DDL。</p>
+      <p class="notice-detail">将按下列顺序执行 <strong>{{ selectedChanges.length }} 项差异</strong>。请核对目标库及 DDL。</p>
       <a-alert v-if="expired" type="warning" class="schema-notice">比对结果已过期，请重新比对。</a-alert>
-      <a-table :data="selectedChanges" row-key="id" :pagination="{ pageSize: 10, showPageSize: false, showTotal: true }" size="small">
+      <a-table class="sql-preview" table-layout-fixed :data="selectedChanges" row-key="id" :pagination="{ pageSize: 10, showPageSize: false, showTotal: true }" size="small">
         <template #columns>
-          <a-table-column title="差异" :width="170">
+          <a-table-column title="差异">
             <template #cell="{ record }">
-              <strong>{{ changeTitle(record) }}</strong>
+              <strong class="list-name">{{ changeTitle(record) }}</strong>
               <div class="muted">{{ kindLabel(record.kind) }}</div>
             </template>
           </a-table-column>
@@ -235,7 +317,7 @@
         </template>
       </a-table>
       <div class="preview-actions">
-        <a-button type="text" :disabled="applying" @click="copySQL(selectedChanges.flatMap(change => change.sql ?? []))">复制全部 SQL</a-button>
+        <a-button type="text" :disabled="applying" @click="copySQL(selectedChanges.flatMap(change => change.sql ?? []))"><template #icon><icon-copy /></template>复制全部 SQL</a-button>
         <div class="schema-actions">
           <a-button :disabled="applying" @click="previewVisible = false">取消</a-button>
           <a-button type="primary" :loading="applying" :disabled="!canPreview" @click="runApply">确认应用</a-button>
@@ -246,12 +328,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
+import SchemaComparison from '@/components/SchemaComparison.vue'
 import { listConnections, listConnectionSchemas, type Connection } from '@/api/connections'
 import {
   applySchemaChanges, compareSchema, getSchemaComparePairs,
-  type SchemaApplyResult, type SchemaChange, type SchemaComparePair, type SchemaComparePlan,
+  type SchemaApplyResult, type SchemaChange, type SchemaComparePair, type SchemaComparePlan, type SchemaTableComparison,
 } from '@/api/schema'
 import { copyText } from '@/utils/clipboard'
 import { isPostgresDatabase } from '@/utils/connectionDatabase'
@@ -283,7 +366,12 @@ const comparing = ref(false)
 const applying = ref(false)
 const activeChange = ref<SchemaChange | null>(null)
 const detailVisible = ref(false)
-const plan = ref<SchemaComparePlan | null>(null)
+const plan = shallowRef<SchemaComparePlan | null>(null)
+const editingScope = ref(false)
+const listVisible = ref(false)
+const listTable = shallowRef<SchemaTableComparison>()
+const listScope = ref<'current' | 'all'>('all')
+const focusedIDs = ref<string[]>([])
 const planUsed = ref(false)
 const clock = ref(Date.now())
 const selectedKeys = ref<(number | string)[]>([])
@@ -312,7 +400,10 @@ const changeById = computed(() => new Map(rows.value.map(row => [row.id, row])))
 const expired = computed(() => !!plan.value && Date.parse(plan.value.expires_at) <= clock.value)
 const visibleRows = computed(() => {
   const needle = search.value.trim().toLocaleLowerCase()
-  return rows.value.filter(row => (statusFilter.value === 'all' || row.status === statusFilter.value)
+  const ids = listScope.value === 'current' && listTable.value
+    ? new Set(focusedIDs.value.length ? focusedIDs.value : listTable.value.change_ids)
+    : null
+  return rows.value.filter(row => (!ids || ids.has(row.id)) && (statusFilter.value === 'all' || row.status === statusFilter.value)
     && (row.table.toLocaleLowerCase().includes(needle) || row.object?.toLocaleLowerCase().includes(needle)))
 })
 const selectedChanges = computed(() => {
@@ -342,7 +433,7 @@ const failedCount = computed(() => applyResults.value.filter(result => result.st
 const skippedCount = computed(() => applyResults.value.filter(result => result.status === 'skipped').length)
 const unknownCount = computed(() => applyResults.value.length - appliedCount.value - failedCount.value - skippedCount.value)
 
-watch([search, statusFilter], () => { page.value = 1 })
+watch([search, statusFilter, focusedIDs], () => { page.value = 1 })
 watch(form, invalidatePlan, { flush: 'sync' })
 
 let timer: ReturnType<typeof setInterval>
@@ -397,13 +488,29 @@ async function loadNamespaces(side: Side) {
   }
 }
 
-function invalidatePlan() {
-  plan.value = null
-  planUsed.value = false
-  selectedKeys.value = []
+function clearListFilters() {
+  focusedIDs.value = []
   search.value = ''
   statusFilter.value = 'all'
   page.value = 1
+}
+
+function openChangeList(table?: SchemaTableComparison, ids?: string[]) {
+  clearListFilters()
+  listTable.value = table
+  listScope.value = table?.change_ids.length ? 'current' : 'all'
+  focusedIDs.value = ids ?? []
+  listVisible.value = true
+}
+
+function invalidatePlan() {
+  plan.value = null
+  planUsed.value = false
+  editingScope.value = false
+  listVisible.value = false
+  listTable.value = undefined
+  selectedKeys.value = []
+  clearListFilters()
   activeChange.value = null
   detailVisible.value = false
   previewVisible.value = false
@@ -473,6 +580,7 @@ async function runApply() {
     applyError.value = messageFor(error, '应用请求未返回执行结果，请重新比对确认目标库结构')
   } finally {
     planUsed.value = true
+    listVisible.value = false
     selectedKeys.value = []
     previewVisible.value = false
     applying.value = false
@@ -533,33 +641,124 @@ function messageFor(error: unknown, fallback: string) {
 </script>
 
 <style scoped>
-.schema-workspace { display: grid; gap: 16px; align-content: start; }
-.schema-surface { padding: 20px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-sm); min-width: 0; }
-.schema-route, .schema-definitions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
-.schema-side { padding: 16px; background: var(--bg-surface2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.schema-side :deep(.arco-form-item:last-child) { margin-bottom: 0; }
-h2, h3 { margin: 0 0 8px; font-size: 15px; color: var(--fg-primary); overflow-wrap: anywhere; }
+.schema-workspace {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-content: start;
+  --font-mono: 'Fira Code', 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+.schema-surface { padding: 18px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-sm); min-width: 0; }
+.schema-actions, .preview-actions, .schema-heading, .schema-filters, .preview-target, .status-counts, .side-heading {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+}
+.schema-heading, .preview-actions, .side-heading { justify-content: space-between; }
+.schema-heading, .schema-filters, .schema-notice { margin-bottom: 12px; }
+h2, h3 { margin: 0; font-size: 15px; line-height: 1.5; color: var(--fg-primary); overflow-wrap: anywhere; }
 h3 { font-size: 13px; }
-.schema-side h2 { margin-bottom: 12px; }
-.schema-actions, .preview-actions, .schema-heading, .schema-filters, .preview-target { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.schema-heading, .preview-actions { justify-content: space-between; }
-.schema-heading, .preview-actions, .schema-filters, .schema-notice { margin-bottom: 12px; }
-.preview-actions { margin-top: 16px; margin-bottom: 0; }
-.schema-heading h2, .schema-heading h3 { margin-bottom: 0; }
-.schema-heading h2 + .muted { display: inline-block; margin-top: 5px; }
-.schema-filters :deep(.arco-input-wrapper), .schema-filters :deep(.arco-select) { width: auto; }
-.schema-filters :deep(.arco-input-wrapper) { min-width: 220px; }
 .muted, .connection-meta, .connection-env { color: var(--fg-muted); font-size: 12px; }
-.connection-meta { display: flex; flex-wrap: wrap; gap: 0 12px; margin: -10px 0 12px; overflow-wrap: anywhere; }
-.notice-detail { margin: 8px 0 12px; color: var(--fg-secondary); overflow-wrap: anywhere; }
-.schema-definitions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-pre { box-sizing: border-box; min-width: 0; max-height: 320px; overflow: auto; margin: 0; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-surface2); font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.sql-heading { margin-top: 16px; }
+code, .list-name { font: 13px/1.55 var(--font-mono); overflow-wrap: anywhere; }
+.list-name { font-weight: 600; }
+.schema-actions :deep(.arco-btn) { font-size: 13px; border-radius: var(--radius-sm); padding-inline: 12px; }
+.schema-actions :deep(.arco-btn-primary) {
+  background: #15803d !important; border-color: #15803d !important; box-shadow: var(--shadow-sm) !important;
+}
+.schema-actions :deep(.arco-btn-primary:hover:not(:disabled)) { background: #166534 !important; }
+.schema-actions :deep(.arco-btn-primary:disabled) {
+  color: var(--fg-muted) !important; background: var(--bg-muted) !important; border-color: var(--border) !important; box-shadow: none !important;
+}
+
+/* Keep both endpoints readable when a connection or schema name is long. */
+.route-summary, .route-path, .route-end { display: flex; align-items: center; min-width: 0; gap: 8px; }
+.route-summary { container-type: inline-size; flex-wrap: wrap; gap: 10px 16px; padding: 10px 16px; }
+.route-path { flex: 1 1 420px; gap: 14px; }
+.route-end { color: var(--fg-primary); font-size: 13px; }
+.route-path .route-end > :not(strong, code) { flex: none; }
+.route-path strong, .route-path code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.route-path code { color: var(--fg-secondary); }
+.route-arrow { flex: none; font-size: 17px; color: #15803d; }
+.separator { color: var(--border-strong); }
+.route-controls { margin-left: auto; gap: 8px; }
+.route-controls .muted { margin-right: 4px; }
+
+/* Connection form */
+.schema-route { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 16px; }
+.schema-side { min-width: 0; padding: 16px 18px; background: var(--bg-surface2); border: 1px solid var(--border); border-radius: 8px; }
+.side-heading { margin-bottom: 12px; }
+.side-heading h2, .sql-heading h3 { display: inline-flex; align-items: center; gap: 7px; }
+.side-heading :deep(svg), .preview-target :deep(svg), .sql-heading h3 :deep(svg), .list-focus :deep(svg) { color: #15803d; font-size: 16px; }
+.direction {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); display: grid; place-items: center;
+  width: 30px; height: 30px; color: #15803d; background: white; border: 1px solid var(--border); border-radius: 50%;
+}
+.scope-form :deep(.arco-form-item) { margin-bottom: 14px; }
+.scope-form :deep(.arco-form-item-label-col) { margin-bottom: 5px; }
+.scope-form :deep(.arco-form-label-text) { font-size: 13px !important; }
+.scope-form :deep(.arco-input-tag) { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-surface); }
+.scope-form :deep(.arco-input-tag-focus) { border-color: var(--accent); }
+.schema-side :deep(.arco-form-item:last-child) { margin-bottom: 0; }
+.connection-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding-top: 10px;
+  border-top: 1px solid var(--border); font-family: var(--font-mono); overflow-wrap: anywhere;
+}
+.schema-side :deep(.arco-alert) { margin-top: 10px; }
+.scope-actions { justify-content: flex-end; padding-top: 14px; border-top: 1px solid var(--border); }
+
+/* Changes, results and SQL preview */
+.status-counts { gap: 8px 16px; color: var(--fg-muted); font-size: 13px; }
+.status-counts span { white-space: nowrap; }
+.status-counts b, .list-summary b { font-variant-numeric: tabular-nums; font-size: 14px; }
+.success, .list-summary .muted b { color: #15803d; }
+.pending { color: #92400e; }
+.failure { color: var(--destructive); }
+.list-summary { padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.schema-filters :deep(.arco-input-wrapper) { flex: 0 1 300px; min-width: 180px; }
+.schema-filters :deep(.arco-select) { width: 140px; }
+.schema-filters :deep(.arco-radio-button.arco-radio-checked) { color: #15803d; background: white; font-weight: 600; }
+.list-focus, .preview-target { padding: 10px 12px; background: var(--bg-surface2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.list-focus .muted { margin-left: auto; }
+.list-focus .list-name :deep(svg) { vertical-align: middle; margin-right: 7px; }
+.schema-notice :deep(.arco-btn) { margin-inline-start: 8px; border-radius: var(--radius-sm); }
+.notice-detail { margin: 12px 0; font-size: 13px; color: var(--fg-secondary); line-height: 1.6; overflow-wrap: anywhere; }
+.schema-definitions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.schema-definitions > div { overflow: hidden; border-radius: var(--radius-sm); border: 1px solid var(--border); }
+.schema-definitions h3 { background: var(--bg-surface2); border-bottom: 1px solid var(--border); padding: 8px 12px; }
+pre {
+  box-sizing: border-box; max-height: 320px; overflow: auto; margin: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-surface2);
+  color: var(--fg-secondary); font: 12px/1.6 var(--font-mono); white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere;
+}
+.schema-definitions pre { background: white; border: none; }
+.sql-heading { margin-top: 18px; margin-bottom: 8px; }
+.preview-target { overflow-wrap: anywhere; color: var(--fg-secondary); }
+.preview-target .route-end { flex-wrap: wrap; }
+.sql-preview :deep(col:first-child) { width: 28%; }
+.preview-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+
+@container (max-width: 860px) {
+  .route-path { flex-direction: column; align-items: stretch; gap: 6px; flex-basis: 300px; }
+  .route-arrow { display: none; }
+}
+@container (max-width: 580px) {
+  .route-controls { width: 100%; justify-content: flex-end; }
+  .route-controls .muted { margin-right: auto; }
+  .route-controls :deep(.arco-btn) { padding-inline: 8px; }
+}
 @media (max-width: 960px) {
   .schema-definitions { grid-template-columns: 1fr; gap: 8px; }
 }
 @media (max-width: 660px) {
-  .schema-route { grid-template-columns: 1fr; gap: 8px; }
-  .schema-surface { padding: 14px; }
+  .schema-surface { padding: 12px; }
+  .direction { display: none; }
+  .schema-route { grid-template-columns: 1fr; gap: 10px; }
+  .schema-side { padding: 12px; }
+  .scope-form :deep(.arco-form-item) { margin-bottom: 10px; }
+  .sql-preview :deep(thead), .sql-preview :deep(colgroup) { display: none; }
+  .sql-preview :deep(tbody), .sql-preview :deep(tr), .sql-preview :deep(td) { display: block; }
+  .sql-preview :deep(td:first-child) { border-bottom: none; }
+  .sql-preview .muted { display: inline-block; margin-left: 8px; }
+  .preview-actions .schema-actions { margin-left: auto; }
+}
+@media (max-width: 360px) {
+  .route-end { gap: 4px; }
+  .route-end, .route-end code { font-size: 12px; }
+  .route-controls :deep(.arco-btn-icon) { display: none; }
 }
 </style>

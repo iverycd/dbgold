@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"dbgold/datamigrate"
 	"dbgold/datamigrate/source"
@@ -149,6 +150,13 @@ func PreflightDataMigration(c *gin.Context) {
 		Objects:                 req.MigrateObjects,
 		TableNames:              req.TableNames,
 		ViewNames:               req.ViewNames,
+	}
+	if src.DBType == "sqlserver" && dst.DBType == "mysql" && len(req.ViewNames) > 0 {
+		for _, raw := range strings.Split(req.StripViewSchemas, ",") {
+			if name := strings.TrimSpace(raw); name != "" {
+				cfg.StripViewSchemas = append(cfg.StripViewSchemas, name)
+			}
+		}
 	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
 	m := datamigrate.NewMigrator(reader, writer, &datamigrate.Job{LogCh: make(chan string, 16)}, cfg)

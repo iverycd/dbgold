@@ -20,6 +20,7 @@ type tableProjection struct {
 	definitions []projectedColumn
 	reason      string
 	createID    string
+	view        TableComparison
 }
 
 type planner struct {
@@ -32,16 +33,23 @@ type planner struct {
 }
 
 func Build(src, dst Catalog, options Options) []Change {
+	changes, _ := BuildComparison(src, dst, options)
+	return changes
+}
+
+// BuildComparison produces the DDL plan and its aligned display data in one pass.
+func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableComparison) {
 	p := planner{src: src, dst: dst, options: options, tables: map[string]*tableProjection{}, indexCounts: map[string]int{}, reserved: map[string]bool{}, changes: []Change{}}
 	p.preflight()
+	views := []TableComparison{}
 	matched := map[string]bool{}
 	requested := map[string]bool{}
 	scoped := len(options.Tables) > 0
 	for _, name := range options.Tables {
 		requested[name] = false
 	}
-	names := sortedNames(p.tables)
-	for _, name := range names {
+	var selected []*tableProjection
+	for _, name := range sortedNames(p.tables) {
 		t := p.tables[name]
 		if t.target != nil {
 			matched[t.target.Name] = true
@@ -57,15 +65,15 @@ func Build(src, dst Catalog, options Options) []Change {
 		if scoped && !selectedSource && !selectedTarget {
 			continue
 		}
+		selected = append(selected, t)
+		t.initComparison()
 		if t.target == nil && t.reason == "" {
 			p.prepareCreate(t)
 		}
 	}
-	for _, name := range names {
-		t := p.tables[name]
-		if !scoped || requested[name] || requested[t.name] {
-			p.compareTable(t)
-		}
+	for _, t := range selected {
+		p.compareTable(t)
+		views = append(views, t.view)
 	}
 	for _, name := range sortedNames(dst.Tables) {
 		if matched[name] {
@@ -77,11 +85,18 @@ func Build(src, dst Catalog, options Options) []Change {
 			}
 			requested[name] = true
 		}
-		p.add(Change{Table: name, Kind: "table_extra", Target: dst.Tables[name], Reason: "表仅存在于目标库"})
+		t := &tableProjection{name: name, target: dst.Tables[name]}
+		t.initComparison()
+		p.compareTable(t)
+		views = append(views, t.view)
 	}
 	for _, name := range sortedNames(requested) {
 		if !requested[name] {
-			p.add(Change{Table: name, Kind: "table_unsupported", Reason: "两端目录均未找到所选表"})
+			t := &tableProjection{name: name, reason: "两端目录均未找到所选表"}
+			t.initComparison()
+			id := p.add(Change{Table: name, Kind: "table_unsupported", Reason: t.reason})
+			t.view.ChangeIDs = []string{id}
+			views = append(views, t.view)
 		}
 	}
 	slices.SortStableFunc(p.changes, func(a, b Change) int {
@@ -90,7 +105,7 @@ func Build(src, dst Catalog, options Options) []Change {
 		}
 		return strings.Compare(changeKey(a), changeKey(b))
 	})
-	return p.changes
+	return p.changes, views
 }
 
 func sortedNames[V any](values map[string]V) []string {
@@ -238,7 +253,10 @@ func (p *planner) projectColumns(t *tableProjection) {
 }
 
 func (p *planner) compareTable(t *tableProjection) {
-	if t.reason != "" {
+	start := len(p.changes)
+	if t.source == nil {
+		p.add(Change{Table: t.name, Kind: "table_extra", Target: t.target, Reason: "表仅存在于目标库"})
+	} else if t.reason != "" {
 		kind := "table_unsupported"
 		if t.target == nil {
 			kind = "table_missing"
@@ -248,21 +266,19 @@ func (p *planner) compareTable(t *tableProjection) {
 			object = t.source.Name
 		}
 		p.add(Change{Table: t.name, Object: object, Kind: kind, Source: t.source, Target: optionalTable(t.target), Reason: t.reason})
-		return
 	}
-	if t.target == nil && t.createID == "" {
-		return // The manual CREATE row already describes the blocker.
-	}
-	if t.target != nil && p.src.Product == "mysql" && p.dst.Product == "mysql" &&
-		(t.source.Engine != t.target.Engine || t.source.Collation != t.target.Collation) {
-		p.add(Change{
-			Table: t.name, Kind: "table_definition", Source: tableOptions(t.source),
-			Expected: tableOptions(t.source), Target: tableOptions(t.target), Reason: "已有表的引擎或默认排序规则需要人工处理",
-		})
-	}
+	p.compareProperties(t)
 	available := p.compareColumns(t)
 	p.compareKeys(t, available)
-	p.compareComments(t, available)
+	if t.canPlanObjects() {
+		p.compareComments(t, available)
+	}
+	for _, change := range p.changes[start:] {
+		t.view.ChangeIDs = append(t.view.ChangeIDs, change.ID)
+	}
+	if len(t.view.ChangeIDs) > 0 && t.view.Status == comparisonSame {
+		t.view.Status = comparisonDifferent
+	}
 }
 
 func tableOptions(t *Table) map[string]string {
@@ -346,10 +362,13 @@ func (p *planner) prepareCreate(t *tableProjection) {
 		for _, name := range reserved {
 			p.reserved[name] = true
 		}
-		t.createID = p.add(c)
-		return
 	}
-	p.add(c)
+	id := p.add(c)
+	t.view.ChangeIDs = []string{id}
+	t.view.Reason = c.Reason
+	if c.Reason == "" {
+		t.createID = id
+	}
 }
 
 type columnAvailability struct {
@@ -361,50 +380,101 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 	existing := map[string]Column{}
 	folded := map[string]bool{}
 	available := map[string]columnAvailability{}
+	var source, target []Column
+	if t.source != nil {
+		source = t.source.Columns
+	}
 	if t.target != nil {
-		for _, col := range t.target.Columns {
+		target = t.target.Columns
+		for _, col := range target {
 			existing[p.columnKey(col.Name)] = col
 			folded[strings.ToLower(col.Name)] = true
 		}
 	}
-	for i, src := range t.source.Columns {
-		expected := t.definitions[i]
-		name := expected.definition.Name
-		if t.target == nil {
-			available[name] = columnAvailability{t.createID, true}
-			continue
+	t.view.Columns = make([]ComparisonRow[ColumnView], 0, max(len(source), len(target)))
+	for i, src := range source {
+		name := src.Name
+		col := ComparisonRow[ColumnView]{Kind: "column", Status: comparisonSame, Source: &ColumnView{displayColumn(src), src.Comment}}
+		// A name collision may prevent constructing the full projection. In
+		// that case align only by raw name and make no claims about equivalence.
+		if len(t.definitions) == len(source) {
+			expected := t.definitions[i].definition
+			name = expected.Name
+			col.Expected = &ColumnView{expected, src.Comment}
 		}
 		key := p.columnKey(name)
 		current, exists := existing[key]
-		row := Change{Table: t.name, Object: name, Source: displayColumn(src), Expected: expected.definition, Order: 20}
-		if !exists {
-			row.Kind = "column_missing"
-			row.Reason = expected.reason
+		if exists {
+			delete(existing, key)
+			col.Target = &ColumnView{displayColumn(current), current.Comment}
+		}
+		switch {
+		case !t.canPlanObjects():
+			col.Status = t.view.Status
+			col.Reason = firstReason(src.Unsupported, current.Unsupported)
+		case t.target == nil:
+			col.Status = comparisonMissing
+			col.ChangeIDs = []string{t.createID}
+			available[name] = columnAvailability{t.createID, true}
+		case !exists:
+			expected := t.definitions[i]
+			row := Change{Table: t.name, Object: name, Kind: "column_missing", Source: col.Source.columnDefinition,
+				Expected: expected.definition, Order: 20, Reason: expected.reason}
+			col.Status = comparisonMissing
 			switch {
 			case folded[strings.ToLower(name)]:
 				row.Reason = "目标存在仅大小写不同的列"
+				col.Status = comparisonReview
+				t.review(row.Reason)
 			case row.Reason != "":
 			case !expected.definition.Nullable || expected.definition.Default != nil || expected.definition.Identity != "":
 				row.Reason = "已有表只支持新增可空、无默认值的普通列"
 			default:
 				row.SQL = []string{"ALTER TABLE " + p.qualified(t.name) + " ADD COLUMN " + expected.body}
 			}
-			available[name] = columnAvailability{p.add(row), row.Reason == ""}
+			id := p.add(row)
+			col.ChangeIDs, col.Reason = []string{id}, row.Reason
+			available[name] = columnAvailability{id, row.Reason == ""}
+		default:
+			expected := t.definitions[i]
+			fields := columnDifferences(p.dst.Product, expected.definition, col.Target.columnDefinition, p.src.Product == "mysql")
+			available[name] = columnAvailability{eligible: len(fields) == 0 && expected.reason == "" && current.Unsupported == ""}
+			if len(fields) != 0 || src.Unsupported != "" || current.Unsupported != "" || p.src.Product != p.dst.Product && expected.reason != "" {
+				reason := firstReason(expected.reason, current.Unsupported)
+				id := p.add(Change{Table: t.name, Object: name, Kind: "column_definition", Order: 20,
+					Source: col.Source.columnDefinition, Expected: expected.definition, Target: col.Target.columnDefinition,
+					Reason: firstReason(reason, "已有列的结构变更需人工处理")})
+				col.ChangeIDs = []string{id}
+				if reason != "" {
+					col.Status, col.Reason = comparisonReview, firstReason(src.Unsupported, current.Unsupported, reason)
+					t.review(col.Reason)
+				}
+			}
+			// A catalog can report a generated column but hide its expression.
+			// Retain the manual change without highlighting an unverified value.
+			if src.Unsupported != "" && src.Generated == "" || current.Unsupported != "" && current.Generated == "" {
+				fields = slices.DeleteFunc(fields, func(field string) bool { return field == "generated" })
+			}
+			if src.Comment != current.Comment {
+				fields = append(fields, "comment")
+			}
+			if len(fields) != 0 && col.Status == comparisonSame {
+				col.Status = comparisonDifferent
+			}
+			col.ChangedFields = fields
+		}
+		t.view.Columns = append(t.view.Columns, col)
+	}
+	for _, col := range target {
+		if _, left := existing[p.columnKey(col.Name)]; !left {
 			continue
 		}
-		delete(existing, key)
-		row.Target = displayColumn(current)
-		matches := columnMatches(p.dst.Product, expected.definition, displayColumn(current), p.src.Product == "mysql")
-		available[name] = columnAvailability{eligible: matches && expected.reason == "" && current.Unsupported == ""}
-		if !matches || src.Unsupported != "" || current.Unsupported != "" || p.src.Product != p.dst.Product && expected.reason != "" {
-			row.Kind = "column_definition"
-			row.Reason = firstReason(expected.reason, current.Unsupported, "已有列的结构变更需人工处理")
-			p.add(row)
+		extra := ComparisonRow[ColumnView]{Kind: "column", Target: &ColumnView{displayColumn(col), col.Comment}, Status: t.view.Status, Reason: col.Unsupported}
+		if t.canPlanObjects() {
+			id := p.add(Change{Table: t.name, Object: col.Name, Kind: "column_extra", Target: extra.Target.columnDefinition, Reason: "列仅存在于目标库"})
+			extra.Status, extra.ChangeIDs = comparisonExtra, []string{id}
 		}
-	}
-	for _, name := range sortedNames(existing) {
-		col := existing[name]
-		p.add(Change{Table: t.name, Object: col.Name, Kind: "column_extra", Target: displayColumn(col), Reason: "列仅存在于目标库"})
+		t.view.Columns = append(t.view.Columns, extra)
 	}
 	return available
 }
@@ -422,20 +492,14 @@ func (p *planner) compareComments(t *tableProjection, available map[string]colum
 	if t.target == nil && p.dst.Product == "mysql" {
 		return // A new MySQL table carries its comments inline.
 	}
-	oldComment := ""
-	if t.target != nil {
-		oldComment = t.target.Comment
-	}
-	p.comment(t, "", t.source.Comment, oldComment, t.createID, "")
-	existing := map[string]Column{}
-	if t.target != nil {
-		for _, col := range t.target.Columns {
-			existing[p.columnKey(col.Name)] = col
-		}
-	}
-	for _, col := range t.source.Columns {
+	for i, col := range t.source.Columns {
 		name := t.columns[col.Name]
-		current, found := existing[p.columnKey(name)]
+		view := &t.view.Columns[i]
+		found := view.Target != nil
+		var current string
+		if found {
+			current = view.Target.Comment
+		}
 		link := available[name]
 		if !found && p.dst.Product == "mysql" && link.eligible {
 			continue // ADD COLUMN carries the comment inline.
@@ -444,13 +508,15 @@ func (p *planner) compareComments(t *tableProjection, available map[string]colum
 		if !found && !link.eligible {
 			reason = "需先创建对应列"
 		}
-		p.comment(t, name, col.Comment, current.Comment, link.id, reason)
+		if id := p.comment(t, name, col.Comment, current, link.id, reason); id != "" {
+			view.ChangeIDs = append(view.ChangeIDs, id)
+		}
 	}
 }
 
-func (p *planner) comment(t *tableProjection, column, text, current, dependency, reason string) {
+func (p *planner) comment(t *tableProjection, column, text, current, dependency, reason string) string {
 	if text == current {
-		return
+		return ""
 	}
 	kind := "table_comment"
 	if column != "" {
@@ -471,7 +537,7 @@ func (p *planner) comment(t *tableProjection, column, text, current, dependency,
 			row.SQL = []string{stmt}
 		}
 	}
-	p.add(row)
+	return p.add(row)
 }
 
 func (p *planner) commentSQL(table, column, text string) (string, error) {

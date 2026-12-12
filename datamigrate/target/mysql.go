@@ -10,7 +10,7 @@ import (
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/valueconv"
-	_ "github.com/go-sql-driver/mysql"
+	mysql "github.com/go-sql-driver/mysql"
 )
 
 // MySQLWriter 实现 Writer 接口,写入到 MySQL 数据库。
@@ -20,6 +20,7 @@ type MySQLWriter struct {
 	srcType             string
 	valueConv           valueconv.ValueConverter
 	dia                 dialect.Dialect
+	clientMaxPacket     int64
 	oscarFoldTableNames bool
 	oscarMySQLVersion   string
 	oscarMaxPacket      int64
@@ -34,20 +35,26 @@ func NewMySQL(dsn, schema string, pool ConnPoolConfig) (*MySQLWriter, error) {
 
 // NewMySQLContext bounds the initial connection check by the caller's context.
 func NewMySQLContext(ctx context.Context, dsn, schema string, pool ConnPoolConfig) (*MySQLWriter, error) {
-	db, err := sql.Open("mysql", dsn)
+	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
 	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(connector)
 	pool.applyTo(db)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &MySQLWriter{
-		db:        db,
-		schema:    schema,
-		valueConv: valueconv.NewMySQL(),
-		dia:       dialect.NewMySQL(),
+		db:              db,
+		schema:          schema,
+		valueConv:       valueconv.NewMySQL(),
+		dia:             dialect.NewMySQL(),
+		clientMaxPacket: int64(cfg.MaxAllowedPacket),
 	}, nil
 }
 
@@ -85,6 +92,11 @@ func (w *MySQLWriter) execStatements(ctx context.Context, stmts []dialect.Statem
 	}
 	var session func(context.Context) (*sql.Conn, func(), error)
 	switch {
+	case w.srcType == "sqlserver":
+		session = func(ctx context.Context) (*sql.Conn, func(), error) {
+			conn, _, restore, err := w.sqlServerMySQLSession(ctx)
+			return conn, restore, err
+		}
 	case w.srcType == "oscar":
 		session = w.oscarSession
 	case source.IsPGFamily(w.srcType):

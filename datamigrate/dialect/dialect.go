@@ -28,6 +28,8 @@ type TypeOpt struct {
 	TargetColumnTypes map[string]string
 	// RestrictTableDrop lets the database reject dependent objects during replacement.
 	RestrictTableDrop bool
+	// SQLServerMySQLNonUnitAuto disables an incompatible per-server generator.
+	SQLServerMySQLNonUnitAuto bool
 }
 
 // Statement is one independently executable SQL statement. A Writer executes

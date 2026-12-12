@@ -40,7 +40,11 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 	if m.isDamengNative() {
 		return previewNativeRepairTableTypes(ctx, m, obj, sourceName, mapping, types)
 	}
-	if m.reader.DBType() == "sqlserver" {
+	if scoped, ok := m.reader.(sqlServerMySQLScope); m.isSQLServerMySQL() && ok {
+		if err := scoped.PrepareSQLServerMySQLScope(ctx, []string{sourceName}); err != nil {
+			return obj, nil, err
+		}
+	} else if m.reader.DBType() == "sqlserver" {
 		tables, err := m.reader.ListTables(ctx)
 		if err != nil {
 			return obj, nil, fmt.Errorf("核验源表身份: %w", err)
@@ -79,6 +83,9 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 		if m.isOscarDameng() {
 			saved, current = oscarDamengIdentityShape(saved), oscarDamengIdentityShape(current)
 		}
+		if m.isSQLServerMySQL() {
+			saved, current = sqlServerMySQLIdentityShape(saved), sqlServerMySQLIdentityShape(current)
+		}
 		if w.DBType() != "xugu" && !recoverySourceColumnsMatch(m.reader.DBType(), saved, current) {
 			return obj, nil, fmt.Errorf("源表列定义已偏离原迁移快照")
 		}
@@ -89,6 +96,12 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 		}
 	}
 	opt := dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2}
+	if m.isSQLServerMySQL() {
+		if err = m.readSQLServerMySQLProfile(ctx); err != nil {
+			return obj, nil, err
+		}
+		opt.SQLServerMySQLNonUnitAuto = !m.sqlServerMySQLUnitAuto
+	}
 	if w.DBType() == "dameng" {
 		if _, err = m.planDamengTable(ctx, sourceName); err != nil {
 			return obj, nil, err

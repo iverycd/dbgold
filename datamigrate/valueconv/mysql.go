@@ -1,10 +1,6 @@
 package valueconv
 
-import (
-	"encoding/hex"
-
-	mssql "github.com/microsoft/go-mssqldb"
-)
+import "encoding/hex"
 
 // MySQLValueConverter 把 Reader 输出的中立值落地为 MySQL(go-sql-driver)能接受的形态。
 //
@@ -12,7 +8,7 @@ import (
 // []byte(BLOB/BINARY)、数值与字符串,大部分类型无需转换。
 // 仅少数源库的特殊中立值需要落地:
 //   - MySQL 源 BIT/GEOMETRY(中立值为 []byte)
-//   - SQL Server 源 UNIQUEIDENTIFIER/XML/MONEY
+//   - SQL Server 源由写入器直接调用 SQLServerMySQL，以便向上报告转换错误
 type MySQLValueConverter struct{}
 
 func NewMySQL() *MySQLValueConverter { return &MySQLValueConverter{} }
@@ -25,7 +21,11 @@ func (c *MySQLValueConverter) Convert(val interface{}, srcType, dbTypeName strin
 	case "mysql":
 		return mysqlTargetFromMySQL(val, dbTypeName)
 	case "sqlserver":
-		return mysqlTargetFromSQLServer(val, dbTypeName)
+		// Keep the legacy ValueConverter contract for callers outside CopyData.
+		if converted, err := SQLServerMySQL(val, dbTypeName); err == nil {
+			return converted
+		}
+		return val
 	case "oracle", "dameng":
 		// time.Time、[]byte、数值、字符串均可直接交给驱动
 		return val
@@ -53,28 +53,6 @@ func mysqlTargetFromMySQL(val interface{}, dt string) interface{} {
 	default:
 		return val
 	}
-}
-
-// mysqlTargetFromSQLServer 处理 SQL Server → MySQL 的特殊中立值。
-func mysqlTargetFromSQLServer(val interface{}, dt string) interface{} {
-	switch dt {
-	case "UNIQUEIDENTIFIER":
-		if uid, ok := val.(mssql.UniqueIdentifier); ok {
-			return uid.String()
-		}
-	case "MONEY", "SMALLMONEY":
-		if b, ok := val.([]byte); ok {
-			return string(b)
-		}
-	case "XML":
-		if x, ok := val.([]byte); ok {
-			return string(x)
-		}
-	case "DATETIME", "DATETIME2", "SMALLDATETIME", "DATE", "TIME", "DATETIMEOFFSET":
-		// go-sql-driver 接受 time.Time,无需格式化
-		return val
-	}
-	return val
 }
 
 // bytesToIntMySQL 把大端字节序列转为整数(用于 MySQL BIT → tinyint)。

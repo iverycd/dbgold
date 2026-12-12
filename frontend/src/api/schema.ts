@@ -38,10 +38,65 @@ export interface SchemaChange extends SchemaChangeIdentity {
   execution_order?: number
 }
 
+export type SchemaComparisonStatus = 'same' | 'different' | 'missing' | 'extra' | 'review'
+
+export interface SchemaColumn {
+  name: string
+  type: string
+  nullable: boolean
+  default: string | null
+  identity?: string
+  generated?: string
+  extra?: string
+  charset?: string
+  collation?: string
+  comment?: string
+}
+
+export interface SchemaKey {
+  name: string
+  kind: string
+  columns?: string[]
+  descending?: boolean[]
+  prefix_lengths?: number[]
+  method?: string
+  ref_namespace?: string
+  ref_table?: string
+  ref_columns?: string[]
+  on_delete?: string
+  on_update?: string
+  definition?: string
+  unsupported?: string
+}
+
+export interface SchemaComparisonRow<T> {
+  kind: string
+  status: SchemaComparisonStatus
+  reason?: string
+  source?: T
+  expected?: T
+  target?: T
+  changed_fields?: string[]
+  change_ids?: string[]
+}
+
+export interface SchemaTableComparison {
+  source_name?: string
+  expected_name?: string
+  target_name?: string
+  status: SchemaComparisonStatus
+  reason?: string
+  change_ids: string[]
+  columns: SchemaComparisonRow<SchemaColumn>[]
+  keys: SchemaComparisonRow<SchemaKey>[]
+  properties: SchemaComparisonRow<string>[]
+}
+
 export interface SchemaComparePlan {
   plan_id: string
   expires_at: string
   changes: SchemaChange[] | null
+  tables: SchemaTableComparison[]
 }
 
 export interface SchemaApplyResult extends SchemaChangeIdentity {

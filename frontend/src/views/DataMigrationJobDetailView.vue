@@ -488,7 +488,11 @@ async function exportReport() {
   for (const line of formatReportWarnings(report.value.warnings)) lines.push(line)
   for (const line of formatReportCategories(report.value)) lines.push(line)
   if (report.value.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.value.native_schema, null, 2), '')
-  if (report.value.partition_migration) lines.push('=== 分区迁移计划、名称映射与逐叶核验 ===', JSON.stringify(report.value.partition_migration, null, 2), '')
+  if (report.value.partition_migration) {
+    const plan = report.value.partition_migration
+    const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
+    lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
+  }
   for (const line of formatReportRowCounts(report.value)) lines.push(line)
   for (const line of formatDataValidation(report.value.dataValidation, job.value.validate_data)) lines.push(line)
   if (repairPanel.value) {

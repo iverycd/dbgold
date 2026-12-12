@@ -58,6 +58,26 @@ func validateRepairTypeValues(ctx context.Context, r source.Reader, table string
 		}
 		return nil
 	}
+	if stream, ok := r.(sqlServerMySQLStreamer); dst == "mysql" && r.DBType() == "sqlserver" && ok {
+		return stream.StreamSQLServerMySQLRows(ctx, table, size, func(names, types []string, rows [][]any) error {
+			for _, row := range rows {
+				if len(row) != len(types) || len(names) != len(types) {
+					return fmt.Errorf("表 %s 的源列数不一致", table)
+				}
+				for i, name := range names {
+					if _, ok := checks[name]; !ok {
+						continue
+					}
+					v, err := valueconv.SQLServerMySQL(row[i], types[i])
+					if err != nil {
+						return fmt.Errorf("列 %s 无法无损写入: %w", name, err)
+					}
+					row[i] = v
+				}
+			}
+			return checkRows(names, rows)
+		})
+	}
 	if stream, ok := r.(oscarDamengTableStream); dst == "dameng" && r.DBType() == "oscar" && ok {
 		// Pagination without a primary key cannot reliably cover every
 		// row. Use the same cursor that recovery uses to read these tables.

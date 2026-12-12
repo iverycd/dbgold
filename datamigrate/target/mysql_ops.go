@@ -10,11 +10,13 @@ import (
 	"dbgold/datamigrate/source"
 )
 
-// CopyData 用参数化批量 INSERT 写入(MySQL 占位符为 ?)。
-// 自增列允许显式插入源库原始 id,无需开关(MySQL 默认允许)。
+// CopyData 每页提交一次。SQL Server 来源在同一事务中分块执行多行 INSERT。
 func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string, colTypes []string, rows [][]interface{}) error {
 	if len(rows) == 0 {
 		return nil
+	}
+	if w.srcType == "sqlserver" {
+		return w.copySQLServerMySQL(ctx, table, cols, colTypes, rows)
 	}
 	var tx *sql.Tx
 	var err error
@@ -103,6 +105,17 @@ func (w *MySQLWriter) convertRow(row []interface{}, colTypes []string) []interfa
 // CreateSequence 修正自增列种子(MySQL 自增已在建表声明 AUTO_INCREMENT)。
 // 修正失败必须返回调用方并计入报告，不能忽略后续插入语义。
 func (w *MySQLWriter) CreateSequence(ctx context.Context, seq source.SequenceInfo, owner string) error {
+	if w.srcType == "sqlserver" {
+		s, err := w.sqlServerMySQLRecoverySequence(ctx, seq)
+		if err != nil {
+			return err
+		}
+		ss, start, err := w.PrepareOracleMySQLAutoIncrement(ctx, s)
+		if err != nil {
+			return err
+		}
+		return w.ExecuteOracleMySQLAutoIncrement(ctx, s, ss, start)
+	}
 	if w.srcType == "oscar" {
 		statements, start, err := w.PrepareOscarMySQLAutoIncrement(ctx, seq)
 		if err != nil {
@@ -145,7 +158,7 @@ func (w *MySQLWriter) CreateForeignKey(ctx context.Context, fk source.FKInfo) er
 }
 
 func (w *MySQLWriter) CreateComment(ctx context.Context, cm source.CommentInfo) error {
-	if w.srcType == "oracle" || w.srcType == "oscar" {
+	if w.srcType == "oracle" || w.srcType == "oscar" || w.srcType == "sqlserver" {
 		statements, err := w.PrepareComment(ctx, cm)
 		if err != nil {
 			return err

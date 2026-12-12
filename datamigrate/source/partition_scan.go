@@ -32,6 +32,7 @@ func streamPartitionQuery(ctx context.Context, db partitionQueryer, query string
 type streamRowFormat struct {
 	preserveTypeCase bool
 	emptyNilBytes    bool
+	maxBatchBytes    int // optional soft cap for wide rows and LOBs
 }
 
 // Each batch owns its values, including byte slices. Consumers can retain a
@@ -58,7 +59,12 @@ func streamSQLBatches(ctx context.Context, rows *sql.Rows, batchSize int, typesO
 		}
 		copy(types, typesOverride)
 	}
-	batch := make([][]interface{}, 0, batchSize)
+	capacity := batchSize
+	if format.maxBatchBytes > 0 {
+		capacity = min(capacity, format.maxBatchBytes/(24+16*len(columns)))
+	}
+	batch := make([][]interface{}, 0, capacity)
+	bufferedBytes := 0
 	pointers := make([]interface{}, len(columns))
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
@@ -82,12 +88,27 @@ func streamSQLBatches(ctx context.Context, rows *sql.Rows, batchSize int, typesO
 		if normalize != nil {
 			normalize(values, types)
 		}
+		if format.maxBatchBytes > 0 {
+			bufferedBytes += 24 + 16*len(values)
+			for _, v := range values {
+				switch x := v.(type) {
+				case string:
+					bufferedBytes += len(x)
+				case []byte:
+					bufferedBytes += len(x)
+				}
+			}
+		}
 		batch = append(batch, values)
-		if len(batch) == batchSize {
+		if len(batch) == batchSize || format.maxBatchBytes > 0 && bufferedBytes >= format.maxBatchBytes {
 			if err := consume(columns, types, batch); err != nil {
 				return err
 			}
-			batch = make([][]interface{}, 0, batchSize)
+			if format.maxBatchBytes > 0 {
+				capacity = min(capacity, len(batch))
+			}
+			batch = make([][]interface{}, 0, capacity)
+			bufferedBytes = 0
 		}
 	}
 	if err := rows.Err(); err != nil {

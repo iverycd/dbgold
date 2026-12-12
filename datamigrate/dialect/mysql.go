@@ -61,6 +61,13 @@ func (d *MySQLDialect) MapType(col source.ColumnInfo, srcType string, opt TypeOp
 //   - CREATE TABLE,自增列追加 AUTO_INCREMENT(种子由 Phase3 修正)
 //   - 表选项 ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 func (d *MySQLDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, srcType string, opt TypeOpt, name NameFunc) ([]Statement, error) {
+	if srcType == "sqlserver" {
+		plan, err := d.PlanSQLServerMySQLTable(schema, info, opt, name)
+		if err != nil {
+			return nil, err
+		}
+		return plan.Statements, nil
+	}
 	if srcType == "oscar" {
 		return d.oscarTableStatements(schema, info, opt, name)
 	}

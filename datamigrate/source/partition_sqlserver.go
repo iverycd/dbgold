@@ -24,11 +24,15 @@ func sqlServerPartitionMetadata(ctx context.Context, db *sql.DB, requestedSchema
 	if err != nil {
 		return nil, err
 	}
+	return sqlServerPartitionMetadataByID(ctx, db, schema, objectID)
+}
+
+func sqlServerPartitionMetadataByID(ctx context.Context, db *sql.DB, schema string, objectID int64) (*PartitionSpec, error) {
 	var function, column, typ string
 	var collation sql.NullString
 	var right bool
 	var fanout int
-	err = db.QueryRowContext(ctx, `SELECT pf.name,pf.boundary_value_on_right,pf.fanout,c.name,ty.name,c.collation_name FROM sys.indexes i JOIN sys.partition_schemes ps ON ps.data_space_id=i.data_space_id JOIN sys.partition_functions pf ON pf.function_id=ps.function_id JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id AND ic.partition_ordinal=1 JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE i.object_id=@p1 AND i.index_id IN (0,1)`, objectID).Scan(&function, &right, &fanout, &column, &typ, &collation)
+	err := db.QueryRowContext(ctx, `SELECT pf.name,pf.boundary_value_on_right,pf.fanout,c.name,ty.name,c.collation_name FROM sys.indexes i JOIN sys.partition_schemes ps ON ps.data_space_id=i.data_space_id JOIN sys.partition_functions pf ON pf.function_id=ps.function_id JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id AND ic.partition_ordinal=1 JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE i.object_id=@p1 AND i.index_id IN (0,1)`, objectID).Scan(&function, &right, &fanout, &column, &typ, &collation)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

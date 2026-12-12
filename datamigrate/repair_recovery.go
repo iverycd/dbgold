@@ -47,6 +47,10 @@ func PreviewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	return previewRecovery(ctx, r, w, cfg, obj, related, mapping, defaultRecoveryOps())
 }
 func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, obj repair.Object, related []repair.Object, mapping map[string]string, ops recoveryOps) (repair.RecoveryPreview, error) {
+	sqlServerMySQL := r.DBType() == "sqlserver" && w.DBType() == "mysql"
+	if base, ok := r.(*source.SQLServerReader); ok && sqlServerMySQL {
+		r = source.WrapSQLServerForMySQL(base)
+	}
 	oscarDameng := r.DBType() == "oscar" && w.DBType() == "dameng"
 	if oscarDameng {
 		r = source.WrapOscarForDameng(r)
@@ -84,7 +88,11 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	p.QualifiedTarget = w.Dialect().QualifyTable(schema, p.TargetTable)
 	// The generic SQL Server reader exposes names without schemas. Reject a
 	// duplicate name rather than selecting a different source relation by accident.
-	if r.DBType() == "sqlserver" {
+	if scoped, ok := r.(sqlServerMySQLScope); sqlServerMySQL && ok {
+		if e := scoped.PrepareSQLServerMySQLScope(ctx, []string{p.SourceTable}); e != nil {
+			return p, fmt.Errorf("核验源表身份: %w", e)
+		}
+	} else if r.DBType() == "sqlserver" {
 		tables, e := r.ListTables(ctx)
 		if e != nil {
 			return p, fmt.Errorf("核验源表身份: %w", e)
@@ -177,6 +185,9 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		// since the migration. The identity definition still has to match.
 		savedSource, currentSource = oscarDamengIdentityShape(savedSource), oscarDamengIdentityShape(currentSource)
 	}
+	if sqlServerMySQL {
+		savedSource, currentSource = sqlServerMySQLIdentityShape(savedSource), sqlServerMySQLIdentityShape(currentSource)
+	}
 	if len(savedSource) > 0 && !recoverySourceColumnsMatch(r.DBType(), savedSource, currentSource) {
 		return p, fmt.Errorf("源表结构已偏离迁移快照，请重新核对并创建迁移任务")
 	}
@@ -196,7 +207,8 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 			p.ColumnMapping[c.Name] = recoveryName(cfg, w.DBType(), r.DBType(), c.Name)
 		}
 	}
-	if err = validateRecoveryColumns(p.SourceColumns, p.TargetColumns, p.ColumnMapping); err != nil {
+	skipConstraints := sqlServerMySQL && cfg.skipTargetConstraintChecks()
+	if err = validateRecoveryColumns(p.SourceColumns, p.TargetColumns, p.ColumnMapping, skipConstraints); err != nil {
 		return p, err
 	}
 	p.TableTypePlan = recoveryTableTypes(obj, p.QualifiedTarget, p.ColumnMapping)
@@ -332,12 +344,24 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		return p, fmt.Errorf("读取目标表行数: %w", err)
 	}
 	p.DataRequired = cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus != "succeeded"
+	if sqlServerMySQL && p.DataRequired {
+		if load, ok := w.(interface {
+			CheckSQLServerMySQLLoad(context.Context, string) error
+		}); ok {
+			if err = load.CheckSQLServerMySQLLoad(ctx, p.TargetTable); err != nil {
+				return p, err
+			}
+		}
+		if err = validateSQLServerMySQLValues(ctx, r, p.SourceTable, p.SourceColumns, p.TargetColumns, p.ColumnMapping); err != nil {
+			return p, err
+		}
+	}
 	if p.DataRequired && r.DBType() == "mysql" && w.DBType() == "dameng" {
 		if err = target.CheckMySQLDamengLoadTriggers(ctx, w, strings.ToUpper(p.TargetTable)); err != nil {
 			return p, err
 		}
 	}
-	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(oscarDameng && cfg.Content == "data_only") {
+	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(cfg.Content == "data_only" && (oscarDameng || sqlServerMySQL && p.TargetRows >= p.SourceRows)) {
 		return p, fmt.Errorf("已完成的数据行数发生变化，请核对后另行恢复数据")
 	}
 	for _, o := range related {
@@ -352,12 +376,12 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		if !oscarDameng || !o.DiagnosticOnly && o.Sequence == nil {
 			candidate = regenerateRepairCandidate(w, cfg, obj, o, p.ColumnMapping)
 		}
-		if (r.DBType() == "oracle" || r.DBType() == "oscar") && w.DBType() == "mysql" && candidate.Comment != nil && candidate.Comment.ColumnName != "" {
+		if (r.DBType() == "oracle" || r.DBType() == "oscar" || sqlServerMySQL) && w.DBType() == "mysql" && candidate.Comment != nil && candidate.Comment.ColumnName != "" {
 			planner, ok := w.(preparedCommentWriter)
 			if !ok {
 				return p, fmt.Errorf("目标 Writer 缺少 MySQL 注释准备和执行能力")
 			}
-			if r.DBType() == "oscar" {
+			if r.DBType() == "oscar" || sqlServerMySQL {
 				candidate, err = prepareMySQLRecoveryComment(ctx, planner, o, candidate)
 			} else {
 				candidate, err = prepareOracleMySQLRecoveryComment(ctx, planner, o, candidate)
@@ -442,7 +466,7 @@ func repairKindOrder(k string) int {
 
 // Recovery uses the repaired target types. Validate column mapping and
 // writability here; let the writer and target database handle value conversion.
-func validateRecoveryColumns(sourceCols, targetCols []source.ColumnInfo, mapping map[string]string) error {
+func validateRecoveryColumns(sourceCols, targetCols []source.ColumnInfo, mapping map[string]string, skipConstraints bool) error {
 	actual := map[string]source.ColumnInfo{}
 	for _, c := range targetCols {
 		actual[c.Name] = c
@@ -466,7 +490,7 @@ func validateRecoveryColumns(sourceCols, targetCols []source.ColumnInfo, mapping
 		if dst.Generated != "" && !strings.EqualFold(dst.Generated, "NEVER") {
 			return fmt.Errorf("目标列 %s 为生成列，不能写入", n)
 		}
-		if c.IsNullable && !dst.IsNullable && c.OracleMySQLAutoType == "" {
+		if !skipConstraints && c.IsNullable && !dst.IsNullable && c.OracleMySQLAutoType == "" {
 			return fmt.Errorf("列 %s → %s 收紧了可空性，请先核对数据及列定义", c.Name, n)
 		}
 	}
@@ -476,7 +500,7 @@ func validateRecoveryColumns(sourceCols, targetCols []source.ColumnInfo, mapping
 		}
 	}
 	for _, c := range targetCols {
-		if used[c.Name] || c.IsNullable || c.Default != nil || c.Identity != "" || c.Extra == "auto_increment" || c.Generated != "" {
+		if skipConstraints || used[c.Name] || c.IsNullable || c.Default != nil || c.Identity != "" || c.Extra == "auto_increment" || c.Generated != "" {
 			continue
 		}
 		return fmt.Errorf("未映射的目标必填列 %s 没有默认值", c.Name)
@@ -540,6 +564,9 @@ func RunRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	return runRecovery(ctx, r, w, cfg, p, truncate, progress, defaultRecoveryOps())
 }
 func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview, truncate bool, progress func(repair.RecoveryResult) error, ops recoveryOps) (res repair.RecoveryResult, err error) {
+	if base, ok := r.(*source.SQLServerReader); ok && w.DBType() == "mysql" {
+		r = source.WrapSQLServerForMySQL(base)
+	}
 	if r.DBType() == "oscar" && w.DBType() == "dameng" {
 		r = source.WrapOscarForDameng(r)
 	}
@@ -645,6 +672,14 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	}
 	if p.PartitionPlan != nil {
 		if e = recoverPartitionRows(ctx, r, w, cfg, p, truncate, progress, ops, &res); e != nil {
+			return finish(e)
+		}
+	} else if r.DBType() == "sqlserver" && w.DBType() == "mysql" {
+		reader, ok := r.(sqlServerMySQLStreamer)
+		if !ok {
+			return finish(fmt.Errorf("补迁缺少 SQL Server 流式读取能力"))
+		}
+		if e = recoverStreamRows(ctx, reader.StreamSQLServerMySQLRows, w, cfg, p, truncate, progress, ops, &res); e != nil {
 			return finish(e)
 		}
 	} else if _, ok := r.(crossStreamReader); ok && ((w.DBType() == "oracle" && (r.DBType() == "dameng" || r.DBType() == "sqlserver")) || (w.DBType() == "sqlserver" && r.DBType() == "dameng")) {
@@ -876,6 +911,12 @@ func RecoverySequences(ctx context.Context, r source.Reader, w target.Writer, cf
 		}
 		if v.TableName != p.SourceTable {
 			continue
+		}
+		if r.DBType() == "sqlserver" && w.DBType() == "mysql" {
+			v = sqlServerMySQLSequence(v)
+			if v.Unsupported != "" {
+				continue
+			}
 		}
 		v.TableName = p.TargetTable
 		name := p.ColumnMapping[v.ColumnName]

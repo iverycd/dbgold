@@ -1,94 +1,97 @@
 package typemap
 
 import (
-	"dbgold/datamigrate/source"
 	"fmt"
 	"strings"
+
+	"dbgold/datamigrate/source"
 )
 
 func init() {
 	Register("sqlserver", "mysql", SQLServerToMySQL)
 }
 
-// SQLServerToMySQL 将 SQL Server 列类型映射为 MySQL 类型字符串(目标 MySQL 5.7+,utf8mb4)。
-func SQLServerToMySQL(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
+// SQLServerToMySQL is the registry adapter. Unknown SQL Server type names are
+// never emitted as MySQL declarations, even when they resemble valid SQL.
+func SQLServerToMySQL(col source.ColumnInfo, _, _ bool) string {
+	typ, _ := SQLServerToMySQLChecked(col)
+	return typ
+}
+
+// SQLServerToMySQLChecked validates declarations for both schema and data-only
+// plans. The source value checks separately verify dates, offsets and 100ns
+// fractions before any target table is replaced.
+func SQLServerToMySQLChecked(col source.ColumnInfo) (string, error) {
+	fail := func(reason string) (string, error) {
+		return "", fmt.Errorf("列 %s (%s) 无法无损迁移到 MySQL，%s", col.Name, col.DataType, reason)
+	}
+	if col.TypeKind == "user_defined" {
+		return fail("用户定义类型需要手工映射")
+	}
 	dt := strings.ToLower(strings.TrimSpace(col.DataType))
 	switch dt {
 	case "tinyint", "smallint":
-		return "smallint"
-	case "mediumint", "int":
-		return "int"
-	case "bigint":
-		return "bigint"
-	case "varchar", "nvarchar":
-		if col.Length == -1 { // MAX 类型
-			return "longtext"
+		return "smallint", nil
+	case "int", "bigint", "date":
+		return dt, nil
+	case "char", "nchar", "varchar", "nvarchar":
+		if col.Length == -1 && (dt == "varchar" || dt == "nvarchar") {
+			return "longtext", nil
 		}
-		n := col.Length
-		if n <= 0 {
-			n = 1
+		if col.Length < 1 || col.Length > 8000 {
+			return fail("字符长度元数据无效")
 		}
-		if n > mysqlVarcharMaxChars {
-			return "text"
+		// MySQL CHAR normally trims trailing spaces on retrieval. VARCHAR
+		// keeps SQL Server's existing fixed-width padding intact.
+		return fmt.Sprintf("varchar(%d)", col.Length), nil
+	case "text", "ntext", "xml":
+		return "longtext", nil
+	case "image":
+		return "longblob", nil
+	case "varbinary", "binary":
+		if col.Length == -1 && dt == "varbinary" {
+			return "longblob", nil
 		}
-		return fmt.Sprintf("varchar(%d)", n)
-	case "char", "nchar":
-		n := col.Length
-		if n <= 0 {
-			n = 1
+		if col.Length < 1 || col.Length > 8000 {
+			return fail("二进制长度元数据无效")
 		}
-		if n > mysqlCharMaxChars {
-			return fmt.Sprintf("varchar(%d)", n)
+		if dt == "binary" && col.Length > 255 {
+			dt = "varbinary"
 		}
-		return fmt.Sprintf("char(%d)", n)
-	case "text", "ntext":
-		return "longtext"
-	case "varbinary", "binary", "image":
-		if dt == "image" || col.Length == -1 {
-			return "longblob"
-		}
-		n := col.Length
-		if n <= 0 {
-			n = 1
-		}
-		return fmt.Sprintf("%s(%d)", dt, n)
+		return fmt.Sprintf("%s(%d)", dt, col.Length), nil
 	case "bit":
-		// SQL Server bit 是 0/1 整数
-		return "tinyint(1)"
+		return "tinyint(1)", nil
 	case "uniqueidentifier":
-		return "char(36)"
-	case "smalldatetime", "datetime", "datetime2":
-		return "datetime(6)"
-	case "date":
-		return "date"
-	case "time":
-		return "time"
-	case "datetimeoffset":
-		return "datetime(6)"
-	case "timestamp":
-		// SQL Server timestamp 是 rowversion(行版本号),不是时间戳
-		return "varbinary(8)"
-	case "numeric", "decimal":
-		if col.Precision > 0 {
-			return fmt.Sprintf("decimal(%d,%d)", col.Precision, col.Scale)
+		return "char(36)", nil
+	case "datetime2", "datetimeoffset", "time":
+		if col.DateTimePrecision < 0 || col.DateTimePrecision > 7 {
+			return fail("小数秒精度元数据无效")
 		}
-		return "decimal"
+		if dt == "time" {
+			return "time(6)", nil
+		}
+		fallthrough
+	case "smalldatetime", "datetime":
+		return "datetime(6)", nil
+	case "timestamp", "rowversion":
+		return "varbinary(8)", nil
+	case "numeric", "decimal":
+		if col.Precision < 1 || col.Precision > 38 || col.Scale < 0 || col.Scale > col.Precision || col.Scale > 30 {
+			return fail(fmt.Sprintf("DECIMAL(%d,%d) 精度无效或超过 MySQL 的 30 位小数上限", col.Precision, col.Scale))
+		}
+		return fmt.Sprintf("decimal(%d,%d)", col.Precision, col.Scale), nil
 	case "money":
-		return "decimal(19,4)"
+		return "decimal(19,4)", nil
 	case "smallmoney":
-		return "decimal(10,4)"
+		return "decimal(10,4)", nil
 	case "real":
-		return "float"
+		return "float", nil
 	case "float":
 		if singlePrecisionFloat(col.Precision) {
-			return "float"
+			return "float", nil
 		}
-		return "double"
-	case "xml":
-		return "longtext"
-	case "geography", "geometry", "hierarchyid":
-		return "longtext"
+		return "double", nil
 	default:
-		return dt
+		return fail("尚未支持该类型")
 	}
 }

@@ -155,7 +155,11 @@ func (m *Migrator) sourcePrimaryKeys(ctx context.Context) ([]source.IndexInfo, e
 		err := m.readOracleMySQLInventory(ctx)
 		return m.oracleMySQLSelectedIndexes(m.oracleMySQL.primaryKeys), err
 	}
-	return m.reader.GetPrimaryKeys(ctx)
+	keys, err := m.reader.GetPrimaryKeys(ctx)
+	if m.isSQLServerMySQL() {
+		keys = m.sqlServerMySQLIndexes(ctx, keys)
+	}
+	return keys, err
 }
 func (m *Migrator) sourceIndexes(ctx context.Context) ([]source.IndexInfo, error) {
 	if m.reader.DBType() == "oracle" && m.writer.DBType() == "mysql" && m.oracleMySQLIndexes != nil && m.oracleMySQLIndexes.loaded {
@@ -168,6 +172,9 @@ func (m *Migrator) sourceIndexes(ctx context.Context) ([]source.IndexInfo, error
 		indexes = m.oracleMySQLSelectedIndexes(m.oracleMySQL.indexes)
 	} else {
 		indexes, err = m.readSourceIndexes(ctx)
+	}
+	if m.isSQLServerMySQL() {
+		return m.sqlServerMySQLIndexes(ctx, indexes), err
 	}
 	if m.reader.DBType() != "oracle" || m.writer.DBType() != "mysql" {
 		return indexes, err
@@ -204,7 +211,14 @@ func (m *Migrator) sourceForeignKeys(ctx context.Context) ([]source.FKInfo, erro
 		err := m.readOracleMySQLInventory(ctx)
 		return m.oracleMySQL.foreignKeys, err
 	}
-	return m.readSourceForeignKeys(ctx)
+	keys, err := m.readSourceForeignKeys(ctx)
+	if m.isSQLServerMySQL() {
+		keys = slices.Clone(keys)
+		for i, fk := range keys {
+			keys[i] = m.sqlServerMySQLForeignKey(fk)
+		}
+	}
+	return keys, err
 }
 
 type mysqlForeignKeyRunCache struct {
@@ -355,6 +369,13 @@ func (m *Migrator) baseCreateTableStatements(ctx context.Context, table string, 
 			return nil, err
 		}
 		return slices.Clone(p.Statements), nil
+	}
+	if m.isSQLServerMySQL() {
+		p, err := m.sqlServerMySQLTablePlan(info, opt)
+		if err != nil {
+			return nil, err
+		}
+		return p.Statements, nil
 	}
 	if m.isMySQLXugu() {
 		info, err = m.mySQLXuguTargetTable(ctx, info)

@@ -23,6 +23,8 @@ function descendants(node) {
   return [node, ...(node.children ?? []).flatMap(descendants)]
 }
 const pageNodes = descendants(baseParse(descriptor.template.content))
+const { descriptor: batchDescriptor } = parse(readFileSync(new URL('../src/views/BatchMigrationView.vue', import.meta.url), 'utf8'))
+const batchNodes = descendants(baseParse(batchDescriptor.template.content))
 const resultsNode = pageNodes.find(node => node.tag === 'section' && node.props.some(prop => prop.name === 'ref' && prop.value?.content === 'dataResultsSection'))
 const actionNode = pageNodes.find(node => node.tag === 'MigrationActionBar')
 const renderResults = new Function('Vue', compile(resultsNode.loc.source + actionNode.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
@@ -65,6 +67,18 @@ async function renderPage(p, controls = {}) {
   })
   return renderToString(app)
 }
+async function renderCopyOptions(nodes, page) {
+  const template = nodes.filter(node =>
+    node.tag === 'a-alert' && /v-if="(?:isSQLServerMySQL|sqlServerMySQLRows)/.test(node.loc.source) ||
+    node.tag === 'a-form-item' && /v-model="(?:dataMigrate\.(?:pageSize|intraTableParallel)|options\.(?:page_size|intra_table_parallel))"/.test(node.loc.source),
+  ).map(node => node.loc.source).join('')
+  const render = new Function('Vue', compile(template, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
+  const app = Vue.createSSRApp({ render: () => render(Vue.proxyRefs(page), []) })
+  registerShells(app)
+  app.component('a-form-item', { props: ['label'], setup: props => () => Vue.h('label', props.label) })
+  app.component('a-input-number', { setup: () => () => null })
+  return renderToString(app)
+}
 async function renderPanel(result, readonly = false) {
   const tables = []
   const app = Vue.createSSRApp(partitionPanel, { result, readonly })
@@ -73,7 +87,7 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isOscarDameng, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -161,6 +175,72 @@ test('达梦 data-only manual preview displays numeric hints and empty successfu
   }
 })
 
+test('SQL Server to MySQL shows streaming controls and manual preview stays separate from launch', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const manual = partitionPreflightResponse({ source_type: 'sqlserver', target_type: 'mysql', tables: [
+      { source_table: 'Orders', target_table: 'orders', status: 'ordinary' },
+    ] })
+    const { p, starts, checks } = scope.run(() => page(manual))
+    const other = await renderCopyOptions(pageNodes, p)
+    assert.match(other, /每页行数/)
+    assert.match(other, /表内分页并发数/)
+    p.connections.value[0].db_type = 'sqlserver'
+    p.connections.value[1].db_type = 'mysql'
+    Object.assign(p.dataMigrate, { content: 'data_only', mode: 'include', filter: 'Orders', intraTableParallel: 4 })
+    await Vue.nextTick()
+    const options = await renderCopyOptions(pageNodes, p)
+    assert.match(options, /每张普通表只扫描一次/)
+    assert.match(options, /每批行数/)
+    assert.match(options, /表内写入并发数/)
+    const buttons = []
+    await renderPage(p, { buttons })
+    await buttons.find(button => button.label.trim() === '运行预检').click()
+    const preview = await renderPage(p)
+    assert.match(preview, /SQL Server → MySQL 迁移预检/)
+    assert.match(preview, /预检通过/)
+    assert.match(preview, /开始迁移时会再次自动预检/)
+    assert.match(preview, /Orders/)
+    assert.equal(starts.length, 0)
+    await p.startDataMigration()
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 1)
+    for (const request of [checks[0], starts[0]]) {
+      assert.equal(request.migrate_content, 'data_only')
+      assert.equal(request.table_filter, 'Orders')
+      assert.equal(request.intra_table_parallel, 4)
+    }
+  } finally { scope.stop() }
+})
+
+test('ordinary-only SQL Server to MySQL preflight and warnings remain visible in both saved reports', async () => {
+  const saved = partitionPreflightResponse({
+    source_type: 'sqlserver', target_type: 'mysql',
+    tables: [{ source_table: 'Orders', target_table: 'orders', status: 'ordinary' }],
+    issues: [
+      { object: { kind: 'table', name: 'Orders' }, severity: 'warning', reason: '已跳过 CHECK 约束 ck_price', definition: 'CHECK ([price] > 0)' },
+      { object: { kind: 'constraint', name: 'CHECK' }, severity: 'warning', reason: '无法读取源端 CHECK 约束' },
+    ],
+  }).data.partition_preflight
+  const report = { partition_migration: saved, warnings: [{ table: 'Orders', column: 'ck_price', reason: '已跳过 CHECK 约束 ck_price', count: 1 }] }
+  for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
+    const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8'))
+    const nodes = descendants(baseParse(descriptor.template.content))
+    const panel = nodes.find(node => node.tag === 'PartitionPreflightPanel')
+    const warnings = nodes.find(node => node.tag === 'a-tab-pane' && node.loc.source.includes('<MigrationWarningsTable'))
+    const render = new Function('Vue', compile(panel.loc.source + warnings.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
+    const app = Vue.createSSRApp({ render: () => render({ report }, []) })
+    registerShells(app)
+    app.component('PartitionPreflightPanel', partitionPanel)
+    app.component('MigrationWarningsTable', { props: ['warnings'], setup: props => () => Vue.h('div', '迁移告警 ' + props.warnings.length) })
+    const html = await renderToString(app)
+    for (const text of ['SQL Server → MySQL 迁移预检与核验记录', '普通表和分区表', '导出预检记录', 'Orders', '已跳过 CHECK 约束 ck_price', '查看源端定义', 'CHECK ([price] &gt; 0)', '无法读取源端 CHECK 约束', '迁移告警 1']) {
+      assert.ok(html.includes(text), view + ' ' + text)
+    }
+    assert.doesNotMatch(html, /分区迁移记录|分区兼容性检查结果|开始迁移时会再次自动预检/)
+  }
+})
+
 test('PG sources can preview XuGu table migration and submit the same selection once', async () => {
   const scope = Vue.effectScope()
   try {
@@ -195,12 +275,45 @@ test('PG sources can preview XuGu table migration and submit the same selection 
   } finally { scope.stop() }
 })
 
+test('batch distinguishes SQL Server streaming tasks from mixed, schema-only and unsupported rows', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const page = scope.run(() => load(batchDescriptor.scriptSetup.content + '\nexport { validateResult, options, onlySQLServerMySQLRows, sqlServerMySQLRows }', id => {
+      if (id === 'vue') return { ...Vue, onUnmounted() {} }
+      if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
+      if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }
+      return {}
+    }))
+    const pair = { supported: true, src_db_type: 'sqlserver', dst_db_type: 'mysql' }
+    const other = { supported: true, src_db_type: 'mysql', dst_db_type: 'dameng' }
+    page.validateResult.value = { rows: [pair, { ...other, supported: false }] }
+    Object.assign(page.options, { migrate_content: 'data_only', validate_data: true })
+    const pure = await renderCopyOptions(batchNodes, page)
+    assert.match(pure, /每批行数<\/label>/)
+    assert.match(pure, /表内写入并发数/)
+    assert.match(pure, /按新增行数校验/)
+    assert.match(pure, /包括目标表原有数据/)
+    assert.match(pure, /暂停源库和目标库的业务写入/)
+    page.validateResult.value = { rows: [pair, other, { ...pair, supported: false }] }
+    page.options.validate_data = false
+    const mixed = await renderCopyOptions(batchNodes, page)
+    assert.match(mixed, /表内并发 intraTableParallel/)
+    assert.match(mixed, /1 个 SQL Server → MySQL 任务/)
+    assert.match(mixed, /表内并发数控制同时写入的批次数/)
+    assert.doesNotMatch(mixed, /原有数据/)
+    page.options.migrate_content = 'schema_only'
+    assert.doesNotMatch(await renderCopyOptions(batchNodes, page), /SQL Server → MySQL/)
+    page.options.migrate_content = 'both'
+    page.validateResult.value = { rows: [other, { ...pair, supported: false }] }
+    assert.doesNotMatch(await renderCopyOptions(batchNodes, page), /SQL Server → MySQL|表内写入并发数/)
+  } finally { scope.stop() }
+})
+
 test('PG to XuGu batch resolves cursor and schema options per direction', async () => {
-  const { descriptor } = parse(readFileSync(new URL('../src/views/BatchMigrationView.vue', import.meta.url), 'utf8'))
   const scope = Vue.effectScope()
   const requests = []
   try {
-    const page = scope.run(() => load(descriptor.scriptSetup.content + '\nexport { validateResult, selectedFile, options, onlyPGXuguRows, handleStart }', id => {
+    const page = scope.run(() => load(batchDescriptor.scriptSetup.content + '\nexport { validateResult, selectedFile, options, onlyPGXuguRows, handleStart }', id => {
       if (id === 'vue') return { ...Vue, onUnmounted() {} }
       if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
       if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }

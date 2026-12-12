@@ -160,17 +160,32 @@ func normalizeAction(product, action string) string {
 	return action
 }
 
-func (p *planner) sameKey(a, b Key) bool {
-	if a.Kind != b.Kind || a.Unsupported != "" || b.Unsupported != "" ||
-		!slices.EqualFunc(a.Columns, b.Columns, func(a, b string) bool { return p.columnKey(a) == p.columnKey(b) }) ||
-		!slices.EqualFunc(a.RefColumns, b.RefColumns, func(a, b string) bool { return p.columnKey(a) == p.columnKey(b) }) ||
-		p.tableKey(a.RefTable) != p.tableKey(b.RefTable) || a.Kind == "foreign" && a.RefNamespace != b.RefNamespace ||
-		normalizeAction(p.dst.Product, a.OnDelete) != normalizeAction(p.dst.Product, b.OnDelete) ||
-		normalizeAction(p.dst.Product, a.OnUpdate) != normalizeAction(p.dst.Product, b.OnUpdate) ||
-		!strings.EqualFold(firstReason(a.Method, "btree"), firstReason(b.Method, "btree")) {
-		return false
+func (p *planner) keyDifferences(a, b Key) []string {
+	sameColumn := func(a, b string) bool { return p.columnKey(a) == p.columnKey(b) }
+	var fields []string
+	if !slices.EqualFunc(a.Columns, b.Columns, sameColumn) {
+		fields = append(fields, "columns")
 	}
-	for i := range a.Columns {
+	if !slices.EqualFunc(a.RefColumns, b.RefColumns, sameColumn) {
+		fields = append(fields, "ref_columns")
+	}
+	if p.tableKey(a.RefTable) != p.tableKey(b.RefTable) {
+		fields = append(fields, "ref_table")
+	}
+	if a.Kind == "foreign" && a.RefNamespace != b.RefNamespace {
+		fields = append(fields, "ref_namespace")
+	}
+	if normalizeAction(p.dst.Product, a.OnDelete) != normalizeAction(p.dst.Product, b.OnDelete) {
+		fields = append(fields, "on_delete")
+	}
+	if normalizeAction(p.dst.Product, a.OnUpdate) != normalizeAction(p.dst.Product, b.OnUpdate) {
+		fields = append(fields, "on_update")
+	}
+	if !strings.EqualFold(firstReason(a.Method, "btree"), firstReason(b.Method, "btree")) {
+		fields = append(fields, "method")
+	}
+	var descending, prefix bool
+	for i := range min(len(a.Columns), len(b.Columns)) {
 		aDesc := i < len(a.Descending) && a.Descending[i]
 		bDesc := i < len(b.Descending) && b.Descending[i]
 		aPrefix, bPrefix := 0, 0
@@ -180,11 +195,20 @@ func (p *planner) sameKey(a, b Key) bool {
 		if i < len(b.PrefixLengths) {
 			bPrefix = b.PrefixLengths[i]
 		}
-		if aDesc != bDesc || aPrefix != bPrefix {
-			return false
-		}
+		descending = descending || aDesc != bDesc
+		prefix = prefix || aPrefix != bPrefix
 	}
-	return true
+	if descending {
+		fields = append(fields, "descending")
+	}
+	if prefix {
+		fields = append(fields, "prefix_lengths")
+	}
+	return fields
+}
+
+func (p *planner) sameKey(a, b Key) bool {
+	return a.Kind == b.Kind && a.Unsupported == "" && b.Unsupported == "" && len(p.keyDifferences(a, b)) == 0
 }
 
 func (p *planner) keyNameMatches(a, b Key) bool {
@@ -195,12 +219,15 @@ func (p *planner) keyNameMatches(a, b Key) bool {
 }
 
 func (p *planner) compareKeys(t *tableProjection, available map[string]columnAvailability) {
-	var actual []Key
+	var actual, expected []Key
 	if t.target != nil {
 		actual = append(slices.Clone(t.target.Keys), t.target.Indexes...)
 	}
+	projected := t.source != nil && len(t.source.Columns) == len(t.definitions)
+	if t.source != nil {
+		expected = append(slices.Clone(t.source.Keys), t.source.Indexes...)
+	}
 	consumed := make([]bool, len(actual))
-	expected := append(slices.Clone(t.source.Keys), t.source.Indexes...)
 	// Match exact identifiers first, so an equivalent renamed key cannot hide
 	// a same-name key whose definition changed.
 	found := make([]int, len(expected))
@@ -209,7 +236,10 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 	}
 	mapped := make([]Key, len(expected))
 	for i, raw := range expected {
-		mapped[i] = p.projectKey(t, raw)
+		mapped[i] = raw
+		if projected {
+			mapped[i] = p.projectKey(t, raw)
+		}
 		for j, current := range actual {
 			if !consumed[j] && current.Kind == raw.Kind && p.keyNameMatches(mapped[i], current) {
 				found[i], consumed[j] = j, true
@@ -217,7 +247,7 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 			}
 		}
 	}
-	if p.src.Product != p.dst.Product {
+	if projected && t.reason == "" && p.src.Product != p.dst.Product {
 		for i, wanted := range mapped {
 			if found[i] >= 0 {
 				continue
@@ -233,29 +263,62 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 
 	for i, raw := range expected {
 		key := mapped[i]
-		if t.target == nil && (key.Kind == "primary" || key.Kind == "unique") {
-			continue // Included in CREATE TABLE.
+		view := ComparisonRow[KeyView]{Kind: key.Kind, Source: displayKey(raw), Status: comparisonSame}
+		if projected {
+			view.Expected = displayKey(key)
 		}
-		row := Change{Table: t.name, Object: firstReason(key.Name, raw.Name), Kind: key.Kind, Source: raw, Expected: key, Order: 30}
-		if key.Kind == "foreign" {
-			row.Order = 50
+		match := found[i]
+		if match >= 0 {
+			view.Target = displayKey(actual[match])
 		}
-		if match := found[i]; match >= 0 {
-			current := actual[match]
-			if p.sameKey(key, current) {
-				continue
-			}
-			row.Target = current
-			row.Reason = firstReason(key.Unsupported, current.Unsupported, "同名键或索引的定义不同")
+		if !t.canPlanObjects() {
+			view.Status = t.view.Status
+		} else if t.target == nil && (key.Kind == "primary" || key.Kind == "unique") {
+			view.Status = comparisonMissing // Included in CREATE TABLE.
+			view.ChangeIDs = []string{t.createID}
 		} else {
-			p.planMissingKey(t, &row, key, available)
+			row := Change{Table: t.name, Object: firstReason(key.Name, raw.Name), Kind: key.Kind, Source: raw, Expected: key, Order: 30}
+			if key.Kind == "foreign" {
+				row.Order = 50
+			}
+			if match >= 0 {
+				current := actual[match]
+				view.ChangedFields = p.keyDifferences(key, current)
+				view.Reason = firstReason(key.Unsupported, current.Unsupported)
+				if view.Reason != "" {
+					view.Status = comparisonReview
+					// CHECK expressions remain manual. Compare only visible text
+					// in the same dialect, never infer semantic equivalence.
+					if key.Kind == "check" && p.src.Product == p.dst.Product &&
+						key.Definition != "" && current.Definition != "" && key.Definition != current.Definition {
+						view.ChangedFields = append(view.ChangedFields, "definition")
+					}
+					t.review(view.Reason)
+				} else if len(view.ChangedFields) > 0 {
+					view.Status = comparisonDifferent
+				}
+				row.Target = current
+				row.Reason = firstReason(view.Reason, "同名键或索引的定义不同")
+			} else {
+				p.planMissingKey(t, &row, key, available)
+				view.Status, view.Reason = comparisonMissing, row.Reason
+			}
+			if view.Status != comparisonSame {
+				view.ChangeIDs = []string{p.add(row)}
+			}
 		}
-		p.add(row)
+		t.view.Keys = append(t.view.Keys, view)
 	}
 	for i, key := range actual {
-		if !consumed[i] {
-			p.add(Change{Table: t.name, Object: key.Name, Kind: key.Kind, Target: key, Reason: "键或索引仅存在于目标库"})
+		if consumed[i] {
+			continue
 		}
+		view := ComparisonRow[KeyView]{Kind: key.Kind, Status: t.view.Status, Target: displayKey(key)}
+		if t.canPlanObjects() {
+			id := p.add(Change{Table: t.name, Object: key.Name, Kind: key.Kind, Target: key, Reason: "键或索引仅存在于目标库"})
+			view.Status, view.ChangeIDs = comparisonExtra, []string{id}
+		}
+		t.view.Keys = append(t.view.Keys, view)
 	}
 }
 

@@ -186,11 +186,18 @@ func InspectRepair(ctx context.Context, w Writer, obj repair.Object) (repair.Ver
 		return verification("succeeded", "PG 序列对象身份及冻结定义一致；未消耗 NEXTVAL")
 	}
 	kind := repairKind(obj.Kind)
-	if mysql, ok := w.(*MySQLWriter); ok && kind == "sequence" && obj.Sequence != nil && obj.Sequence.OracleMySQL != nil {
+	if mysql, ok := w.(*MySQLWriter); ok && kind == "sequence" && obj.Sequence != nil && (obj.Sequence.OracleMySQL != nil || mysql.srcType == "sqlserver") {
 		if repairDefinitionEdited(obj) {
 			return verification("unknown", "自增校准 SQL 已编辑，需恢复自动校准方案")
 		}
-		_, start, e := mysql.PrepareOracleMySQLAutoIncrement(ctx, *obj.Sequence)
+		seq := *obj.Sequence
+		if mysql.srcType == "sqlserver" {
+			seq, err = mysql.sqlServerMySQLRecoverySequence(ctx, seq)
+			if err != nil {
+				return repair.Verification{Status: "failed", Message: err.Error()}, err
+			}
+		}
+		_, start, e := mysql.PrepareOracleMySQLAutoIncrement(ctx, seq)
 		if e != nil {
 			return repair.Verification{Status: "failed", Message: e.Error()}, e
 		}

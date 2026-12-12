@@ -129,6 +129,10 @@ func recoverCrossRows(ctx context.Context, r source.Reader, w target.Writer, cfg
 	if !ok {
 		return fmt.Errorf("跨库补迁缺少固定游标读取能力")
 	}
+	return recoverStreamRows(ctx, reader.StreamCrossRows, w, cfg, p, truncate, progress, ops, result)
+}
+
+func recoverStreamRows(ctx context.Context, stream func(context.Context, string, int, func([]string, []string, [][]any) error) error, w target.Writer, cfg Config, p repair.RecoveryPreview, truncate bool, progress func(repair.RecoveryResult) error, ops recoveryOps, result *repair.RecoveryResult) error {
 	started := false
 	begin := func() error {
 		if started {
@@ -152,7 +156,7 @@ func recoverCrossRows(ctx context.Context, r source.Reader, w target.Writer, cfg
 	if size <= 0 || size > 20000 {
 		size = 2000
 	}
-	err := reader.StreamCrossRows(ctx, p.SourceTable, size, func(cols, types []string, rows [][]any) error {
+	err := stream(ctx, p.SourceTable, size, func(cols, types []string, rows [][]any) error {
 		if e := checkRecoveryPageColumns(p, cols); e != nil {
 			return e
 		}

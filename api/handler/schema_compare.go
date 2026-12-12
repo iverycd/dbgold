@@ -61,6 +61,12 @@ type schemaComparePlan struct {
 	targetSchema string
 }
 
+// Table definitions are only needed by the viewer, not by the cached DDL plan.
+type schemaCompareResponse struct {
+	*schemaComparePlan
+	Tables []diff.TableComparison `json:"tables"`
+}
+
 type schemaComparePlanCache struct {
 	mu    sync.Mutex
 	plans map[string]*schemaComparePlan
@@ -318,7 +324,7 @@ func CompareTableSchemas(c *gin.Context) {
 			return statement, err
 		}
 	}
-	changes := diff.Build(sourceCatalog, targetCatalog, options)
+	changes, tables := diff.BuildComparison(sourceCatalog, targetCatalog, options)
 	if err := ctx.Err(); err != nil {
 		schemaCompareError(c, err, srcConn, dstConn)
 		return
@@ -336,7 +342,7 @@ func CompareTableSchemas(c *gin.Context) {
 		targetScope: targetScope, targetSchema: targetCatalog.Namespace,
 	}
 	schemaComparePlans.save(plan, now)
-	c.JSON(http.StatusOK, plan)
+	c.JSON(http.StatusOK, schemaCompareResponse{schemaComparePlan: plan, Tables: tables})
 }
 
 func numberSchemaExecutionOrder(changes []diff.Change) {

@@ -1,22 +1,25 @@
 <template>
-  <section class="partition-preflight" :aria-label="pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
+  <section class="partition-preflight" :aria-label="sqlServerMySQL ? title : pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
     <div class="partition-heading">
       <div>
-        <h3>{{ pgXugu ? (readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检') : readonly ? '分区迁移记录' : structurePreview ? '数据迁移结构预检' : '分区兼容性检查结果' }}</h3>
-        <p>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
+        <h3>{{ title }}</h3>
+        <p v-if="sqlServerMySQL">按所选普通表和分区表列出结构、类型及数据兼容性检查结果。<template v-if="readonly">分区表还会显示分区映射及核验结果。</template></p>
+        <p v-else>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
       </div>
       <a-space wrap>
-        <a-button v-if="result" @click="download">{{ pgXugu || structurePreview ? '导出预检记录' : '导出分区记录' }}</a-button>
+        <a-button v-if="result" @click="download">{{ sqlServerMySQL || pgXugu || structurePreview ? '导出预检记录' : '导出分区记录' }}</a-button>
       </a-space>
     </div>
-    <a-alert v-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
+    <a-alert v-if="!readonly && sqlServerMySQL" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
+    <a-alert v-else-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
     <a-alert v-if="result?.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
     <a-alert v-else-if="result && !result.ready" :type="result.can_start ? 'warning' : 'error'">
       {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
     </a-alert>
     <template v-if="result">
+      <a-alert v-for="issue in sqlServerGeneralWarnings" :key="issue.reason" type="warning">{{ issue.reason }}</a-alert>
       <div class="partition-summary" aria-live="polite">
-        <span v-if="pgXugu && result.ready && result.can_start">预检通过</span>
+        <span v-if="(sqlServerMySQL || pgXugu) && result.ready && result.can_start">预检通过</span>
         <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
         <span>{{ result.source_type }} → {{ result.target_type }}</span>
         <span>逻辑表 {{ result.tables.length }}</span><span>分区表 {{ partitionCount }}</span>
@@ -32,9 +35,10 @@
           <a-table-column title="说明">
             <template #cell="{ record }">
               <div v-if="record.error">{{ record.error }}</div>
-              <div v-for="issue in warningsByTable.get(record.source_table)" :key="issue.reason" class="partition-warning">
+              <div v-for="(issue, index) in warningsByTable.get(record.source_table)" :key="index" class="partition-warning">
                 <div>{{ issue.reason }}</div>
                 <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
+                <details v-if="sqlServerMySQL && issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
               </div>
               <template v-if="!record.error && !warningsByTable.has(record.source_table)">{{ record.plan ? '已生成原生分区计划' : '按普通表流程执行' }}</template>
             </template>
@@ -73,6 +77,15 @@ import type { CompatibilityIssue, PartitionPreflight, PartitionTableResult } fro
 
 const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean }>()
 const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
+const sqlServerMySQL = computed(() => props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
+const title = computed(() => {
+  if (sqlServerMySQL.value) return props.readonly ? 'SQL Server → MySQL 迁移预检与核验记录' : 'SQL Server → MySQL 迁移预检'
+  if (pgXugu.value) return props.readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检'
+  return props.readonly ? '分区迁移记录' : props.structurePreview ? '数据迁移结构预检' : '分区兼容性检查结果'
+})
+const sqlServerGeneralWarnings = computed(() => sqlServerMySQL.value
+  ? props.result?.issues?.filter(issue => issue.severity === 'warning' && issue.object.kind !== 'table')
+  : [])
 const partitionCount = computed(() => props.result?.tables.filter(table => table.source).length ?? 0)
 const blockedCount = computed(() => props.result?.tables.filter(table => table.status === 'blocked').length ?? 0)
 const failedCount = computed(() => props.result?.tables.filter(table => table.status === 'failed' || table.status === 'incomplete').length ?? 0)
@@ -123,7 +136,10 @@ function plannedSQL(table: PartitionTableResult) {
 function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
-  link.href = url; link.download = pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'; link.click(); URL.revokeObjectURL(url)
+  link.href = url
+  link.download = sqlServerMySQL.value ? 'sqlserver-mysql-preflight.json' : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
+  link.click()
+  URL.revokeObjectURL(url)
 }
 </script>
 

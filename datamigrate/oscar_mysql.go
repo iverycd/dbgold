@@ -32,6 +32,9 @@ func (m *Migrator) isOscarMySQL() bool {
 }
 
 func (m *Migrator) migrationTargetNameKey(name string) string {
+	if m.isSQLServerMySQL() && m.sqlServerMySQLFold {
+		return strings.ToLower(name)
+	}
 	if m.isMySQLXugu() {
 		// Default V12 catalog comparisons fold identifiers even when quoted.
 		return strings.ToLower(name)

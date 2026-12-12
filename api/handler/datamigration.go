@@ -888,6 +888,13 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 		if len(targetTypes) > 0 && targetTypes[0] == "dameng" {
 			return source.NewSQLServerForDameng(dsn, db, pool)
 		}
+		if len(targetTypes) > 0 && targetTypes[0] == "mysql" {
+			reader, err := source.NewSQLServer(dsn, db, pool)
+			if err != nil {
+				return nil, err
+			}
+			return source.WrapSQLServerForMySQL(reader), nil
+		}
 		return source.NewSQLServer(dsn, db, pool)
 	case "dameng":
 		if len(targetTypes) > 0 && (targetTypes[0] == "oracle" || targetTypes[0] == "sqlserver") {
@@ -1020,8 +1027,10 @@ func ListConnectionViews(c *gin.Context) {
 	}
 	defer reader.Close()
 	var names []string
-	if pgReader, ok := reader.(*source.PostgresReader); targetType == "mysql" && ok {
-		names, err = pgReader.ListViewNames(ctx)
+	if listing, ok := reader.(interface {
+		ListViewNames(context.Context) ([]string, error)
+	}); targetType == "mysql" && ok {
+		names, err = listing.ListViewNames(ctx)
 	} else {
 		var views []source.ViewInfo
 		views, err = reader.GetViews(ctx)

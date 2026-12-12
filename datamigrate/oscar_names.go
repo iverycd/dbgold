@@ -28,7 +28,11 @@ func (m *Migrator) readViews(ctx context.Context) ([]source.ViewInfo, error) {
 	}
 	var views []source.ViewInfo
 	var err error
-	if m.isPGXugu() {
+	if reader, ok := m.reader.(interface {
+		SQLServerMySQLViews(context.Context, []string) ([]source.ViewInfo, error)
+	}); ok && m.isSQLServerMySQL() {
+		views, err = reader.SQLServerMySQLViews(ctx, m.cfg.ViewNames)
+	} else if m.isPGXugu() {
 		views, err = m.readPGXuguViews(ctx, m.cfg.ViewNames)
 	} else if reader, ok := m.reader.(interface {
 		GetViewsForTarget(context.Context, string) ([]source.ViewInfo, error)

@@ -85,11 +85,16 @@ func (c Config) requiresMatchingTables() bool {
 
 // Migrator 串联三阶段迁移：DDL → 数据 → Post-DDL
 type Migrator struct {
-	gaussKeysRead  bool
-	gaussKeys      []source.IndexInfo
-	gaussKeysErr   error
-	gaussPreparing bool
-	gaussTableKeys map[string][]string
+	sqlServerMySQLKeyLimit int
+	sqlServerMySQLCopies   map[string]*sqlServerMySQLCopy
+	sqlServerMySQLVersion  string
+	sqlServerMySQLFold     bool
+	sqlServerMySQLUnitAuto bool
+	gaussKeysRead          bool
+	gaussKeys              []source.IndexInfo
+	gaussKeysErr           error
+	gaussPreparing         bool
+	gaussTableKeys         map[string][]string
 	// Optional timing observer for the ordinary full-copy comparison.
 	// An empty table marks the boundaries of the whole data phase.
 	observeDataCopy        func(table string, start bool)
@@ -144,6 +149,21 @@ type sourceTypeSetter interface {
 
 // NewMigrator 创建 Migrator
 func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Config) *Migrator {
+	if reader.DBType() == "sqlserver" && writer.DBType() == "mysql" {
+		if r, ok := reader.(*source.SQLServerReader); ok {
+			reader = source.WrapSQLServerForMySQL(r)
+		}
+		cfg.TargetDBType = "mysql"
+		if cfg.Mode == "" {
+			cfg.Mode = "all"
+		}
+		if cfg.MaxParallel <= 0 {
+			cfg.MaxParallel = 10
+		}
+		if cfg.PageSize <= 0 {
+			cfg.PageSize = 20000
+		}
+	}
 	if reader.DBType() == "oscar" && writer.DBType() == "dameng" {
 		reader = source.WrapOscarForDameng(reader)
 		cfg.TargetDBType, cfg.LowerCaseNames, cfg.ChangeOwner, cfg.Distributed = "dameng", false, false, false
@@ -287,12 +307,13 @@ func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Confi
 		sourceSchema = r.MigrationSchema()
 	}
 	return &Migrator{
-		dmSourceSchema: sourceSchema,
-		reader:         reader,
-		writer:         writer,
-		job:            job,
-		cfg:            cfg,
-		log:            newCountingLogger(job.LogCh, job.recordDroppedLog),
+		dmSourceSchema:         sourceSchema,
+		reader:                 reader,
+		writer:                 writer,
+		job:                    job,
+		cfg:                    cfg,
+		sqlServerMySQLUnitAuto: true,
+		log:                    newCountingLogger(job.LogCh, job.recordDroppedLog),
 	}
 }
 
@@ -570,6 +591,12 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 	}
 	m.initializeOracleMySQLAuto(ctx, tables)
 	m.preflightMigrationNames(tables)
+	if m.isSQLServerMySQL() && !m.cfg.objectMode() && m.cfg.Content != "schema_only" {
+		m.prepareSQLServerMySQLCopies(ctx, tables, &report)
+		if ctx.Err() != nil {
+			return report
+		}
+	}
 	if m.isOscarMySQL() {
 		m.preflightOscarMySQLTables(ctx, tables, &report)
 		if ctx.Err() != nil {
@@ -924,6 +951,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					firstErr := err.Error()
 					report.Data.Failed++
 					item := objectResultForError(tbl, "", err)
+					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil {
+						item.CommittedRows, item.FailedPage = copy.committed, copy.failedBatch
+					}
 					if m.isXuguMigration() {
 						item = m.xuguCopyFailure(ctx, tbl, err)
 					}
@@ -1034,7 +1064,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 				if srcErr == nil && dstErr == nil {
 					rc.Src = srcCount
 					rc.Dst = dstCount
-					if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
+					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil {
+						rc.Dst -= copy.baseline
+					} else if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
 						rc.Dst -= m.oscarAppendCounts[tbl]
 					} else if m.isOracleDameng() && m.hasDamengDataNumbers(tbl) {
 						rc.Dst -= m.dmPlans[tbl].numberBaseline
@@ -1042,6 +1074,10 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 						rc.Dst -= m.xuguAppendCounts[tbl]
 					}
 					rc.Match = rc.Src == rc.Dst
+					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil && (copy.committed != rc.Src || !rc.Match) {
+						rc.Match = false
+						detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d 追加前=%d", rc.Src, copy.committed, rc.Dst, copy.baseline)
+					}
 					if m.isPGXugu() && m.partitionState.tables[tbl].committed != rc.Src {
 						rc.Match = false
 						detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d", rc.Src, m.partitionState.tables[tbl].committed, rc.Dst)
@@ -1082,7 +1118,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 	}
 
 	// Install business triggers after historical data and row-count validation.
-	if m.oracleMySQLAuto != nil && skipSchema {
+	if (m.oracleMySQLAuto != nil || m.isSQLServerMySQL()) && skipSchema {
 		for _, rc := range report.RowCounts {
 			if !rc.Match {
 				for _, table := range tables {
@@ -1151,6 +1187,9 @@ func (m *Migrator) buildCreateTableDDL(ctx context.Context, table string) ([]dia
 func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	if m.hasPartitionPlan(table) {
 		return m.migratePartitionData(ctx, table)
+	}
+	if m.isSQLServerMySQL() {
+		return m.copySQLServerMySQLTable(ctx, table)
 	}
 	if m.isPGXugu() {
 		return m.copyPGXuguTable(ctx, table)
@@ -1448,7 +1487,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 		} else {
 			filtered := make([]source.IndexInfo, 0, len(pks))
 			for _, pk := range pks {
-				if selectedSet[pk.TableName] {
+				if selectedSet[pk.TableName] && !m.skipSQLServerMySQLIndex(report, pk) {
 					filtered = append(filtered, pk)
 				}
 			}
@@ -1531,6 +1570,17 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					blocked(&report.Sequences, dialect.SequenceName(m.writer.Dialect(), m.targetSequence(seq)), seq.TableName, "依赖表 "+seq.TableName+" 迁移失败")
 					continue
 				}
+				if m.isSQLServerMySQL() {
+					seq = m.sqlServerMySQLSequenceForRun(ctx, seq)
+					if seq.Unsupported != "" {
+						// Schema jobs already report this with the column plan.
+						if m.cfg.Content == "data_only" || m.cfg.objectMode() {
+							m.sqlServerMySQLWarn(report, seq.TableName, seq.ColumnName, "已跳过自增校准，"+seq.Unsupported, "")
+						}
+						report.Sequences.Total--
+						continue
+					}
+				}
 				seqCopy := m.targetSequence(m.prepareSourceSequence(ctx, seq))
 				if ctx.Err() != nil {
 					return
@@ -1544,7 +1594,19 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				if seqCopy.Unsupported == "" && !m.isOscarDameng() {
 					ddl = dialect.JoinSQL(m.writer.Dialect().SequenceStatements(m.cfg.TargetSchema, seqCopy, sequenceOwner))
 				}
-				if err := m.repairSequence(ctx, seqCopy, sequenceOwner); err != nil {
+				var sequenceErr error
+				if m.isSQLServerMySQL() {
+					var skipped bool
+					ddl, skipped, sequenceErr = m.calibrateSQLServerMySQL(ctx, seqCopy)
+					if skipped {
+						m.sqlServerMySQLWarn(report, seq.TableName, seq.ColumnName, "目标列未声明 AUTO_INCREMENT，已跳过自增校准", "")
+						report.Sequences.Total--
+						continue
+					}
+				} else {
+					sequenceErr = m.repairSequence(ctx, seqCopy, sequenceOwner)
+				}
+				if err := sequenceErr; err != nil {
 					if m.stopOracleDamengTask(ctx, err) {
 						return
 					}
@@ -1578,7 +1640,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 		} else {
 			filtered := make([]source.IndexInfo, 0, len(indexes))
 			for _, idx := range indexes {
-				if selectedSet[idx.TableName] {
+				if selectedSet[idx.TableName] && !m.skipSQLServerMySQLIndex(report, idx) {
 					filtered = append(filtered, idx)
 				}
 			}
@@ -1700,7 +1762,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	// 外键:
 	// - 非对象模式:沿用原逻辑,include 模式跳过(引用表可能不在迁移范围内)
 	// - 对象模式:用户明确要求迁外键(want),引用表视为已存在,不受 include 限制
-	migrateFK := want("foreign_keys") && (m.cfg.objectMode() || m.cfg.Mode != "include" || m.isSQLServerDameng() || m.isOracleDameng() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng() || m.isXuguMigration())
+	migrateFK := want("foreign_keys") && (m.cfg.objectMode() || m.cfg.Mode != "include" || m.isSQLServerMySQL() || m.isSQLServerDameng() || m.isOracleDameng() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng() || m.isXuguMigration())
 	if migrateFK {
 		fks, err := m.migrationForeignKeys(ctx)
 		if err != nil {
@@ -1724,6 +1786,10 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					continue
 				}
 				if excludedSet[fk.TableName] || excludedSet[fk.RefTable] {
+					continue
+				}
+				if m.isSQLServerMySQL() && fk.Unsupported != "" {
+					m.sqlServerMySQLWarn(report, fk.TableName, fk.ConstraintName, "已跳过外键，"+fk.Unsupported, "")
 					continue
 				}
 				filtered = append(filtered, fk)
@@ -1814,7 +1880,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	if m.isPGXugu() && want("check_constraints") {
 		m.createPGXuguChecks(ctx, report, tableSet)
 	}
-	if !m.cfg.objectMode() && m.cfg.Mode != "include" && !m.isPGXugu() {
+	if !m.cfg.objectMode() && m.cfg.Mode != "include" && !m.isPGXugu() && !m.isSQLServerMySQL() {
 		views, err := m.readViews(ctx)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
@@ -1874,6 +1940,12 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					}
 					continue
 				}
+				if m.isSQLServerMySQL() {
+					if reason := sqlServerMySQLCommentIssue(cm); reason != "" {
+						m.sqlServerMySQLWarn(report, cm.TableName, cm.ColumnName, reason, "")
+						continue
+					}
+				}
 				cmCopy := m.targetComment(cm)
 				ss, preparationErr := m.prepareComment(ctx, cmCopy)
 				ddl := dialect.JoinSQL(ss)
@@ -1912,6 +1984,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 
 // prepareView applies target dialect and schema settings once for migration and repair.
 func (m *Migrator) prepareView(ctx context.Context, v source.ViewInfo) (source.ViewInfo, error) {
+	if m.isSQLServerMySQL() {
+		return m.prepareSQLServerMySQLView(v)
+	}
 	if m.isPGXugu() {
 		return m.preparePGXuguView(ctx, v)
 	}
@@ -1980,7 +2055,7 @@ func (m *Migrator) MigrateViews(ctx context.Context, viewNames []string) []Objec
 }
 
 func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []ObjectResult {
-	if m.isPGXugu() {
+	if m.isPGXugu() || m.isSQLServerMySQL() {
 		saved := m.cfg.ViewNames
 		m.cfg.ViewNames = viewNames
 		defer func() { m.cfg.ViewNames = saved }()

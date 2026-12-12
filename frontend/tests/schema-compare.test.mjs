@@ -4,13 +4,15 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
-import { parse } from '@vue/compiler-sfc'
+import { compileScript, parse } from '@vue/compiler-sfc'
+import { renderToString } from '@vue/server-renderer'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/SchemaCompareView.vue', import.meta.url), 'utf8'))
 const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
   export { form, plan, planUsed, rows, selectedKeys, missingDependencies, selectedChanges, canPreview,
     previewVisible, compareError, canCompare, applyResults, applyError, loadSetup, selectConnection, runCompare, openPreview,
-    selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections };`, {
+    selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections,
+    openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 })
 
@@ -164,4 +166,199 @@ test('a stale namespace failure cannot overwrite the latest selection when choos
   assert.equal(view.form.source.namespace, 'Current')
   assert.deepEqual(Array.from(view.namespaceOptions.source), ['Current'])
   assert.equal(view.namespaceErrors.source, '')
+})
+
+test('drill-down filters only the displayed changes and expiry still blocks cross-table apply', async t => {
+  const { view, applyCalls } = setup(t)
+  await compare(view, '')
+  const ids = () => Array.from(view.visibleRows.value, row => row.id)
+  const orders = { change_ids: ['fk', 'index', 'table'] }
+  view.selectedKeys.value = ['later-table']
+  view.openChangeList(orders, ['index', 'fk'])
+  assert.deepEqual(ids(), ['fk', 'index'])
+  view.focusedIDs.value = []
+  assert.deepEqual(ids(), ['fk', 'index', 'table'])
+  view.selectedKeys.value.push('fk')
+  view.selectDependencies()
+  view.listScope.value = 'all'
+  view.clearListFilters()
+  assert.equal(ids().length, changes.length)
+  assert.deepEqual(Array.from(view.selectedChanges.value, row => row.id), ['table', 'index', 'later-table', 'fk'])
+  view.openPreview()
+  assert.equal(view.previewVisible.value, true)
+  view.clock.value = Date.now() + 120000
+  assert.equal(view.canPreview.value, false)
+  view.plan.value.expires_at = new Date(0).toISOString()
+  await view.runApply()
+  assert.equal(applyCalls.length, 0)
+  await view.runCompare()
+  assert.equal(view.listVisible.value, false)
+  assert.equal(view.previewVisible.value, false)
+  assert.equal(view.selectedKeys.value.length, 0)
+})
+
+function component(name, inlineTemplate) {
+  const { descriptor } = parse(readFileSync(new URL('../src/components/' + name + '.vue', import.meta.url), 'utf8'))
+  const script = compileScript(descriptor, { id: name, inlineTemplate })
+  const context = { exports: {}, Set, require: id => id === 'vue' ? Vue : {} }
+  vm.runInNewContext(ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, context)
+  return context.exports.default
+}
+
+const comparison = component('SchemaComparison', false)
+const grid = component('SchemaDefinitionGrid', true)
+const column = (name, type, attrs = {}) => ({ name, type, nullable: true, default: null, ...attrs })
+const equal = { kind: 'column', status: 'same', source: column('ID', 'int(11)'), expected: column('id', 'int'), target: column('id', 'integer') }
+const price = { kind: 'column', status: 'different', source: column('price', 'decimal(12,2)'),
+  target: column('price', 'numeric(10,2)'), changed_fields: ['type'], change_ids: ['amount'] }
+const account = { source_name: 'accounts', target_name: 'accounts', status: 'same', columns: [equal], keys: [], properties: [], change_ids: [] }
+const orders = { source_name: 'Orders', target_name: 'orders', status: 'different', columns: [equal, price,
+  { kind: 'column', status: 'missing', source: column('memo', 'text'), change_ids: ['memo'] }], keys: [], properties: [], change_ids: ['amount', 'memo'] }
+const products = { ...account, source_name: 'products', target_name: 'products', status: 'different',
+  keys: [{ kind: 'index', status: 'extra', target: { name: 'idx', columns: ['id'] } }], change_ids: ['idx'] }
+
+function directory(t, tables) {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  return scope.run(() => comparison.setup({ tables }, { expose() {}, emit() {} }))
+}
+
+test('table directory selects the first difference and searches mapped fields without dropping unchanged context', async t => {
+  const panel = directory(t, [account, orders, products])
+  assert.equal(panel.visibleTables.value.length, 2)
+  assert.equal(panel.active.value.name, 'Orders')
+  assert.equal(panel.visibleRows.value.length, 2)
+  panel.mode.value = 'type'
+  assert.deepEqual(Array.from(panel.visibleRows.value, row => row.source.name), ['price'])
+  panel.mode.value = 'all'
+  assert.equal(panel.visibleRows.value.length, 3)
+  panel.selectTable(2)
+  await Vue.nextTick()
+  assert.equal(panel.tab.value, 'keys')
+  panel.chooseTab('columns')
+  assert.equal(panel.mode.value, 'all')
+  panel.search.value = 'PRICE'
+  await Vue.nextTick()
+  assert.equal(panel.active.value.name, 'Orders')
+  assert.equal(panel.visibleRows.value.length, 1)
+  panel.search.value = 'id'
+  await Vue.nextTick()
+  assert.equal(panel.mode.value, 'all')
+  assert.equal(panel.visibleRows.value[0].status, 'same')
+  panel.filter.value = 'same'
+  await Vue.nextTick()
+  assert.equal(panel.active.value.name, 'accounts')
+  panel.search.value = 'not-found'
+  await Vue.nextTick()
+  assert.equal(panel.active.value, undefined)
+  assert.equal(directory(t, [account]).mode.value, 'all')
+})
+
+async function renderGrid(rows, tab = 'columns', expanded = new Set()) {
+  const app = Vue.createSSRApp(grid, { table: orders, tab, rows, expanded, sourceLabel: 'MySQL', targetLabel: 'PostgreSQL' })
+  app.component('icon-right', () => null)
+  return renderToString(app)
+}
+
+test('only the actual differing target properties are highlighted and values are escaped', async () => {
+  const html = await renderGrid([equal, price, {
+    kind: 'column', status: 'different', source: column('label', 'text', { default: '', comment: '<b>名称</b>' }),
+    target: column('label', 'text', { nullable: false }), changed_fields: ['default', 'nullable', 'comment'],
+  }, orders.columns[2], { kind: 'column', status: 'extra', target: column('old', 'text') }])
+  assert.match(html, /映射后 int/)
+  assert.match(html, /&lt;b&gt;名称&lt;\/b&gt;/)
+  assert.match(html, /目标缺列/)
+  assert.match(html, /目标独有/)
+  assert.match(html, /不存在/)
+  assert.doesNotMatch(html, /<td class="source">(?:(?!<\/td>)[\s\S])*highlight/)
+  const highlights = Array.from(html.matchAll(/class="[^"]*highlight[^"]*" data-field="([^"]+)">([^<]+)</g), m => [m[1], m[2]])
+  assert.deepEqual(highlights, [['type', 'numeric(10,2)'], ['nullable', 'NOT NULL'], ['default', '无'], ['comment', '无']])
+})
+
+test('foreign keys and table comments preserve both definitions, rule differences and review reasons', async () => {
+  const fk = { kind: 'foreign', name: 'fk', ref_table: 'accounts', columns: ['account_id'], ref_columns: ['id'], on_delete: 'CASCADE' }
+  const rule = { kind: 'foreign', status: 'different', source: fk, target: { ...fk, on_delete: 'SET NULL' }, changed_fields: ['on_delete'] }
+  const keys = await renderGrid([
+    rule,
+    { kind: 'check', status: 'review', source: { name: 'positive', definition: 'price > 0' }, reason: '检查约束需要手工处理' },
+  ], 'keys')
+  assert.match(keys, /外键/)
+  assert.match(keys, /account_id/)
+  assert.doesNotMatch(keys, /引用表/)
+  assert.match(await renderGrid([rule], 'keys', new Set([rule])), /引用表.*accounts/)
+  assert.match(keys, /highlight[^>]*data-field="on_delete">SET NULL/)
+  assert.match(keys, /检查约束需要手工处理/)
+  assert.match(keys, /price &gt; 0/)
+  const props = await renderGrid([{ kind: 'comment', source: '新说明', target: '', status: 'different' }], 'properties')
+  assert.match(props, /表注释/)
+  assert.match(props, /highlight[^>]*data-field="comment">无/)
+  assert.doesNotMatch(props, /不存在/)
+})
+
+test('type parameter highlighting uses backend differences and preserves complete values', async () => {
+  for (const [from, to, expected] of [
+    ['varchar(500)', 'varchar(1500)', ['1500']],
+    ['decimal(12,2)', 'decimal(12, 4)', ['4']],
+    ['numeric(12, 2)', 'numeric(18,4)', ['18', '4']],
+    ['timestamp(0) without time zone', 'timestamp(3) without time zone', ['3']],
+    ['int(11)', 'bigint(20)', ['bigint(20)']],
+    ['int(11)', 'int(20) unsigned', ['int(20) unsigned']],
+    ['enum(\'A\')', 'enum(\'B\')', ['enum(&#39;B&#39;)']],
+  ]) {
+    const html = await renderGrid([{ ...price, source: column('c', from), target: column('c', to) }])
+    const marked = Array.from(html.matchAll(/class="[^"]*highlight[^"]*" data-field="type">([^<]+)</g), m => m[1])
+    assert.deepEqual(marked, expected, to)
+    if (!to.includes("'")) assert.ok(html.replace(/<[^>]+>/g, '').includes(to), to)
+  }
+  const equivalent = await renderGrid([{ ...equal, target: column('id', 'int(10)') }])
+  assert.doesNotMatch(equivalent, /highlight/)
+  const mapped = await renderGrid([{ ...price, expected: column('price', 'numeric(12,2)') }])
+  assert.match(mapped, /映射后 numeric\(12,2\)/)
+  assert.match(mapped, /highlight[^>]*data-field="type">10</)
+})
+
+test('compact field rows hide repeated metadata, retain other differences and expand independently', async () => {
+  const attrs = { charset: 'utf8mb4', collation: 'utf8mb4_general_ci' }
+  const first = { ...price, source: column('upstream_encode_name', 'varchar(500)', attrs),
+    target: column('upstream_encode_name', 'varchar(1500)', attrs) }
+  const second = { kind: 'column', status: 'extra', target: column('pingurl', 'varchar(200)', attrs) }
+  const rows = [first, second]
+  const compact = await renderGrid(rows)
+  assert.doesNotMatch(compact, /utf8mb4|attribute-line/)
+  assert.equal(compact.match(/aria-expanded="false"/g).length, 2)
+  assert.match(compact, /title="不存在"/)
+  assert.match(compact, /aria-hidden="true">—/)
+  const expanded = await renderGrid(rows, 'columns', new Set([second]))
+  assert.equal(expanded.match(/utf8mb4_general_ci/g).length, 1)
+  assert.match(expanded, /aria-expanded="true" aria-label="收起 pingurl 的属性"/)
+  const changed = await renderGrid([{ ...first, target: { ...first.target, collation: 'utf8mb4_bin' },
+    changed_fields: ['type', 'collation'] }])
+  assert.match(changed, /utf8mb4_general_ci/)
+  assert.match(changed, /highlight[^>]*data-field="collation">utf8mb4_bin/)
+  assert.doesNotMatch(changed, /字符集/)
+})
+
+test('expand all follows the visible objects and switching tables clears expanded rows', async t => {
+  const panel = directory(t, [orders, products])
+  panel.toggleRow(price)
+  assert.equal(panel.allExpanded.value, false)
+  panel.mode.value = 'type'
+  assert.equal(panel.allExpanded.value, true)
+  panel.toggleAll()
+  assert.equal(panel.expanded.size, 0)
+  panel.mode.value = 'all'
+  panel.toggleAll()
+  assert.equal(panel.expanded.size, 3)
+  panel.chooseTab('keys')
+  assert.equal(panel.allExpanded.value, false)
+  panel.chooseTab('columns')
+  assert.equal(panel.allExpanded.value, true)
+  panel.selectTable(1)
+  await Vue.nextTick()
+  assert.equal(panel.expanded.size, 0)
+  panel.toggleAll()
+  assert.equal(panel.expanded.has(products.keys[0]), true)
+  assert.match(await renderGrid(products.keys, 'keys', panel.expanded), /名称/)
 })

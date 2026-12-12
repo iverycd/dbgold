@@ -3,6 +3,7 @@ package diff
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 )
 
@@ -165,11 +166,18 @@ ORDER BY BINARY TABLE_NAME,BINARY CONSTRAINT_NAME,CONSTRAINT_TYPE`
 	}
 	var ordered []tableKey
 	foreign := make(map[mySQLConstraintID]*Key)
+	// CHECK_CONSTRAINTS has no table name. A repeated name anywhere in
+	// this schema is ambiguous, even if only one of the tables was selected.
+	checkNames := make(map[string]int)
+	hasChecks := false
 	err := catalogRows(ctx, q, "读取外键和检查约束清单", query, func(rows *sql.Rows) error {
 		var id mySQLConstraintID
 		var kind string
 		if err := rows.Scan(&id.table, &id.name, &kind); err != nil {
 			return err
+		}
+		if kind == "CHECK" {
+			checkNames[id.name]++
 		}
 		table := c.Tables[id.table]
 		if table == nil {
@@ -178,6 +186,7 @@ ORDER BY BINARY TABLE_NAME,BINARY CONSTRAINT_NAME,CONSTRAINT_TYPE`
 		key := &Key{Name: id.name, Kind: "foreign"}
 		if kind == "CHECK" {
 			key.Kind, key.Unsupported = "check", "检查约束需要手工处理"
+			hasChecks = true
 		} else {
 			foreign[id] = key
 		}
@@ -192,14 +201,63 @@ ORDER BY BINARY TABLE_NAME,BINARY CONSTRAINT_NAME,CONSTRAINT_TYPE`
 			return err
 		}
 	}
+	var clauses map[string]string
+	if hasChecks {
+		clauses, err = readMySQLCheckDefinitions(ctx, q, c.Namespace, checkNames)
+		if err != nil {
+			return err
+		}
+	}
 	for _, item := range ordered {
 		key := item.key
+		if key.Kind == "check" {
+			key.Definition = clauses[key.Name]
+			if strings.TrimSpace(key.Definition) == "" {
+				key.Definition = ""
+				key.Unsupported = "检查约束定义不可见，需人工核查"
+			}
+		}
 		if key.Kind == "foreign" && (len(key.Columns) == 0 || key.OnUpdate == "" || key.OnDelete == "") {
 			key.Unsupported = "外键定义不可见或不完整"
 		}
 		catalogAppendKey(item.table, *key)
 	}
 	return nil
+}
+
+func readMySQLCheckDefinitions(ctx context.Context, q Queryer, namespace string, names map[string]int) (map[string]string, error) {
+	const query = `SELECT CONSTRAINT_NAME,CHECK_CLAUSE
+FROM information_schema.CHECK_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA=? AND BINARY CONSTRAINT_SCHEMA=BINARY ?`
+	const stage = "读取检查约束定义"
+	clauses := make(map[string]string)
+	err := catalogRows(ctx, q, stage, query, func(rows *sql.Rows) error {
+		var name string
+		var clause sql.NullString
+		if err := rows.Scan(&name, &clause); err != nil {
+			return err
+		}
+		if names[name] == 1 {
+			if _, duplicate := clauses[name]; duplicate {
+				clauses[name] = ""
+			} else {
+				clauses[name] = clause.String
+			}
+		}
+		return nil
+	}, namespace, namespace)
+	if ctx.Err() != nil {
+		return nil, &CatalogStageError{stage, ctx.Err()}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
+	if err != nil {
+		// Some MySQL-compatible servers omit this view or restrict its
+		// visibility. Never publish partial definitions from a failed read.
+		return nil, nil
+	}
+	return clauses, nil
 }
 
 func readMySQLForeignKeyDetails(ctx context.Context, q Queryer, namespace string, foreign map[mySQLConstraintID]*Key) error {

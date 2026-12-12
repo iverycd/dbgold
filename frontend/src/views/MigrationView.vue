@@ -204,6 +204,9 @@
           </a-form-item>
 
           <a-alert v-if="isDamengNative" type="info" style="margin-bottom:16px">整个 Schema 的全部对象和数据一并迁移，包含触发器、函数、存储过程和包。对象定义保持达梦原生语法。</a-alert>
+          <a-alert v-if="isSQLServerMySQL && dataMigrate.content !== 'schema_only'" type="info" style="margin-bottom:16px">
+            复制数据时，每张普通表只扫描一次，MySQL 分批写入并独立提交。请暂停源库和目标库的业务写入，直到迁移和校验结束。
+          </a-alert>
           <a-form-item v-if="isDamengNative" label="目标对象冲突">
             <a-checkbox v-model="dataMigrate.overwriteExisting">覆盖目标同名对象（删除后重建，默认关闭）</a-checkbox>
           </a-form-item>
@@ -234,7 +237,7 @@
                   </a-form-item>
                   <a-row :gutter="16">
                     <a-col :span="8">
-                      <a-form-item :label="useMySQLStream || isOscarDameng || isPGXugu ? '每批行数' : '每页行数'">
+                      <a-form-item :label="streamsTableRows || isOscarDameng || isPGXugu ? '每批行数' : '每页行数'">
                         <a-input-number v-model="dataMigrate.pageSize" :min="1000" :max="500000" :step="1000" style="width: 100%" />
                       </a-form-item>
                     </a-col>
@@ -244,7 +247,7 @@
                       </a-form-item>
                     </a-col>
                     <a-col v-if="!isOscarDameng && !isPGXugu" :span="8">
-                      <a-form-item :label="useMySQLStream ? '表内写入并发数' : '表内分页并发数'">
+                      <a-form-item :label="streamsTableRows ? '表内写入并发数' : '表内分页并发数'">
                         <a-input-number v-model="dataMigrate.intraTableParallel" :min="1" :max="20" style="width: 100%" />
                       </a-form-item>
                     </a-col>
@@ -411,7 +414,7 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
@@ -1022,6 +1025,10 @@
           <template v-if="dataMigrate.overwriteExisting">计划内的目标同名对象将<strong>删除后重建</strong>，相关已有数据会被替换。请核对预检删除清单。</template>
           <template v-else>同名对象覆盖已关闭。发现冲突会在目标写入前阻止本次任务，请保持源库停写至迁移和核对完成。</template>
         </template>
+        <template v-else-if="isSQLServerMySQL && dataMigrate.content === 'data_only'">
+          数据将追加到目标表，按新增行数校验。
+          <span v-if="dataMigrate.validateData">内容校验会核对新增数据和目标表原有数据。</span>
+        </template>
         <template v-else-if="dataMigrate.content === 'data_only'">
           本次迁移将向目标表写入数据，请确认目标表结构和数据符合迁移要求。
         </template>
@@ -1029,6 +1036,7 @@
           本次迁移范围内的目标同名表将<strong>被删除重建</strong>，<strong>现有数据会丢失</strong>，请确认已完成备份。
         </template>
         <div v-if="isPGMySQLData">请在迁移和校验期间停止源库写入及结构变更。</div>
+        <div v-if="isSQLServerMySQL && dataMigrate.content !== 'schema_only'">请暂停源库和目标库的业务写入，直到迁移和校验结束。</div>
         <div v-if="isMySQLXugu">
           虚谷可能移除 CHAR / VARCHAR {{ dataMigrate.content === 'data_only' ? '字符值' : dataMigrate.content === 'schema_only' ? '列默认值' : '字符值及列默认值' }}末尾的半角空格。
         </div>
@@ -1235,6 +1243,8 @@ watch([canSelectDamengWriteStrategy, () => dataMigrate.srcConnId, () => dataMigr
   dataMigrate.damengWriteStrategy = 'batch'
 }, { flush: 'sync' })
 const useMySQLStream = computed(() => canSelectMySQLReadStrategy.value && dataMigrate.mysqlReadStrategy === 'stream')
+const isSQLServerMySQL = computed(() => selectedSrc.value?.db_type === 'sqlserver' && selectedDst.value?.db_type === 'mysql')
+const streamsTableRows = computed(() => useMySQLStream.value || isSQLServerMySQL.value)
 watch([canSelectMySQLReadStrategy, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId], () => {
   dataMigrate.mysqlReadStrategy = 'offset'
 }, { flush: 'sync' })
@@ -2209,7 +2219,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (isDamengDataPreflight.value || isPGXugu.value || result.fatal_error || !result.ready || result.issues?.length || result.tables.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || isSQLServerMySQL.value || result.fatal_error || !result.ready || result.issues?.length || result.tables.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()

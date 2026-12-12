@@ -176,7 +176,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		tables = nil
 		seen := map[string]bool{}
 		for _, t := range m.cfg.TableNames {
-			if !seen[t] && (!m.isOscarDameng() || m.partitionState == nil || !m.partitionState.blocked[t]) {
+			if !seen[t] && (!(m.isOscarDameng() || m.isSQLServerMySQL()) || m.partitionState == nil || !m.partitionState.blocked[t]) {
 				tables = append(tables, t)
 				seen[t] = true
 			}
@@ -339,11 +339,20 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 					o.Columns = cloneSourceTableDDLInfo(&source.TableDDLInfo{Columns: plan.Columns}).Columns
 				}
 			}
+			sqlServerMySQLSchema := m.isSQLServerMySQL() && !m.cfg.objectMode() && m.cfg.Content != "data_only" && len(m.cfg.ViewNames) == 0
+			if sqlServerMySQLSchema {
+				plan, planErr := m.sqlServerMySQLTablePlan(info, spatialOpt)
+				if planErr != nil {
+					e = planErr
+				} else {
+					o.Columns = plan.Columns
+				}
+			}
 			for i, c := range info.Columns {
 				n := m.targetColumn(t, c.Name)
 				o.ColumnMapping[c.Name] = n
 				o.Columns[i].Name = n
-				if !m.oracleMySQLSchemaMode() {
+				if !m.oracleMySQLSchemaMode() && !sqlServerMySQLSchema {
 					o.Columns[i].DataType = m.writer.Dialect().MapType(c, m.reader.DBType(), spatialOpt)
 					if _, spatial := source.MySQLSpatialSubtype(c.DataType); spatial && m.isMySQLPGSpatial() {
 						o.Columns[i].FormattedType = o.Columns[i].DataType
@@ -397,6 +406,9 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	addIndex := func(v source.IndexInfo) {
 		if !selected[v.TableName] {
 			return
+		}
+		if m.isSQLServerMySQL() && v.Unsupported != "" {
+			return // Reported as a manual adaptation, never as a replayable key.
 		}
 		// The table's CREATE statement is the execution unit for IDENTITY keys.
 		if m.mySQLXuguTableCoversIndex(ctx, v) {
@@ -521,6 +533,14 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			}
 			for _, v := range scoped {
 				src := v.TableName
+				if m.isSQLServerMySQL() {
+					v = m.sqlServerMySQLSequenceForRun(ctx, v)
+					if v.Unsupported != "" || m.cfg.objectMode() {
+						// Existing targets are inventoried by captureSequenceCall
+						// only once an actual AUTO_INCREMENT binding is confirmed.
+						continue
+					}
+				}
 				active := m.selectedSequences([]source.SequenceInfo{v}, selected)
 				if len(active) > 0 {
 					prepared := m.prepareSourceSequence(ctx, active[0])
@@ -563,7 +583,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 			return
 		}
 	}
-	if want("foreign_keys") && (m.cfg.Mode != "include" || m.cfg.objectMode() || m.isSQLServerDameng() || m.isOracleDameng() || m.isOracle() || m.isSQLServer() || m.isPGMySQL() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng()) {
+	if want("foreign_keys") && (m.cfg.Mode != "include" || m.cfg.objectMode() || m.isSQLServerMySQL() || m.isSQLServerDameng() || m.isOracleDameng() || m.isOracle() || m.isSQLServer() || m.isPGMySQL() || m.oracleMySQL != nil || m.isOscarMySQL() || m.isOscarDameng()) {
 		finishStage = startRepairPreparationStage(m.log, "收集外键")
 		if values, e := m.sourceForeignKeys(ctx); e == nil {
 			for _, v := range values {
@@ -571,6 +591,9 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 					continue
 				}
 				if m.oracleMySQL != nil && !m.oracleMySQLForeignKeyInScope(v) {
+					continue
+				}
+				if m.isSQLServerMySQL() && (v.Unsupported != "" || m.cfg.Mode == "exclude" && !selected[v.RefTable]) {
 					continue
 				}
 				v = m.scopeSQLServerForeignKey(v)
@@ -593,6 +616,9 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 					v.RefColumns[i] = m.targetColumn(ref, c)
 				}
 				o := repair.Object{Kind: "foreign_key", Name: v.ConstraintName, Table: v.TableName, SourceTable: src, SourceName: originalName, TargetName: v.ConstraintName, ForeignKey: &v, Dependencies: []string{repairID("table", v.RefTable, v.RefTable)}}
+				if m.isSQLServerMySQL() && !selected[ref] {
+					o.Dependencies = nil // The referenced target table is outside this job.
+				}
 				if (m.isOscarMySQL() || m.isOraclePGSQLServer() || m.isOscarDameng()) && v.Unsupported != "" {
 					o.Error = v.Unsupported
 					o.DiagnosticOnly = m.isOscarDameng()
@@ -616,7 +642,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		finishStage = startRepairPreparationStage(m.log, "收集注释")
 		if values, e := m.reader.GetComments(ctx); e == nil {
 			for _, v := range values {
-				if !selected[v.TableName] {
+				if !selected[v.TableName] || m.isSQLServerMySQL() && sqlServerMySQLCommentIssue(v) != "" {
 					continue
 				}
 				src := v.TableName
@@ -645,7 +671,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		m.recordOracleViewManifest(ctx, m.cfg.ViewNames)
 	} else if want("views") && m.isSQLServer() {
 		m.recordSQLServerViewManifest(ctx, m.cfg.ViewNames, selected)
-	} else if want("views") && !m.isPGMySQL() {
+	} else if want("views") && !m.isPGMySQL() && (!m.isSQLServerMySQL() || len(m.cfg.ViewNames) > 0) {
 		finishStage = startRepairPreparationStage(m.log, "收集视图")
 		values, viewErr := m.readViews(ctx)
 		if viewErr != nil {

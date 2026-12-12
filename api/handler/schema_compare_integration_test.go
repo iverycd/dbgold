@@ -207,12 +207,22 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				}
 			}
 			type preview struct {
-				PlanID  string        `json:"plan_id"`
-				Changes []diff.Change `json:"changes"`
+				PlanID  string                 `json:"plan_id"`
+				Changes []diff.Change          `json:"changes"`
+				Tables  []diff.TableComparison `json:"tables"`
 			}
 			var initial preview
 			post("/compare", request, http.StatusOK, &initial)
 			require.NotEmpty(t, initial.PlanID)
+			require.Len(t, initial.Tables, 2)
+			accountView := initial.Tables[0]
+			require.Equal(t, "account", accountView.SourceName)
+			require.Len(t, accountView.Columns, 3)
+			require.Equal(t, "id", accountView.Columns[0].Source.Name)
+			require.Contains(t, accountView.Columns[1].ChangedFields, "default")
+			require.Contains(t, accountView.Columns[1].ChangedFields, "comment")
+			require.Equal(t, "missing", accountView.Columns[2].Status)
+			require.Equal(t, "missing", initial.Tables[1].Status)
 			initialCount := len(initial.Changes)
 			ids := []string{}
 			for _, change := range initial.Changes {

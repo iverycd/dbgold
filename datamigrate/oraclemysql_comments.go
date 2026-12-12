@@ -43,7 +43,7 @@ func (m *Migrator) targetComment(cm source.CommentInfo) source.CommentInfo {
 }
 
 func (m *Migrator) prepareComment(ctx context.Context, cm source.CommentInfo) ([]dialect.Statement, error) {
-	if m.isOracleMySQLComments() || m.isOscarMySQL() {
+	if m.isOracleMySQLComments() || m.isOscarMySQL() || m.isSQLServerMySQL() {
 		w, ok := m.writer.(preparedCommentWriter)
 		if !ok {
 			return nil, fmt.Errorf("目标 Writer 缺少 MySQL 注释准备和执行能力")
@@ -69,7 +69,7 @@ func (m *Migrator) repairPreparedComment(ctx context.Context, cm source.CommentI
 		if preparationErr != nil {
 			return preparationErr
 		}
-		if m.isOracleMySQLComments() || m.isOscarMySQL() {
+		if m.isOracleMySQLComments() || m.isOscarMySQL() || m.isSQLServerMySQL() {
 			return m.writer.(preparedCommentWriter).ExecuteCommentStatements(ctx, ss)
 		}
 		return m.writer.CreateComment(ctx, cm)

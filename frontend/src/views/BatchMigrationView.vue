@@ -116,7 +116,7 @@
                     </a-form-item>
                   </a-col>
                   <a-col :span="8">
-                    <a-form-item label="每批行数 pageSize">
+                    <a-form-item :label="onlySQLServerMySQLRows ? '每批行数' : '每批行数 pageSize'">
                       <a-input-number v-model="options.page_size" :min="1000" :max="500000" :step="1000" style="width:160px" />
                     </a-form-item>
                   </a-col>
@@ -126,7 +126,7 @@
                     </a-form-item>
                   </a-col>
                   <a-col v-if="!onlyPGXuguRows" :span="8">
-                    <a-form-item label="表内并发 intraTableParallel">
+                    <a-form-item :label="onlySQLServerMySQLRows ? '表内写入并发数' : '表内并发 intraTableParallel'">
                       <a-input-number v-model="options.intra_table_parallel" :min="1" :max="20" style="width:160px" />
                     </a-form-item>
                   </a-col>
@@ -148,7 +148,7 @@
                 <a-space wrap>
                   <a-checkbox v-if="nativeDamengRows.length" v-model="options.overwrite_existing">达梦同库：覆盖目标同名对象（删除重建，默认关闭）</a-checkbox>
                   <a-checkbox v-model="options.validate_data" :disabled="options.migrate_content === 'schema_only' || hasXuguRows">迁移后校验数据内容</a-checkbox>
-                  <a-select v-if="!onlyXuguRows" v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
+                  <a-select v-if="!onlyXuguRows && !onlySQLServerMySQLRows" v-model="batchTriggerMode" :disabled="options.migrate_content === 'data_only'" style="width:290px" aria-label="触发器迁移策略">
                     <a-option value="default">MySQL 触发器：支持的目标默认开启</a-option>
                     <a-option value="on">MySQL 触发器：支持的目标全部开启</a-option>
                     <a-option value="off">MySQL 触发器：全部关闭</a-option>
@@ -161,12 +161,18 @@
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution" v-model="options.distributed">分布式模式（Oracle、虚谷不适用）</a-checkbox>
                 </a-space>
                 <a-alert v-if="hasXuguRows" type="info" style="margin-top: 12px">虚谷目标自动核对行数。逐行内容校验仅能在所有目标均支持时启用。</a-alert>
-                <a-alert v-if="options.validate_data" type="info" style="margin-top: 12px">全量读取各迁移对的源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</a-alert>
+                <a-alert v-if="options.validate_data && !onlySQLServerMySQLRows" type="info" style="margin-top: 12px">全量读取各迁移对的源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</a-alert>
               </a-form>
             </a-collapse-item>
           </a-collapse>
 
-          <a-alert v-if="!onlyXuguRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
+          <a-alert v-if="sqlServerMySQLRows.length && options.migrate_content !== 'schema_only'" type="info">
+            本批有 {{ sqlServerMySQLRows.length }} 个 SQL Server → MySQL 任务。复制这些任务的普通表时，每张表只扫描一次，表内并发数控制同时写入的批次数。
+            <template v-if="options.migrate_content === 'data_only'">数据将追加到目标表，按新增行数校验。</template>
+            <template v-if="options.validate_data">内容校验会全量读取两端数据<span v-if="options.migrate_content === 'data_only'">，包括目标表原有数据</span>，会增加耗时。</template>
+            请暂停源库和目标库的业务写入，直到迁移和校验结束。
+          </a-alert>
+          <a-alert v-if="!onlyXuguRows && !onlySQLServerMySQLRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
           <a-alert v-if="nativeDamengRows.length" type="info">达梦同库行执行整个 Schema 的全部对象与数据迁移，自动保留原生定义与大小写。共享转换选项对这些行不生效；每行执行前重新预检，阻止项会记录到任务报告。源库需停写，目标 Schema 需提前创建。</a-alert>
           <a-card v-if="pgMySQLRows.length" title="PG → MySQL 对象排除（按 Excel 行生效）" size="small">
             <a-alert type="info">上传校验只检查迁移组合。每行任务的兼容性问题会记录在迁移报告中，可根据报告排除对象或整表后重新提交。源 Schema 可在 Excel 的 source_schema 列指定，默认使用 public。</a-alert>
@@ -339,6 +345,8 @@ const exclusionKinds = [
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const sqlServerMySQLRows = computed(() => supportedRows.value.filter(row => row.src_db_type === 'sqlserver' && row.dst_db_type === 'mysql'))
+const onlySQLServerMySQLRows = computed(() => sqlServerMySQLRows.value.length > 0 && sqlServerMySQLRows.value.length === supportedRows.value.length)
 const hasXuguRows = computed(() => supportedRows.value.some(row => row.dst_db_type === 'xugu'))
 const onlyXuguRows = computed(() => supportedRows.value.length > 0 && supportedRows.value.every(row => row.dst_db_type === 'xugu'))
 const onlyPGXuguRows = computed(() => onlyXuguRows.value && supportedRows.value.every(row => isPostgresDatabase(row.src_db_type)))

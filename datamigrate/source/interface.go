@@ -139,9 +139,11 @@ type IndexInfo struct {
 	Derived     bool   `json:"derived,omitempty"`
 	ParentIndex string `json:"parent_index,omitempty"`
 	Descending  []bool // Optional direction per key column; omitted means ascending.
-	TableName   string
-	IndexName   string
-	Columns     []string
+	// SQL Server covering columns are payload, never part of a UNIQUE key.
+	SQLServerIncludedColumns []string `json:",omitempty"`
+	TableName                string
+	IndexName                string
+	Columns                  []string
 	// PrefixLengths is positional with Columns; omitted or zero means full length.
 	// Only ordinary, non-unique indexes may receive an automatically shortened key.
 	PrefixLengths []int `json:"prefix_lengths,omitempty"`

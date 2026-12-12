@@ -426,7 +426,11 @@ async function exportReport() {
     for (const line of formatAutoRepairs(r.auto_repairs)) lines.push(line)
     const preflight = migrationPGPreflight(r)
     if (preflight) { lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '') }
-    if (r.partition_migration) lines.push('=== 分区迁移计划、名称映射与逐叶核验 ===', JSON.stringify(r.partition_migration, null, 2), '')
+    if (r.partition_migration) {
+      const plan = r.partition_migration
+      const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
+      lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
+    }
     for (const line of formatReportWarnings(r.warnings)) lines.push(line)
     for (const line of formatReportCategories(r)) lines.push(line)
     if (r.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(r.native_schema, null, 2), '')

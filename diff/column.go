@@ -350,15 +350,35 @@ func mysqlMappingIssue(c Column, target string) string {
 	return ""
 }
 
-func columnMatches(product string, a, b columnDefinition, mappedAuto bool) bool {
+func columnDifferences(product string, a, b columnDefinition, mappedAuto bool) []string {
 	ad, _, aOK := defaultForm(product, a)
 	bd, _, bOK := defaultForm(product, b)
-	identity := a.Identity == b.Identity || mappedAuto && a.Identity == "auto_increment" && b.Identity == "d"
-	return canonicalType(product, a.Type) == canonicalType(product, b.Type) &&
-		a.Nullable == b.Nullable && identity && a.Generated == b.Generated &&
-		columnExtra(a.Extra) == columnExtra(b.Extra) &&
-		(a.Collation == "" || a.Collation == b.Collation) && (a.Charset == "" || a.Charset == b.Charset) &&
-		ad == bd && (aOK == bOK || ad == "")
+	var fields []string
+	if canonicalType(product, a.Type) != canonicalType(product, b.Type) {
+		fields = append(fields, "type")
+	}
+	if a.Nullable != b.Nullable {
+		fields = append(fields, "nullable")
+	}
+	if ad != bd || aOK != bOK && ad != "" {
+		fields = append(fields, "default")
+	}
+	if a.Identity != b.Identity && !(mappedAuto && a.Identity == "auto_increment" && b.Identity == "d") {
+		fields = append(fields, "identity")
+	}
+	if a.Generated != b.Generated {
+		fields = append(fields, "generated")
+	}
+	if columnExtra(a.Extra) != columnExtra(b.Extra) {
+		fields = append(fields, "extra")
+	}
+	if a.Charset != "" && a.Charset != b.Charset {
+		fields = append(fields, "charset")
+	}
+	if a.Collation != "" && a.Collation != b.Collation {
+		fields = append(fields, "collation")
+	}
+	return fields
 }
 
 func columnExtra(extra string) string {

@@ -17,6 +17,7 @@ const (
 	mysqlConstraintInventory = `FROM information_schema\.TABLE_CONSTRAINTS WHERE ` + mysqlTableSchemaFilter + ` .*ORDER BY BINARY TABLE_NAME,\s*BINARY CONSTRAINT_NAME`
 	mysqlConstraintRules     = `FROM information_schema\.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA\s*=\s*\? AND BINARY CONSTRAINT_SCHEMA\s*=\s*BINARY \?`
 	mysqlConstraintColumns   = `FROM information_schema\.KEY_COLUMN_USAGE WHERE ` + mysqlTableSchemaFilter + ` AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY BINARY TABLE_NAME,\s*BINARY CONSTRAINT_NAME,\s*ORDINAL_POSITION`
+	mysqlCheckDefinitions    = `SELECT CONSTRAINT_NAME,\s*CHECK_CLAUSE FROM information_schema\.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA\s*=\s*\? AND BINARY CONSTRAINT_SCHEMA\s*=\s*BINARY \?`
 )
 
 func mysqlConstraintFixture(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *Catalog) {
@@ -42,6 +43,10 @@ func mysqlConstraintColumnRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"TABLE_NAME", "CONSTRAINT_NAME", "COLUMN_NAME", "REFERENCED_TABLE_SCHEMA", "REFERENCED_TABLE_NAME", "REFERENCED_COLUMN_NAME", "ORDINAL_POSITION"})
 }
 
+func mysqlCheckRows() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"CONSTRAINT_NAME", "CHECK_CLAUSE"})
+}
+
 func TestMySQLConstraintCatalogMergesExactNamesAndOrderedColumns(t *testing.T) {
 	db, mock, c := mysqlConstraintFixture(t)
 	mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintInventoryRows().
@@ -62,6 +67,8 @@ func TestMySQLConstraintCatalogMergesExactNamesAndOrderedColumns(t *testing.T) {
 		AddRow("Child", "ParentFK", "Z", "OtherSchema", "Parent", "Id", 1).
 		AddRow("Child", "ParentFK", "A", "OtherSchema", "Parent", "Code", 2).
 		AddRow("Child", "nocolumns", "A", c.Namespace, "Parent", "Id", 1)).RowsWillBeClosed()
+	mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).
+		WillReturnRows(mysqlCheckRows().AddRow("Chk", "(`A` > 0)")).RowsWillBeClosed()
 
 	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
 	keys := c.Tables["Child"].Keys
@@ -70,6 +77,7 @@ func TestMySQLConstraintCatalogMergesExactNamesAndOrderedColumns(t *testing.T) {
 	require.NotEmpty(t, keys[0].Unsupported)
 	require.Equal(t, "Chk", keys[1].Name)
 	require.Equal(t, "check", keys[1].Kind)
+	require.Equal(t, "(`A` > 0)", keys[1].Definition)
 	require.NotEmpty(t, keys[1].Unsupported)
 	require.Equal(t, "NoColumns", keys[2].Name)
 	require.NotEmpty(t, keys[2].Unsupported)
@@ -98,6 +106,7 @@ func TestMySQLConstraintCatalogDigestIgnoresRuleRowOrder(t *testing.T) {
 		mock.ExpectQuery(mysqlConstraintColumns).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintColumnRows().
 			AddRow("Child", "OwnerFK", "Owner", c.Namespace, "Owners", "Id", 1).
 			AddRow("Child", "ParentFK", "Parent", c.Namespace, "Parents", "Id", 1))
+		mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlCheckRows().AddRow("CheckId", "Id > 0"))
 		require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
 		require.Len(t, c.Tables["Child"].Keys, 3)
 		return repair.Hash(c)
@@ -135,26 +144,95 @@ func TestMySQLConstraintCatalogMarksInconsistentCompositeForeignKey(t *testing.T
 	}
 }
 
+// An unexpected optional CHECK read could be hidden by its fallback, so
+// count attempted queries in addition to verifying mock expectations.
+type countedConstraintReads struct {
+	Queryer
+	queries int
+}
+
+func (q *countedConstraintReads) QueryContext(ctx context.Context, sqlText string, args ...any) (*sql.Rows, error) {
+	q.queries++
+	return q.Queryer.QueryContext(ctx, sqlText, args...)
+}
+
 func TestMySQLConstraintCatalogSkipsUnusedForeignKeyQueries(t *testing.T) {
-	for _, hasCheck := range []bool{false, true} {
-		name := "empty catalog"
-		if hasCheck {
-			name = "check and unselected foreign key"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rows     *sqlmock.Rows
+		hasCheck bool
+	}{
+		{"empty catalog", mysqlConstraintInventoryRows(), false},
+		{"only unselected check", mysqlConstraintInventoryRows().AddRow("Elsewhere", "Ignored", "CHECK"), false},
+		{"check and unselected foreign key", mysqlConstraintInventoryRows().AddRow("Child", "CheckId", "CHECK").AddRow("Elsewhere", "Ignored", "FOREIGN KEY"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db, mock, c := mysqlConstraintFixture(t)
-			inventory := mysqlConstraintInventoryRows()
-			if hasCheck {
-				inventory.AddRow("Child", "CheckId", "CHECK").AddRow("Elsewhere", "Ignored", "FOREIGN KEY")
+			mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(tc.rows)
+			if tc.hasCheck {
+				mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlCheckRows())
 			}
-			mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(inventory)
-			require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
-			if hasCheck {
+			q := &countedConstraintReads{Queryer: db}
+			require.NoError(t, readMySQLForeignKeys(t.Context(), q, c))
+			if tc.hasCheck {
+				require.Equal(t, 2, q.queries)
 				require.Len(t, c.Tables["Child"].Keys, 1)
 				require.Equal(t, "check", c.Tables["Child"].Keys[0].Kind)
 			} else {
+				require.Equal(t, 1, q.queries)
 				require.Empty(t, c.Tables["Child"].Keys)
 			}
+		})
+	}
+}
+
+func TestMySQLConstraintCatalogMatchesOnlyUnambiguousChecks(t *testing.T) {
+	db, mock, c := mysqlConstraintFixture(t)
+	c.Tables["Parent"] = &Table{Name: "Parent"}
+	mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintInventoryRows().
+		AddRow("Child", "C", "CHECK").
+		AddRow("Child", "Hidden", "CHECK").
+		AddRow("Child", "ManyOwners", "CHECK").
+		AddRow("Child", "ManyClauses", "CHECK").
+		AddRow("Child", "Null", "CHECK").
+		AddRow("Elsewhere", "ManyOwners", "CHECK").
+		AddRow("Parent", "P", "CHECK"))
+	mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlCheckRows().
+		AddRow("P", "Name <> 'Mixed Case'").
+		AddRow("hidden", "Id > 0").
+		AddRow("ManyOwners", "Id < 1").
+		AddRow("ManyClauses", "X = 1").
+		AddRow("C", "Amount >= 0").
+		AddRow("ManyClauses", "Y = 2").
+		AddRow("Null", nil)).RowsWillBeClosed()
+	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
+	child := c.Tables["Child"].Keys
+	require.Len(t, child, 5)
+	require.Equal(t, "Amount >= 0", child[0].Definition)
+	require.NotEmpty(t, child[0].Unsupported)
+	for _, key := range child[1:] {
+		require.Empty(t, key.Definition, key.Name)
+		require.Contains(t, key.Unsupported, "定义不可见", key.Name)
+	}
+	require.Equal(t, "Name <> 'Mixed Case'", c.Tables["Parent"].Keys[0].Definition)
+}
+
+func TestMySQLConstraintCatalogOptionalChecksRespectContext(t *testing.T) {
+	for _, cause := range []error{errors.New("view unavailable"), context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			db, mock, c := mysqlConstraintFixture(t)
+			mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintInventoryRows().
+				AddRow("Child", "C", "CHECK"))
+			mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnError(cause)
+			err := readMySQLForeignKeys(t.Context(), db, c)
+			if cause == context.Canceled || cause == context.DeadlineExceeded {
+				require.ErrorIs(t, err, cause)
+				require.ErrorContains(t, err, "读取检查约束定义")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, c.Tables["Child"].Keys, 1)
+			require.Contains(t, c.Tables["Child"].Keys[0].Unsupported, "定义不可见")
 		})
 	}
 }

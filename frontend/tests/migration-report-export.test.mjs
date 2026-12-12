@@ -5,6 +5,8 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
+import { renderToString } from '@vue/server-renderer'
+import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 
@@ -156,6 +158,31 @@ test('history keeps real failures, supplements missing preparation errors, and r
 })
 
 for (const view of views) {
+  test(`${view} retains SQL Server batch progress, original MySQL error and skipped definitions`, async () => {
+    const h = harness(view)
+    try {
+      const driver = { message: 'Error 1062 (23000): Duplicate entry 7 for key PRIMARY' }
+      const error = '表 Orders 第 3 批写入失败: 主键冲突，已确认提交 4000 行'
+      const report = h.page.report.value
+      report.data = { total: 1, success: 0, failed: 1, items: [{
+        name: 'Orders', stage: 'execute', failed_page: 3, committed_rows: 4000, error, driver_error: driver,
+      }] }
+      report.warnings = [{ table: 'Orders', column: 'ck_price', reason: '已跳过 CHECK 约束', source_ddl: 'CHECK ([Price] > 0)', count: 1 }]
+      const item = h.page.overviewRows.value.find(row => row.key === 'data').items[0]
+      assert.equal(item.failed_page, 3)
+      assert.equal(item.committed_rows, 4000)
+      const app = Vue.createSSRApp(MigrationOriginalError, { error: item.error, driverError: item.driver_error })
+      app.component('a-button', { setup: () => () => null })
+      const html = await renderToString(app)
+      const text = await exportedText(h)
+      for (const message of [error, driver.message]) {
+        assert.ok(html.includes(message))
+        assert.ok(text.includes(message))
+      }
+      assert.match(text, /已跳过 CHECK 约束[\s\S]*源端 DDL\nCHECK \(\[Price\] > 0\)/)
+    } finally { h.stop() }
+  })
+
   test(`${view} displays and exports an entirely failed category`, async () => {
     const h = harness(view)
     try {
