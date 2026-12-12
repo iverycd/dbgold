@@ -50,6 +50,15 @@ func (m *Migrator) prewarmSourceTableDDL(ctx context.Context, tables []string, p
 		progress(0, len(selected))
 	}
 	results := make([]sourceTableDDLResult, len(selected))
+	// A full-load partition plan may already own an immutable copy of the DDL.
+	// Preserve that snapshot across the repair inventory and CREATE phases.
+	if m.isMySQLFullLoad() {
+		m.sourceDDLCache.mu.Lock()
+		for i, name := range selected {
+			results[i].info = cloneSourceTableDDLInfo(m.sourceDDLCache.tables[name])
+		}
+		m.sourceDDLCache.mu.Unlock()
+	}
 	jobs := make(chan int)
 	completed := make(chan int, parallel)
 	dispatchDone := make(chan struct{})
@@ -61,6 +70,10 @@ func (m *Migrator) prewarmSourceTableDDL(ctx context.Context, tables []string, p
 			for index := range jobs {
 				if ctx.Err() != nil {
 					return
+				}
+				if results[index].info != nil {
+					completed <- index
+					continue
 				}
 				info, err := m.reader.GetTableDDLInfo(ctx, selected[index])
 				if info != nil && m.partitionState != nil {

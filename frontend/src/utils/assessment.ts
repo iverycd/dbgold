@@ -17,7 +17,7 @@ export const assessmentKinds: Record<string, string> = {
   constraint: '约束', unique: '唯一约束', unique_index: '唯一索引', comment: '注释',
   trigger: '触发器', function: '函数', procedure: '存储过程', view: '视图', partition: '分区',
   routine: '例程', package: '程序包', materialized_view: '物化视图', db_link: '数据库链接',
-  data: '数据', existing: '已有数据', capacity: '容量', values: '特殊值', default: '默认值',
+  data: '数据', existing: '目标对象状态', capacity: '容量', values: '特殊值', default: '默认值',
 }
 
 export function assessmentOptions(c: AssessmentConfig) {

@@ -126,8 +126,11 @@ func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress
 	m.sqlServerSource = nil
 	m.oracleMySQL = nil
 	m.mysqlPGSpatial = mysqlPGSpatialState{readOnly: true}
-	m.resetSourceTableDDLCache()
-	defer m.clearSourceTableDDLCache()
+	// An assessment also consumes these definitions after partition planning.
+	if m.assessment == nil {
+		m.resetSourceTableDDLCache()
+		defer m.clearSourceTableDDLCache()
+	}
 	m.partitionState = nil
 	m.xuguPrepared, m.xuguIdentityChecks = nil, nil
 	m.dmPlans, m.dmUsable, m.dmBlocked = nil, nil, nil
@@ -188,6 +191,9 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
 	if m.partitionState != nil {
 		return m.partitionState.preflight
+	}
+	if m.isMySQLFullLoad() {
+		ctx = source.WithBatchedPartitionCounts(ctx)
 	}
 	r, enabled := partitionSourceReader(m.reader).(source.PartitionReader)
 	targetType := m.cfg.TargetDBType
@@ -252,7 +258,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	scopedList, hasScopedList := r.(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	exactList := hasScopedList && (scopedComments || m.isPGXugu() || m.isSQLServerMySQL())
+	exactList := hasScopedList && (m.assessment != nil || scopedComments || m.isPGXugu() || m.isSQLServerMySQL())
 	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
 	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
@@ -271,7 +277,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	if scoped, ok := r.(interface {
 		PartitionRootsForTables(context.Context, []string) (map[string]string, error)
-	}); ok && (scopedComments || m.isPGXugu()) && (m.cfg.Mode == "include" || m.cfg.Mode == "exclude" || len(m.cfg.TableNames) > 0) {
+	}); ok && (m.assessment != nil || scopedComments || m.isPGXugu()) && (m.cfg.Mode == "include" || m.cfg.Mode == "exclude" || len(m.cfg.TableNames) > 0) {
 		names := FilterTables(slices.Clone(all), m.cfg.Mode, m.cfg.Filter)
 		if m.cfg.objectMode() && len(m.cfg.TableNames) > 0 {
 			names = slices.Clone(m.cfg.TableNames)
@@ -335,7 +341,9 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	batchReader, canBatch := r.(interface {
 		NonPartitionedTables(context.Context, []string) (map[string]bool, error)
 	})
-	batchOrdinary := canBatch && (p.SourceType == "mysql" && (source.IsPGFamily(targetType) || targetType == "xugu") || m.isSQLServerMySQL()) && len(selected) > 1
+	batchMySQL := p.SourceType == "mysql" && (source.IsPGFamily(targetType) || targetType == "xugu" ||
+		m.assessment != nil && targetType == "dameng")
+	batchOrdinary := canBatch && (batchMySQL || m.isSQLServerMySQL() || m.isMySQLFullLoad()) && len(selected) > 1
 	total := len(selected)
 	batches := (total + partitionBatchSize - 1) / partitionBatchSize
 	var lastUpdate time.Time
@@ -362,6 +370,9 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			batch := selected[i:min(i+partitionBatchSize, len(selected))]
 			ordinary, err = batchReader.NonPartitionedTables(ctx, batch)
 			if err != nil {
+				if m.isMySQLFullLoad() && isMigrationTaskError(err) {
+					return fatal(err)
+				}
 				ordinary = nil // Inspect each table in this batch through the existing path.
 			}
 			if err := ctx.Err(); err != nil {
@@ -602,7 +613,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	// Freeze only source comments. A MySQL column definition can be read
 	// from the target only after CREATE, or when updating an existing table.
-	if p.CanStart && scopedComments {
+	if p.CanStart && scopedComments && m.assessment == nil {
 		eligible := make(map[string]bool, len(p.Tables))
 		for _, t := range p.Tables {
 			if !s.blocked[t.SourceTable] && !m.migrationTableBlocked(t.SourceTable) {
@@ -885,18 +896,34 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 	}) {
 		return nil
 	}
-	pks, pe := m.reader.GetPrimaryKeys(ctx)
-	indexes, ie := m.reader.GetIndexes(ctx)
+	// For MySQL → DM assessment STATISTICS already covers every primary
+	// and unique key of this root. The FK restriction below is MySQL-target only.
+	r := partitionSourceReader(m.reader)
+	var readPartitionIndexes func(context.Context, string) ([]source.IndexInfo, error)
+	var pks, indexes []source.IndexInfo
 	var fks []source.FKInfo
-	var fe error
-	if isXugu {
-		for _, e := range []error{pe, ie} {
-			if m.stopMigrationTask(ctx, e) {
-				return e
-			}
-		}
+	var pe, ie, fe error
+	if scoped, ok := r.(interface {
+		AssessmentPartitionIndexes(context.Context, string) ([]source.IndexInfo, error)
+	}); ok && m.assessment != nil && m.isMySQLDameng() {
+		readPartitionIndexes = scoped.AssessmentPartitionIndexes
 	} else {
-		fks, fe = m.readSourceForeignKeys(ctx)
+		pks, pe = m.reader.GetPrimaryKeys(ctx)
+		indexes, ie = m.reader.GetIndexes(ctx)
+		if isXugu {
+			for _, e := range []error{pe, ie} {
+				if m.stopMigrationTask(ctx, e) {
+					return e
+				}
+			}
+		} else {
+			fks, fe = m.readSourceForeignKeys(ctx)
+		}
+		if pr, ok := r.(interface {
+			PartitionIndexes(context.Context, string) ([]source.IndexInfo, error)
+		}); ok {
+			readPartitionIndexes = pr.PartitionIndexes
+		}
 	}
 	var checks []source.CheckConstraintInfo
 	var checkErr error
@@ -924,10 +951,8 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 			continue
 		}
 		all := append(slices.Clone(pks), indexes...)
-		if pr, ok := partitionSourceReader(m.reader).(interface {
-			PartitionIndexes(context.Context, string) ([]source.IndexInfo, error)
-		}); ok {
-			extra, e := pr.PartitionIndexes(ctx, t.SourceTable)
+		if readPartitionIndexes != nil {
+			extra, e := readPartitionIndexes(ctx, t.SourceTable)
 			if e != nil {
 				if m.isXuguMigration() && m.stopMigrationTask(ctx, e) {
 					return e
@@ -1208,18 +1233,9 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		m.stopMigrationTask(ctx, e)
 		return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", e)}
 	}
-	if (m.isNativeMySQL() || m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && m.cfg.Content == "data_only" {
-		counts, err := inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
-		if err != nil {
-			m.stopMigrationTask(ctx, err)
-			return dataCheckError{rowCountError, fmt.Errorf("复核目标分区追加前行数: %w", err)}
-		}
-		for _, mapping := range t.Plan.Mapping {
-			current, found := partitionRowCount(counts, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-			baseline, frozen := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
-			if !found || !frozen || current != baseline {
-				return dataCheckError{verificationError, fmt.Errorf("目标分区 %s 追加前行数已变化或无法核对", mapping.TargetName)}
-			}
+	if (m.isNativeMySQL() || m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isMySQLFullLoad()) && m.cfg.Content == "data_only" {
+		if err := m.recheckPartitionBaseline(ctx, t); err != nil {
+			return err
 		}
 	}
 	if m.isNativeMySQL() {
@@ -1256,10 +1272,9 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 	if !ok {
 		return fmt.Errorf("源库缺少分区固定游标读取能力")
 	}
-	page := 0
+	page := 1
 	var committed int64
 	e = reader.StreamPartitionRows(ctx, table, batch, func(cols, types []string, rows [][]interface{}) error {
-		page++
 		mapped := make([]string, len(cols))
 		for i, c := range cols {
 			mapped[i] = m.targetColumn(table, c)
@@ -1274,9 +1289,19 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		if err == nil {
 			MetricsFromContext(ctx).committed(rows)
 			committed += int64(len(rows))
+			page++
 		}
 		return err
 	})
+	if m.isMySQLFullLoad() {
+		t.committed, t.CommittedRows = committed, committed
+		if state := m.mysqlFullCopies[table]; state != nil {
+			state.committed = committed
+			if e != nil {
+				state.failedBatch = page
+			}
+		}
+	}
 	if e != nil {
 		m.stopMigrationTask(ctx, e)
 		return e
@@ -1384,7 +1409,7 @@ func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTable
 	if p := m.dmPlans[t.SourceTable]; p != nil && len(p.numbers) != 0 && check.mismatch == "" && p.numberCommitted != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, p.numberCommitted, check.count.Dst)
 	}
-	if (m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && check.mismatch == "" && t.committed != check.count.Src {
+	if (m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isMySQLFullLoad() && !m.isPGMySQL()) && check.mismatch == "" && t.committed != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, t.committed, check.count.Dst)
 	}
 	check.count.Match = check.mismatch == ""
@@ -1531,4 +1556,22 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 			t.Status = "succeeded"
 		}
 	}
+}
+
+func (m *Migrator) recheckPartitionBaseline(ctx context.Context, t *PartitionTableResult) error {
+	inspector := m.writer.(target.PartitionInspector)
+	counts, err := inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
+	if err != nil {
+		m.stopMigrationTask(ctx, err)
+		return dataCheckError{rowCountError, fmt.Errorf("复核目标分区追加前行数: %w", err)}
+	}
+	for _, mapping := range t.Plan.Mapping {
+		current, found := partitionRowCount(counts, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+		baseline, frozen := partitionRowCount(t.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal)
+		if !found || !frozen || current != baseline {
+			return dataCheckError{verificationError, fmt.Errorf("目标分区 %s 追加前行数已变化或无法核对", mapping.TargetName)}
+		}
+	}
+
+	return nil
 }

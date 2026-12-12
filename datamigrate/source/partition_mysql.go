@@ -206,21 +206,56 @@ func (r *MySQLReader) PartitionIndexes(ctx context.Context, table string) ([]Ind
 	if err != nil {
 		return nil, err
 	}
+	return r.scanNativeIndexes(rows, table, nil)
+}
+
+// NativeIndexesForTables retains the same key parts as PartitionIndexes,
+// including PRIMARY, prefixes, sort directions and unsupported expressions.
+func (r *MySQLReader) NativeIndexesForTables(ctx context.Context, tables []string) ([]IndexInfo, error) {
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	wanted := make(map[string]bool, len(tables))
+	args := []any{r.dbName}
+	for _, name := range tables {
+		if !wanted[name] {
+			args = append(args, name)
+			wanted[name] = true
+		}
+	}
+	marks := strings.Repeat("?,", len(wanted)-1) + "?"
+	rows, err := r.queryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,INDEX_TYPE,COLLATION FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME IN (`+marks+`) ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return r.scanNativeIndexes(rows, "", wanted)
+}
+
+func (r *MySQLReader) scanNativeIndexes(rows *sql.Rows, table string, wanted map[string]bool) ([]IndexInfo, error) {
 	defer rows.Close()
 	var result []IndexInfo
-	byName := map[string]int{}
+	type indexKey struct{ table, name string }
+	byName := map[indexKey]int{}
 	for rows.Next() {
-		var name, method string
+		var schema, name, method string
 		var nonunique, ordinal int
 		var column, direction sql.NullString
 		var prefix sql.NullInt64
-		if err = rows.Scan(&name, &nonunique, &ordinal, &column, &prefix, &method, &direction); err != nil {
+		fields := []any{&name, &nonunique, &ordinal, &column, &prefix, &method, &direction}
+		if wanted != nil {
+			fields = append([]any{&schema, &table}, fields...)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, err
 		}
-		i, ok := byName[name]
+		if wanted != nil && (schema != r.dbName || !wanted[table]) {
+			continue
+		}
+		key := indexKey{table, name}
+		i, ok := byName[key]
 		if !ok {
 			i = len(result)
-			byName[name] = i
+			byName[key] = i
 			result = append(result, IndexInfo{TableName: table, IndexName: name, IsUnique: nonunique == 0, IsPrimary: name == "PRIMARY", Method: method, Locality: "local"})
 		}
 		if ordinal != len(result[i].Columns)+1 || !column.Valid {
@@ -233,7 +268,10 @@ func (r *MySQLReader) PartitionIndexes(ctx context.Context, table string) ([]Ind
 		result[i].addMySQLPrefix(prefix)
 		result[i].Descending = append(result[i].Descending, direction.String == "D")
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func catalogPartitionUnsupported(spec *PartitionSpec, reason string) {

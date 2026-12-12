@@ -179,6 +179,7 @@ func (m *Migrator) migrateOscarMySQLTable(ctx context.Context, table string) err
 		return fmt.Errorf("神通源库缺少固定游标读取能力")
 	}
 	var copied int64
+	batches := 0
 	err := r.StreamOscarTable(ctx, table, m.cfg.PageSize, func(cols, types []string, rows [][]any) error {
 		mapped := make([]string, len(cols))
 		for i, col := range cols {
@@ -188,8 +189,15 @@ func (m *Migrator) migrateOscarMySQLTable(ctx context.Context, table string) err
 			return fmt.Errorf("已写入 %d 行后复制失败: %w", copied, err)
 		}
 		copied += int64(len(rows))
+		batches++
 		return nil
 	})
+	if state := m.mysqlFullCopies[table]; state != nil {
+		state.committed = copied
+		if err != nil {
+			state.failedBatch = batches + 1
+		}
+	}
 	if err != nil {
 		m.stopMigrationTask(ctx, err)
 		m.log.Errorf("迁移神通源表 [%s] 失败: %v", table, err)

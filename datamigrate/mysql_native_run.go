@@ -49,7 +49,11 @@ func (m *Migrator) nativeTableStatements(t *nativeMySQLTable) []dialect.Statemen
 	return append(ss, dialect.Statement{SQL: t.ddl.CreateSQL})
 }
 
-func (m *Migrator) nativeObjectsForTable(ctx context.Context, t *nativeMySQLTable) error {
+func (d *nativeMySQLDDL) hasComments() bool {
+	return d.Commented || slices.ContainsFunc(d.Columns, func(c nativeMySQLColumn) bool { return c.Commented })
+}
+
+func (m *Migrator) nativeObjectsForTable(ctx context.Context, t *nativeMySQLTable, idxs []source.IndexInfo, comments []source.CommentInfo) error {
 	n := m.mysqlNative
 	name := t.SourceTable
 	d := t.ddl
@@ -84,9 +88,12 @@ func (m *Migrator) nativeObjectsForTable(ctx context.Context, t *nativeMySQLTabl
 		return n.object("alter", kind, name, nameFrom, to, t.sourceDefinition, dialect.Statement{SQL: sqlText})
 	}
 	if (want("primary_keys") || want("indexes")) && len(d.Indexes) > 0 {
-		idxs, err := m.reader.(*source.MySQLReader).PartitionIndexes(ctx, name)
-		if err != nil {
-			return err
+		if len(idxs) != len(d.Indexes) {
+			var err error
+			idxs, err = m.reader.(*source.MySQLReader).PartitionIndexes(ctx, name)
+			if err != nil {
+				return err
+			}
 		}
 		for _, idx := range d.Indexes {
 			kind, selection := "index", "indexes"
@@ -116,10 +123,13 @@ func (m *Migrator) nativeObjectsForTable(ctx context.Context, t *nativeMySQLTabl
 			}
 		}
 	}
-	if want("comments") && (d.Commented || slices.ContainsFunc(d.Columns, func(c nativeMySQLColumn) bool { return c.Commented })) {
-		comments, err := m.reader.(*source.MySQLReader).GetCommentsForTables(ctx, []string{name})
-		if err != nil {
-			return err
+	if want("comments") && d.hasComments() {
+		if comments == nil {
+			var err error
+			comments, err = m.reader.(*source.MySQLReader).GetCommentsForTables(ctx, []string{name})
+			if err != nil {
+				return err
+			}
 		}
 		for _, cm := range comments {
 			col := cm.ColumnName

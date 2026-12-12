@@ -68,167 +68,69 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 
 	targets := map[string]string{}
 	var triggerTables []string
-	for _, t := range p.tables {
-		if p.objectBlocked(tableRef(t.Info.TableName)) {
-			continue
-		}
-		name := m.objName(t.Info.TableName)
-		ref := tableRef(t.Info.TableName)
-		var engine sql.NullString
-		var kind string
-		var rowFormat sql.NullString
-		e := db.QueryRowContext(ctx, `SELECT ENGINE,TABLE_TYPE,ROW_FORMAT FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, p.Target.Database, name).Scan(&engine, &kind, &rowFormat)
-		if e == sql.ErrNoRows {
-			p.add(ref, "目标表不存在", false)
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		if engine.String != "InnoDB" || kind != "BASE TABLE" {
-			p.add(ref, "已有目标必须是 InnoDB 普通表", false)
-			continue
-		}
-		if !strings.EqualFold(rowFormat.String, "Dynamic") {
-			p.add(ref, "已有目标行格式必须是 DYNAMIC，才能按计划验证行宽和索引限制", false)
-			continue
-		}
-		cols, e := loadMySQLColumns(ctx, db, p.Target.Database, name)
-		if e != nil {
-			return e
-		}
-		if len(cols) != len(t.Info.Columns) {
-			p.add(ref, "目标列数量与源表不一致", false)
-			continue
-		}
-		for i, c := range t.Info.Columns {
-			actual := cols[i]
-			if actual.name == m.objName(c.Name) && pgMySQLUnboundedNumeric(c) && c.PGMySQLNumericType == "" {
-				if bound, ok := pgMySQLExistingNumericColumn(ref.Name, c, actual.typ); ok {
-					c = bound
-					t.Info.Columns[i] = c
-					p.warn(ref, fmt.Sprintf("列 %s 按目标已有 %s 迁移", c.Name, strings.ToUpper(normalizedMySQLType(actual.typ))))
-				}
-			} else if legacy, ok := pgMySQLLegacyDecimal(c, actual); ok {
-				c = legacy
-				t.Info.Columns[i] = c
-				p.warn(ref, fmt.Sprintf("列 %s 按已有 DECIMAL(%d,0) 目标列的定义校验", c.Name, c.Precision))
+	for tables := range slices.Chunk(p.tables, m.pgTargetBatchSize()) {
+		batch := pgTargetBatch{m, p, db, tables}
+		err := pgTargetTables.apply(ctx, batch, func(t source.PGTable, meta []pgTargetTable) error {
+			ref := tableRef(t.Info.TableName)
+			switch {
+			case len(meta) == 0:
+				p.add(ref, "目标表不存在", false)
+			case len(meta) != 1:
+				p.add(ref, "目标表名不唯一", false)
+			case meta[0].engine.String != "InnoDB" || meta[0].kind != "BASE TABLE":
+				p.add(ref, "已有目标必须是 InnoDB 普通表", false)
+			case !strings.EqualFold(meta[0].format.String, "Dynamic"):
+				p.add(ref, "已有目标行格式必须是 DYNAMIC，才能按计划验证行宽和索引限制", false)
 			}
-			typ, e := typemap.PGToMySQLChecked(c)
-			if e != nil {
-				p.add(ref, e.Error(), false)
-				continue
-			}
-			// Recognize a previous schema-only wide-table plan from the actual
-			// column, not the database default charset (which may have changed).
-			if strings.HasPrefix(typ, "VARCHAR(") && normalizedMySQLType(actual.typ) == "longtext" && p.Target.Parsed.Checks() {
-				c.PGMySQLLongText = true
-				t.Info.Columns[i] = c
-				typ = "LONGTEXT"
-				if skipConstraints {
-					p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT", c.Name))
-				} else {
-					p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT；必须保留 %d 字符长度约束", c.Name, c.Length))
-				}
-			}
-			nullabilityMismatch := !skipConstraints && strings.EqualFold(actual.nullable, "YES") != c.IsNullable
-			if actual.name != m.objName(c.Name) || normalizedMySQLType(actual.typ) != normalizedMySQLType(typ) || nullabilityMismatch {
-				details := "的名称、类型或顺序不匹配"
-				if !skipConstraints {
-					details = "的名称、类型、顺序或可空性不匹配"
-				}
-				p.add(ref, "目标列 "+actual.name+details, false)
-				break
-			}
-			if actual.generated.Valid && actual.generated.String != "" {
-				p.add(ref, "目标生成列不允许显式复制", false)
-				break
-			}
-			if strings.Contains(actual.extra, "auto_increment") != (c.Extra == "auto_increment") {
-				p.add(ref, "目标自增属性不匹配", false)
-				break
-			}
-			if pgTextColumn(c) {
-				if !actual.collation.Valid {
-					return fmt.Errorf("目标字符列 %s.%s 缺少排序规则", name, actual.name)
-				}
-				rules, ok := ruleCache[actual.collation.String]
-				if !ok {
-					rules, e = target.ReadMySQLTextRules(ctx, db, actual.collation.String)
-					if e != nil {
-						return e
-					}
-					ruleCache[actual.collation.String] = rules
-				}
-				p.textRules[t.Info.TableName][c.Name] = rules
-			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		if p.objectBlocked(ref) {
-			continue
-		}
-		// Ordinary data-only tables retain their empty-target requirement.
-		// Partition plans freeze every target leaf's row count for append checks.
-		if m.cfg.Content == "data_only" {
-			var appendPlan *PartitionTableResult
-			if s := m.partitionState; s != nil {
-				if entry := s.tables[t.Info.TableName]; entry != nil && entry.Plan != nil {
-					appendPlan = entry
-				}
-			}
-			if appendPlan != nil {
-				for _, mapping := range appendPlan.Plan.Mapping {
-					if _, ok := partitionRowCount(appendPlan.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal); !ok {
-						p.add(ref, "缺少目标分区 "+mapping.TargetName+" 的追加基线", false)
-					}
-				}
-			} else {
-				var one int
-				e = db.QueryRowContext(ctx, `SELECT 1 FROM `+sqlsyntax.QuoteIdent(p.Target.Database)+`.`+sqlsyntax.QuoteIdent(name)+` LIMIT 1`).Scan(&one)
-				if e != nil && e != sql.ErrNoRows {
-					return e
-				}
-				if e == nil {
-					p.add(ref, "data_only 首版要求空目标表，不能隐式追加或覆盖已有行", false)
-				}
-			}
-		}
-		if p.objectBlocked(ref) {
-			continue
+		err = pgTargetColumns.apply(ctx, batch, func(t source.PGTable, cols []mysqlColumn) error {
+			return m.checkPGTargetColumns(ctx, p, db, t, cols, ruleCache, skipConstraints)
+		})
+		if err != nil {
+			return err
 		}
 		if !skipConstraints {
-			if e = m.checkExistingPGObjects(ctx, p, db, t); e != nil {
-				return e
+			if err = m.checkExistingPGObjects(ctx, batch); err != nil {
+				return err
 			}
 		}
-		if p.objectBlocked(ref) {
-			continue
-		}
-		targets[key(name)] = t.Info.TableName
-		triggerTables = append(triggerTables, name)
-		if m.cfg.objectMode() && m.wantPGObject("comment") {
-			var shown, ddl string
-			e = db.QueryRowContext(ctx, `SHOW CREATE TABLE `+sqlsyntax.QuoteIdent(p.Target.Database)+`.`+sqlsyntax.QuoteIdent(name)).Scan(&shown, &ddl)
-			if e != nil {
-				return e
+		for _, t := range tables {
+			if p.objectBlocked(tableRef(t.Info.TableName)) {
+				continue
 			}
-			for _, c := range t.Info.Columns {
-				if c.Comment == "" {
-					continue
-				}
-				definition, e := mysqlColumnDefinition(ddl, m.objName(c.Name))
+			name := m.objName(t.Info.TableName)
+			targets[key(name)] = t.Info.TableName
+			triggerTables = append(triggerTables, name)
+			if m.cfg.objectMode() && m.wantPGObject("comment") {
+				ref := tableRef(t.Info.TableName)
+				var shown, ddl string
+				e := db.QueryRowContext(ctx, `SHOW CREATE TABLE `+sqlsyntax.QuoteIdent(p.Target.Database)+`.`+sqlsyntax.QuoteIdent(name)).Scan(&shown, &ddl)
 				if e != nil {
-					p.add(ref, e.Error(), false)
-					continue
+					return e
 				}
-				definition, e = replaceMySQLColumnComment(definition, c.Comment)
-				if e != nil {
-					p.add(ref, e.Error(), false)
-					continue
+				for _, c := range t.Info.Columns {
+					if c.Comment == "" {
+						continue
+					}
+					definition, e := mysqlColumnDefinition(ddl, m.objName(c.Name))
+					if e != nil {
+						p.add(ref, e.Error(), false)
+						continue
+					}
+					definition, e = replaceMySQLColumnComment(definition, c.Comment)
+					if e != nil {
+						p.add(ref, e.Error(), false)
+						continue
+					}
+					p.Objects = append(p.Objects, PlannedObject{ObjectRef{"comment", t.Info.TableName, c.Name}, c.Name, "comment", []dialect.Statement{{SQL: "ALTER TABLE " + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(name) + " MODIFY COLUMN " + definition}}})
 				}
-				p.Objects = append(p.Objects, PlannedObject{ObjectRef{"comment", t.Info.TableName, c.Name}, c.Name, "comment", []dialect.Statement{{SQL: "ALTER TABLE " + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(name) + " MODIFY COLUMN " + definition}}})
-			}
-			if t.Info.Comment != "" {
-				p.Objects = append(p.Objects, PlannedObject{ObjectRef{"comment", t.Info.TableName, t.Info.TableName}, name, "comment", []dialect.Statement{{SQL: "ALTER TABLE " + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(name) + " COMMENT=" + sqlsyntax.QuoteString(t.Info.Comment)}}})
+				if t.Info.Comment != "" {
+					p.Objects = append(p.Objects, PlannedObject{ObjectRef{"comment", t.Info.TableName, t.Info.TableName}, name, "comment", []dialect.Statement{{SQL: "ALTER TABLE " + sqlsyntax.QuoteIdent(p.Target.Database) + "." + sqlsyntax.QuoteIdent(name) + " COMMENT=" + sqlsyntax.QuoteString(t.Info.Comment)}}})
+				}
 			}
 		}
 	}
@@ -239,6 +141,20 @@ func (m *Migrator) inspectPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		return nil
 	}
 	// Existing triggers can mutate copied rows even when the source has none.
+	size := len(triggerTables)
+	if m.isMySQLFullLoad() {
+		size = partitionBatchSize
+	}
+	for names := range slices.Chunk(triggerTables, size) {
+		if err := inspectPGMySQLTargetTriggers(ctx, db, p, targets, names); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func inspectPGMySQLTargetTriggers(ctx context.Context, db *sql.DB, p *PGMySQLPreflight, targets map[string]string, triggerTables []string) error {
+	key := func(name string) string { return oracleMySQLTargetKey(name, p.Target.LowerCaseTableNames) }
 	filter, tableArgs := pgMySQLTargetTableFilter(triggerTables)
 	query := `SELECT EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE IN ` + filter
 	args := append([]any{p.Target.Database}, tableArgs...)
@@ -362,6 +278,9 @@ func (m *Migrator) inspectPGMySQLReplacements(ctx context.Context, p *PGMySQLPre
 			p.add(obj.Object, "目标同名对象不是普通表，不能覆盖", false)
 			continue
 		}
+		if m.assessment != nil {
+			m.assessment.targets[obj.Object.Name] = assessmentTarget{exists: exists}
+		}
 		drop := pgMySQLDropTableSQL(p.Target.Database, obj.Target)
 		if exists && slices.ContainsFunc(obj.Statements, func(s dialect.Statement) bool { return s.SQL == drop }) {
 			replacing[name] = obj.Object.Name
@@ -471,110 +390,102 @@ func (m *Migrator) readPGMySQLTargetForeignKeys(ctx context.Context, db *sql.DB,
 	return keys, nil
 }
 
-func loadMySQLColumns(ctx context.Context, db *sql.DB, schema, table string) ([]mysqlColumn, error) {
-	rows, e := db.QueryContext(ctx, `SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME,COLUMN_DEFAULT,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION`, schema, table)
-	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	var out []mysqlColumn
-	for rows.Next() {
-		var c mysqlColumn
-		if e = rows.Scan(&c.name, &c.typ, &c.nullable, &c.extra, &c.collation, &c.def, &c.generated); e != nil {
-			return nil, e
+func (m *Migrator) checkExistingPGObjects(ctx context.Context, b pgTargetBatch) error {
+	p := b.plan
+	err := pgTargetIndexes.apply(ctx, b, func(t source.PGTable, rows []pgTargetIndex) error {
+		type idx struct {
+			cols   []string
+			unique bool
 		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-func (m *Migrator) checkExistingPGObjects(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, t source.PGTable) error {
-	rows, e := db.QueryContext(ctx, `SELECT INDEX_NAME,COLUMN_NAME,NON_UNIQUE,SUB_PART,INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`, p.Target.Database, m.objName(t.Info.TableName))
-	if e != nil {
-		return e
-	}
-	type idx struct {
-		cols   []string
-		unique bool
-	}
-	indexes := map[string]*idx{}
-	for rows.Next() {
-		var n, method string
-		var col sql.NullString
-		var non int
-		var prefix sql.NullInt64
-		if e = rows.Scan(&n, &col, &non, &prefix, &method); e != nil {
-			rows.Close()
-			return e
-		}
-		if !col.Valid || prefix.Valid || method != "BTREE" {
-			p.add(tableRef(t.Info.TableName), "已有目标包含函数/前缀/特殊索引，不能验证写入语义", false)
-		}
-		if indexes[n] == nil {
-			indexes[n] = &idx{unique: non == 0}
-		}
-		indexes[n].cols = append(indexes[n].cols, col.String)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return e
-	}
-	if m.cfg.Content == "data_only" {
-		for n, i := range indexes {
-			if !i.unique {
-				continue
+		indexes := map[string]*idx{}
+		for _, row := range rows {
+			n, col, non, prefix, method := row.name, row.column, row.nonUnique, row.prefix, row.method
+			if !col.Valid || prefix.Valid || method != "BTREE" {
+				p.add(tableRef(t.Info.TableName), "已有目标包含函数/前缀/特殊索引，不能验证写入语义", false)
 			}
-			matched := false
+			if indexes[n] == nil {
+				indexes[n] = &idx{unique: non == 0}
+			}
+			indexes[n].cols = append(indexes[n].cols, col.String)
+		}
+		if m.cfg.Content == "data_only" {
+			for n, i := range indexes {
+				if !i.unique {
+					continue
+				}
+				matched := false
+				for _, src := range t.Indexes {
+					if src.IsUnique && strings.Join(mapNames(src.Columns, m.objName), "\x00") == strings.Join(i.cols, "\x00") {
+						matched = true
+					}
+				}
+				if !matched {
+					p.add(ObjectRef{"index", t.Info.TableName, n}, "目标存在源预检未覆盖的唯一约束", false)
+				}
+			}
+		}
+		if m.cfg.Content == "data_only" {
 			for _, src := range t.Indexes {
-				if src.IsUnique && strings.Join(mapNames(src.Columns, m.objName), "\x00") == strings.Join(i.cols, "\x00") {
-					matched = true
+				if !src.IsUnique {
+					continue
+				}
+				matched := false
+				for _, idx := range indexes {
+					if idx.unique && strings.Join(mapNames(src.Columns, m.objName), "\x00") == strings.Join(idx.cols, "\x00") {
+						matched = true
+					}
+				}
+				if !matched {
+					p.add(idxRef(src), "目标缺少源表的主键/唯一约束", false)
 				}
 			}
-			if !matched {
-				p.add(ObjectRef{"index", t.Info.TableName, n}, "目标存在源预检未覆盖的唯一约束", false)
-			}
 		}
-	}
-	if m.cfg.Content == "data_only" {
-		for _, src := range t.Indexes {
-			if !src.IsUnique {
-				continue
-			}
-			matched := false
-			for _, idx := range indexes {
-				if idx.unique && strings.Join(mapNames(src.Columns, m.objName), "\x00") == strings.Join(idx.cols, "\x00") {
-					matched = true
+		for _, obj := range p.Objects {
+			if obj.Stage == "index" && obj.Object.Table == t.Info.TableName {
+				name := obj.Target
+				if obj.Object.Kind == "primary_key" {
+					name = "PRIMARY"
+				}
+				if _, exists := indexes[name]; exists {
+					p.add(obj.Object, "目标索引已存在，请排除该对象或先调整目标", true)
 				}
 			}
-			if !matched {
-				p.add(idxRef(src), "目标缺少源表的主键/唯一约束", false)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	lengthOnly := m.cfg.Content != "data_only"
+	if lengthOnly {
+		// Object-only jobs still need the generated text-length checks.
+		b.tables = slices.DeleteFunc(slices.Clone(b.tables), func(t source.PGTable) bool {
+			return !slices.ContainsFunc(t.Info.Columns, func(c source.ColumnInfo) bool { return c.PGMySQLLongText })
+		})
+	}
+	check := func(t source.PGTable, rows []pgTargetCheck) error {
+		return m.compareExistingPGChecks(p, t, rows, lengthOnly)
+	}
+	if p.Target.Parsed.Checks() {
+		if err = pgTargetChecks.apply(ctx, b, check); err != nil {
+			return err
+		}
+	} else {
+		for _, t := range b.tables {
+			if !p.objectBlocked(tableRef(t.Info.TableName)) {
+				if err = check(t, nil); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	for _, obj := range p.Objects {
-		if obj.Stage == "index" && obj.Object.Table == t.Info.TableName {
-			name := obj.Target
-			if obj.Object.Kind == "primary_key" {
-				name = "PRIMARY"
-			}
-			if _, exists := indexes[name]; exists {
-				p.add(obj.Object, "目标索引已存在，请排除该对象或先调整目标", true)
-			}
-		}
-	}
-	if p.objectBlocked(tableRef(t.Info.TableName)) {
+	if lengthOnly {
 		return nil
 	}
-	if m.cfg.Content == "data_only" {
-		return m.compareExistingPGConstraints(ctx, p, db, t, false)
-	}
-	for _, c := range t.Info.Columns {
-		if c.PGMySQLLongText {
-			return m.compareExistingPGConstraints(ctx, p, db, t, true)
-		}
-	}
-
-	return nil
+	return pgTargetFKs.apply(ctx, b, func(t source.PGTable, rows []pgTargetFK) error {
+		return m.compareExistingPGForeignKeys(p, t, rows)
+	})
 }
 
 // SHOW CREATE is parsed by delimiters, preserving every attribute. Backslash
@@ -737,51 +648,39 @@ func replaceMySQLColumnComment(def, comment string) (string, error) {
 	return def + " COMMENT " + sqlsyntax.QuoteString(comment), nil
 }
 
-func (m *Migrator) compareExistingPGConstraints(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, t source.PGTable, lengthOnly bool) error {
+func (m *Migrator) compareExistingPGChecks(p *PGMySQLPreflight, t source.PGTable, rows []pgTargetCheck, lengthOnly bool) error {
 	seenChecks := map[string]bool{}
 	seenLengths := map[string]bool{}
-	if p.Target.Parsed.Checks() {
-		rows, e := db.QueryContext(ctx, `SELECT tc.CONSTRAINT_NAME,cc.CHECK_CLAUSE,tc.ENFORCED FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=? AND tc.TABLE_NAME=? AND tc.CONSTRAINT_TYPE='CHECK'`, p.Target.Database, m.objName(t.Info.TableName))
-		if e != nil {
-			return e
-		}
-		for rows.Next() {
-			var n, expr, enforced string
-			if e = rows.Scan(&n, &expr, &enforced); e != nil {
-				rows.Close()
-				return e
-			}
-			seenChecks[n] = true
-			lengthCheck := false
-			for _, c := range t.Info.Columns {
-				if c.PGMySQLLongText && matchesPGTextLengthCheck(expr, c, m.objName) && enforced == "YES" {
-					seenLengths[c.Name] = true
-					lengthCheck = true
-				}
-			}
-			if lengthCheck || lengthOnly {
-				continue
-			}
-			actual, e := canonicalMySQLCheck(expr)
-			if e != nil {
-				rows.Close()
-				return e
-			}
-			matched := false
-			for _, c := range t.Checks {
-				expected, e := translatePGCheck(c.Definition, t.Info, m.objName)
-				if e == nil && m.objName(c.Name) == n && expected == actual && enforced == "YES" {
-					matched = true
-				}
-			}
-			if !matched {
-				p.add(ObjectRef{"check", t.Info.TableName, n}, "已有目标 CHECK 与源表达式/执行状态不匹配", false)
+	for _, row := range rows {
+		n, expr, enforced := row.name, row.expr, row.enforced
+		seenChecks[n] = true
+		lengthCheck := false
+		for _, c := range t.Info.Columns {
+			if c.PGMySQLLongText && matchesPGTextLengthCheck(expr, c, m.objName) && enforced == "YES" {
+				seenLengths[c.Name] = true
+				lengthCheck = true
 			}
 		}
-		e = rows.Err()
-		rows.Close()
+		if lengthCheck || lengthOnly {
+			continue
+		}
+		actual, e := canonicalMySQLCheck(expr)
 		if e != nil {
+			if m.isMySQLFullLoad() {
+				p.add(ObjectRef{"check", t.Info.TableName, n}, "无法解析目标 CHECK: "+e.Error(), false)
+				return nil
+			}
 			return e
+		}
+		matched := false
+		for _, c := range t.Checks {
+			expected, e := translatePGCheck(c.Definition, t.Info, m.objName)
+			if e == nil && m.objName(c.Name) == n && expected == actual && enforced == "YES" {
+				matched = true
+			}
+		}
+		if !matched {
+			p.add(ObjectRef{"check", t.Info.TableName, n}, "已有目标 CHECK 与源表达式/执行状态不匹配", false)
 		}
 	}
 	for _, c := range t.Info.Columns {
@@ -797,30 +696,17 @@ func (m *Migrator) compareExistingPGConstraints(ctx context.Context, p *PGMySQLP
 			p.add(pgRef(c), "目标缺少源表 CHECK；请创建约束或明确排除后重新预检", true)
 		}
 	}
-	if p.objectBlocked(tableRef(t.Info.TableName)) {
-		return nil
-	}
-	rows, e := db.QueryContext(ctx, `SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.DELETE_RULE,r.UPDATE_RULE FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND r.TABLE_NAME=k.TABLE_NAME WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME,k.ORDINAL_POSITION`, p.Target.Database, m.objName(t.Info.TableName))
-	if e != nil {
-		return e
-	}
+	return nil
+}
+func (m *Migrator) compareExistingPGForeignKeys(p *PGMySQLPreflight, t source.PGTable, rows []pgTargetFK) error {
 	actual := map[string]*source.FKInfo{}
-	for rows.Next() {
-		var n, c, rs, rt, rc, del, upd string
-		if e = rows.Scan(&n, &c, &rs, &rt, &rc, &del, &upd); e != nil {
-			rows.Close()
-			return e
-		}
+	for _, row := range rows {
+		n, c, rs, rt, rc, del, upd := row.name, row.column, row.schema, row.table, row.refColumn, row.onDelete, row.onUpdate
 		if actual[n] == nil {
 			actual[n] = &source.FKInfo{RefSchema: rs, RefTable: rt, OnDelete: del, OnUpdate: upd}
 		}
 		actual[n].Columns = append(actual[n].Columns, c)
 		actual[n].RefColumns = append(actual[n].RefColumns, rc)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return e
 	}
 	normalize := func(s string) string {
 		if s == "NO ACTION" {
@@ -996,11 +882,13 @@ func (m *Migrator) checkPGMySQLPrivileges(ctx context.Context, p *PGMySQLPreflig
 	}
 	defer rows.Close()
 	granted := map[string]bool{}
+	revoked := false
 	for rows.Next() {
 		var grant string
 		if e = rows.Scan(&grant); e != nil {
 			return e
 		}
+		revoked = revoked || strings.HasPrefix(grant, "REVOKE ")
 		privs, scope, ok := parseMySQLGrant(grant)
 		if !ok {
 			continue
@@ -1011,6 +899,7 @@ func (m *Migrator) checkPGMySQLPrivileges(ctx context.Context, p *PGMySQLPreflig
 		for _, priv := range strings.Split(privs, ",") {
 			priv = strings.TrimSpace(priv)
 			if priv == "ALL PRIVILEGES" {
+				granted["TRIGGER"] = true
 				for p := range required {
 					granted[p] = true
 				}
@@ -1022,6 +911,9 @@ func (m *Migrator) checkPGMySQLPrivileges(ctx context.Context, p *PGMySQLPreflig
 	if e = rows.Err(); e != nil {
 		return e
 	}
+	// TRIGGER is optional. Without visibility, an empty trigger catalog
+	// does not justify changing statement boundaries or write order.
+	p.triggersVisible = granted["TRIGGER"] && !revoked
 	var missing []string
 	for priv := range required {
 		if !granted[priv] {
@@ -1065,4 +957,112 @@ func parseMySQLGrant(grant string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+func (m *Migrator) checkPGTargetColumns(ctx context.Context, p *PGMySQLPreflight, db *sql.DB, t source.PGTable, cols []mysqlColumn, ruleCache map[string]target.MySQLTextRules, skipConstraints bool) error {
+	name := m.objName(t.Info.TableName)
+	ref := tableRef(t.Info.TableName)
+	var e error
+	if len(cols) != len(t.Info.Columns) {
+		p.add(ref, "目标列数量与源表不一致", false)
+		return nil
+	}
+	for i, c := range t.Info.Columns {
+		actual := cols[i]
+		if actual.name == m.objName(c.Name) && pgMySQLUnboundedNumeric(c) && c.PGMySQLNumericType == "" {
+			if bound, ok := pgMySQLExistingNumericColumn(ref.Name, c, actual.typ); ok {
+				c = bound
+				t.Info.Columns[i] = c
+				p.warn(ref, fmt.Sprintf("列 %s 按目标已有 %s 迁移", c.Name, strings.ToUpper(normalizedMySQLType(actual.typ))))
+			}
+		} else if legacy, ok := pgMySQLLegacyDecimal(c, actual); ok {
+			c = legacy
+			t.Info.Columns[i] = c
+			p.warn(ref, fmt.Sprintf("列 %s 按已有 DECIMAL(%d,0) 目标列的定义校验", c.Name, c.Precision))
+		}
+		typ, e := typemap.PGToMySQLChecked(c)
+		if e != nil {
+			p.add(ref, e.Error(), false)
+			break
+		}
+		// Recognize a previous schema-only wide-table plan from the actual
+		// column, not the database default charset (which may have changed).
+		if strings.HasPrefix(typ, "VARCHAR(") && normalizedMySQLType(actual.typ) == "longtext" && p.Target.Parsed.Checks() {
+			c.PGMySQLLongText = true
+			t.Info.Columns[i] = c
+			typ = "LONGTEXT"
+			if skipConstraints {
+				p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT", c.Name))
+			} else {
+				p.warn(ref, fmt.Sprintf("列 %s 使用已有 LONGTEXT；必须保留 %d 字符长度约束", c.Name, c.Length))
+			}
+		}
+		nullabilityMismatch := !skipConstraints && strings.EqualFold(actual.nullable, "YES") != c.IsNullable
+		if actual.name != m.objName(c.Name) || normalizedMySQLType(actual.typ) != normalizedMySQLType(typ) || nullabilityMismatch {
+			details := "的名称、类型或顺序不匹配"
+			if !skipConstraints {
+				details = "的名称、类型、顺序或可空性不匹配"
+			}
+			p.add(ref, "目标列 "+actual.name+details, false)
+			break
+		}
+		if actual.generated.Valid && actual.generated.String != "" {
+			p.add(ref, "目标生成列不允许显式复制", false)
+			break
+		}
+		if strings.Contains(actual.extra, "auto_increment") != (c.Extra == "auto_increment") {
+			p.add(ref, "目标自增属性不匹配", false)
+			break
+		}
+		if pgTextColumn(c) {
+			if !actual.collation.Valid {
+				return fmt.Errorf("目标字符列 %s.%s 缺少排序规则", name, actual.name)
+			}
+			rules, ok := ruleCache[actual.collation.String]
+			if !ok {
+				rules, e = target.ReadMySQLTextRules(ctx, db, actual.collation.String)
+				if e != nil {
+					return e
+				}
+				ruleCache[actual.collation.String] = rules
+			}
+			p.textRules[t.Info.TableName][c.Name] = rules
+		}
+	}
+	if p.objectBlocked(ref) {
+		return nil
+	}
+	// Ordinary data-only tables retain their empty-target requirement.
+	// Partition plans freeze every target leaf's row count for append checks.
+	if m.cfg.Content == "data_only" {
+		var appendPlan *PartitionTableResult
+		if s := m.partitionState; s != nil {
+			if entry := s.tables[t.Info.TableName]; entry != nil && entry.Plan != nil {
+				appendPlan = entry
+			}
+		}
+		if appendPlan != nil {
+			for _, mapping := range appendPlan.Plan.Mapping {
+				if _, ok := partitionRowCount(appendPlan.Baseline, mapping.TargetSchema, mapping.TargetName, mapping.TargetOrdinal); !ok {
+					p.add(ref, "缺少目标分区 "+mapping.TargetName+" 的追加基线", false)
+				}
+			}
+		} else {
+			var one int
+			e = db.QueryRowContext(ctx, `SELECT 1 FROM `+sqlsyntax.QuoteIdent(p.Target.Database)+`.`+sqlsyntax.QuoteIdent(name)+` LIMIT 1`).Scan(&one)
+			if e != nil && e != sql.ErrNoRows {
+				if m.isMySQLFullLoad() && !isMigrationTaskError(e) {
+					p.add(ref, "无法确认目标表为空: "+e.Error(), false)
+					return nil
+				}
+				return e
+			}
+			if e == nil {
+				p.add(ref, "data_only 首版要求空目标表，不能隐式追加或覆盖已有行", false)
+			} else if m.assessment != nil {
+				m.assessment.targets[t.Info.TableName] = assessmentTarget{exists: true, rows: new(int64)}
+			}
+		}
+	}
+	return nil
 }

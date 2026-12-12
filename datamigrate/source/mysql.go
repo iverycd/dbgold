@@ -301,6 +301,29 @@ func (r *MySQLReader) ListTables(ctx context.Context) ([]string, error) {
 	return tables, rows.Err()
 }
 
+const mysqlDDLColumnFields = `COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH,
+		        NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATETIME_PRECISION, COLUMN_TYPE`
+
+// The assessment batch query prefixes these columns with schema and table.
+func scanMySQLDDLColumn(rows *sql.Rows, prefix ...any) (ColumnInfo, error) {
+	var col ColumnInfo
+	var nullable string
+	var length, precision, scale, dateTimePrecision sql.NullInt64
+	var defaultVal sql.NullString
+	dest := append(prefix, &col.Name, &col.DataType, &length, &precision, &scale,
+		&nullable, &defaultVal, &col.Extra, &dateTimePrecision, &col.FormattedType)
+	if err := rows.Scan(dest...); err != nil {
+		return ColumnInfo{}, err
+	}
+	col.Length, col.Precision, col.Scale = length.Int64, precision.Int64, scale.Int64
+	col.DateTimePrecision = dateTimePrecision.Int64
+	col.IsNullable = strings.EqualFold(nullable, "YES")
+	if defaultVal.Valid {
+		col.Default = &defaultVal.String
+	}
+	return col, nil
+}
+
 func (r *MySQLReader) GetTableDDLInfo(ctx context.Context, table string) (*TableDDLInfo, error) {
 	if r.xuguTarget {
 		return r.xuguTableInfo(ctx, table)
@@ -309,8 +332,7 @@ func (r *MySQLReader) GetTableDDLInfo(ctx context.Context, table string) (*Table
 		return r.oracleTableInfo(ctx, table)
 	}
 	rows, err := r.queryContext(ctx,
-		`SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH,
-		        NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATETIME_PRECISION, COLUMN_TYPE
+		`SELECT `+mysqlDDLColumnFields+`
 		 FROM information_schema.COLUMNS
 		 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		 ORDER BY ORDINAL_POSITION`, r.dbName, table)
@@ -320,31 +342,10 @@ func (r *MySQLReader) GetTableDDLInfo(ctx context.Context, table string) (*Table
 	defer rows.Close()
 	info := &TableDDLInfo{TableName: table}
 	for rows.Next() {
-		var col ColumnInfo
-		var nullable, extra string
-		var length, precision, scale, dateTimePrecision sql.NullInt64
-		var defaultVal sql.NullString
-		if err := rows.Scan(&col.Name, &col.DataType, &length, &precision, &scale,
-			&nullable, &defaultVal, &extra, &dateTimePrecision, &col.FormattedType); err != nil {
+		col, err := scanMySQLDDLColumn(rows)
+		if err != nil {
 			return nil, err
 		}
-		if length.Valid {
-			col.Length = length.Int64
-		}
-		if precision.Valid {
-			col.Precision = precision.Int64
-		}
-		if scale.Valid {
-			col.Scale = scale.Int64
-		}
-		if dateTimePrecision.Valid {
-			col.DateTimePrecision = dateTimePrecision.Int64
-		}
-		col.IsNullable = strings.EqualFold(nullable, "YES")
-		if defaultVal.Valid {
-			col.Default = &defaultVal.String
-		}
-		col.Extra = extra
 		info.Columns = append(info.Columns, col)
 	}
 	if err := rows.Err(); err != nil {
@@ -620,28 +621,33 @@ func (r *MySQLReader) GetSequences(ctx context.Context) ([]SequenceInfo, error) 
 }
 
 func (r *MySQLReader) GetIndexes(ctx context.Context) ([]IndexInfo, error) {
-	return r.getIndexes(ctx, false, false)
+	return r.getIndexes(ctx, false, false, "")
 }
 
 // GetIndexesForPG retains raw functional keys and full-text keys for PostgreSQL planning.
 func (r *MySQLReader) GetIndexesForPG(ctx context.Context) ([]IndexInfo, error) {
-	return r.getIndexes(ctx, true, true)
+	return r.getIndexes(ctx, true, true, "")
 }
 
-func (r *MySQLReader) getIndexes(ctx context.Context, forPG, withExpression bool) ([]IndexInfo, error) {
+func (r *MySQLReader) getIndexes(ctx context.Context, forPG, withExpression bool, partitionTable string) ([]IndexInfo, error) {
 	query := `SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SUB_PART, INDEX_TYPE, COLLATION`
 	if withExpression {
 		query += `, EXPRESSION`
 	}
-	query += `
- FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY'
- ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`
-	rows, err := r.queryContext(ctx, query, r.dbName)
+	args := []any{r.dbName}
+	if partitionTable != "" {
+		query += `, SEQ_IN_INDEX FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`
+		args = append(args, partitionTable)
+	} else {
+		query += ` FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME != 'PRIMARY'`
+	}
+	query += ` ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`
+	rows, err := r.queryContext(ctx, query, args...)
 	if err != nil {
 		// MySQL versions without functional keys lack this catalog column.
 		var mysqlErr *mysql.MySQLError
 		if withExpression && errors.As(err, &mysqlErr) && mysqlErr.Number == 1054 && strings.Contains(strings.ToUpper(mysqlErr.Message), "'EXPRESSION'") {
-			return r.getIndexes(ctx, forPG, false)
+			return r.getIndexes(ctx, forPG, false, partitionTable)
 		}
 		return nil, err
 	}
@@ -658,8 +664,15 @@ func (r *MySQLReader) getIndexes(ctx context.Context, forPG, withExpression bool
 		if withExpression {
 			fields = append(fields, &expression)
 		}
+		var ordinal int
+		if partitionTable != "" {
+			fields = append(fields, &ordinal)
+		}
 		if err := rows.Scan(fields...); err != nil {
 			return nil, err
+		}
+		if partitionTable != "" && table != partitionTable {
+			continue
 		}
 		key := indexKey{table: table, name: name}
 		i, ok := indexMap[key]
@@ -669,6 +682,15 @@ func (r *MySQLReader) getIndexes(ctx context.Context, forPG, withExpression bool
 			indexes = append(indexes, IndexInfo{TableName: table, IndexName: name, IsUnique: nonUnique == 0, Method: method})
 		}
 		idx := &indexes[i]
+		if partitionTable != "" {
+			idx.Locality, idx.IsPrimary = "local", name == "PRIMARY"
+			if idx.Unsupported == "" && (ordinal != len(idx.Columns)+1 || !column.Valid) {
+				idx.Unsupported = "分区索引包含表达式或不完整列顺序"
+			}
+			if idx.IsPrimary && prefix.Valid {
+				idx.Unsupported = "分区索引含不支持的前缀键"
+			}
+		}
 		fulltext := strings.EqualFold(method, "FULLTEXT")
 		ascending := strings.EqualFold(collation.String, "A")
 		descending := strings.EqualFold(collation.String, "D")

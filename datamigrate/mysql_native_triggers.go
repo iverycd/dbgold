@@ -16,14 +16,21 @@ import (
 
 // MySQL hides trigger rows from accounts without TRIGGER. Treat an empty
 // catalog as evidence of absence only after proving visibility for this table.
-func (p nativeMySQLProfile) triggerAccess(ctx context.Context, db *sql.DB, table string) error {
+func (p nativeMySQLProfile) triggerGrantee() (string, error) {
 	i := strings.LastIndexByte(p.user, '@')
 	if i < 0 {
-		return fmt.Errorf("无法识别 MySQL 当前账号")
+		return "", fmt.Errorf("无法识别 MySQL 当前账号")
 	}
-	grantee := "'" + p.user[:i] + "'@'" + p.user[i+1:] + "'"
+	return "'" + p.user[:i] + "'@'" + p.user[i+1:] + "'", nil
+}
+
+func (p nativeMySQLProfile) triggerAccess(ctx context.Context, db *sql.DB, table string) error {
+	grantee, err := p.triggerGrantee()
+	if err != nil {
+		return err
+	}
 	var allowed bool
-	err := db.QueryRowContext(ctx, `SELECT
+	err = db.QueryRowContext(ctx, `SELECT
 	 EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE GRANTEE=? AND PRIVILEGE_TYPE='TRIGGER')
 	 OR EXISTS(SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE=? AND PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=?)
 	 OR EXISTS(SELECT 1 FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE=? AND PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?)`, grantee, grantee, p.schema, grantee, p.schema, table).Scan(&allowed)
@@ -42,35 +49,185 @@ type nativeMySQLTrigger struct {
 	dependencies                           []string
 }
 
-func (m *Migrator) prepareNativeTriggers(ctx context.Context, t *nativeMySQLTable) error {
-	n := m.mysqlNative
-	if err := n.from.triggerAccess(ctx, n.src, t.SourceTable); err != nil {
-		return fmt.Errorf("无法核对源触发器: %w", err)
+// A schema or global grant proves visibility for the whole batch. Accounts
+// relying on per-table grants still use the original table-specific probe.
+func (b nativePlanBatch) triggerVisibility(ctx context.Context, targetSide bool) error {
+	db, profile, name := b.mysqlNative.catalogSide(targetSide)
+	label := "源"
+	if targetSide {
+		label = "目标"
 	}
-	type metadata struct {
-		name, timing, event, body, mode, definer, charset, collation string
-		order                                                        int
-	}
-	rows, err := n.src.QueryContext(ctx, `SELECT TRIGGER_NAME,ACTION_TIMING,EVENT_MANIPULATION,ACTION_STATEMENT,SQL_MODE,DEFINER,CHARACTER_SET_CLIENT,COLLATION_CONNECTION,ACTION_ORDER
- FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE=?
- ORDER BY ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER,TRIGGER_NAME`, n.from.schema, t.SourceTable)
-	if err != nil {
-		return fmt.Errorf("读取源触发器: %w", err)
-	}
-	var list []metadata
-	for rows.Next() {
-		var x metadata
-		if err = rows.Scan(&x.name, &x.timing, &x.event, &x.body, &x.mode, &x.definer, &x.charset, &x.collation, &x.order); err != nil {
-			rows.Close()
-			return err
-		}
-		if !m.crossExcluded("trigger", t.SourceTable, x.name) {
-			list = append(list, x)
+	if b.bulk && len(b.active()) > 0 {
+		grantee, err := profile.triggerGrantee()
+		if err == nil {
+			var allowed bool
+			err = db.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE GRANTEE=? AND PRIVILEGE_TYPE='TRIGGER')
+ OR EXISTS(SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE=? AND PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=?)`, grantee, grantee, profile.schema).Scan(&allowed)
+			if isMigrationTaskError(err) || err == nil && allowed {
+				return err
+			}
 		}
 	}
-	if err = rows.Err(); err != nil {
+	return b.each(ctx, func(t *nativeMySQLTable) error {
+		if err := profile.triggerAccess(ctx, db, name(t)); err != nil {
+			return fmt.Errorf("无法核对%s触发器: %w", label, err)
+		}
+		return nil
+	})
+}
+
+func (b nativePlanBatch) loadConditions(ctx context.Context, targets map[string]nativeTableInfo) error {
+	if err := b.triggerVisibility(ctx, true); err != nil {
 		return err
 	}
+	if b.bulk {
+		n := b.mysqlNative
+		var names []string
+		for _, t := range b.active() {
+			if engine := targets[t.Target].engine; engine != "InnoDB" {
+				b.blockPartitionTable(t.PartitionTableResult, fmt.Errorf("目标表 %s.%s 使用 %s，无法确认按批回滚，写入需要 InnoDB", n.to.schema, t.Target, engine))
+				continue
+			}
+			names = append(names, t.Target)
+		}
+		if len(names) == 0 {
+			return ctx.Err()
+		}
+		hits, err := n.insertTriggers(ctx, names)
+		if isMigrationTaskError(err) {
+			return err
+		}
+		if err == nil {
+			return b.each(ctx, func(t *nativeMySQLTable) error {
+				if trigger, ok := hits[n.to.key(t.Target)]; ok {
+					return fmt.Errorf("目标表 %s.%s 存在 INSERT 触发器 %s，无法保证原值和写入范围", n.to.schema, t.Target, trigger)
+				}
+				return nil
+			})
+		}
+	}
+	return b.each(ctx, func(t *nativeMySQLTable) error {
+		return b.writer.(*target.MySQLWriter).CheckMySQLLoad(ctx, t.Target)
+	})
+}
+
+func (n *nativeMySQLRun) insertTriggers(ctx context.Context, names []string) (map[string]string, error) {
+	filter, args := nativeScope(n.to.schema, names)
+	rows, err := n.dst.QueryContext(ctx, `SELECT TRIGGER_SCHEMA,EVENT_OBJECT_TABLE,TRIGGER_NAME FROM information_schema.TRIGGERS
+ WHERE TRIGGER_SCHEMA=? AND EVENT_MANIPULATION='INSERT' AND EVENT_OBJECT_TABLE IN `+filter+` ORDER BY TRIGGER_NAME`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hits := map[string]string{}
+	for rows.Next() {
+		var schema, table, trigger string
+		if err := rows.Scan(&schema, &table, &trigger); err != nil {
+			return nil, err
+		}
+		if n.to.key(schema) == n.to.key(n.to.schema) {
+			if _, ok := hits[n.to.key(table)]; !ok {
+				hits[n.to.key(table)] = trigger
+			}
+		}
+	}
+	return hits, rows.Err()
+}
+
+type nativeTriggerMetadata struct {
+	name, timing, event, body, mode, definer, charset, collation string
+	order                                                        int
+}
+
+func (b nativePlanBatch) triggers(ctx context.Context) error {
+	if err := b.triggerVisibility(ctx, false); err != nil {
+		return err
+	}
+	var byTable map[string][]nativeTriggerMetadata
+	if b.bulk {
+		var names []string
+		for _, t := range b.active() {
+			names = append(names, t.SourceTable)
+		}
+		if len(names) == 0 {
+			return ctx.Err()
+		}
+		var err error
+		byTable, err = b.readNativeTriggers(ctx, "", names)
+		if isMigrationTaskError(err) {
+			return err
+		}
+	}
+	return b.each(ctx, func(t *nativeMySQLTable) error {
+		data := byTable
+		if data == nil {
+			var err error
+			data, err = b.readNativeTriggers(ctx, t.SourceTable, nil)
+			if err != nil {
+				return fmt.Errorf("读取源触发器: %w", err)
+			}
+		}
+		return b.prepareNativeTriggers(ctx, t, data[t.SourceTable])
+	})
+}
+
+func (m *Migrator) readNativeTriggers(ctx context.Context, table string, names []string) (map[string][]nativeTriggerMetadata, error) {
+	n := m.mysqlNative
+	const fields = "TRIGGER_NAME,ACTION_TIMING,EVENT_MANIPULATION,ACTION_STATEMENT,SQL_MODE,DEFINER,CHARACTER_SET_CLIENT,COLLATION_CONNECTION,ACTION_ORDER"
+	query := "SELECT " + fields + " FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE=? ORDER BY ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER,TRIGGER_NAME"
+	args := []any{n.from.schema, table}
+	var selected map[string]string
+	if len(names) > 0 {
+		// Match the server's table identity, but keep the selected spelling
+		// for exclusions and for attaching the trigger to its source table.
+		selected = make(map[string]string, len(names))
+		for _, name := range names {
+			key := n.from.key(name)
+			if prior, ok := selected[key]; ok && prior != name {
+				return nil, fmt.Errorf("源触发器所属表 %s 与 %s 名称冲突，需逐表复核", prior, name)
+			}
+			selected[key] = name
+		}
+		var filter string
+		filter, args = nativeScope(n.from.schema, names)
+		query = "SELECT TRIGGER_SCHEMA,EVENT_OBJECT_TABLE," + fields + " FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? AND EVENT_OBJECT_TABLE IN " + filter + " ORDER BY EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER,TRIGGER_NAME"
+	}
+	rows, err := n.src.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	results := map[string][]nativeTriggerMetadata{}
+	for rows.Next() {
+		var x nativeTriggerMetadata
+		schema := n.from.schema
+		dest := []any{&x.name, &x.timing, &x.event, &x.body, &x.mode, &x.definer, &x.charset, &x.collation, &x.order}
+		if len(names) > 0 {
+			dest = append([]any{&schema, &table}, dest...)
+		}
+		if err = rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		if selected != nil {
+			var ok bool
+			if table, ok = selected[n.from.key(table)]; !ok {
+				continue
+			}
+		}
+		if n.from.key(schema) == n.from.key(n.from.schema) && !m.crossExcluded("trigger", table, x.name) {
+			results[table] = append(results[table], x)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (m *Migrator) prepareNativeTriggers(ctx context.Context, t *nativeMySQLTable, list []nativeTriggerMetadata) error {
+	n := m.mysqlNative
+	var err error
 	if len(list) == 0 {
 		return nil
 	}
@@ -171,33 +328,40 @@ func (m *Migrator) prepareNativeTriggers(ctx context.Context, t *nativeMySQLTabl
 
 // When a dependency is selected, its own failure takes precedence over an
 // old same-named object on the target. Unselected tables are never migrated.
-func (m *Migrator) checkNativeDependencies(ctx context.Context) {
+func (m *Migrator) checkNativeDependencies(ctx context.Context, bulk bool) error {
 	n := m.mysqlNative
-	s := m.partitionState
-	for _, name := range n.order {
-		t := n.tables[name]
-		if t.Status == "blocked" {
-			continue
-		}
-		if err := m.nativeExistingConstraints(ctx, t); err != nil {
-			m.blockPartitionTable(t.PartitionTableResult, err)
-			continue
-		}
-		for _, tr := range t.triggers {
-			for _, dep := range tr.dependencies {
-				if n.tables[dep] != nil {
-					continue
-				}
-				if _, _, _, err := nativeTableMetadata(ctx, n.dst, n.to.schema, m.objName(dep)); err != nil {
-					m.blockPartitionTable(t.PartitionTableResult, fmt.Errorf("触发器 %s 依赖的目标表或视图 %s 不存在或不可见: %w", tr.name, dep, err))
-					break
-				}
-			}
-			if s.blocked[name] {
-				break
-			}
+	replacing := make(map[string]*nativeMySQLTable)
+	for _, t := range n.tables {
+		if t.oldDDL != "" {
+			replacing[t.Target] = t
 		}
 	}
+	for names := range slices.Chunk(n.order, partitionBatchSize) {
+		batch := nativePlanBatch{m, names, bulk}
+		catalog, err := batch.constraints(ctx, replacing)
+		if err != nil {
+			return err
+		}
+		if err := batch.each(ctx, func(t *nativeMySQLTable) error {
+			if err := m.nativeExistingConstraints(ctx, t, replacing, catalog); err != nil {
+				return err
+			}
+			for _, tr := range t.triggers {
+				for _, dep := range tr.dependencies {
+					if n.tables[dep] != nil {
+						continue
+					}
+					if _, _, _, err := nativeTableMetadata(ctx, n.dst, n.to.schema, m.objName(dep)); err != nil {
+						return fmt.Errorf("触发器 %s 依赖的目标表或视图 %s 不存在或不可见: %w", tr.name, dep, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // Propagate failures even when a prerequisite appears later in the catalog.
@@ -219,64 +383,4 @@ func (m *Migrator) propagateNativeDependencies() {
 			}
 		}
 	}
-}
-
-func (m *Migrator) nativeExistingConstraints(ctx context.Context, t *nativeMySQLTable) error {
-	if m.cfg.skipTargetConstraintChecks() || m.cfg.Content == "data_only" {
-		return nil
-	}
-	n := m.mysqlNative
-	if t.oldDDL != "" {
-		rows, err := n.dst.QueryContext(ctx, `SELECT TABLE_SCHEMA,TABLE_NAME,CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=? AND REFERENCED_TABLE_NAME=?`, n.to.schema, t.Target)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var schema, child, fk string
-			if err = rows.Scan(&schema, &child, &fk); err != nil {
-				return err
-			}
-			if schema != n.to.schema || !slices.ContainsFunc(n.order, func(s string) bool {
-				other := n.tables[s]
-				return other.Target == child && other.oldDDL != "" && other.Status != "blocked"
-			}) {
-				return fmt.Errorf("目标表被保留表 %s.%s 的外键 %s 引用，停止覆盖", schema, child, fk)
-			}
-		}
-		if err = rows.Err(); err != nil {
-			return err
-		}
-	}
-	check := func(kind, name string) error {
-		var owner string
-		err := n.dst.QueryRowContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=? AND CONSTRAINT_NAME=? AND CONSTRAINT_TYPE=?", n.to.schema, name, kind).Scan(&owner)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if t.oldDDL == "" || owner != t.Target {
-			return fmt.Errorf("目标表 %s 已有同名 %s 约束 %s", owner, kind, name)
-		}
-		return nil
-	}
-	if !m.cfg.objectMode() || slices.Contains(m.cfg.Objects, "foreign_keys") {
-		for _, fk := range t.ddl.ForeignKeys {
-			if !m.crossExcluded("foreign_key", t.SourceTable, fk.Name) {
-				if err := check("FOREIGN KEY", fk.TargetName); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if !m.cfg.objectMode() || slices.Contains(m.cfg.Objects, "check_constraints") {
-		for _, c := range t.ddl.Checks {
-			if err := check("CHECK", c.TargetName); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }

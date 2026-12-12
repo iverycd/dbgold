@@ -88,7 +88,9 @@ func (c Config) requiresMatchingTables() bool {
 
 // Migrator 串联三阶段迁移：DDL → 数据 → Post-DDL
 type Migrator struct {
+	assessment             *assessmentBuilder // non-nil only during an independent assessment
 	mysqlNative            *nativeMySQLRun
+	mysqlFullCopies        map[string]*mysqlFullCopy
 	pgFamilyPlan           *PGFamilyPreflight
 	sqlServerMySQLKeyLimit int
 	sqlServerMySQLCopies   map[string]*sqlServerMySQLCopy
@@ -375,6 +377,17 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
 	m.resetViewMigrationState()
+	m.mysqlFullCopies = nil
+	if m.isMySQLFullLoad() {
+		// Direct callers may omit the API defaults. A zero-capacity table
+		// semaphore would block before dispatching the first writer.
+		m.cfg.MaxParallel = max(1, m.cfg.MaxParallel)
+		ctx = source.WithBatchedPartitionCounts(ctx)
+		// Existing tables need evidence of engine and trigger visibility first.
+		if m.cfg.Content != "data_only" {
+			ctx = target.WithMySQLFullLoad(ctx)
+		}
+	}
 	if m.isNativeMySQL() {
 		ctx = validation.WithNativeMySQL(ctx)
 		// RunSelectedViews still needs the planned SQL for its synchronous result.
@@ -769,6 +782,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 			}
 		}
 	}
+	ctx = m.prepareMySQLFullCopies(ctx, tables, tablesFailed)
 	m.freezeDataValidation(ctx, tables)
 
 	// 仅对象迁移模式:跳过建表、数据迁移、行数对比,只执行 Post-DDL
@@ -1001,6 +1015,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					firstErr := err.Error()
 					report.Data.Failed++
 					item := objectResultForError(tbl, "", err)
+					if copy := m.mysqlFullCopies[tbl]; copy != nil {
+						item.CommittedRows, item.FailedPage = copy.committed, copy.failedBatch
+					}
 					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil {
 						item.CommittedRows, item.FailedPage = copy.committed, copy.failedBatch
 					}
@@ -1118,7 +1135,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					rc.Dst = dstCount
 					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil {
 						rc.Dst -= copy.baseline
-					} else if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema {
+					} else if (m.isOscarMySQL() || m.isOscarDameng()) && skipSchema && m.mysqlFullCopies[tbl] == nil {
 						rc.Dst -= m.oscarAppendCounts[tbl]
 					} else if m.isOracleDameng() && m.hasDamengDataNumbers(tbl) {
 						rc.Dst -= m.dmPlans[tbl].numberBaseline
@@ -1126,6 +1143,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 						rc.Dst -= m.xuguAppendCounts[tbl]
 					}
 					rc.Match = rc.Src == rc.Dst
+					if copy := m.mysqlFullCopies[tbl]; copy != nil {
+						detail = copy.check(&rc)
+					}
 					if copy := m.sqlServerMySQLCopies[tbl]; copy != nil && (copy.committed != rc.Src || !rc.Match) {
 						rc.Match = false
 						detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d 追加前=%d", rc.Src, copy.committed, rc.Dst, copy.baseline)
@@ -1249,6 +1269,9 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	}
 	if m.isOscarMySQL() {
 		return m.migrateOscarMySQLTable(ctx, table)
+	}
+	if state := m.mysqlFullCopies[table]; state != nil {
+		return m.copyMySQLFullTable(ctx, table, state)
 	}
 	if m.isOscarDameng() {
 		return m.migrateOscarDamengTable(ctx, table)
@@ -1980,6 +2003,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 			recordMetadataFailure(&report.Comments, err)
 		} else {
 			defer m.startCommentCreationStats(ctx, &report.Comments, time.Now)()
+			if m.isMySQLFullLoad() && createdTables != nil && m.usesPreparedMySQLComments() {
+				ctx = target.WithMySQLCommentCache(ctx)
+			}
 			matched := 0
 			for _, cm := range comments {
 				if commentTables[cm.TableName] {

@@ -53,9 +53,10 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 	}
 	m.validationScopeFrozen = true
 	m.closeValidationBaselines()
-	m.validationTables = make([]frozenValidationTable, 0, len(tables))
+	m.validationTables = make([]frozenValidationTable, len(tables))
 	scanner, supported := validationSource(m.reader)
-	for _, table := range tables {
+	freeze := func(ctx context.Context, i int) error {
+		table := tables[i]
 		frozen := frozenValidationTable{name: table}
 		// DaMengDialect quotes the uppercase physical name. The validation
 		// scanner uses exact catalog names for both metadata and row reads.
@@ -64,6 +65,8 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		}
 		if err := m.migrationTableError(table); err != nil {
 			frozen.err = err
+		} else if state := m.mysqlFullCopies[table]; state != nil && state.baselineErr != nil {
+			frozen.err = state.baselineErr
 		} else if ctx.Err() != nil {
 			frozen.err = context.Cause(ctx)
 		} else if !supported {
@@ -89,6 +92,12 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		if frozen.err == nil && m.mysqlNative != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			m.freezeExistingAppendContent(ctx, &frozen, m.mysqlNative.tables[table].AppendBaseline)
 		}
+		if copy := m.mysqlFullCopies[table]; copy != nil && m.cfg.Content == "data_only" && !m.isOscarMySQL() && !m.hasPartitionPlan(table) {
+			if frozen.err == nil {
+				m.freezeExistingAppendContent(ctx, &frozen, copy.baseline)
+			}
+			copy.baselineErr = frozen.err
+		}
 		if copy := m.sqlServerMySQLCopies[table]; copy != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			if frozen.err == nil {
 				m.freezeExistingAppendContent(ctx, &frozen, copy.baseline)
@@ -101,7 +110,22 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		if frozen.err == nil && m.pgFamilyPlan != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			m.freezeExistingAppendContent(ctx, &frozen, m.pgFamilyPlan.baseline[table])
 		}
-		m.validationTables = append(m.validationTables, frozen)
+		m.validationTables[i] = frozen
+		return nil
+	}
+	if m.isMySQLFullLoad() && m.cfg.Content != "data_only" && m.cfg.MaxParallel > 1 {
+		// Only metadata is read here. Append baselines can require full scans.
+		if err := runMySQLTableWorkers(ctx, m.cfg.MaxParallel, len(tables), freeze); err != nil {
+			for i, table := range tables {
+				if m.validationTables[i].name == "" {
+					m.validationTables[i] = frozenValidationTable{name: table, err: err}
+				}
+			}
+		}
+		return
+	}
+	for i := range tables {
+		freeze(ctx, i)
 	}
 }
 
@@ -130,7 +154,11 @@ func (m *Migrator) validateDataContent(ctx context.Context, report *MigrationRep
 	m.log.Info("=== 全量数据内容校验（原值，只读）===")
 	src, srcOK := validationSource(m.reader)
 	dst, dstOK := m.writer.(validation.Scanner)
-	for _, frozen := range m.validationTables {
+	type checkResult struct {
+		table    validation.TableResult
+		countErr error
+	}
+	validate := func(ctx context.Context, frozen frozenValidationTable) checkResult {
 		targetName := frozen.target
 		if targetName == "" {
 			targetName = m.objName(frozen.name)
@@ -206,6 +234,32 @@ func (m *Migrator) validateDataContent(ctx context.Context, report *MigrationRep
 			}
 			table.Note += frozen.note
 		}
+		return checkResult{table, contentCountErr}
+	}
+
+	// Only overlap scans for small tables with a matching receipt. Large
+	// external sorts and validation against existing rows stay serialized.
+	var checks []checkResult
+	if m.isMySQLFullLoad() && m.cfg.MaxParallel > 1 && len(m.validationTables) > 1 {
+		small := m.smallMySQLValidationTables(report.RowCounts)
+		checks = make([]checkResult, len(m.validationTables))
+		_ = runMySQLTableWorkers(ctx, m.cfg.MaxParallel, len(small), func(work context.Context, n int) error {
+			i := small[n]
+			checks[i] = validate(work, m.validationTables[i])
+			return nil
+		})
+	}
+	for i, frozen := range m.validationTables {
+		var check checkResult
+		if checks != nil {
+			check = checks[i]
+		}
+		if check.table.Status == "" {
+			// Covers unstarted work after cancellation as well.
+			check = validate(ctx, frozen)
+		}
+		table, contentCountErr := check.table, check.countErr
+		targetName := table.TargetTable
 		result.Tables = append(result.Tables, table)
 		if contentCountErr != nil {
 			report.addDataIssue(frozen.name, targetName, rowCountError, contentCountErr.Error())

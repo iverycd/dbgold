@@ -59,7 +59,7 @@ func runAssessmentStub(cols []source.ColumnInfo) (*assessmentReaderStub, *assess
 
 func TestAssessmentOrdinaryScopeAndMapping(t *testing.T) {
 	r, w, p := runAssessmentStub([]source.ColumnInfo{{Name: "id", DataType: "int"}})
-	require.Equal(t, []string{"ddl/Inside", "pk/Inside"}, r.calls)
+	require.Equal(t, []string{"ddl/Inside"}, r.calls)
 	require.False(t, w.inspected)
 	require.Zero(t, p.Counts.Blocked)
 	require.Positive(t, p.Counts.Unchecked)
@@ -70,9 +70,7 @@ func TestAssessmentOrdinaryScopeAndMapping(t *testing.T) {
 			require.Equal(t, "inside", i.Target)
 			found = true
 		}
-		if i.Kind == "column" {
-			require.Contains(t, i.Reason, "→")
-		}
+		require.NotEqual(t, "column", i.Kind)
 	}
 	require.True(t, found)
 }
@@ -110,4 +108,198 @@ func TestAssessmentMongoReportsUnverifiedDataAndBlockers(t *testing.T) {
 	}})
 	require.Equal(t, AssessmentCounts{Total: 6, Passed: 2, Blocked: 1, Warning: 1, Unchecked: 2}, p.Counts)
 	require.Equal(t, "oops", p.Items[0].Table)
+}
+
+func TestAssessmentAppendOnlyReportsColumnRisks(t *testing.T) {
+	for _, mode := range []string{"all", "include", "exclude"} {
+		t.Run(mode, func(t *testing.T) {
+			m, _ := newTestMigrator(&mockReader{}, &mockWriter{})
+			m.cfg.Mode, m.cfg.Content = mode, "data_only"
+			columns := []source.ColumnInfo{
+				{Name: "id", DataType: "int"},
+				{Name: "title", DataType: "varchar", Length: 128, IsNullable: true},
+			}
+			dst := []source.ColumnInfo{columns[0], {Name: "title", DataType: "varchar", Length: 64}}
+			b := assessmentBuilder{}
+			m.compareAssessmentColumns(&b, "Docs", columns, dst)
+			report := b.finish()
+			require.Equal(t, "column", report.Items[0].Kind)
+			require.Equal(t, "title", report.Items[0].Column)
+			require.Zero(t, report.Counts.Passed)
+			if mode == "include" {
+				require.Equal(t, 1, report.Counts.Warning)
+			} else {
+				require.Equal(t, 2, report.Counts.Warning)
+				require.Equal(t, "constraint", report.Items[1].Kind)
+			}
+			b = assessmentBuilder{}
+			m.compareAssessmentColumns(&b, "Docs", columns, dst[1:])
+			require.True(t, b.blocked("Docs"))
+			require.Len(t, b.Items, 1, "stop after the first missing column")
+			require.Equal(t, "id", b.Items[0].Column)
+		})
+	}
+}
+
+type assessmentTriggerWriter struct {
+	*assessmentBatchWriter
+	checked []string
+}
+
+func (w *assessmentTriggerWriter) CheckMySQLDamengLoadTriggers(_ context.Context, name string) error {
+	w.checked = append(w.checked, name)
+	return errors.New("target trigger enabled")
+}
+
+func TestAssessmentAppendChecksTriggersOnlyForEligibleTargets(t *testing.T) {
+	m, r, w := newBatchAssessment(t, "Outside", "Orders", "Missing", "Bad")
+	triggers := &assessmentTriggerWriter{assessmentBatchWriter: w}
+	m.writer = triggers
+	m.cfg.Mode, m.cfg.Filter, m.cfg.Content = "include", "Orders,Missing,Bad", "data_only"
+	w.existing = map[string]bool{"ORDERS": true, "BAD": true, "OUTSIDE": true}
+	r.metadataErrors["Bad"] = errors.New("unreadable metadata")
+	p := m.AssessCompatibility(t.Context(), AssessmentOptions{ScanSpecialValues: true}, nil)
+	require.Equal(t, []string{"ORDERS"}, triggers.checked)
+	require.Equal(t, 3, p.Counts.Blocked)
+	for _, f := range p.Items {
+		if f.Table == "Orders" {
+			require.Contains(t, f.Reason, "target trigger enabled")
+		}
+		require.False(t, f.Table != "" && (f.Kind == "capacity" || f.Kind == "values"))
+	}
+}
+
+type assessmentCountingReader struct {
+	*partitionFlowReader
+	read []string
+}
+
+func (r *assessmentCountingReader) GetTableDDLInfo(ctx context.Context, name string) (*source.TableDDLInfo, error) {
+	r.read = append(r.read, name)
+	return r.partitionFlowReader.GetTableDDLInfo(ctx, name)
+}
+
+func TestAssessmentPartitionReusesDefinitionsOnlyWithinOneRun(t *testing.T) {
+	m, r, _ := newPartitionFlow(t, "Root", "Low", "High", "Plain")
+	r.specs["Root"] = partitionFlowSpec()
+	r.roots["Low"], r.roots["High"] = "Root", "Root"
+	reader := &assessmentCountingReader{partitionFlowReader: r}
+	m.reader = reader
+	for i := 0; i < 2; i++ {
+		reader.read = nil
+		p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+		require.Zero(t, p.Counts.Blocked, "%+v", p.Items)
+		require.Equal(t, []string{"Root", "Plain"}, reader.read)
+		require.NotNil(t, m.partitionState.tables["Root"].Plan)
+		require.Nil(t, m.sourceDDLCache.tables)
+		require.Nil(t, m.assessment)
+	}
+}
+
+func TestAssessmentPartitionBaselineEvidence(t *testing.T) {
+	m, r, w := newPartitionFlow(t, "Root")
+	r.specs["Root"] = partitionFlowSpec()
+	m.cfg.Content = "data_only"
+	for _, rows := range []int64{0, 9} {
+		w.counts["Root"] = map[string]int64{"Dst.Low": rows, "Dst.High": 2 * rows}
+		p := m.PreflightPartitions(t.Context())
+		require.True(t, p.Ready, "%+v", p.Issues)
+		b := assessmentBuilder{appendOnly: true, targets: make(map[string]assessmentTarget)}
+		b.partitions(p)
+		b.add("table", "Root", "passed", "ok", "")
+		m.assessExisting(t.Context(), &b, "Root", nil)
+		result := b.finish()
+		require.Zero(t, result.Counts.Unchecked)
+		if rows == 0 {
+			require.Len(t, result.Items, 1)
+			require.Contains(t, result.Items[0].Reason, "目标表为空")
+		} else {
+			require.Equal(t, 1, result.Counts.Warning)
+			require.Equal(t, "Root", result.Items[0].Table)
+			require.Contains(t, result.Items[0].Reason, "27 行")
+		}
+	}
+}
+
+func TestAssessmentLeavesManualPreviewUnchanged(t *testing.T) {
+	m, r, w := newBatchAssessment(t, "One", "Two")
+	m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+	require.Len(t, r.partitions, 1)
+	require.True(t, m.PreflightPartitions(t.Context()).Ready)
+	require.Equal(t, map[string]int{"One": 1, "Two": 1}, r.metadataCalls)
+	require.Len(t, r.partitions, 1)
+	require.Len(t, r.columns, 1)
+	require.Len(t, w.tables, 1)
+
+	m, pg, _ := pgCommentFixture(t, "dameng")
+	m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+	require.Empty(t, pg.queries)
+	require.True(t, m.PreflightPartitions(t.Context()).Ready)
+	require.Equal(t, [][]string{{"Root", "Ordinary"}}, pg.queries)
+}
+
+func TestAssessmentRelatedObjectsRetainOnlyRisks(t *testing.T) {
+	m, r, _ := newBatchAssessment(t, "Orders")
+	r.indexes = []source.IndexInfo{
+		{TableName: "Orders", IndexName: "idx", Columns: []string{"Id"}},
+		{TableName: "Orders", IndexName: "bad", Unsupported: "expression unsupported"},
+	}
+	r.fks = []source.FKInfo{{TableName: "Orders", ConstraintName: "fk", Unsupported: "unsupported reference"}}
+	p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+	require.Equal(t, 2, p.Counts.Blocked)
+	require.Equal(t, "bad", p.Items[0].Name)
+	require.Equal(t, "fk", p.Items[1].Name)
+	for _, item := range p.Items {
+		require.NotEqual(t, "idx", item.Name)
+	}
+}
+
+type assessmentCrossReader struct {
+	*oracleFixtureReader
+	read []string
+}
+
+func (r *assessmentCrossReader) GetTableDDLInfo(ctx context.Context, name string) (*source.TableDDLInfo, error) {
+	r.read = append(r.read, name)
+	return r.oracleFixtureReader.GetTableDDLInfo(ctx, name)
+}
+
+func TestAssessmentCrossPlanDoesNotRereadColumnsForDisplay(t *testing.T) {
+	r := &assessmentCrossReader{oracleFixtureReader: crossFixture("sqlserver")}
+	w := &oracleRecordingWriter{dia: dialect.NewOracle()}
+	m := NewMigrator(r, w, &Job{LogCh: make(chan string, 64)}, Config{
+		TargetDBType: "oracle", TargetSchema: "APP", Mode: "include", Filter: "A", Content: "schema_only",
+	})
+	p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+	require.Zero(t, p.Counts.Blocked, "%+v", p.Items)
+	require.Equal(t, []string{"A"}, r.read)
+	require.Empty(t, w.ddlAttempts)
+	for _, item := range p.Items {
+		require.NotEqual(t, "column", item.Kind)
+	}
+}
+
+func TestAssessmentPGMySQLStopsAfterIndexBlocksTable(t *testing.T) {
+	m, r, mock := newPGPartitionScope(t)
+	m.cfg.TargetSchema = "target"
+	m.writer.(*pgPlanWriter).Writer = &mockWriter{}
+	r.all = append(r.all, "BadIndex")
+	r.snapshot.Tables = append(r.snapshot.Tables, source.PGTable{
+		Info:    source.TableDDLInfo{TableName: "BadIndex", Columns: []source.ColumnInfo{{Name: "Id", DataType: "int4"}}},
+		Indexes: []source.IndexInfo{{TableName: "BadIndex", IndexName: "ix", Unsupported: "unsupported index expression"}},
+	})
+	expectPGPartitionScopeTarget(mock, true)
+	p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
+	statuses := map[string]string{}
+	for _, item := range p.Items {
+		if item.Kind == "table" {
+			statuses[item.Name] = item.Status
+		}
+		if item.Table == "BadIndex" {
+			require.Equal(t, "blocked", item.Status)
+			require.Contains(t, item.Reason, "unsupported index expression")
+		}
+	}
+	require.Equal(t, "blocked", statuses["BadIndex"])
+	require.Equal(t, "passed", statuses["Good"])
 }

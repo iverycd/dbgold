@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -391,48 +392,48 @@ func (m *Migrator) recheckPGMySQLTarget(ctx context.Context, p *PGMySQLPreflight
 		return fmt.Errorf("目标数据库默认字符配置在预检后变化，请重新预检")
 	}
 	if m.cfg.Content == "data_only" || m.cfg.objectMode() || len(m.cfg.ViewNames) > 0 {
-		for _, t := range p.tables {
-			ref := tableRef(t.Info.TableName)
-			if p.objectBlocked(ref) {
-				continue
-			}
-			name := m.objName(t.Info.TableName)
-			cols, err := loadMySQLColumns(ctx, db, p.Target.Database, name)
+		for tables := range slices.Chunk(p.tables, m.pgTargetBatchSize()) {
+			// Fresh catalog reads, never reuse the preflight snapshot for this check.
+			err := pgTargetColumns.apply(ctx, pgTargetBatch{m, p, db, tables}, func(t source.PGTable, cols []mysqlColumn) error {
+				ref := tableRef(t.Info.TableName)
+				name := m.objName(t.Info.TableName)
+				actual := make(map[string]mysqlColumn, len(cols))
+				for _, c := range cols {
+					actual[c.name] = c
+				}
+				for _, c := range t.Info.Columns {
+					if c.PGMySQLNumericType == "" {
+						continue
+					}
+					column := m.objName(c.Name)
+					expected, err := typemap.PGToMySQLChecked(c)
+					if err != nil {
+						return err
+					}
+					actualType := actual[column].typ
+					if normalizedMySQLType(actualType) == normalizedMySQLType(expected) {
+						continue
+					}
+					if actualType == "" {
+						actualType = "列不存在"
+					}
+					err = fmt.Errorf("目标列 %s.%s 的 %s 类型在预检后变化（预检 %s，当前 %s），请重新预检", name, column, c.PGMySQLNumericType, expected, actualType)
+					p.add(ref, err.Error(), false)
+					m.blockMigrationTable(ref.Name, "preflight", err)
+					break
+				}
+				if p.objectBlocked(ref) {
+					return nil
+				}
+				for name, r := range p.textRules[t.Info.TableName] {
+					if actual[m.objName(name)].collation.String != r.Collation {
+						return fmt.Errorf("目标列 %s.%s 排序规则在预检后变化，请重新预检", t.Info.TableName, name)
+					}
+				}
+				return nil
+			})
 			if err != nil {
 				return err
-			}
-			actual := make(map[string]mysqlColumn, len(cols))
-			for _, c := range cols {
-				actual[c.name] = c
-			}
-			for _, c := range t.Info.Columns {
-				if c.PGMySQLNumericType == "" {
-					continue
-				}
-				column := m.objName(c.Name)
-				expected, err := typemap.PGToMySQLChecked(c)
-				if err != nil {
-					return err
-				}
-				actualType := actual[column].typ
-				if normalizedMySQLType(actualType) == normalizedMySQLType(expected) {
-					continue
-				}
-				if actualType == "" {
-					actualType = "列不存在"
-				}
-				err = fmt.Errorf("目标列 %s.%s 的 %s 类型在预检后变化（预检 %s，当前 %s），请重新预检", name, column, c.PGMySQLNumericType, expected, actualType)
-				p.add(ref, err.Error(), false)
-				m.blockMigrationTable(ref.Name, "preflight", err)
-				break
-			}
-			if p.objectBlocked(ref) {
-				continue
-			}
-			for name, r := range p.textRules[t.Info.TableName] {
-				if actual[m.objName(name)].collation.String != r.Collation {
-					return fmt.Errorf("目标列 %s.%s 排序规则在预检后变化，请重新预检", t.Info.TableName, name)
-				}
 			}
 		}
 	}

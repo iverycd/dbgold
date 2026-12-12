@@ -13,6 +13,7 @@ docs
 !/docs/mongodb-migration.md
 !/docs/dameng-dameng.md
 !/docs/mysql-scan-benchmark.md
+!/docs/mysql-full-load.md
 !/docs/mysql-dameng-cdc.md
 !/docs/mysql-pg-spatial.md
 !/docs/pg-oracle.md

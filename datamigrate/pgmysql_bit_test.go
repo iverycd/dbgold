@@ -43,7 +43,7 @@ func TestPGBitPreflightAndTargetReadback(t *testing.T) {
 			}
 			query := fmt.Sprintf("SELECT LPAD(BIN(CAST(`id` AS UNSIGNED)), %d, '0') FROM `target`.`T` ORDER BY `id` LIMIT 2000 OFFSET 0", width)
 			mock.ExpectQuery(regexp.QuoteMeta(query)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow([]byte(bits)).AddRow(nil))
-			err = m.eachPGPage(context.Background(), p.tables[0], db, func(_ []string, rows [][]any) error {
+			err = m.eachPGPage(context.Background(), p.tables[0], db, false, func(_ []string, rows [][]any) error {
 				if rows[0][0] != want || rows[1][0] != nil {
 					t.Fatalf("incorrect roundtrip: %v", rows)
 				}

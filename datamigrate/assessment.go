@@ -61,6 +61,14 @@ type assessmentBuilder struct {
 	AssessmentReport
 	index             map[assessmentKey]int
 	scanSpecialValues bool
+	appendOnly        bool
+	targets           map[string]assessmentTarget // by exact source name, only when known
+	sameName          int
+}
+
+type assessmentTarget struct {
+	exists bool
+	rows   *int64 // nil when only the catalog was inspected
 }
 
 type assessmentKey struct {
@@ -174,6 +182,13 @@ func (b *assessmentBuilder) add(kind, name, status, reason, suggestion string) {
 }
 
 func (b *assessmentBuilder) finish() AssessmentReport {
+	if b.sameName > 0 {
+		suggestion := "核对覆盖策略并备份目标数据"
+		if b.appendOnly {
+			suggestion = "请确认追加范围，避免重复写入"
+		}
+		b.add("existing", "同名目标表", "warning", fmt.Sprintf("目标库存在 %d 张同名表，未探测是否有数据。可在表明细中搜索“同名目标表”。", b.sameName), suggestion)
+	}
 	slices.SortStableFunc(b.Items, func(a, c AssessmentFinding) int { return assessmentRank(c.Status) - assessmentRank(a.Status) })
 	for _, f := range b.Items {
 		b.Counts.Total++
@@ -214,10 +229,7 @@ func (b *assessmentBuilder) plan(issues []CompatibilityIssue, objects []PlannedO
 	}
 	for _, obj := range objects {
 		ref := obj.Object
-		if obj.Stage == "drop_dependency" || strings.HasPrefix(obj.Stage, "drop") || b.blocked(ref.Table) {
-			continue
-		}
-		if len(obj.Statements) == 0 && ref.Kind != "table" {
+		if ref.Kind != "table" || strings.HasPrefix(obj.Stage, "drop") || b.blocked(ref.Name) {
 			continue
 		}
 		b.put(AssessmentFinding{Kind: ref.Kind, Name: ref.Name, Table: ref.Table, Target: obj.Target, Status: "passed", Reason: "已生成目标对象计划"})
@@ -232,8 +244,26 @@ func (b *assessmentBuilder) partitions(p *PartitionPreflight) {
 	for _, t := range p.Tables {
 		if t.Status == "blocked" || t.Error != "" {
 			b.put(AssessmentFinding{Kind: "table", Name: t.SourceTable, Target: t.TargetTable, Status: "blocked", Reason: t.Error})
-		} else if t.Source != nil {
-			b.put(AssessmentFinding{Kind: "partition", Name: t.SourceTable, Table: t.SourceTable, Target: t.TargetTable, Status: "passed", Reason: "分区定义通过对应迁移方向的只读检查"})
+			continue
+		}
+		if !b.appendOnly || t.Plan == nil || len(t.Plan.Mapping) == 0 || b.blocked(t.SourceTable) {
+			continue
+		}
+		// Trust only a complete, verified set of target leaf counts.
+		var rows int64
+		complete := true
+		for _, leaf := range t.Plan.Mapping {
+			n, ok := partitionRowCount(t.Baseline, leaf.TargetSchema, leaf.TargetName, leaf.TargetOrdinal)
+			if !ok || n < 0 {
+				complete = false
+				break
+			}
+			rows += n
+		}
+		if complete {
+			b.targets[t.SourceTable] = assessmentTarget{exists: true, rows: &rows}
+		} else {
+			b.put(AssessmentFinding{Kind: "existing", Table: t.SourceTable, Name: t.SourceTable, Target: t.TargetTable, Status: "unchecked", Reason: "目标分区追加基线不完整"})
 		}
 	}
 }
@@ -246,7 +276,9 @@ func (b *assessmentBuilder) native(p *damengnative.Preflight) {
 			b.put(AssessmentFinding{Kind: o.Kind, Name: o.Name, Table: o.Table, Status: "blocked", Reason: issue.Reason})
 			continue
 		}
-		b.put(AssessmentFinding{Kind: o.Kind, Name: o.Name, Table: o.Table, Target: o.Name, Status: "passed", Reason: "原生定义已完成映射与依赖检查"})
+		if o.Kind == "table" {
+			b.put(AssessmentFinding{Kind: o.Kind, Name: o.Name, Table: o.Table, Target: o.Name, Status: "passed", Reason: "原生定义已完成映射与依赖检查"})
+		}
 	}
 	for _, x := range p.Issues {
 		o := refs[x.ObjectID]
@@ -258,18 +290,6 @@ func (b *assessmentBuilder) native(p *damengnative.Preflight) {
 	}
 	for _, o := range p.Drops {
 		b.put(AssessmentFinding{Kind: "existing", Name: o.Kind + " / " + o.Name, Table: o.Table, Status: "warning", Reason: "目标同名对象在覆盖计划内", Suggestion: "正式迁移前备份该对象及其数据"})
-	}
-	if p.Snapshot != nil {
-		for _, t := range p.Snapshot.Tables {
-			if b.blocked(t.Name) || t.Shadow {
-				continue
-			}
-			for _, c := range t.Columns {
-				if c.Writable {
-					b.column(t.Name, c.Name, c.Name, c.SQLType)
-				}
-			}
-		}
 	}
 }
 
@@ -300,17 +320,17 @@ func AssessMongo(p *MongoPreflight) AssessmentReport {
 	return b.finish()
 }
 
-func (b *assessmentBuilder) column(table, col, targetName, mapping string) {
-	b.put(AssessmentFinding{Kind: "column", Name: col, Table: table, Column: col, Target: targetName, Status: "passed", Reason: mapping})
-}
-
 type AssessmentOptions struct {
 	Views             []string
 	ScanSpecialValues bool
 }
 
 func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOptions, progress func(string, int, int)) AssessmentReport {
-	b := assessmentBuilder{scanSpecialValues: options.ScanSpecialValues}
+	b := assessmentBuilder{
+		scanSpecialValues: options.ScanSpecialValues,
+		appendOnly:        m.cfg.Content == "data_only",
+		targets:           make(map[string]assessmentTarget),
+	}
 	b.Notes = []string{"结果仅反映评估时可读取的目录、迁移规则和数据探测。未执行 DDL 或试写。正式迁移将再次自动预检。"}
 	if m.cfg.skipTargetConstraintChecks() {
 		b.Notes = append(b.Notes, "仅迁移指定表时跳过目标已有约束和约束重名比对，执行时由目标数据库应用约束。")
@@ -322,6 +342,15 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 	if !m.assessEnvironment(ctx, &b) {
 		return b.finish()
 	}
+	m.assessment = &b
+	m.resetViewMigrationState()
+	m.mysqlPGTriggers, m.mysqlPGTriggerError = nil, nil
+	m.mysqlDMTriggers, m.mysqlDMTriggerError = nil, nil
+	defer func() {
+		m.assessment = nil
+		m.dmPlans = nil
+		m.clearSourceTableDDLCache()
+	}()
 	progress("执行只读预检", 0, 0)
 	result := m.PreviewMigration(ctx, func(p PartitionCheckProgress) { progress("检查表与分区", p.Checked, p.Total) })
 	var plans []source.PGTable
@@ -331,11 +360,24 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 		for _, name := range p.order {
 			if t := p.tables[name]; t != nil {
 				plans = append(plans, *t)
+				if rows, ok := p.baseline[name]; ok {
+					b.targets[name] = assessmentTarget{exists: true, rows: &rows}
+				} else if exists, ok := p.existing[name]; ok && (!b.appendOnly || t.Info.Partition == nil) {
+					b.targets[name] = assessmentTarget{exists: exists}
+				}
 			}
 		}
 	case *PGMySQLPreflight:
 		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
 		plans = p.tables
+		// An index or other dependent object can block its owning table even
+		// when the diagnostic is attached to the object in the preview.
+		for _, t := range plans {
+			name := t.Info.TableName
+			if err := p.blockedDependency(tableRef(name), map[ObjectRef]bool{}); err != nil && !b.blocked(name) {
+				b.add("table", name, "blocked", err.Error(), "请先处理该表的关联对象或依赖问题")
+			}
+		}
 		if p.RowsChecked > 0 {
 			b.Notes = append(b.Notes, fmt.Sprintf("数值映射预检累计检查 %d 行次。", p.RowsChecked))
 		}
@@ -350,21 +392,20 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 		}
 	case *CrossPreflight:
 		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		seen := make(map[string]bool)
 		for _, obj := range p.Objects {
 			if ctx.Err() != nil {
 				break
 			}
-			if obj.Object.Kind != "table" || b.blocked(obj.Object.Name) {
+			name := obj.Object.Name
+			if obj.Object.Kind != "table" || strings.HasPrefix(obj.Stage, "drop") || seen[name] || b.blocked(name) {
 				continue
 			}
-			name := obj.Object.Name
-			info, err := m.sourceTableDDLInfo(ctx, name)
-			if err != nil || info == nil {
-				b.put(AssessmentFinding{Kind: "type", Table: name, Name: name, Status: "unchecked", Reason: "未返回源列类型明细"})
-			} else {
-				for _, c := range info.Columns {
-					b.column(name, c.Name, m.targetColumn(name, c.Name), "源类型 "+c.DataType+"，已纳入交叉迁移计划")
-				}
+			seen[name] = true
+			if b.appendOnly && m.isCrossOracle() {
+				// Oracle validates the target table. SQL Server's column lookup
+				// alone cannot distinguish a table from a view.
+				b.targets[name] = assessmentTarget{exists: true}
 			}
 			m.assessExisting(ctx, &b, name, nil)
 		}
@@ -384,15 +425,8 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 		if b.blocked(name) {
 			continue
 		}
-		progress("汇总表与类型映射", i+1, len(plans))
+		progress("汇总表结构与目标状态", i+1, len(plans))
 		b.put(AssessmentFinding{Kind: "table", Name: name, Target: m.objName(name), Status: "passed", Reason: "通过专用迁移计划检查"})
-		for _, c := range t.Info.Columns {
-			typ := c.FormattedType
-			if typ == "" {
-				typ = c.DataType
-			}
-			b.column(name, c.Name, m.targetColumn(name, c.Name), "源类型 "+typ+"，已纳入专用计划")
-		}
 		m.assessExisting(ctx, &b, name, nil)
 		m.assessValues(ctx, &b, &t.Info)
 	}

@@ -69,6 +69,7 @@ type PGMySQLPreflight struct {
 	objectOnly         bool
 	targetDependencies []target.MySQLForeignKey
 	targetSnapshot     []target.MySQLForeignKey
+	triggersVisible    bool
 }
 type pgSnapshotReader interface {
 	ReadPGSnapshot(context.Context) (*source.PGSnapshot, error)

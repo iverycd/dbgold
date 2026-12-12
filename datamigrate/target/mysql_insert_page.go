@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"dbgold/datamigrate/source"
 )
 
 // Use one physical connection for the settings, transaction and cleanup.
@@ -21,9 +23,14 @@ func (w *MySQLWriter) mysqlInsertSession(ctx context.Context, native bool) (*sql
 	var foreignKeys, uniqueKeys int
 	query := "SELECT @@SESSION.sql_mode,@@SESSION.max_allowed_packet"
 	fields := []any{&original, &packet}
+	utc := native || source.IsPGFamily(w.srcType)
+	if utc {
+		query += ",@@SESSION.time_zone"
+		fields = append(fields, &zone)
+	}
 	if native {
-		query += ",@@SESSION.time_zone,@@SESSION.foreign_key_checks,@@SESSION.unique_checks"
-		fields = append(fields, &zone, &foreignKeys, &uniqueKeys)
+		query += ",@@SESSION.foreign_key_checks,@@SESSION.unique_checks"
+		fields = append(fields, &foreignKeys, &uniqueKeys)
 	}
 	if err = conn.QueryRowContext(ctx, query).Scan(fields...); err != nil {
 		conn.Close()
@@ -49,7 +56,13 @@ func (w *MySQLWriter) mysqlInsertSession(ctx context.Context, native bool) (*sql
 		}
 		mode = strings.Join(kept, ",")
 	}
-	for _, required := range []string{"STRICT_ALL_TABLES", "NO_AUTO_VALUE_ON_ZERO", "NO_BACKSLASH_ESCAPES"} {
+	// Even if the target defaults to a permissive mode, a multi-row INSERT
+	// must reject invalid values. Preserve the source-specific escape policy.
+	requiredModes := []string{"STRICT_ALL_TABLES", "NO_AUTO_VALUE_ON_ZERO"}
+	if w.srcType != "oracle" && w.srcType != "dameng" {
+		requiredModes = append(requiredModes, "NO_BACKSLASH_ESCAPES")
+	}
+	for _, required := range requiredModes {
 		if !strings.Contains(","+strings.ToUpper(mode)+",", ","+required+",") {
 			if mode != "" {
 				mode += ","
@@ -57,16 +70,21 @@ func (w *MySQLWriter) mysqlInsertSession(ctx context.Context, native bool) (*sql
 			mode += required
 		}
 	}
-	if mode == original && (!native || zone == "+00:00" && foreignKeys == 1 && uniqueKeys == 1) {
+	if mode == original && (!utc || zone == "+00:00") && (!native || foreignKeys == 1 && uniqueKeys == 1) {
 		return conn, packet, func() { conn.Close() }, nil
 	}
 	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
 	settings := "SET SESSION sql_mode=?"
 	apply, revert := []any{mode}, []any{original}
+	if utc {
+		settings += ", SESSION time_zone=?"
+		apply = append(apply, "+00:00")
+		revert = append(revert, zone)
+	}
 	if native {
-		settings += ", SESSION time_zone=?, SESSION foreign_key_checks=?, SESSION unique_checks=?"
-		apply = append(apply, "+00:00", 1, 1)
-		revert = append(revert, zone, foreignKeys, uniqueKeys)
+		settings += ", SESSION foreign_key_checks=?, SESSION unique_checks=?"
+		apply = append(apply, 1, 1)
+		revert = append(revert, foreignKeys, uniqueKeys)
 	}
 	if _, err = conn.ExecContext(ctx, settings, apply...); err != nil {
 		discard()
@@ -173,6 +191,9 @@ func (w *MySQLWriter) insertMySQLPage(ctx context.Context, conn *sql.Conn, packe
 				rowSize += int64(len(x))
 			case []byte:
 				rowSize += int64(len(x))
+			case time.Time:
+				// go-sql-driver/mysql encodes time.Time as a text value.
+				rowSize += int64(len("2006-01-02 15:04:05.999999999"))
 			}
 		}
 		// A single large row is sent on its own, allowing the driver to

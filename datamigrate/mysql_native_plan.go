@@ -3,7 +3,6 @@ package datamigrate
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -179,36 +178,45 @@ func (m *Migrator) planNativeMySQL(ctx context.Context, progress func(PartitionC
 		n.tables[name] = &nativeMySQLTable{PartitionTableResult: e, Target: e.TargetTable}
 		byTarget[key(name)]++
 	}
-	for i, name := range n.order {
+	// Unscoped preflights share catalog reads within a bounded batch. Other
+	// modes keep the original per-table read order and visibility checks.
+	bulk := m.isMySQLFullLoad()
+	size := 1
+	if bulk {
+		size = partitionBatchSize
+	}
+	checked := 0
+	for names := range slices.Chunk(n.order, size) {
 		if err = ctx.Err(); err != nil {
 			return fatal(err)
 		}
-		if i%25 == 0 {
-			tick("source", i, len(n.order))
+		if checked%25 == 0 {
+			tick("source", checked, len(n.order))
 		}
-		t := n.tables[name]
-		if byTarget[key(name)] != 1 {
-			m.blockPartitionTable(t.PartitionTableResult, fmt.Errorf("映射到目标表 %s 的源名称冲突", t.Target))
-			continue
-		}
-		if err = m.planNativeTable(ctx, t); err != nil {
-			if isMigrationTaskError(err) {
-				return fatal(err)
+		for _, name := range names {
+			t := n.tables[name]
+			if byTarget[key(name)] != 1 {
+				m.blockPartitionTable(t.PartitionTableResult, fmt.Errorf("映射到目标表 %s 的源名称冲突", t.Target))
+			} else if n.to.fold == 1 && t.Target != strings.ToLower(t.Target) {
+				m.blockPartitionTable(t.PartitionTableResult, fmt.Errorf("目标 lower_case_table_names=1 无法保留表名 %s，请确认后启用名称转小写", t.Target))
 			}
-			m.blockPartitionTable(t.PartitionTableResult, err)
 		}
+		batch := nativePlanBatch{m, names, bulk}
+		if err = batch.plan(ctx); err != nil {
+			return fatal(err)
+		}
+		checked += len(names)
 	}
 	tick("source", len(n.order), len(n.order))
 	tick("target", 0, len(n.order))
-	m.checkNativeDependencies(ctx)
+	if err = m.checkNativeDependencies(ctx, bulk); err != nil {
+		return fatal(err)
+	}
 	m.propagateNativeDependencies()
-	for _, name := range n.order {
-		t := n.tables[name]
-		if t.Status == "blocked" {
-			continue
-		}
-		if err = m.nativeObjectsForTable(ctx, t); err != nil {
-			m.blockPartitionTable(t.PartitionTableResult, err)
+	for names := range slices.Chunk(n.order, size) {
+		batch := nativePlanBatch{m, names, bulk}
+		if err = batch.objects(ctx); err != nil {
+			return fatal(err)
 		}
 	}
 	m.propagateNativeDependencies()
@@ -225,49 +233,11 @@ func nativeTableMetadata(ctx context.Context, db *sql.DB, schema, table string) 
 	return
 }
 
-func (m *Migrator) planNativeTable(ctx context.Context, t *nativeMySQLTable) error {
-	n := m.mysqlNative
-	name := t.SourceTable
+func (m *Migrator) planNativeDefinition(ctx context.Context, t *nativeMySQLTable, collation string) error {
+	n, name := m.mysqlNative, t.SourceTable
 	build := !m.cfg.objectMode() && m.cfg.Content != "data_only"
 	data := !m.cfg.objectMode() && m.cfg.Content != "schema_only"
-	if n.to.fold == 1 && t.Target != strings.ToLower(t.Target) {
-		return fmt.Errorf("目标 lower_case_table_names=1 无法保留表名 %s，请确认后启用名称转小写", t.Target)
-	}
-	kind, _, _, err := nativeTableMetadata(ctx, n.dst, n.to.schema, t.Target)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	exists := err == nil
-	if exists && kind != "BASE TABLE" {
-		return fmt.Errorf("目标同名对象不是普通表，已保留 %s", t.Target)
-	}
-	if build && exists && !m.cfg.OverwriteExisting {
-		return fmt.Errorf("目标同名表 %s 已存在，未启用覆盖重建，已保留原表", t.Target)
-	}
-	if !build && !exists {
-		return fmt.Errorf("目标表 %s 不存在，请先建表", t.Target)
-	}
-	if !build && data {
-		if err = n.to.triggerAccess(ctx, n.dst, t.Target); err != nil {
-			return fmt.Errorf("无法核对目标触发器: %w", err)
-		}
-		if err = m.writer.(*target.MySQLWriter).CheckMySQLLoad(ctx, t.Target); err != nil {
-			return err
-		}
-	}
-	kind, engine, collation, err := nativeTableMetadata(ctx, n.src, n.from.schema, name)
-	if err != nil {
-		return fmt.Errorf("读取源表 %s: %w", name, err)
-	}
-	if kind != "BASE TABLE" {
-		return fmt.Errorf("%s 不是源表", name)
-	}
-	if data && !strings.EqualFold(engine, "InnoDB") {
-		return fmt.Errorf("源表存储引擎 %s 不支持按批回滚，仅可迁移表结构", engine)
-	}
-	if t.sourceDefinition, err = nativeShowCreate(ctx, n.src, n.from.schema, name); err != nil {
-		return err
-	}
+	var err error
 	dstVersion := n.to.version
 	if !build && data {
 		dstVersion = n.from.version
@@ -295,12 +265,13 @@ func (m *Migrator) planNativeTable(ctx context.Context, t *nativeMySQLTable) err
 		if err = n.checkNativeCapabilities(ctx, t.ddl); err != nil {
 			return err
 		}
-		if exists {
-			if t.oldDDL, err = nativeShowCreate(ctx, n.dst, n.to.schema, t.Target); err != nil {
-				return err
-			}
-		}
 	}
+	return nil
+}
+
+func (m *Migrator) planNativeColumns(ctx context.Context, t *nativeMySQLTable, info *source.TableDDLInfo) error {
+	name := t.SourceTable
+	var err error
 	if t.ddl.Partitioned {
 		t.Source, err = m.reader.(*source.MySQLReader).PartitionMetadata(ctx, name)
 		if err != nil {
@@ -325,37 +296,20 @@ func (m *Migrator) planNativeTable(ctx context.Context, t *nativeMySQLTable) err
 			t.AppendBaseline += v
 		}
 	}
-	info, err := m.sourceTableDDLInfo(ctx, name)
-	if err != nil {
-		return err
+	if info == nil || info.TableName != name || len(info.Columns) != len(t.ddl.Columns) {
+		info, err = m.sourceTableDDLInfo(ctx, name)
+		if err != nil {
+			return err
+		}
 	}
 	if info == nil || len(info.Columns) != len(t.ddl.Columns) {
 		return fmt.Errorf("源列与 SHOW CREATE TABLE 不一致")
 	}
 	t.Columns = info.Columns
-	if data {
+	if !m.cfg.objectMode() && m.cfg.Content != "schema_only" {
 		t.ReadStrategy = m.cfg.MySQLReadStrategy
 		if t.ReadStrategy == "" || t.Source != nil || !slices.ContainsFunc(t.ddl.Indexes, func(i nativeMySQLIndex) bool { return i.Primary }) {
 			t.ReadStrategy = "stream"
-		}
-	}
-	if m.cfg.Content == "data_only" && !m.cfg.objectMode() {
-		if err = m.checkNativeAppend(ctx, t); err != nil {
-			return err
-		}
-		if t.Source == nil {
-			if t.AppendBaseline, err = m.writer.CountRows(ctx, t.Target); err != nil {
-				t.baselineCountFailed = true
-				return err
-			}
-		}
-	}
-	for _, fk := range t.ddl.ForeignKeys {
-		n.foreignKeys = append(n.foreignKeys, source.FKInfo{TableName: name, RefTable: fk.RefTable})
-	}
-	if m.nativeTriggersRequested() {
-		if err = m.prepareNativeTriggers(ctx, t); err != nil {
-			return err
 		}
 	}
 	return nil

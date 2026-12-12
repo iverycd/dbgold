@@ -69,6 +69,19 @@ func pgCategory(r *MigrationReport, kind string) *CategoryReport {
 		return &r.Data
 	}
 }
+
+// Exclude indexes that have their own post-copy DDL when counting or
+// reconciling indexes embedded in CREATE TABLE.
+func (p *PGMySQLPreflight) deferredIndexes() map[ObjectRef]bool {
+	indexes := make(map[ObjectRef]bool)
+	for _, obj := range p.Objects {
+		if obj.Stage == "index" {
+			indexes[obj.Object] = true
+		}
+	}
+	return indexes
+}
+
 func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 	report = newMigrationReport()
 	if m.partitionState == nil {
@@ -270,19 +283,15 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "data_only" {
 		// Indexes embedded into CREATE TABLE and inline comments are real migrated
 		// objects too; they must appear in the totals without duplicate execution.
+		deferredIndexes := plan.deferredIndexes()
 		for _, t := range plan.tables {
 			if plan.objectBlocked(tableRef(t.Info.TableName)) {
 				continue
 			}
 			for _, idx := range t.Indexes {
-				inline := true
-				for _, o := range plan.Objects {
-					if o.Stage == "index" && o.Object == idxRef(idx) {
-						inline = false
-					}
-				}
-				if inline {
-					c := pgCategory(&report, idxRef(idx).Kind)
+				ref := idxRef(idx)
+				if !deferredIndexes[ref] {
+					c := pgCategory(&report, ref.Kind)
 					c.Total++
 					c.Success++
 				}
@@ -300,66 +309,8 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
-		planCopyMetrics(ctx, plan.tables, func(t source.PGTable) bool {
-			return !plan.objectBlocked(tableRef(t.Info.TableName))
-		})
-		for _, t := range plan.tables {
-			if plan.objectBlocked(tableRef(t.Info.TableName)) {
-				continue
-			}
-			if err := ctx.Err(); err != nil {
-				report.Data.Failed++
-				report.Data.Items = append(report.Data.Items, ObjectResult{Name: t.Info.TableName, Error: err.Error()})
-				return report
-			}
-			report.Data.Total++
-			copied := int64(0)
-			batch := 1
-			autoMax[t.Info.TableName] = map[string]int64{}
-			finish := metrics.table(t.Info.TableName)
-			err := m.eachPGPage(ctx, t, nil, func(cols []string, rows [][]any) error {
-				if err := checkPGCopyPacket(t, rows, plan.Target.MaxAllowedPacket); err != nil {
-					return err
-				}
-				types := make([]string, len(t.Info.Columns))
-				for i, c := range t.Info.Columns {
-					types[i] = c.DataType
-				}
-				if e := m.writer.CopyData(ctx, m.objName(t.Info.TableName), mapNames(cols, m.objName), types, rows); e != nil {
-					// MySQL does not name a column for every conversion error.
-					// A single-column insert still has an unambiguous source column.
-					if len(cols) == 1 {
-						return fmt.Errorf("%s.%s: %w", t.Info.TableName, cols[0], e)
-					}
-					return e
-				}
-				metrics.committed(rows)
-				copied += int64(len(rows))
-				copiedCounts[t.Info.TableName] = copied
-				for _, row := range rows {
-					for i, c := range t.Info.Columns {
-						if c.Extra == "auto_increment" {
-							if n, ok := row[i].(int64); ok && n > autoMax[t.Info.TableName][c.Name] {
-								autoMax[t.Info.TableName][c.Name] = n
-							}
-						}
-					}
-				}
-				m.log.Dataf("%s 已复制 %d 行", t.Info.TableName, copied)
-				batch++
-				return nil
-			})
-			finish()
-			if err != nil {
-				err = fmt.Errorf("表 %s，第 %d 批失败，已提交 %d 行：%w", t.Info.TableName, batch, copied, err)
-				report.addDataFailure(t.Info.TableName, m.objName(t.Info.TableName), copyIssueKind(err), err)
-				report.Data.Failed++
-				report.Data.Items = append(report.Data.Items, objectResultForError(t.Info.TableName, "", err))
-				m.log.Errorf("数据迁移失败 [%s]: %v", t.Info.TableName, err)
-				return report
-			}
-			report.Data.Success++
-			m.markDataValidationCopied(t.Info.TableName)
+		if !m.copyPGMySQLTables(ctx, plan, &report, copiedCounts, autoMax) {
+			return report
 		}
 	}
 	metrics.SetStage("objects")
@@ -402,42 +353,8 @@ func (m *Migrator) runPGMySQL(ctx context.Context) (report MigrationReport) {
 	}
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
 		metrics.SetStage("validation")
-		for _, t := range plan.tables {
-			if plan.objectBlocked(tableRef(t.Info.TableName)) {
-				continue
-			}
-			table := t.Info.TableName
-			copied := copiedCounts[table]
-			rc := TableRowCount{Table: m.objName(table)}
-			var readErr error
-			var detail string
-			if check := m.partitionCheckForTable(ctx, table); check != nil {
-				rc, readErr, detail = check.count, check.readErr, check.mismatch
-			} else {
-				src, srcErr := m.reader.CountRows(ctx, table)
-				if m.stopMigrationTask(ctx, srcErr) {
-					report.addDataIssue(table, rc.Table, rowCountError, countReadError(srcErr, nil).Error())
-					return report
-				}
-				dst, dstErr := m.writer.CountRows(ctx, rc.Table)
-				readErr = countReadError(srcErr, dstErr)
-				rc.Src, rc.Dst, rc.Match = src, dst, readErr == nil && src == dst
-			}
-			if m.stopMigrationTask(ctx, readErr) {
-				report.addDataIssue(table, rc.Table, rowCountError, readErr.Error())
-				return report
-			}
-			rc.Match = rc.Match && rc.Src == copied
-			if !rc.Match {
-				if detail == "" {
-					detail = fmt.Sprintf("行数校验失败：源=%d 目标本次行数=%d 已提交=%d 读取错误=%v", rc.Src, rc.Dst, copied, readErr)
-				}
-				report.Data.Success--
-				report.Data.Failed++
-				report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Error: detail})
-				m.log.Errorf("行数校验失败 [%s]: %s", table, detail)
-			}
-			report.addRowCount(table, rc.Table, rc, readErr, detail)
+		if !m.validatePGMySQLTables(ctx, plan, &report, copiedCounts) {
+			return report
 		}
 	}
 	if dependencyTarget != nil {
@@ -455,9 +372,13 @@ func checkPGCopyPacket(t source.PGTable, rows [][]any, maxPacket int) error {
 	for _, row := range rows {
 		n := 1024 + len(row)*16
 		for _, v := range row {
-			if b, ok := v.([]byte); ok {
-				n += len(b)
-			} else if v != nil {
+			switch value := v.(type) {
+			case nil:
+			case []byte:
+				n += len(value)
+			case string:
+				n += len(value)
+			default:
 				n += len(fmt.Sprint(v))
 			}
 		}

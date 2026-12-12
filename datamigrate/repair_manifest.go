@@ -1338,37 +1338,35 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 		// PG → MySQL may embed keys and comments into CREATE TABLE. Preserve
 		// their success without offering a duplicate ALTER on a later continuation.
 		if !m.cfg.objectMode() && m.cfg.Content != "data_only" && len(m.cfg.ViewNames) == 0 {
+			created := make(map[string]bool)
+			pending := make(map[string][]int)
+			for i := range r.objects {
+				o := &r.objects[i]
+				if o.Kind == "table" && o.Status == "succeeded" {
+					created[o.Table] = true
+				}
+				if o.Status == "pending" && (o.Kind == "comment" || o.Index != nil) {
+					pending[o.Table] = append(pending[o.Table], i)
+				}
+			}
+			deferred := report.Preflight.deferredIndexes()
 			for _, t := range report.Preflight.tables {
 				table := m.objName(t.Info.TableName)
-				created := false
-				for _, o := range r.objects {
-					created = created || o.Kind == "table" && o.Table == table && o.Status == "succeeded"
-				}
-				if !created {
+				if !created[table] || len(pending[table]) == 0 {
 					continue
 				}
-				for i := range r.objects {
+				inline := make(map[string]bool, len(t.Indexes))
+				for _, idx := range t.Indexes {
+					inline[m.objName(idx.IndexName)] = !deferred[idxRef(idx)]
+				}
+				for _, i := range pending[table] {
 					o := &r.objects[i]
-					if o.Table != table || o.Status != "pending" {
+					if o.Kind != "comment" && !inline[o.Index.IndexName] {
 						continue
 					}
-					inline := o.Kind == "comment"
-					for _, idx := range t.Indexes {
-						if o.Index == nil || o.Index.IndexName != m.objName(idx.IndexName) {
-							continue
-						}
-						inline = true
-						for _, planned := range report.Preflight.Objects {
-							if planned.Stage == "index" && planned.Object == idxRef(idx) {
-								inline = false
-							}
-						}
-					}
-					if inline {
-						o.Status, o.RequiresReview = "succeeded", false
-						for j := range o.Units {
-							o.Units[j].Status, o.Units[j].Selected = "succeeded", false
-						}
+					o.Status, o.RequiresReview = "succeeded", false
+					for j := range o.Units {
+						o.Units[j].Status, o.Units[j].Selected = "succeeded", false
 					}
 				}
 			}

@@ -110,13 +110,24 @@ func streamPGMySQLPartitionRows(ctx context.Context, r source.PartitionReader, t
 	return r.StreamPartitionRows(ctx, table, limit, consume)
 }
 
-func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *sql.DB, fn func([]string, [][]any) error) error {
+type pgMySQLStreamer interface {
+	StreamPGMySQLRows(context.Context, string, []string, int, []source.ColumnInfo, func([]string, []string, [][]any) error) error
+}
+
+func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *sql.DB, allowStream bool, fn func([]string, [][]any) error) error {
 	limit := m.cfg.PageSize
 	if limit <= 0 {
 		limit = 2000
 	}
 	if limit > 20000 {
 		limit = 20000
+	}
+	consume := func(cols, _ []string, rows [][]any) error {
+		converted, err := convertPGPage(t, cols, rows)
+		if err != nil {
+			return err
+		}
+		return fn(cols, converted)
 	}
 	if s := m.partitionState; targetDB == nil && s != nil {
 		if p := s.tables[t.Info.TableName]; p != nil && p.Plan != nil {
@@ -137,18 +148,21 @@ func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *s
 			if err != nil {
 				return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", err)}
 			}
-			consume := func(cols, _ []string, rows [][]any) error {
-				converted, err := convertPGPage(t, cols, rows)
-				if err != nil {
+			if m.isMySQLFullLoad() && m.cfg.Content == "data_only" {
+				if err := m.recheckPartitionBaseline(ctx, p); err != nil {
 					return err
 				}
-				return fn(cols, converted)
 			}
 			err = streamPGMySQLPartitionRows(ctx, m.reader.(source.PartitionReader), t.Info.TableName, limit, t.Info.Columns, consume)
 			if err == nil {
 				p.dataExecuted = true
 			}
 			return err
+		}
+	}
+	if targetDB == nil && allowStream {
+		if reader, ok := m.reader.(pgMySQLStreamer); ok {
+			return reader.StreamPGMySQLRows(ctx, t.Info.TableName, pgPrimary(t), limit, t.Info.Columns, consume)
 		}
 	}
 	for offset := int64(0); ; offset += int64(limit) {
@@ -201,11 +215,7 @@ func (m *Migrator) eachPGPage(ctx context.Context, t source.PGTable, targetDB *s
 		if len(rows) == 0 {
 			return nil
 		}
-		converted, e := convertPGPage(t, cols, rows)
-		if e != nil {
-			return e
-		}
-		if e = fn(cols, converted); e != nil {
+		if e := consume(cols, nil, rows); e != nil {
 			return e
 		}
 		if len(rows) < limit {

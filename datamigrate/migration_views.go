@@ -400,9 +400,13 @@ func (m *Migrator) migrateIndependentViews(ctx context.Context, views []source.V
 }
 
 func (m *Migrator) preflightMigrationNames(tables []string) {
+	m.preflightTableNames(tables, m.objName)
+}
+
+func (m *Migrator) preflightTableNames(tables []string, targetName func(string) string) {
 	names := map[string]string{}
 	for _, table := range tables {
-		name := m.objName(table)
+		name := targetName(table)
 		key := m.migrationTargetNameKey(name)
 		if previous, exists := names[key]; exists && previous != table {
 			err := fmt.Errorf("目标表名冲突: %q 与 %q 均映射为 %q", previous, table, name)

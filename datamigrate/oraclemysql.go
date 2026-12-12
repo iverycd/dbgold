@@ -640,6 +640,7 @@ func (m *Migrator) runOracleMySQL(ctx context.Context) (report MigrationReport) 
 	validationTables := slices.DeleteFunc(slices.Clone(activeTables), func(table string) bool {
 		return !ready[m.oracleMySQLTargetKey(m.objName(table))]
 	})
+	ctx = m.prepareMySQLFullCopies(ctx, validationTables, nil)
 	m.freezeDataValidation(ctx, validationTables)
 	m.logPreparationComplete(ctx)
 	m.planSchemaMetrics(ctx, len(validationTables))
@@ -754,55 +755,72 @@ func (m *Migrator) copyOracleMySQLTables(ctx context.Context, tables []string, r
 	}
 	wg.Wait()
 	MetricsFromContext(ctx).SetStage("validation")
-	for _, table := range tables {
+	checks := make([]*partitionRowCheck, len(tables))
+	if !m.isMySQLFullLoad() {
+		parallel = 1
+	}
+	taskErr := runMySQLTableWorkers(ctx, parallel, len(tables), func(work context.Context, i int) error {
+		table := tables[i]
+		if !s.postEligible[table] || failed[table] != nil {
+			return nil
+		}
+		check := m.partitionCheckForTable(work, table)
+		if check == nil {
+			name := m.objName(table)
+			src, se := m.reader.CountRows(work, table)
+			var dst int64
+			var de error
+			if !isMigrationTaskError(se) {
+				dst, de = m.writer.CountRows(work, name)
+			}
+			check = &partitionRowCheck{count: TableRowCount{Table: name, Src: src, Dst: dst, Match: se == nil && de == nil && src == dst}, readErr: countReadError(se, de)}
+			if state := m.mysqlFullCopies[table]; state != nil && check.readErr == nil {
+				check.mismatch = state.check(&check.count)
+			}
+			if !check.count.Match && check.mismatch == "" {
+				check.mismatch = fmt.Sprintf("行数校验失败，源=%d 目标=%d；源错误=%v 目标错误=%v", src, dst, se, de)
+			}
+		}
+		checks[i] = check
+		if isMigrationTaskError(check.readErr) {
+			return check.readErr
+		}
+		return nil
+	})
+	for i, table := range tables {
 		if !s.postEligible[table] {
 			continue
 		}
 		if err := failed[table]; err != nil {
 			s.postEligible[table] = false
 			report.Data.Failed++
-			report.Data.Items = append(report.Data.Items, (ObjectResult{Name: table, Stage: "execute", Error: err.Error()}).withDriverError(err))
+			item := (ObjectResult{Name: table, Stage: "execute", Error: err.Error()}).withDriverError(err)
+			if state := m.mysqlFullCopies[table]; state != nil {
+				item.CommittedRows, item.FailedPage = state.committed, state.failedBatch
+			}
+			report.Data.Items = append(report.Data.Items, item)
 			report.addDataFailure(table, m.objName(table), copyIssueKind(err), err)
 			continue
 		}
-		report.Data.Success++
-		m.markDataValidationCopied(table)
-		if check := m.partitionCheckForTable(ctx, table); check != nil {
-			report.addRowCount(table, check.count.Table, check.count, check.readErr, check.mismatch)
-			if m.stopMigrationTask(ctx, check.readErr) {
-				return
-			}
-			if !check.count.Match {
-				s.postEligible[table] = false
-				report.Data.Success--
-				report.Data.Failed++
-				detail := check.mismatch
-				if check.readErr != nil {
-					detail = check.readErr.Error()
-				}
-				report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "validation", Error: detail})
-			}
+		check := checks[i]
+		if check == nil {
 			continue
 		}
-		src, se := m.reader.CountRows(ctx, table)
-		if m.stopMigrationTask(ctx, se) {
-			report.addDataIssue(table, m.objName(table), rowCountError, countReadError(se, nil).Error())
-			return
+		m.markDataValidationCopied(table)
+		report.addRowCount(table, check.count.Table, check.count, check.readErr, check.mismatch)
+		if check.count.Match {
+			report.Data.Success++
+			continue
 		}
-		dst, de := m.writer.CountRows(ctx, m.objName(table))
-		if m.stopMigrationTask(ctx, de) {
-			report.addDataIssue(table, m.objName(table), rowCountError, countReadError(se, de).Error())
-			return
+		s.postEligible[table] = false
+		report.Data.Failed++
+		detail := check.mismatch
+		if check.readErr != nil {
+			detail = check.readErr.Error()
 		}
-		rc := TableRowCount{Table: m.objName(table), Src: src, Dst: dst, Match: se == nil && de == nil && src == dst}
-		report.addRowCount(table, m.objName(table), rc, countReadError(se, de), "")
-		if !rc.Match {
-			s.postEligible[table] = false
-			report.Data.Success--
-			report.Data.Failed++
-			report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "validation", Error: fmt.Sprintf("行数校验失败，源=%d 目标=%d；源错误=%v 目标错误=%v", src, dst, se, de)})
-		}
+		report.Data.Items = append(report.Data.Items, ObjectResult{Name: table, Stage: "validation", Error: detail})
 	}
+	m.stopMigrationTask(ctx, taskErr)
 }
 
 func oracleMySQLDependencyID(fk target.MySQLForeignKey) string {

@@ -2,14 +2,33 @@ package target
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
 )
+
+type mysqlCommentCacheKey struct{}
+
+// The source readers group column comments by table. Keep a single table's
+// parsed SHOW CREATE only for this pass over newly created targets.
+type mysqlCommentCache struct {
+	mu         sync.Mutex
+	db         *sql.DB
+	qualified  string
+	definition *mysqlCommentDefinition
+}
+
+// WithMySQLCommentCache scopes definition reuse to full-load comment creation.
+// Repairs and standalone previews must always read the current definition.
+func WithMySQLCommentCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mysqlCommentCacheKey{}, &mysqlCommentCache{})
+}
 
 // UsesPreparedMySQLComments identifies sources whose comments are applied
 // separately using the current MySQL column definition.
@@ -60,7 +79,16 @@ func (w *MySQLWriter) PrepareComment(ctx context.Context, cm source.CommentInfo)
 			return nil, fmt.Errorf("目标 MySQL 注释必须是有效的 UTF-8 文本且不能包含 NUL")
 		}
 	}
-	return GenerateRepairComment(ctx, w, LimitMySQLComment(w.srcType, cm))
+	cm = LimitMySQLComment(w.srcType, cm)
+	if cache, ok := ctx.Value(mysqlCommentCacheKey{}).(*mysqlCommentCache); ok && w.srcType != "mysql" && UsesPreparedMySQLComments(w.srcType) {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return generateRepairComment(ctx, w, cm, cache)
+	}
+	return GenerateRepairComment(ctx, w, cm)
 }
 
 // ExecuteCommentStatements executes the prepared definition using the string

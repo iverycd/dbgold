@@ -498,6 +498,8 @@ func (m *Migrator) inspectPGOraclePlan(ctx context.Context, p *PGOraclePreflight
 						return e
 					}
 					p.add(ref, e)
+				} else if m.assessment != nil {
+					m.assessment.targets[ref.Name] = assessmentTarget{exists: true}
 				}
 			} else {
 				exists, e := w.PGOracleRelationExists(ctx, m.objName(ref.Name))

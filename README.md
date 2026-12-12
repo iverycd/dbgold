@@ -2,6 +2,8 @@
 
 第一次使用？请阅读 [DBGold：项目介绍与快速上手](docs/getting-started.md)，从 Windows、Linux 或 macOS 解压启动开始，按图完成 MySQL 到 PostgreSQL 内核系列或达梦的迁移。
 
+目标库为 MySQL 时，可查看[全库迁移优化和基准结果](docs/mysql-full-load.md)，了解批量写入、并发参数和校验范围。
+
 同为 MySQL 时，请查看 [MySQL → MySQL 迁移](docs/mysql-mysql.md)，了解目标保护、批量复制、校验和补迁。
 
 迁移前可做兼容性评估，运行中可查看实时监控，完成后可独立比对两端数据。操作和统计口径见[数据比对、兼容性评估和实时监控](docs/analysis-monitoring.md)。

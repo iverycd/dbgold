@@ -88,6 +88,8 @@ func TestAssessmentExcelIncludesAllAndRiskOnly(t *testing.T) {
 			{Kind: "column", Name: "id", Status: "passed", Reason: "已映射"},
 			{Kind: "table", Name: "=1+1", Status: "blocked", Reason: "目标表不存在", Suggestion: "核对名称"},
 			{Kind: "permission", Name: "写入权限", Status: "unchecked", Reason: "未试写"},
+			{Kind: "existing", Name: "同名目标表", Status: "warning", Reason: "目标库存在 1 张同名表"},
+			{Kind: "table", Name: "Orders", Table: "Orders", Target: "ORDERS", Status: "passed", Reason: "已核对表结构，存在同名目标表"},
 		},
 		Notes: []string{"未执行目标 DDL"},
 	}
@@ -103,12 +105,15 @@ func TestAssessmentExcelIncludesAllAndRiskOnly(t *testing.T) {
 	defer xlsx.Close()
 	all, err := xlsx.GetRows("全部检查")
 	require.NoError(t, err)
-	require.Len(t, all, 4)
+	require.Len(t, all, 6)
+	require.Equal(t, "ORDERS", all[5][5])
+	require.Equal(t, "已核对表结构，存在同名目标表", all[5][7])
 	risks, err := xlsx.GetRows("风险清单")
 	require.NoError(t, err)
-	require.Len(t, risks, 3)
+	require.Len(t, risks, 4)
 	require.Equal(t, "=1+1", risks[1][2])
 	require.Equal(t, "未检查", risks[2][6])
+	require.Equal(t, "目标库存在 1 张同名表", risks[3][7])
 	formula, err := xlsx.GetCellFormula("风险清单", "C2")
 	require.NoError(t, err)
 	require.Empty(t, formula)

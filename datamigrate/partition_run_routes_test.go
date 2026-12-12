@@ -153,9 +153,22 @@ func expectPGPartitionExistingTarget(mock sqlmock.Sqlmock, ordinary bool) {
 }
 
 func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
-	for _, scenario := range []string{"both", "schema_only", "append", "count_mismatch", "count_error", "target_drift", "copy_error", "missing_baseline", "ordinary_nonempty"} {
+	for _, scenario := range []string{"both", "schema_only", "append", "append_exclude", "baseline_drift", "count_mismatch", "count_error", "target_drift", "copy_error", "missing_baseline", "ordinary_nonempty"} {
 		t.Run(scenario, func(t *testing.T) {
 			m, r, w, mock := newPGPartitionRoute(t)
+			if scenario == "append_exclude" {
+				m.cfg.Mode, m.cfg.Filter = "exclude", "Other"
+			}
+			if scenario == "baseline_drift" {
+				original := w.actual
+				w.actual = func(table string) *source.PartitionSpec {
+					if w.leafCountCalls == 1 {
+						// Move a row between leaves after preflight. The total is unchanged.
+						w.counts[table] = map[string]int64{"Dst.Low": 3, "Dst.High": 4}
+					}
+					return original(table)
+				}
+			}
 			if scenario == "both" || scenario == "schema_only" {
 				m.cfg.Content = scenario
 				w.counts["Root"] = map[string]int64{"Dst.Low": 0, "Dst.High": 0}
@@ -212,10 +225,11 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 			report := m.Run(context.Background())
 			require.Zero(t, r.pageReads["Root"])
 			require.Zero(t, w.tableCountCalls)
-			if scenario == "append" || scenario == "both" || scenario == "schema_only" {
+			appending := scenario == "append" || scenario == "append_exclude"
+			if appending || scenario == "both" || scenario == "schema_only" {
 				require.False(t, report.HasFailures(), "preflight=%+v tables=%+v data=%+v", report.Preflight, report.Tables, report.Data)
 				require.Equal(t, "succeeded", report.PartitionMigration.Tables[0].Status)
-				if scenario != "append" {
+				if !appending {
 					plan := report.PartitionMigration.Tables[0].Plan
 					require.NotNil(t, plan)
 					require.NotContains(t, dialect.JoinSQL(plan.Statements), "DROP TABLE")
@@ -230,8 +244,12 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 				require.Equal(t, 1, report.Data.Success)
 				require.Len(t, report.RowCounts, 1)
 				require.Equal(t, int64(2), report.RowCounts[0].Dst)
-				if scenario == "append" {
-					require.Equal(t, 2, w.leafCountCalls, "pre-copy baseline and one post-copy count")
+				if appending {
+					if scenario == "append" {
+						require.Equal(t, 3, w.leafCountCalls, "preflight, before write and one post-copy count")
+					} else {
+						require.Equal(t, 2, w.leafCountCalls, "filtered jobs retain the existing baseline and post-copy count")
+					}
 					require.Equal(t, map[string]int64{"Dst.Low": 4, "Dst.High": 3}, report.PartitionMigration.Tables[0].Baseline)
 				} else {
 					require.Equal(t, 1, w.leafCountCalls)
@@ -243,7 +261,7 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 				require.Equal(t, 1, report.Data.Failed)
 				require.Len(t, report.RowCounts, 1)
 				require.False(t, report.RowCounts[0].Match)
-				require.Equal(t, 2, w.leafCountCalls)
+				require.Equal(t, 3, w.leafCountCalls)
 				if scenario == "count_mismatch" {
 					require.Equal(t, report.RowCounts[0].Src, report.RowCounts[0].Dst)
 					require.Contains(t, report.Data.Items[0].Error, "分区")
@@ -255,6 +273,11 @@ func TestPGMySQLPartitionAppendRunChecksBaselineAndTarget(t *testing.T) {
 				require.Empty(t, w.copied)
 			}
 			switch scenario {
+			case "baseline_drift":
+				require.Equal(t, 2, w.leafCountCalls)
+				require.Contains(t, report.Data.Items[0].Error, "追加前行数已变化")
+				require.Empty(t, report.RowCounts)
+				require.False(t, m.partitionState.tables["Root"].dataExecuted)
 			case "target_drift":
 				require.Contains(t, report.Data.Items[0].Error, "写入前分区核对失败")
 			case "copy_error":

@@ -5,6 +5,7 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 
 function load(source, context = {}) {
   const js = ts.transpileModule(source, { compilerOptions: {
@@ -28,11 +29,49 @@ test('assessment summary reports the full counts and filters by independent risk
   assert.deepEqual(helpers.filterFindings(items, '', '', '日期'), [items[2]])
   assert.deepEqual(helpers.filterFindings(items, 'blocked', 'column'), [])
 })
+
+test('target object filter covers same-name warnings and historical data findings', () => {
+  const findings = [
+    { kind: 'table', group: '表结构与类型', name: 'Orders', status: 'passed' },
+    { kind: 'existing', group: '数据风险', name: 'Orders', status: 'warning', reason: '目标存在同名表' },
+    { kind: 'existing', group: '数据风险', name: 'Items', status: 'warning', reason: '目标表已有数据' },
+    { kind: 'existing', group: '数据风险', name: 'Events', status: 'passed', reason: '目标表存在，当前为空' },
+  ]
+  assert.equal(helpers.assessmentKinds.existing, '目标对象状态')
+  assert.deepEqual(helpers.filterFindings(findings, 'warning', 'existing'), findings.slice(1, 3))
+  assert.deepEqual(helpers.filterFindings(findings, '', 'existing', '为空'), [findings[3]])
+  assert.equal(helpers.groupFindings(findings)[1][1].warning, 2)
+})
+
+test('printable assessment includes all table summaries, risks and historical columns across pages', async () => {
+  const { descriptor } = parse(readSource('views/AssessmentView.vue'))
+  const article = descriptor.template.content.match(/<article class="assessment-print">[\s\S]*?<\/article>/)[0]
+  const report = {
+    counts: { unchecked: 1 }, notes: [],
+    items: [
+      { kind: 'existing', name: '同名目标表', status: 'warning', reason: '目标库存在 13 张同名表' },
+      ...Array.from({ length: 13 }, (_, i) => ({ kind: 'table', name: 'Orders' + i, status: 'passed' })),
+      { kind: 'column', name: 'LegacyColumn', status: 'passed' },
+      { kind: 'permission', name: '写入权限', status: 'unchecked', reason: '未执行写入测试' },
+    ],
+  }
+  const html = await renderToString(Vue.createSSRApp({
+    render: Vue.compile(article),
+    setup: () => ({
+      job: { created_at: 0, config: {} }, report, pageItems: report.items.slice(0, 12),
+      scope: '', conclusion: '', endpoints: '', assessmentKinds: helpers.assessmentKinds,
+      state: item => helpers.assessmentStates.find(s => s.key === item.status),
+    }),
+  }))
+  assert.equal(html.match(/<tr>/g).length, report.items.length + 1)
+  assert.match(html, /目标库存在 13 张同名表[\s\S]*Orders12[\s\S]*LegacyColumn[\s\S]*未执行写入测试/)
+})
+
 const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
 function assessmentForm() {
   const submissions = []
   const form = load(descriptor.scriptSetup.content +
-    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines };',
+    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues };',
   {
     defineEmits: () => (_, cfg) => submissions.push(cfg), defineProps: () => ({}),
     require(id) {
@@ -61,6 +100,22 @@ function assessmentForm() {
   return { form, submissions }
 }
 const flush = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
+
+test('special-value scans are opt-in and excluded from schema-only assessments', async () => {
+  const { form, submissions } = assessmentForm()
+  form.ids.src = 1
+  await flush()
+  form.ids.dst = 2
+  await flush()
+  form.submit()
+  form.scanSpecialValues.value = true
+  form.submit()
+  form.content.value = 'schema_only'
+  await flush()
+  form.submit()
+  assert.deepEqual(submissions.map(c => c.scan_special_values), [false, true, false])
+  assert.match(helpers.assessmentOptions(submissions[1]), /特殊值扫描/)
+})
 
 test('assessment follows currently registered pairs, content and MongoDB write policy', async () => {
   const { form, submissions } = assessmentForm()

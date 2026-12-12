@@ -35,7 +35,7 @@
     </div>
     <section class="panel">
       <h3>迁移范围与选项</h3>
-      <a-alert v-if="nativeDM">达梦原生迁移将检查整个 Schema 的全部对象和数据。</a-alert>
+      <a-alert v-if="nativeDM">达梦原生迁移的评估范围固定为整个 Schema，迁移内容为表结构及数据。</a-alert>
       <div class="fields">
         <label>
           表范围
@@ -84,7 +84,7 @@
         <p v-else>视图需显式选择，正式迁移时单独提交。</p>
       </div>
     </section>
-    <a-alert type="warning">评估只读，不写入业务库或安装扩展。行数统计、已有数据与特殊值检查可能扫描表，请留意数据库负载。</a-alert>
+    <a-alert type="warning">评估只读，不写入业务库或安装扩展。报告按表汇总通过结果，单独列出风险和未检查项。部分专用预检和可选的特殊值检查可能扫描表。</a-alert>
     <div class="actions">
       <span>已注册 {{ pairs.length }} 个全量迁移方向</span>
       <a-button type="primary" :loading="busy" :disabled="!canStart" @click="submit">开始评估</a-button>

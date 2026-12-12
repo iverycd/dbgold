@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -95,6 +97,8 @@ func countPartitionRows(ctx context.Context, db partitionQueryer, product, schem
 		}
 		return result, rows.Err()
 	}
+	var leaves []partitionCountQuery
+	batched, _ := ctx.Value(partitionCountBatchKey{}).(bool)
 	var visit func(*PartitionSpec, bool) error
 	visit = func(current *PartitionSpec, nested bool) error {
 		if current.Unsupported != "" {
@@ -148,27 +152,12 @@ func countPartitionRows(ctx context.Context, db partitionQueryer, product, schem
 					query = "SELECT COUNT(*) FROM ONLY " + qualified(owner, part.Name)
 				}
 			}
-			rows, err := db.QueryContext(ctx, query)
-			if err != nil {
-				return err
+			if batched {
+				result[key] = 0 // reserve identity before issuing any grouped reads
+				leaves = append(leaves, partitionCountQuery{key, query})
+				continue
 			}
-			var count int64
-			if !rows.Next() {
-				err = rows.Err()
-				if err == nil {
-					err = fmt.Errorf("叶分区计数缺少结果")
-				}
-			} else if err = rows.Scan(&count); err == nil {
-				if rows.Next() {
-					err = fmt.Errorf("叶分区计数返回多个结果")
-				} else {
-					err = rows.Err()
-				}
-			}
-			closeErr := rows.Close()
-			if err == nil {
-				err = closeErr
-			}
+			count, err := readPartitionCount(ctx, db, query)
 			if err != nil {
 				return err
 			}
@@ -178,6 +167,11 @@ func countPartitionRows(ctx context.Context, db partitionQueryer, product, schem
 	}
 	if err := visit(spec, false); err != nil {
 		return nil, err
+	}
+	for batch := range slices.Chunk(leaves, 32) {
+		if err := readPartitionCountBatch(ctx, db, batch, result); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -200,4 +194,82 @@ func (r *SQLServerReader) CountPartitionRows(ctx context.Context, table string, 
 		schema = spec.Partitions[0].Schema
 	}
 	return countPartitionRows(ctx, r.db, "sqlserver", schema, table, spec)
+}
+
+type partitionCountBatchKey struct{}
+
+// WithBatchedPartitionCounts groups the existing exact leaf queries for this
+// migration only. Ordinals are local to the query, not database identifiers.
+func WithBatchedPartitionCounts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, partitionCountBatchKey{}, true)
+}
+
+type partitionCountQuery struct{ key, query string }
+
+func readPartitionCount(ctx context.Context, db partitionQueryer, query string) (int64, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	if !rows.Next() {
+		err = rows.Err()
+		if err == nil {
+			err = fmt.Errorf("叶分区计数缺少结果")
+		}
+	} else if err = rows.Scan(&count); err == nil {
+		if rows.Next() {
+			err = fmt.Errorf("叶分区计数返回多个结果")
+		} else {
+			err = rows.Err()
+		}
+	}
+	closeErr := rows.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, err
+	}
+	if count < 0 {
+		return 0, fmt.Errorf("叶分区计数为负数: %d", count)
+	}
+	return count, nil
+}
+
+func readPartitionCountBatch(ctx context.Context, db partitionQueryer, batch []partitionCountQuery, counts map[string]int64) error {
+	if len(batch) == 1 {
+		n, err := readPartitionCount(ctx, db, batch[0].query)
+		counts[batch[0].key] = n
+		return err
+	}
+	queries := make([]string, len(batch))
+	for i, leaf := range batch {
+		queries[i] = "SELECT " + strconv.Itoa(i) + "," + strings.TrimPrefix(leaf.query, "SELECT ")
+	}
+	rows, err := db.QueryContext(ctx, strings.Join(queries, " UNION ALL "))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := make([]bool, len(batch))
+	for rows.Next() {
+		var idx int
+		var n int64
+		if err := rows.Scan(&idx, &n); err != nil {
+			return err
+		}
+		if idx < 0 || idx >= len(batch) || seen[idx] || n < 0 {
+			return fmt.Errorf("叶分区计数序号重复或结果无效: %d", idx)
+		}
+		seen[idx] = true
+		counts[batch[idx].key] = n
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if i := slices.Index(seen, false); i >= 0 {
+		return fmt.Errorf("叶分区 %s 计数缺少结果", batch[i].key)
+	}
+	return nil
 }

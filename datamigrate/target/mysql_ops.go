@@ -10,7 +10,7 @@ import (
 	"dbgold/datamigrate/source"
 )
 
-// CopyData 每页提交一次。SQL Server 和 MySQL 原值读取在同一事务中分块执行多行 INSERT。
+// CopyData 每页提交一次。多行 INSERT 在页内分块，不拆分事务。
 func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string, colTypes []string, rows [][]interface{}) error {
 	if len(rows) == 0 {
 		return nil
@@ -20,6 +20,9 @@ func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string,
 	}
 	if w.srcType == "sqlserver" {
 		return w.copySQLServerMySQL(ctx, table, cols, colTypes, rows)
+	}
+	if w.useMySQLFullLoad(ctx, table) {
+		return w.copyMySQLFullLoad(ctx, table, cols, colTypes, rows)
 	}
 	var tx *sql.Tx
 	var err error
@@ -67,19 +70,14 @@ func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string,
 	defer stmt.Close()
 
 	for _, row := range rows {
-		conv := w.convertRow(row, colTypes)
+		conv := row
+		if w.valueConv != nil {
+			conv = make([]any, len(row))
+			w.convertMySQLValues(conv, row, colTypes)
+		}
 		if w.srcType == "oscar" && w.oscarMaxPacket > 0 {
-			for i, value := range conv {
-				var size int
-				switch v := value.(type) {
-				case []byte:
-					size = len(v)
-				case string:
-					size = len(v)
-				}
-				if int64(size) > w.oscarMaxPacket && i < len(cols) {
-					return fmt.Errorf("目标表 %s 列 %s 的单值为 %d 字节，超出 MySQL max_allowed_packet=%d", table, cols[i], size, w.oscarMaxPacket)
-				}
+			if i, err := checkOscarMySQLValues(conv, w.oscarMaxPacket); err != nil && i < len(cols) {
+				return fmt.Errorf("目标表 %s 列 %s 的%w", table, cols[i], err)
 			}
 		}
 		if _, err := executeTargetWrite(ctx, stmt, conv...); err != nil {
@@ -89,12 +87,12 @@ func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string,
 	return commitTargetWrite(tx)
 }
 
-// convertRow 对一行的每个值按列类型经 ValueConverter 落地为 MySQL 形态。
-func (w *MySQLWriter) convertRow(row []interface{}, colTypes []string) []interface{} {
+// Multi-row inserts reuse the binding buffer without changing the source rows.
+func (w *MySQLWriter) convertMySQLValues(out, row []any, colTypes []string) {
 	if w.valueConv == nil {
-		return row
+		copy(out, row)
+		return
 	}
-	out := make([]interface{}, len(row))
 	for i, v := range row {
 		dt := ""
 		if i < len(colTypes) {
@@ -102,7 +100,22 @@ func (w *MySQLWriter) convertRow(row []interface{}, colTypes []string) []interfa
 		}
 		out[i] = w.valueConv.Convert(v, w.srcType, dt)
 	}
-	return out
+}
+
+func checkOscarMySQLValues(values []any, packet int64) (int, error) {
+	for i, value := range values {
+		var size int
+		switch v := value.(type) {
+		case []byte:
+			size = len(v)
+		case string:
+			size = len(v)
+		}
+		if int64(size) > packet {
+			return i, fmt.Errorf("单值为 %d 字节，超出 MySQL max_allowed_packet=%d", size, packet)
+		}
+	}
+	return 0, nil
 }
 
 // CreateSequence 修正自增列种子(MySQL 自增已在建表声明 AUTO_INCREMENT)。

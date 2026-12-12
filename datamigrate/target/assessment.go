@@ -2,9 +2,8 @@ package target
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
+	"strings"
 
 	"dbgold/datamigrate/source"
 )
@@ -36,37 +35,59 @@ func AssessmentCanCreate(ctx context.Context, w Writer, schema string) (bool, er
 	return allowed, err
 }
 
-// AssessmentTable checks the actual relation before attempting a lightweight
-// existence probe. It reads no business values, defaults, or target constraints.
-func AssessmentTable(ctx context.Context, w Writer, table string) (exists, nonempty bool, err error) {
+// AssessmentTableExists only consults the catalog, even for existing tables.
+func AssessmentTableExists(ctx context.Context, w Writer, table string) (bool, error) {
 	a, err := repairAccess(w)
 	if err != nil || a.db == nil {
-		return false, false, fmt.Errorf("当前驱动不支持只读目标表检查")
+		return false, fmt.Errorf("当前驱动不支持只读目标表检查")
 	}
 	schema, err := ResolveRepairSchema(ctx, w)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	exists, err = inspectOrdinaryTable(ctx, a, schema, table)
-	if !exists || err != nil {
-		return exists, false, err
+	return inspectOrdinaryTable(ctx, a, schema, table)
+}
+
+// AssessmentExistingTables looks up one batch of physical target names.
+// A failed catalog read must not turn missing results into absent tables.
+func (w *DaMengWriter) AssessmentExistingTables(ctx context.Context, tables []string) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	qualified := w.Dialect().QualifyTable(schema, table)
-	q := "SELECT 1 FROM " + qualified + " LIMIT 1"
-	switch a.family {
-	case "oracle", "dameng":
-		q = "SELECT 1 FROM " + qualified + " WHERE ROWNUM = 1"
-	case "sqlserver":
-		q = "SELECT TOP (1) 1 FROM " + qualified
-	case "xugu":
-		q = "SELECT TOP 1 1 FROM " + qualified
+	existing := make(map[string]bool, len(tables))
+	if len(tables) == 0 {
+		return existing, nil
 	}
-	var one int
-	err = a.db.QueryRowContext(ctx, q).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, false, nil
+	schema, err := ResolveRepairSchema(ctx, w)
+	if err != nil {
+		return nil, err
 	}
-	return true, err == nil, err
+	args := make([]any, len(tables)+1)
+	args[0] = schema
+	for i, table := range tables {
+		args[i+1] = table
+	}
+	// ALL_OBJECTS avoids the cost of reading table statistics for a name lookup.
+	q := "SELECT OBJECT_NAME FROM ALL_OBJECTS WHERE OWNER=? AND OBJECT_TYPE='TABLE' AND OBJECT_NAME IN (" + strings.Repeat("?,", len(tables)-1) + "?)"
+	rows, err := w.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			return nil, err
+		}
+		existing[table] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return existing, nil
 }
 
 // AssessmentColumns respects the caller's deferred constraint policy.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/repair"
@@ -18,6 +19,10 @@ import (
 // MySQL MODIFY needs the complete current column definition; reconstructing it
 // from information_schema would silently lose defaults, collation and extras.
 func GenerateRepairComment(ctx context.Context, w Writer, cm source.CommentInfo) ([]dialect.Statement, error) {
+	return generateRepairComment(ctx, w, cm, nil)
+}
+
+func generateRepairComment(ctx context.Context, w Writer, cm source.CommentInfo, cache *mysqlCommentCache) ([]dialect.Statement, error) {
 	a, err := repairAccess(w)
 	if err != nil {
 		return nil, err
@@ -36,21 +41,38 @@ func GenerateRepairComment(ctx context.Context, w Writer, cm source.CommentInfo)
 	if cm.ColumnName == "" {
 		return []dialect.Statement{{SQL: "ALTER TABLE " + qualified + " COMMENT = " + sqlsyntax.QuoteString(cm.Comment)}}, nil
 	}
-	conn, err := a.db.Conn(ctx)
-	if err != nil {
-		return nil, err
+	var def *mysqlCommentDefinition
+	if cache != nil {
+		if cache.db == a.db && cache.qualified == qualified {
+			def = cache.definition
+		}
+		// Retain a definition only after both the read and rewrite succeed.
+		cache.definition = nil
 	}
-	defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }); _ = conn.Close() }()
-	// A private read session ensures SHOW CREATE emits quoted identifiers and
-	// every attribute (NO_FIELD_OPTIONS would otherwise hide column options).
-	// Strings are decoded from its known backslash mode into SQL-standard form.
-	const readMode = "SET SESSION sql_mode='', sql_quote_show_create=1"
-	if _, err = conn.ExecContext(ctx, readMode); err != nil {
-		return nil, fmt.Errorf("设置 MySQL 注释读取模式 [%s]: %w", readMode, err)
+	if def == nil {
+		conn, e := a.db.Conn(ctx)
+		if e != nil {
+			return nil, e
+		}
+		defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }); _ = conn.Close() }()
+		// A private read session ensures SHOW CREATE emits quoted identifiers and
+		// every attribute (NO_FIELD_OPTIONS would otherwise hide column options).
+		// Strings are decoded from its known backslash mode into SQL-standard form.
+		const readMode = "SET SESSION sql_mode='', sql_quote_show_create=1"
+		if _, err = conn.ExecContext(ctx, readMode); err != nil {
+			return nil, fmt.Errorf("设置 MySQL 注释读取模式 [%s]: %w", readMode, err)
+		}
+		def, err = readMySQLCommentDefinition(ctx, conn, qualified, cm.TableName)
 	}
-	statement, err := PrepareMySQLColumnComment(ctx, conn, schema, cm.TableName, cm.ColumnName, cm.Comment)
+	var statement string
+	if err == nil {
+		statement, _, err = def.statement(qualified, cm.ColumnName, cm.Comment)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("读取 MySQL 列定义 [SHOW CREATE TABLE %s]: %w", qualified, err)
+	}
+	if cache != nil {
+		cache.db, cache.qualified, cache.definition = a.db, qualified, def
 	}
 	return []dialect.Statement{{SQL: statement}}, nil
 }
@@ -71,21 +93,35 @@ func InspectMySQLColumnComment(ctx context.Context, conn interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, schema, table, column, comment string) (string, string, error) {
 	qualified := dialect.NewMySQL().QualifyTable(schema, table)
+	def, err := readMySQLCommentDefinition(ctx, conn, qualified, table)
+	if err != nil {
+		return "", "", err
+	}
+	return def.statement(qualified, column, comment)
+}
+
+func readMySQLCommentDefinition(ctx context.Context, conn interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, qualified, table string) (*mysqlCommentDefinition, error) {
 	var shown, ddl string
 	if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+qualified).Scan(&shown, &ddl); err != nil {
-		return "", "", err
+		return nil, err
 	}
 	if shown != table {
 		var caseMode int
 		if err := conn.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&caseMode); err != nil {
-			return "", "", fmt.Errorf("核验 MySQL 目标表大小写规则: %w", err)
+			return nil, fmt.Errorf("核验 MySQL 目标表大小写规则: %w", err)
 		}
 		if (caseMode != 1 && caseMode != 2) || !strings.EqualFold(shown, table) {
-			return "", "", fmt.Errorf("SHOW CREATE 返回的目标表身份不一致")
+			return nil, fmt.Errorf("SHOW CREATE 返回的目标表身份不一致")
 		}
 	}
+	return parseMySQLCommentDefinition(ddl, shown)
+}
+
+func (d *mysqlCommentDefinition) statement(qualified, column, comment string) (string, string, error) {
 	var old string
-	definition, err := rewriteMySQLColumnComment(ddl, shown, column, comment, &old)
+	definition, err := d.rewrite(column, comment, &old)
 	if err != nil {
 		return "", "", err
 	}
@@ -226,36 +262,71 @@ func scanRepairMySQLTokens(s string, allowOpaqueTableOptions bool) ([]repairMySQ
 }
 
 func repairMySQLColumnComment(ddl, table, column, comment string) (string, error) {
-	var old string
-	return rewriteMySQLColumnComment(ddl, table, column, comment, &old)
-}
-
-func rewriteMySQLColumnComment(ddl, table, column, comment string, oldComment *string) (string, error) {
-	ts, err := repairMySQLTokens(ddl)
+	def, err := parseMySQLCommentDefinition(ddl, table)
 	if err != nil {
 		return "", err
 	}
-	if len(ts) < 6 || !strings.EqualFold(ts[0].value, "CREATE") || !strings.EqualFold(ts[1].value, "TABLE") || ts[2].kind != 'q' || ts[2].value != table || ts[3].value != "(" {
-		return "", fmt.Errorf("无法确认 SHOW CREATE TABLE 定义")
+	var old string
+	return def.rewrite(column, comment, &old)
+}
+
+type mysqlCommentDefinition struct {
+	ddl     string
+	columns map[string]mysqlCommentColumn
+}
+
+type mysqlCommentColumn struct {
+	tokens []repairMySQLToken
+	end    int
+}
+
+// Match strings.EqualFold even for Unicode fold cycles with more than two
+// members. A simple lowercase index would miss some ambiguous column names.
+func mysqlCommentColumnKey(s string) string {
+	return strings.Map(func(r rune) rune {
+		key := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			key = min(key, next)
+		}
+		return key
+	}, s)
+}
+
+func parseMySQLCommentDefinition(ddl, table string) (*mysqlCommentDefinition, error) {
+	ts, err := repairMySQLTokens(ddl)
+	if err != nil {
+		return nil, err
 	}
-	start, end, matches := 4, 0, 0
-	var cols []repairMySQLToken
+	if len(ts) < 6 || !strings.EqualFold(ts[0].value, "CREATE") || !strings.EqualFold(ts[1].value, "TABLE") || ts[2].kind != 'q' || ts[2].value != table || ts[3].value != "(" {
+		return nil, fmt.Errorf("无法确认 SHOW CREATE TABLE 定义")
+	}
+	def := &mysqlCommentDefinition{ddl: ddl, columns: make(map[string]mysqlCommentColumn)}
+	start := 4
 	for i := 4; i < len(ts); i++ {
 		boundary := ts[i].kind == 'p' && (ts[i].value == "," && ts[i].depth == 1 || ts[i].value == ")" && ts[i].depth == 0)
 		if !boundary {
 			continue
 		}
-		if start < i && ts[start].kind == 'q' && strings.EqualFold(ts[start].value, column) {
-			matches++
-			cols = ts[start:i]
-			end = ts[i].start
+		if start < i && ts[start].kind == 'q' {
+			key := mysqlCommentColumnKey(ts[start].value)
+			if _, found := def.columns[key]; found {
+				def.columns[key] = mysqlCommentColumn{} // ambiguous, never rewrite
+			} else {
+				def.columns[key] = mysqlCommentColumn{tokens: ts[start:i], end: ts[i].start}
+			}
 		}
 		start = i + 1
 		if ts[i].value == ")" {
 			break
 		}
 	}
-	if matches != 1 || len(cols) < 2 || cols[1].kind != 'w' {
+	return def, nil
+}
+
+func (d *mysqlCommentDefinition) rewrite(column, comment string, oldComment *string) (string, error) {
+	field := d.columns[mysqlCommentColumnKey(column)]
+	cols := field.tokens
+	if len(cols) < 2 || cols[1].kind != 'w' {
 		return "", fmt.Errorf("SHOW CREATE 未唯一识别列 %s", column)
 	}
 	commentIndex := -1
@@ -274,7 +345,7 @@ func rewriteMySQLColumnComment(ddl, table, column, comment string, oldComment *s
 		if t.kind != 's' {
 			continue
 		}
-		out.WriteString(ddl[pos:t.start])
+		out.WriteString(d.ddl[pos:t.start])
 		v := t.value
 		if i == commentIndex {
 			v = comment
@@ -282,7 +353,7 @@ func rewriteMySQLColumnComment(ddl, table, column, comment string, oldComment *s
 		out.WriteString(sqlsyntax.QuoteString(v))
 		pos = t.end
 	}
-	out.WriteString(ddl[pos:end])
+	out.WriteString(d.ddl[pos:field.end])
 	definition := strings.TrimSpace(out.String())
 	if commentIndex < 0 {
 		definition += " COMMENT " + sqlsyntax.QuoteString(comment)

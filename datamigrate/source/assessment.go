@@ -50,6 +50,78 @@ func AssessmentVersion(ctx context.Context, db *sql.DB, product string) (string,
 	return v, err
 }
 
+// AssessmentTableDDLInfos reads one batch of ordinary MySQL column metadata.
+// Missing tables and targets with specialized readers use the caller's
+// single-table fallback. Never return a partial batch after a catalog error.
+func (r *MySQLReader) AssessmentTableDDLInfos(ctx context.Context, tables []string) (map[string]*TableDDLInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(tables) == 0 || r.oracleTarget || r.xuguTarget {
+		return nil, nil
+	}
+	wanted := make(map[string]bool, len(tables))
+	args := make([]any, 1, len(tables)+1)
+	args[0] = r.dbName
+	for _, table := range tables {
+		if !wanted[table] {
+			wanted[table] = true
+			args = append(args, table)
+		}
+	}
+	marks := strings.Repeat("?,", len(wanted)-1) + "?"
+	rows, err := r.queryContext(ctx, `SELECT TABLE_SCHEMA, TABLE_NAME, `+mysqlDDLColumnFields+`
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (`+marks+`)
+		ORDER BY TABLE_NAME, ORDINAL_POSITION`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]*TableDDLInfo, len(wanted))
+	for rows.Next() {
+		var schema, table string
+		col, err := scanMySQLDDLColumn(rows, &schema, &table)
+		if err != nil {
+			return nil, err
+		}
+		// The catalog collation may also match a different spelling.
+		if schema != r.dbName || !wanted[table] {
+			continue
+		}
+		info := result[table]
+		if info == nil {
+			info = &TableDDLInfo{TableName: table}
+			result[table] = info
+		}
+		info.Columns = append(info.Columns, col)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, info := range result {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := r.loadMySQLSpatialSRIDs(ctx, info); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// AssessmentPartitionIndexes includes the primary key and its local key order
+// alongside secondary indexes, without reading keys of unrelated tables.
+func (r *MySQLReader) AssessmentPartitionIndexes(ctx context.Context, table string) ([]IndexInfo, error) {
+	if table == "" {
+		return nil, fmt.Errorf("缺少分区表名")
+	}
+	return r.getIndexes(ctx, false, false, table)
+}
+
 // Do not fetch definitions of unrelated views or execute the supplied name.
 func AssessmentView(ctx context.Context, r Reader, name string) (ViewInfo, error) {
 	var v ViewInfo
