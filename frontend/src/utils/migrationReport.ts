@@ -455,7 +455,8 @@ export function formatReportWarnings(warnings: MigrationReport['warnings']): str
   if (!warnings?.length) return []
   const lines = ['=== 迁移告警 ===']
   for (const warning of warnings) {
-    lines.push(`${warning.table}.${warning.column}: ${warning.reason}（${warning.count}）`)
+    const name = [warning.table, warning.column].filter(Boolean).join('.')
+    lines.push(`${name ? name + ': ' : ''}${warning.reason}（${warning.count}）`)
     if (warning.source_ddl?.trim()) lines.push('  源端 DDL', warning.source_ddl)
   }
   lines.push('')

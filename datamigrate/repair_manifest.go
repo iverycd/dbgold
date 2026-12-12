@@ -171,16 +171,30 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		m.repairs.sinkErr = fmt.Errorf("准备迁移修复清单失败（读取源表列表）: %w", err)
 		return
 	}
-	tables = FilterTables(tables, m.cfg.Mode, m.cfg.Filter)
+	scopedComments := m.scopedCommentReader() != nil
 	if m.cfg.objectMode() && len(m.cfg.TableNames) > 0 {
+		// The migration table list has already removed physical partitions
+		// and roots that failed preflight. Never reintroduce them by name.
+		var available map[string]bool
+		if scopedComments {
+			available = make(map[string]bool, len(tables))
+			for _, t := range tables {
+				available[t] = true
+			}
+		}
 		tables = nil
 		seen := map[string]bool{}
 		for _, t := range m.cfg.TableNames {
+			if scopedComments && !available[t] {
+				continue
+			}
 			if !seen[t] && (!(m.isOscarDameng() || m.isSQLServerMySQL()) || m.partitionState == nil || !m.partitionState.blocked[t]) {
 				tables = append(tables, t)
 				seen[t] = true
 			}
 		}
+	} else {
+		tables = FilterTables(tables, m.cfg.Mode, m.cfg.Filter)
 	}
 	finishStage()
 	if cancelled() {
@@ -237,6 +251,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		}
 	}
 	selected := map[string]bool{}
+	commentReady := map[string]bool{}
 	add := func(o repair.Object, ss []dialect.Statement) {
 		o.ID = repairID(o.Kind, o.Table, o.TargetName)
 		o.Schema = m.cfg.TargetSchema
@@ -388,6 +403,8 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				}
 				m.dmBlocked[t] = true
 			}
+		} else if scopedComments && !m.migrationTableBlocked(t) && !m.dmBlocked[t] {
+			commentReady[t] = true
 		}
 		add(o, ss)
 	}
@@ -640,7 +657,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	}
 	if want("comments") {
 		finishStage = startRepairPreparationStage(m.log, "收集注释")
-		if values, e := m.reader.GetComments(ctx); e == nil {
+		if values, e := m.sourceComments(ctx, participating, commentReady); e == nil {
 			for _, v := range values {
 				if !selected[v.TableName] || m.isSQLServerMySQL() && sqlServerMySQLCommentIssue(v) != "" {
 					continue

@@ -109,7 +109,7 @@ func (d *MySQLDialect) ViewStatements(schema string, view source.ViewInfo) []Sta
 //   - 表注释:ALTER TABLE ... COMMENT = '...' 可行,不需列类型。
 //   - 列注释:必须用 ALTER TABLE ... MODIFY COLUMN <col> <type> COMMENT '...' 重写整列定义,
 //     CommentInfo 不携带完整列定义，静态方言返回空切片。
-//     Oracle -> MySQL 通过 Writer 的动态准备能力读取目标定义后生成。
+//     迁移执行器通过 MySQL Writer 读取实际列定义后生成动态 SQL。
 func (d *MySQLDialect) CommentStatements(schema string, cm source.CommentInfo) []Statement {
 	if cm.ColumnName != "" {
 		return []Statement{}

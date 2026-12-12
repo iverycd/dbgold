@@ -232,12 +232,15 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	var all []string
 	var err error
+	scopedComments := len(m.cfg.ViewNames) == 0 && m.cfg.Content != "data_only" &&
+		(!m.cfg.objectMode() || slices.Contains(m.cfg.Objects, "comments")) && m.scopedCommentReader() != nil
 	scopedList, hasScopedList := r.(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	if (m.isPGXugu() || m.isSQLServerMySQL()) && hasScopedList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
+	exactList := hasScopedList && (scopedComments || m.isPGXugu() || m.isSQLServerMySQL())
+	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
-	} else if (m.isPGXugu() || m.isSQLServerMySQL()) && hasScopedList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
+	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
 		all, err = scopedList.ListTablesByName(ctx, append([]string{}, parsePatterns(m.cfg.Filter)...))
 	} else {
 		all, err = m.reader.ListTables(ctx)
@@ -253,7 +256,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	if scoped, ok := r.(interface {
 		PartitionRootsForTables(context.Context, []string) (map[string]string, error)
-	}); ok && m.isPGXugu() && (m.cfg.Mode == "include" || m.cfg.Mode == "exclude" || len(m.cfg.TableNames) > 0) {
+	}); ok && (scopedComments || m.isPGXugu()) && (m.cfg.Mode == "include" || m.cfg.Mode == "exclude" || len(m.cfg.TableNames) > 0) {
 		names := FilterTables(slices.Clone(all), m.cfg.Mode, m.cfg.Filter)
 		if m.cfg.objectMode() && len(m.cfg.TableNames) > 0 {
 			names = slices.Clone(m.cfg.TableNames)
@@ -581,6 +584,25 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	if len(p.Tables) == 0 && len(m.cfg.ViewNames) > 0 {
 		p.CanStart = true
+	}
+	// Freeze only source comments. A MySQL column definition can be read
+	// from the target only after CREATE, or when updating an existing table.
+	if p.CanStart && scopedComments {
+		eligible := make(map[string]bool, len(p.Tables))
+		for _, t := range p.Tables {
+			if !s.blocked[t.SourceTable] && !m.migrationTableBlocked(t.SourceTable) {
+				eligible[t.SourceTable] = true
+			}
+		}
+		if _, err := m.sourceComments(ctx, s.all, eligible); err != nil {
+			if ctx.Err() != nil {
+				return fatal(ctx.Err())
+			}
+			// An unavailable comment catalog must not block the table copy.
+			reason := fmt.Sprintf("读取源表注释失败，迁移时将重试: %v", err)
+			p.Issues = append(p.Issues, CompatibilityIssue{Object: ObjectRef{Kind: "metadata", Name: "注释"}, Severity: "warning", Reason: reason})
+			m.log.Warn(reason)
+		}
 	}
 	return p
 }
@@ -1334,7 +1356,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 	if s == nil || m.isDamengNative() {
 		return
 	}
-	if m.isXuguMigration() || m.isSQLServerMySQL() {
+	if m.isXuguMigration() || m.isSQLServerMySQL() || m.scopedCommentReader() != nil {
 		for _, issue := range s.preflight.Issues {
 			if issue.Severity == "warning" {
 				warning := valueconv.MigrationWarning{Table: issue.Object.Name, Column: issue.Column, Reason: issue.Reason, Count: 1}

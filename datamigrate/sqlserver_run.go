@@ -635,7 +635,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 		}
 	}
 	if want("comments") {
-		comments, err := m.reader.GetComments(ctx)
+		comments, err := m.sourceComments(ctx, tables, schemaReady)
 		if err != nil {
 			if m.stopMigrationTask(ctx, err) {
 				return report

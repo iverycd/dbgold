@@ -15,6 +15,15 @@ const { failureStage, describeFailure, categoryPresentation, compatibilityReport
 const empty = () => ({ total: 0, success: 0, failed: 0, items: [] })
 const failure = overrides => ({ name: 'idx_orders', ddl: '', error: 'index error', ...overrides })
 
+test('comment warnings identify tables and columns in the exported report', () => {
+  const lines = migrationReportUtils.formatReportWarnings([
+    { table: 'Orders', column: '', reason: '表注释已从 2049 字符截断到 2048 字符', count: 1 },
+    { table: 'Orders', column: 'Id', reason: '列注释已从 1025 字符截断到 1024 字符', count: 1 },
+  ])
+  assert.equal(lines[1], 'Orders: 表注释已从 2049 字符截断到 2048 字符（1）')
+  assert.equal(lines[2], 'Orders.Id: 列注释已从 1025 字符截断到 1024 字符（1）')
+})
+
 test('preflight failures describe the failed object without implying a task-wide stop', () => {
   const result = describeFailure(failure({ stage: 'preflight' }), 'tables')
   assert.equal(result.stageLabel, '迁移预检失败')

@@ -1901,14 +1901,14 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 		}
 	}
 
-	// 注释(表注释 + 列注释)。Oracle -> MySQL 在此时读取目标完整列定义。
+	// MySQL 列注释要在目标表就绪后读取完整列定义。
 	if want("comments") {
 		commentTables := createdTables
 		if commentTables == nil {
 			commentTables = tableSet
 		}
 		readStarted := time.Now()
-		comments, err := m.reader.GetComments(ctx)
+		comments, err := m.sourceComments(ctx, tables, commentTables)
 		m.logCommentRead(time.Since(readStarted), len(comments), err)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
@@ -1958,7 +1958,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					name = fmt.Sprintf("%s.%s", cmCopy.TableName, cmCopy.ColumnName)
 				}
 				report.Comments.Total++
-				if err := m.repairPreparedComment(ctx, cmCopy, ss, preparationErr); err != nil {
+				err := m.repairPreparedComment(ctx, cmCopy, ss, preparationErr)
+				m.recordMySQLCommentTruncation(report, cm, cmCopy, err == nil)
+				if err != nil {
 					if m.stopOracleDamengTask(ctx, err) {
 						return
 					}
@@ -1975,7 +1977,6 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				} else {
 					m.log.DDLf("创建注释 %s ... OK", name)
 					report.Comments.Success++
-					m.recordOracleMySQLCommentTruncation(report, cm, cmCopy)
 				}
 			}
 		}

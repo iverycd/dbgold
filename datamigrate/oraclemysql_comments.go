@@ -9,6 +9,8 @@ import (
 	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
+	"dbgold/datamigrate/valueconv"
 )
 
 // MySQL column comments need the complete current target column definition.
@@ -18,38 +20,31 @@ type preparedCommentWriter interface {
 	ExecuteCommentStatements(context.Context, []dialect.Statement) error
 }
 
-func (m *Migrator) isOracleMySQLComments() bool {
-	return m.reader.DBType() == "oracle" && m.writer.DBType() == "mysql"
-}
-
-func limitMySQLColumnComment(cm source.CommentInfo) source.CommentInfo {
-	if cm.ColumnName != "" && utf8.RuneCountInString(cm.Comment) > 1024 {
-		cm.Comment = string([]rune(cm.Comment)[:1024])
-	}
-	return cm
+func (m *Migrator) usesPreparedMySQLComments() bool {
+	return m.writer.DBType() == "mysql" && target.UsesPreparedMySQLComments(m.reader.DBType())
 }
 
 // Source spelling and text remain intact; only the target copy is normalized.
 func (m *Migrator) targetComment(cm source.CommentInfo) source.CommentInfo {
-	target := cm
-	target.TableName = m.objName(cm.TableName)
+	out := cm
+	out.TableName = m.objName(cm.TableName)
 	if cm.ColumnName != "" {
-		target.ColumnName = m.targetColumn(cm.TableName, cm.ColumnName)
+		out.ColumnName = m.targetColumn(cm.TableName, cm.ColumnName)
 	}
-	if m.isOracleMySQLComments() {
-		target = limitMySQLColumnComment(target)
+	if m.usesPreparedMySQLComments() {
+		out = target.LimitMySQLComment(m.reader.DBType(), out)
 	}
-	return target
+	return out
 }
 
 func (m *Migrator) prepareComment(ctx context.Context, cm source.CommentInfo) ([]dialect.Statement, error) {
-	if m.isOracleMySQLComments() || m.isOscarMySQL() || m.isSQLServerMySQL() {
+	if m.usesPreparedMySQLComments() {
 		w, ok := m.writer.(preparedCommentWriter)
 		if !ok {
 			return nil, fmt.Errorf("目标 Writer 缺少 MySQL 注释准备和执行能力")
 		}
 		ss, err := w.PrepareComment(ctx, cm)
-		if err == nil && len(ss) == 0 {
+		if err == nil && strings.TrimSpace(dialect.JoinSQL(ss)) == "" {
 			err = fmt.Errorf("未生成 MySQL 注释 SQL")
 		}
 		return ss, err
@@ -69,42 +64,56 @@ func (m *Migrator) repairPreparedComment(ctx context.Context, cm source.CommentI
 		if preparationErr != nil {
 			return preparationErr
 		}
-		if m.isOracleMySQLComments() || m.isOscarMySQL() || m.isSQLServerMySQL() {
+		if m.usesPreparedMySQLComments() {
 			return m.writer.(preparedCommentWriter).ExecuteCommentStatements(ctx, ss)
 		}
 		return m.writer.CreateComment(ctx, cm)
 	})
 }
 
-func (m *Migrator) recordOracleMySQLCommentTruncation(report *MigrationReport, original, effective source.CommentInfo) {
-	if !m.isOracleMySQLComments() || original.Comment == effective.Comment {
+func mysqlCommentLabel(cm source.CommentInfo) (kind, name string) {
+	if cm.ColumnName == "" {
+		return "表注释", cm.TableName
+	}
+	return "列注释", cm.TableName + "." + cm.ColumnName
+}
+
+func (m *Migrator) recordMySQLCommentTruncation(report *MigrationReport, original, effective source.CommentInfo, applied bool) {
+	if original.Comment == effective.Comment {
 		return
 	}
-	reason := fmt.Sprintf("列注释超过 MySQL 1024 字符上限，已从 %d 字符截断到 1024 字符", utf8.RuneCountInString(original.Comment))
-	report.AutoRepairs = append(report.AutoRepairs, AutoRepair{
-		Type: "oracle_mysql_comment_truncate", Table: original.TableName, TargetTable: effective.TableName,
-		Source: original.ColumnName, Target: effective.ColumnName, Reason: reason, Status: "applied",
-	})
-	m.log.Warnf("列注释截断 [%s.%s]：%s", effective.TableName, effective.ColumnName, reason)
+	kind, name := mysqlCommentLabel(effective)
+	limit := utf8.RuneCountInString(effective.Comment)
+	reason := fmt.Sprintf("%s超过 MySQL %d 字符上限，已从 %d 字符截断到 %d 字符", kind, limit, utf8.RuneCountInString(original.Comment), limit)
+	if m.reader.DBType() == "oracle" {
+		// Oracle auto-repairs only describe changes already applied to the target.
+		if !applied {
+			return
+		}
+		report.AutoRepairs = append(report.AutoRepairs, AutoRepair{
+			Type: "oracle_mysql_comment_truncate", Table: original.TableName, TargetTable: effective.TableName,
+			Source: original.ColumnName, Target: effective.ColumnName, Reason: reason, Status: "applied",
+		})
+	} else {
+		report.Warnings = append(report.Warnings, valueconv.MigrationWarning{
+			Table: original.TableName, Column: original.ColumnName, Reason: reason, Count: 1,
+		})
+	}
+	m.log.Warnf("%s截断 [%s]：%s", kind, name, reason)
 }
 
 // Recovery candidates use current target attributes, including manually widened
 // types. A custom SQL draft stays intact and is still subject to review.
-func prepareOracleMySQLRecoveryComment(ctx context.Context, w preparedCommentWriter, original, candidate repair.Object) (repair.Object, error) {
-	cm := limitMySQLColumnComment(*candidate.Comment)
+func prepareMySQLRecoveryComment(ctx context.Context, w preparedCommentWriter, srcType string, original, candidate repair.Object) (repair.Object, error) {
+	cm := target.LimitMySQLComment(srcType, *candidate.Comment)
 	candidate.Comment = &cm
-	return prepareMySQLRecoveryComment(ctx, w, original, candidate)
-}
-
-func prepareMySQLRecoveryComment(ctx context.Context, w preparedCommentWriter, original, candidate repair.Object) (repair.Object, error) {
-	cm := *candidate.Comment
 	custom := false
 	for _, unit := range original.Units {
 		custom = custom || strings.TrimSpace(unit.SQL) != strings.TrimSpace(unit.OriginalSQL)
 	}
 	ss, err := w.PrepareComment(ctx, cm)
-	if err == nil && len(ss) == 0 {
-		err = fmt.Errorf("未生成恢复列注释 SQL")
+	if err == nil && strings.TrimSpace(dialect.JoinSQL(ss)) == "" {
+		err = fmt.Errorf("未生成恢复注释 SQL")
 	}
 	if err != nil {
 		if custom && ctx.Err() == nil {
@@ -114,7 +123,8 @@ func prepareMySQLRecoveryComment(ctx context.Context, w preparedCommentWriter, o
 			candidate.SuggestedDDL = ""
 			return candidate, nil
 		}
-		return candidate, fmt.Errorf("准备恢复列注释 %s.%s: %w", cm.TableName, cm.ColumnName, err)
+		kind, name := mysqlCommentLabel(cm)
+		return candidate, fmt.Errorf("准备恢复%s %s: %w", kind, name, err)
 	}
 	candidate.SuggestedDDL = dialect.JoinSQL(ss)
 	if !custom {

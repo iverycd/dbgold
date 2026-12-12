@@ -547,7 +547,7 @@ func (r *DaMengReader) CountRows(ctx context.Context, table string) (int64, erro
 
 // GetComments 返回所有表注释和列注释信息(原始大小写)。
 func (r *DaMengReader) GetComments(ctx context.Context) ([]CommentInfo, error) {
-	rows, err := r.db.QueryContext(ctx,
+	return scanCommentRows(r.db.QueryContext(ctx,
 		`SELECT TABLE_NAME, '' AS COLUMN_NAME, COMMENTS
 		 FROM ALL_TAB_COMMENTS
 		 WHERE OWNER = ? AND TABLE_TYPE = 'TABLE' AND COMMENTS IS NOT NULL
@@ -555,22 +555,12 @@ func (r *DaMengReader) GetComments(ctx context.Context) ([]CommentInfo, error) {
 		 SELECT TABLE_NAME, COLUMN_NAME, COMMENTS
 		 FROM ALL_COL_COMMENTS
 		 WHERE OWNER = ? AND COMMENTS IS NOT NULL
-		 ORDER BY TABLE_NAME, COLUMN_NAME`, r.schema, r.schema)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var comments []CommentInfo
-	for rows.Next() {
-		var cm CommentInfo
-		// 达梦兼容 Oracle 语法，'' 字面量同样会被当作 NULL（表注释分支用 '' AS COLUMN_NAME 占位），
-		// 直接 Scan 进 string 会报 "converting NULL to string is unsupported"，用 NullString 兜底。
-		var colName sql.NullString
-		if err := rows.Scan(&cm.TableName, &colName, &cm.Comment); err != nil {
-			return nil, err
-		}
-		cm.ColumnName = colName.String
-		comments = append(comments, cm)
-	}
-	return comments, rows.Err()
+		 ORDER BY TABLE_NAME, COLUMN_NAME`, r.schema, r.schema))
+}
+
+func (r *DaMengReader) GetCommentsForTables(ctx context.Context, tables []string) ([]CommentInfo, error) {
+	// DM8 的 ALL_COL_COMMENTS 可能漏掉当前用户拥有的异名 Schema 下的列注释。
+	const tableSQL = `SELECT TVNAME,CAST(NULL AS VARCHAR(128)),COMMENT$ FROM SYS.SYSTABLECOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL`
+	const columnSQL = `SELECT TVNAME,COLNAME,COMMENT$ FROM SYS.SYSCOLUMNCOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL`
+	return scopedSQLComments(ctx, r.db.QueryContext, r.schema, tables, tableSQL, columnSQL, "TVNAME")
 }

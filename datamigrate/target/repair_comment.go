@@ -44,12 +44,13 @@ func GenerateRepairComment(ctx context.Context, w Writer, cm source.CommentInfo)
 	// A private read session ensures SHOW CREATE emits quoted identifiers and
 	// every attribute (NO_FIELD_OPTIONS would otherwise hide column options).
 	// Strings are decoded from its known backslash mode into SQL-standard form.
-	if _, err = conn.ExecContext(ctx, "SET SESSION sql_mode='', sql_quote_show_create=1"); err != nil {
-		return nil, err
+	const readMode = "SET SESSION sql_mode='', sql_quote_show_create=1"
+	if _, err = conn.ExecContext(ctx, readMode); err != nil {
+		return nil, fmt.Errorf("设置 MySQL 注释读取模式 [%s]: %w", readMode, err)
 	}
 	statement, err := PrepareMySQLColumnComment(ctx, conn, schema, cm.TableName, cm.ColumnName, cm.Comment)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("读取 MySQL 列定义 [SHOW CREATE TABLE %s]: %w", qualified, err)
 	}
 	return []dialect.Statement{{SQL: statement}}, nil
 }
@@ -98,6 +99,7 @@ type repairMySQLToken struct {
 }
 
 var repairMySQLVisibility = regexp.MustCompile(`(?i)^/\*![0-9]+\s+(?:INVISIBLE|VISIBLE)\s*\*/$`)
+var repairMySQLPartitionBy = regexp.MustCompile(`(?i)^/\*![0-9]+\s+PARTITION\s+BY\b`)
 
 // This delimiter scanner preserves untouched SHOW CREATE bytes. It rejects
 // uncertain lexical forms instead of approximating a whole MySQL grammar.
@@ -120,10 +122,21 @@ func scanRepairMySQLTokens(s string, allowOpaqueTableOptions bool) ([]repairMySQ
 				return nil, fmt.Errorf("SHOW CREATE 注释未闭合")
 			}
 			i += end + 4
-			if !repairMySQLVisibility.MatchString(s[start:i]) && !(allowOpaqueTableOptions && depth == 0 && strings.HasPrefix(s[start:i], "/*!")) {
+			// SHOW CREATE can wrap the partition clause in a version comment.
+			// It belongs to the table and must never enter a MODIFY COLUMN.
+			extension := s[start:i]
+			tableOption := depth == 0 && allowOpaqueTableOptions && strings.HasPrefix(extension, "/*!")
+			if !tableOption && depth == 0 && repairMySQLPartitionBy.MatchString(extension) {
+				// Check statement boundaries while allowing quoted partition values.
+				if _, err := repairMySQLTokens(extension[3 : len(extension)-2]); err != nil {
+					return nil, err
+				}
+				tableOption = true
+			}
+			if !tableOption && !repairMySQLVisibility.MatchString(extension) {
 				return nil, fmt.Errorf("SHOW CREATE 含无法安全保留的扩展注释")
 			}
-			out = append(out, repairMySQLToken{start, i, depth, 'v', s[start:i]})
+			out = append(out, repairMySQLToken{start, i, depth, 'v', extension})
 			continue
 		}
 		if c == ';' || c == '#' || strings.HasPrefix(s[i:], "--") {

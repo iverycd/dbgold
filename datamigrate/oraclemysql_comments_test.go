@@ -172,7 +172,7 @@ func TestOracleMySQLCommentTruncationAndDeferredInventory(t *testing.T) {
 		})
 	}
 	cm := source.CommentInfo{TableName: "T", Comment: strings.Repeat("中", 1025)}
-	require.Equal(t, cm, limitMySQLColumnComment(cm), "the column limit does not change table comments")
+	require.Equal(t, cm, target.LimitMySQLComment("oracle", cm), "the column limit does not change table comments")
 }
 
 func TestOracleMySQLCommentFailuresRemainRecoverable(t *testing.T) {
@@ -305,15 +305,15 @@ func TestOracleMySQLRecoveryCommentReviewTracksSQLChanges(t *testing.T) {
 	_, _, w := oracleCommentFixture(t)
 	cm := source.CommentInfo{TableName: "MixedCase", ColumnName: "ID", Comment: "new"}
 	o := repair.Object{Kind: "comment", Comment: &cm}
-	first, err := prepareOracleMySQLRecoveryComment(context.Background(), w, o, o)
+	first, err := prepareMySQLRecoveryComment(context.Background(), w, "oracle", o, o)
 	require.NoError(t, err)
 	require.True(t, first.RequiresReview, "a newly generated candidate must be reviewed")
 	first.RequiresReview = false // Saved by the existing draft review workflow.
-	second, err := prepareOracleMySQLRecoveryComment(context.Background(), w, first, first)
+	second, err := prepareMySQLRecoveryComment(context.Background(), w, "oracle", first, first)
 	require.NoError(t, err)
 	require.Equal(t, first, second, "unchanged reviewed candidates must keep the same fingerprint")
 	w.columnType = "varchar(80)"
-	changed, err := prepareOracleMySQLRecoveryComment(context.Background(), w, second, second)
+	changed, err := prepareMySQLRecoveryComment(context.Background(), w, "oracle", second, second)
 	require.NoError(t, err)
 	require.True(t, changed.RequiresReview, "target definition drift changes the SQL and needs review")
 	require.Contains(t, changed.Units[0].SQL, "varchar(80)")

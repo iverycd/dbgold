@@ -158,7 +158,7 @@ func (w *MySQLWriter) CreateForeignKey(ctx context.Context, fk source.FKInfo) er
 }
 
 func (w *MySQLWriter) CreateComment(ctx context.Context, cm source.CommentInfo) error {
-	if w.srcType == "oracle" || w.srcType == "oscar" || w.srcType == "sqlserver" {
+	if UsesPreparedMySQLComments(w.srcType) {
 		statements, err := w.PrepareComment(ctx, cm)
 		if err != nil {
 			return err

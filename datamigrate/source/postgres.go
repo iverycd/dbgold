@@ -403,33 +403,33 @@ func (r *PostgresReader) CountRows(ctx context.Context, table string) (int64, er
 // GetComments 返回表注释和列注释（原始大小写，不做 lower()/upper()）。
 // ColumnName 为空表示表注释，非空表示列注释。
 func (r *PostgresReader) GetComments(ctx context.Context) ([]CommentInfo, error) {
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT c.relname AS table_name, '' AS column_name, obj_description(c.oid, 'pg_class') AS comment
-		 FROM pg_class c
-		 JOIN pg_namespace n ON n.oid = c.relnamespace
-		 WHERE n.nspname = $1 AND c.relkind = 'r'
-		   AND obj_description(c.oid, 'pg_class') IS NOT NULL
-		 UNION ALL
-		 SELECT c.relname, a.attname, col_description(c.oid, a.attnum)
-		 FROM pg_class c
-		 JOIN pg_namespace n ON n.oid = c.relnamespace
-		 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-		 WHERE n.nspname = $1 AND c.relkind = 'r'
-		   AND col_description(c.oid, a.attnum) IS NOT NULL
-		 ORDER BY table_name, column_name`, r.schema)
-	if err != nil {
-		return nil, err
+	return r.pgComments(ctx, nil)
+}
+
+func (r *PostgresReader) GetCommentsForTables(ctx context.Context, tables []string) ([]CommentInfo, error) {
+	if len(tables) == 0 {
+		return nil, nil
 	}
-	defer rows.Close()
-	var comments []CommentInfo
-	for rows.Next() {
-		var cm CommentInfo
-		var colName sql.NullString
-		if err := rows.Scan(&cm.TableName, &colName, &cm.Comment); err != nil {
-			return nil, err
-		}
-		cm.ColumnName = colName.String
-		comments = append(comments, cm)
+	return r.pgComments(ctx, tables)
+}
+
+func (r *PostgresReader) pgComments(ctx context.Context, tables []string) ([]CommentInfo, error) {
+	// 两种注释共用逻辑表范围。物理子表也可能是下一级分区的父表。
+	relations := `SELECT c.oid,c.relname FROM ` + r.qcat("pg_class") + ` c
+		JOIN ` + r.qcat("pg_namespace") + ` n ON n.oid=c.relnamespace
+		WHERE n.nspname=$1 AND c.relkind IN ('r','p')`
+	if r.profile.Fields["pg_class.relispartition"] {
+		relations += " AND NOT c.relispartition"
 	}
-	return comments, rows.Err()
+	relations, args := r.pgTableMetadataQuery(relations, "c.relname", tables)
+	query := `WITH selected_tables AS (` + relations + `)
+		SELECT c.relname AS table_name, '' AS column_name, obj_description(c.oid, 'pg_class') AS comment
+		FROM selected_tables c WHERE obj_description(c.oid, 'pg_class') IS NOT NULL
+		UNION ALL
+		SELECT c.relname, a.attname, col_description(c.oid, a.attnum)
+		FROM selected_tables c
+		JOIN ` + r.qcat("pg_attribute") + ` a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+		WHERE col_description(c.oid, a.attnum) IS NOT NULL
+		ORDER BY table_name, column_name`
+	return scanCommentRows(r.db.QueryContext(ctx, query, args...))
 }

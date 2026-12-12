@@ -29,6 +29,19 @@ func TestRepairMySQLCommentPreservesCompleteColumnDefinition(t *testing.T) {
 	require.Equal(t, "`computed` varchar(60) GENERATED ALWAYS AS (concat(`Va``lue`, ',COMMENT ', 'suffix')) STORED COMMENT 'generated'", got)
 }
 
+func TestRepairMySQLCommentPreservesPartitionedColumnDefinition(t *testing.T) {
+	ddl := "CREATE TABLE `T` (\n `id` bigint unsigned NOT NULL,\n `v` varchar(50) DEFAULT 'a,b' COMMENT 'old' /*!80023 INVISIBLE */,\n PRIMARY KEY (`id`)\n) ENGINE=InnoDB\n"
+	for _, partitions := range []string{
+		"PARTITION BY HASH (`id`) PARTITIONS 4",
+		"/*!50100 PARTITION BY HASH (`id`) PARTITIONS 4 */",
+		"/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (10) COMMENT 'p0; lower' ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */",
+	} {
+		got, err := repairMySQLColumnComment(ddl+partitions, "T", "v", "new")
+		require.NoError(t, err)
+		require.Equal(t, "`v` varchar(50) DEFAULT 'a,b' COMMENT 'new' /*!80023 INVISIBLE */", got)
+	}
+}
+
 func TestRepairMySQLCommentRejectsAmbiguousDefinitions(t *testing.T) {
 	for _, ddl := range []string{
 		"CREATE VIEW `T` AS SELECT 1",
@@ -39,6 +52,10 @@ func TestRepairMySQLCommentRejectsAmbiguousDefinitions(t *testing.T) {
 		"CREATE TABLE `T` (`v` varchar(20) DEFAULT 'unclosed)",
 		"CREATE TABLE `T` (`v` int COMMENT (SELECT 1))",
 		"CREATE TABLE `T` (`v` int /* unknown extension */)",
+		"CREATE TABLE `T` (`v` int /*!50100 PARTITION BY HASH (`v`) PARTITIONS 4 */)",
+		"CREATE TABLE `T` (`v` int) /*!80000 UNKNOWN */",
+		"CREATE TABLE `T` (`v` int) /*!50100 PARTITION BY HASH (`v`) PARTITIONS 4 ; DROP TABLE `other` */",
+		"CREATE TABLE `T` (`v` int) /*!50100 PARTITION BY HASH (`v`) PARTITIONS 4",
 		"CREATE TABLE `T` (`v` int); DROP TABLE `other`",
 		"CREATE TABLE `T` (`v` varchar(10) DEFAULT '\\q')",
 	} {

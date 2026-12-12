@@ -376,16 +376,13 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		if !oscarDameng || !o.DiagnosticOnly && o.Sequence == nil {
 			candidate = regenerateRepairCandidate(w, cfg, obj, o, p.ColumnMapping)
 		}
-		if (r.DBType() == "oracle" || r.DBType() == "oscar" || sqlServerMySQL) && w.DBType() == "mysql" && candidate.Comment != nil && candidate.Comment.ColumnName != "" {
+		if w.DBType() == "mysql" && target.UsesPreparedMySQLComments(r.DBType()) && candidate.Comment != nil &&
+			(candidate.Comment.ColumnName != "" || r.DBType() == "mysql" || r.DBType() == "dameng") {
 			planner, ok := w.(preparedCommentWriter)
 			if !ok {
 				return p, fmt.Errorf("目标 Writer 缺少 MySQL 注释准备和执行能力")
 			}
-			if r.DBType() == "oscar" || sqlServerMySQL {
-				candidate, err = prepareMySQLRecoveryComment(ctx, planner, o, candidate)
-			} else {
-				candidate, err = prepareOracleMySQLRecoveryComment(ctx, planner, o, candidate)
-			}
+			candidate, err = prepareMySQLRecoveryComment(ctx, planner, r.DBType(), o, candidate)
 			if err != nil {
 				return p, err
 			}

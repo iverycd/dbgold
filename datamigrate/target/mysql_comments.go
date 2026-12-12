@@ -11,19 +11,56 @@ import (
 	"dbgold/datamigrate/source"
 )
 
+// UsesPreparedMySQLComments identifies sources whose comments are applied
+// separately using the current MySQL column definition.
+func UsesPreparedMySQLComments(srcType string) bool {
+	switch srcType {
+	case "oracle", "oscar", "sqlserver", "mysql", "dameng":
+		return true
+	}
+	return false
+}
+
+func mysqlCommentLimit(cm source.CommentInfo) int {
+	if cm.ColumnName != "" {
+		return 1024
+	}
+	return 2048
+}
+
+// LimitMySQLComment returns the text to write without changing source metadata.
+// Oracle only truncates column comments. Other sources keep their own policies.
+func LimitMySQLComment(srcType string, cm source.CommentInfo) source.CommentInfo {
+	truncate := srcType == "mysql" || srcType == "dameng" || srcType == "oracle" && cm.ColumnName != ""
+	remaining := mysqlCommentLimit(cm)
+	if !truncate || len(cm.Comment) <= remaining {
+		return cm
+	}
+	for i := range cm.Comment {
+		if remaining == 0 {
+			cm.Comment = cm.Comment[:i]
+			break
+		}
+		remaining--
+	}
+	return cm
+}
+
 // PrepareComment preserves the actual target column definition when MySQL
 // requires MODIFY COLUMN to change a comment. Preparing never executes DDL.
 func (w *MySQLWriter) PrepareComment(ctx context.Context, cm source.CommentInfo) ([]dialect.Statement, error) {
-	if w.srcType == "oscar" {
-		limit := 2048
-		if cm.ColumnName != "" {
-			limit = 1024
-		}
+	switch w.srcType {
+	case "oscar":
+		limit := mysqlCommentLimit(cm)
 		if !utf8.ValidString(cm.Comment) || strings.ContainsRune(cm.Comment, 0) || utf8.RuneCountInString(cm.Comment) > limit {
 			return nil, fmt.Errorf("目标 MySQL 注释必须是有效文本且最多 %d 个字符", limit)
 		}
+	case "mysql", "dameng":
+		if !utf8.ValidString(cm.Comment) || strings.ContainsRune(cm.Comment, 0) {
+			return nil, fmt.Errorf("目标 MySQL 注释必须是有效的 UTF-8 文本且不能包含 NUL")
+		}
 	}
-	return GenerateRepairComment(ctx, w, cm)
+	return GenerateRepairComment(ctx, w, LimitMySQLComment(w.srcType, cm))
 }
 
 // ExecuteCommentStatements executes the prepared definition using the string

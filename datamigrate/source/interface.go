@@ -215,6 +215,11 @@ type CommentInfo struct {
 	Comment    string
 }
 
+// TableCommentReader 按源表原名读取表和列注释。空列表（含 nil）不查询任何表。
+type TableCommentReader interface {
+	GetCommentsForTables(ctx context.Context, tables []string) ([]CommentInfo, error)
+}
+
 // Reader 是源库抽象接口，新增源库只需实现此接口
 type Reader interface {
 	// DBType 返回数据库类型标识，如 "mysql"

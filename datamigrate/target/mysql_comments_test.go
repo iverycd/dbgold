@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
 	"testing"
 
 	"dbgold/datamigrate/dialect"
@@ -24,6 +25,55 @@ func mysqlCommentWriter(t *testing.T, srcType string) (*MySQLWriter, sqlmock.Sql
 		_ = db.Close()
 	})
 	return &MySQLWriter{db: db, schema: "app", srcType: srcType, dia: dialect.NewMySQL()}, mock
+}
+
+func TestMySQLCommentPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		srcType                           string
+		prepared, limitTable, limitColumn bool
+	}{
+		{"mysql", true, true, true},
+		{"dameng", true, true, true},
+		{"oracle", true, false, true},
+		{"oscar", true, false, false},
+		{"sqlserver", true, false, false},
+		{"postgres", false, false, false},
+		{"", false, false, false},
+	} {
+		t.Run(tc.srcType, func(t *testing.T) {
+			require.Equal(t, tc.prepared, UsesPreparedMySQLComments(tc.srcType))
+			for _, column := range []string{"", "id"} {
+				limit, truncate := 2048, tc.limitTable
+				if column != "" {
+					limit, truncate = 1024, tc.limitColumn
+				}
+				prefix := strings.Repeat("中", limit-1)
+				for _, suffix := range []string{"", "🦊", "🦊尾"} {
+					original := prefix + suffix
+					want := original
+					if truncate && suffix == "🦊尾" {
+						want = prefix + "🦊"
+					}
+					cm := source.CommentInfo{TableName: "Mixed", ColumnName: column, Comment: original}
+					got := LimitMySQLComment(tc.srcType, cm)
+					require.Equal(t, source.CommentInfo{TableName: "Mixed", ColumnName: column, Comment: want}, got)
+					require.Equal(t, original, cm.Comment)
+					require.Equal(t, got, LimitMySQLComment(tc.srcType, got))
+				}
+			}
+		})
+	}
+}
+
+func TestMySQLPrepareCommentRejectsInvalidTextBeforeReadingColumn(t *testing.T) {
+	for _, srcType := range []string{"mysql", "dameng"} {
+		w, _ := mysqlCommentWriter(t, srcType)
+		for _, text := range []string{"invalid\xff", "invalid\x00"} {
+			ss, err := w.PrepareComment(context.Background(), source.CommentInfo{TableName: "Mixed", ColumnName: "Id", Comment: text})
+			require.ErrorContains(t, err, "UTF-8")
+			require.Empty(t, ss)
+		}
+	}
 }
 
 func TestMySQLPrepareCommentPreservesActualColumnDefinition(t *testing.T) {
@@ -71,6 +121,15 @@ func TestMySQLPrepareCommentFailureDoesNotExecuteDDL(t *testing.T) {
 			mock.ExpectClose()
 			err := w.CreateComment(context.Background(), source.CommentInfo{TableName: "Mixed", ColumnName: "Value", Comment: "new"})
 			require.Error(t, err)
+			if tc.modeError {
+				require.ErrorContains(t, err, "SET SESSION")
+				require.ErrorContains(t, err, "mode denied")
+			} else {
+				require.ErrorContains(t, err, "SHOW CREATE TABLE `app`.`Mixed`")
+				if tc.queryError {
+					require.ErrorContains(t, err, "metadata denied")
+				}
+			}
 		})
 	}
 }
@@ -135,35 +194,48 @@ func TestMySQLExecuteCommentStatementsObservesAndDiscardsSession(t *testing.T) {
 	require.NoError(t, (&MySQLWriter{}).ExecuteCommentStatements(context.Background(), nil))
 }
 
-func TestMySQLCreateOracleCommentUsesPreparedStatements(t *testing.T) {
-	for _, column := range []bool{false, true} {
-		t.Run(map[bool]string{false: "table comment", true: "column comment"}[column], func(t *testing.T) {
-			w, mock := mysqlCommentWriter(t, "oracle")
-			cm := source.CommentInfo{TableName: "Mixed", Comment: "a\\b'中文"}
-			query := "ALTER TABLE `app`.`Mixed` COMMENT = 'a\\b''中文'"
-			if column {
-				// Keep sqlmock's driver registered while the preparation session is
-				// discarded before execution opens its separate physical session.
-				keepAlive, err := w.db.Conn(context.Background())
-				require.NoError(t, err)
-				defer keepAlive.Close()
-				cm.ColumnName = "Id"
-				mock.ExpectExec(regexp.QuoteMeta("SET SESSION sql_mode='', sql_quote_show_create=1")).WillReturnResult(sqlmock.NewResult(0, 0))
-				mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `app`.`Mixed`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("Mixed", "CREATE TABLE `Mixed` (`Id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`Id`)) ENGINE=InnoDB"))
+func TestMySQLCreateCommentUsesPreparedStatements(t *testing.T) {
+	for _, srcType := range []string{"oracle", "mysql", "dameng"} {
+		for _, column := range []bool{false, true} {
+			t.Run(srcType+"/"+map[bool]string{false: "table comment", true: "column comment"}[column], func(t *testing.T) {
+				w, mock := mysqlCommentWriter(t, srcType)
+				cm := source.CommentInfo{TableName: "Mixed", Comment: "a\\b'中文"}
+				query := "ALTER TABLE `app`.`Mixed` COMMENT = 'a\\b''中文'"
+				if column {
+					// Keep sqlmock's driver registered while the preparation session is
+					// discarded before execution opens its separate physical session.
+					keepAlive, err := w.db.Conn(context.Background())
+					require.NoError(t, err)
+					defer keepAlive.Close()
+					cm.ColumnName = "Id"
+					mock.ExpectExec(regexp.QuoteMeta("SET SESSION sql_mode='', sql_quote_show_create=1")).WillReturnResult(sqlmock.NewResult(0, 0))
+					mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `app`.`Mixed`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("Mixed", "CREATE TABLE `Mixed` (`Id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`Id`)) ENGINE=InnoDB"))
+					mock.ExpectClose()
+					query = "ALTER TABLE `app`.`Mixed` MODIFY COLUMN `Id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'a\\b''中文'"
+				}
+				mock.ExpectExec(regexp.QuoteMeta(mysqlCommentModeSQL)).WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec(regexp.QuoteMeta(query)).WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectClose()
-				query = "ALTER TABLE `app`.`Mixed` MODIFY COLUMN `Id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'a\\b''中文'"
-			}
-			mock.ExpectExec(regexp.QuoteMeta(mysqlCommentModeSQL)).WillReturnResult(sqlmock.NewResult(0, 0))
-			mock.ExpectExec(regexp.QuoteMeta(query)).WillReturnResult(sqlmock.NewResult(0, 0))
-			mock.ExpectClose()
-			require.NoError(t, w.CreateComment(context.Background(), cm))
-		})
+				require.NoError(t, w.CreateComment(context.Background(), cm))
+			})
+		}
 	}
 }
 
-func TestMySQLCreateCommentKeepsOtherSourceBehavior(t *testing.T) {
-	w, mock := mysqlCommentWriter(t, "mysql")
-	mock.ExpectExec(regexp.QuoteMeta("ALTER TABLE `app`.`Mixed` COMMENT = 'table'")).WillReturnResult(sqlmock.NewResult(0, 0))
-	require.NoError(t, w.CreateComment(context.Background(), source.CommentInfo{TableName: "Mixed", Comment: "table"}))
-	require.NoError(t, w.CreateComment(context.Background(), source.CommentInfo{TableName: "Mixed", ColumnName: "Value", Comment: "column"}))
+func TestMySQLPrepareCommentLimitsTextForDirectCallers(t *testing.T) {
+	for _, srcType := range []string{"mysql", "dameng"} {
+		t.Run(srcType, func(t *testing.T) {
+			w, mock := mysqlCommentWriter(t, srcType)
+			mock.ExpectExec(regexp.QuoteMeta("SET SESSION sql_mode='', sql_quote_show_create=1")).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `app`.`Mixed`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("Mixed", "CREATE TABLE `Mixed` (`Id` bigint NOT NULL) ENGINE=InnoDB /*!50100 PARTITION BY HASH (`Id`) PARTITIONS 2 */"))
+			mock.ExpectClose()
+			text := strings.Repeat("字", 2049)
+			ss, err := w.PrepareComment(t.Context(), source.CommentInfo{TableName: "Mixed", Comment: text})
+			require.NoError(t, err)
+			require.Equal(t, "ALTER TABLE `app`.`Mixed` COMMENT = '"+strings.Repeat("字", 2048)+"'", dialect.JoinSQL(ss))
+			ss, err = w.PrepareComment(t.Context(), source.CommentInfo{TableName: "Mixed", ColumnName: "ID", Comment: text})
+			require.NoError(t, err)
+			require.Equal(t, "ALTER TABLE `app`.`Mixed` MODIFY COLUMN `Id` bigint NOT NULL COMMENT '"+strings.Repeat("字", 1024)+"'", dialect.JoinSQL(ss))
+		})
+	}
 }
