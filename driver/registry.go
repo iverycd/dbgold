@@ -4,6 +4,7 @@ import (
 	"dbgold/driver/dameng"
 	"dbgold/driver/gaussdb"
 	"dbgold/driver/highgo"
+	"dbgold/driver/mongodb"
 	"dbgold/driver/mysql"
 	"dbgold/driver/oracle"
 	"dbgold/driver/oscar"
@@ -15,6 +16,8 @@ import (
 
 func NewDriver(dbType string) (Driver, error) {
 	switch dbType {
+	case "mongodb":
+		return mongodb.New(), nil
 	case "mysql":
 		return mysql.New(), nil
 	case "postgres":

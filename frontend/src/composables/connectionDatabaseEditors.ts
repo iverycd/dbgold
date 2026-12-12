@@ -36,6 +36,7 @@ function connectionVersion(connection: Connection): string {
   return JSON.stringify([
     connection.id, connection.db_type, connection.host, connection.port,
     connection.database, connection.username, connection.name, connection.env,
+    connection.mongo_seeds, connection.mongo_auth_source, connection.mongo_replica_set, connection.mongo_tls,
   ])
 }
 

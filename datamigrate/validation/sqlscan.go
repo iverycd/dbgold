@@ -22,6 +22,22 @@ import (
 // allocate one current row internally before Scan; larger values fail closed.
 const MaxScanRowBytes = 8 << 20
 
+type scanByteLimit struct{}
+
+// WithLargeRowScan allows a document encoder to enforce its own limit after
+// conversion. Allow for UTF-16 input before decoding a 16 MiB document.
+func WithLargeRowScan(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scanByteLimit{}, 32<<20)
+}
+
+// ScanRowByteLimit is shared by SQL and JDBC validation cursors.
+func ScanRowByteLimit(ctx context.Context) int {
+	if limit, _ := ctx.Value(scanByteLimit{}).(int); limit > 0 {
+		return limit
+	}
+	return MaxScanRowBytes
+}
+
 type SQLScanner struct {
 	db             *sql.DB
 	family, schema string
@@ -596,6 +612,7 @@ func (s *sqlValidationStream) Next(ctx context.Context) ([]any, error) {
 		}
 		return nil, io.EOF
 	}
+	limit := ScanRowByteLimit(ctx)
 	values := make([]any, s.columns)
 	p := make([]any, s.columns)
 	for i := range values {
@@ -605,7 +622,7 @@ func (s *sqlValidationStream) Next(ctx context.Context) ([]any, error) {
 		return nil, e
 	}
 	if s.family == "dameng" {
-		remaining := MaxScanRowBytes
+		remaining := limit
 		for i, value := range values {
 			if s.nativeColumns[i].Kind == DamengComplex {
 				continue
@@ -650,7 +667,7 @@ func (s *sqlValidationStream) Next(ctx context.Context) ([]any, error) {
 				if !ok {
 					return nil, unsupported("SQL Server Unicode 列 %s 未返回原始 UTF-16LE 字节", c.Name)
 				}
-				if len(raw) > MaxScanRowBytes {
+				if len(raw) > limit {
 					return nil, unsupported("SQL Server Unicode 列超过原值读取字节上限")
 				}
 				text, err := decodeValidationUTF16LE(raw)
@@ -684,8 +701,8 @@ func (s *sqlValidationStream) Next(ctx context.Context) ([]any, error) {
 		default:
 			total += 32
 		}
-		if total > MaxScanRowBytes {
-			return nil, fmt.Errorf("validation row exceeds %d byte read limit", MaxScanRowBytes)
+		if total > limit {
+			return nil, fmt.Errorf("validation row exceeds %d byte read limit", limit)
 		}
 	}
 	return values, nil

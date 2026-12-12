@@ -2,6 +2,8 @@
 
 第一次使用？请阅读 [DBGold：项目介绍与快速上手](docs/getting-started.md)，从 Windows、Linux 或 macOS 解压启动开始，按图完成 MySQL 到 PostgreSQL 内核系列或达梦的迁移。
 
+要迁移到 MongoDB，请参阅[关系型数据库到 MongoDB 的全量迁移指南](docs/mongodb-migration.md)，提前安排停写窗口并备份目标集合。
+
 数据库迁移工具：后端 Go + Gin，前端 Vue 3 + Vite + Arco Design。
 
 生产发布采用统一 HTTP 入口，Go 服务同时提供前端页面、`/api/*` 和健康检查。默认端口为 `18089`。服务器部署可从内网访问，Windows 和 macOS 单目录包默认只接受本机连接。

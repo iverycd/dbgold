@@ -1,4 +1,4 @@
-import type { DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
+import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult, DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
 import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
 
 // Historical PG/MySQL reports keep their original field and wire shape.
@@ -358,6 +358,95 @@ export function originalFailureDetails(categories: ReturnType<typeof reportCateg
 function appendReportDDL(lines: string[], label: string, ddl: string) {
   lines.push(label)
   for (const line of ddl.split('\n')) lines.push(`      ${line}`)
+}
+
+
+export const mongoWriteModes: Record<MongoWriteMode, { label: string; description: string }> = {
+  protect: { label: '保护已有集合', description: '遇到同名集合会阻止该表，其他通过预检的表继续迁移。' },
+  append: { label: '追加文档', description: '只插入文档，不更新已有数据。写入失败时保留已提交的文档。无主键表重复追加可能产生重复数据。' },
+  overwrite: { label: '覆盖集合', description: '逐表写入临时集合并核对数量，成功后替换目标同名集合。原有数据、索引和集合配置会被替换，请先备份。' },
+}
+
+const mongoStatuses: Record<MongoTableResult['status'], string> = {
+  ready: '可执行', blocked: '已阻止', running: '写入中', done: '已完成', failed: '失败', cancelled: '已取消',
+}
+
+// Use the same evidence for the manual preview, both report screens and text exports.
+export function mongoMigrationSummary(plan?: MongoPreflight, report?: MigrationReport, job?: DataMigrationJob | null) {
+  const mode = plan?.write_mode || job?.mongo_write_mode
+  const counts = new Map((report?.rowCounts ?? []).map(row => [row.table, row]))
+  const warnings = new Set<string>()
+  const errors = new Map<string, { table: string; message: string }>()
+  function error(table: string, message?: string) {
+    if (message) errors.set(JSON.stringify([table, message]), { table, message })
+  }
+  error('任务', plan?.error)
+  const tables = (plan?.tables ?? []).map(row => {
+    const keys = row.primary_key ?? []
+    const count = counts.get(row.table)
+    const blocked = row.status === 'blocked'
+    error(row.table, row.error)
+    for (const warning of row.warnings ?? []) warnings.add(`${row.table} · ${warning}`)
+    return {
+      ...row,
+      state: mongoStatuses[row.status] ?? row.status,
+      idSource: keys.length > 1 ? `子文档（${keys.join('、')}）` : keys[0] ?? (blocked ? '—' : '自动生成 ObjectId'),
+      source: blocked ? '—' : row.source_rows,
+      before: blocked || mode !== 'append' ? '—' : row.baseline,
+      written: blocked ? '—' : row.committed,
+      increase: blocked ? '—' : row.added,
+      mismatch: count?.match === false,
+      verification: !count ? '未核对' : count.match ? '一致' : count.src === count.dst ? '核对未通过' : `不一致（源 ${count.src} / 新增 ${count.dst}）`,
+    }
+  })
+  for (const warning of report?.warnings ?? []) {
+    const name = [warning.table, warning.column].filter(Boolean).join('.')
+    warnings.add(`${name ? name + ' · ' : ''}${warning.reason}${warning.count ? '（' + warning.count + '）' : ''}`)
+  }
+  for (const category of [report?.tables, report?.data]) {
+    for (const item of category?.items ?? []) {
+      const table = item.table || item.source_name || item.name
+      error(table, item.error)
+      error(table, formatDriverError(item.driver_error))
+    }
+  }
+  for (const issue of report?.data_issues ?? []) {
+    error(issue.table, issue.message || issueLabels[issue.kind])
+    error(issue.table, formatDriverError(issue.driver_error))
+  }
+  const ready = tables.filter(row => row.status === 'ready').length
+  const done = tables.filter(row => row.status === 'done').length
+  const blocked = tables.filter(row => row.status === 'blocked').length
+  const failed = tables.filter(row => row.status === 'failed').length
+  const cancelled = tables.filter(row => row.status === 'cancelled').length
+  const matched = [...counts.values()].filter(row => row.match).length
+  const preflight = plan?.ready ? '预检通过' : blocked && tables.length > blocked ? '部分可执行' : '预检未通过'
+  const summary = report
+    ? `共 ${tables.length} 张表，已完成 ${done}，阻止 ${blocked}，失败 ${failed}，取消 ${cancelled}。文档数量一致 ${matched} / ${counts.size}，仅核对数量。`
+    : `共 ${tables.length} 张表，可执行 ${ready}，阻止 ${blocked}。启动任务时将自动重新预检。`
+  const settings = [
+    `目标数据库 ${plan?.database || job?.dst_conn?.database || '—'}`,
+    `写入方式 ${mode ? mongoWriteModes[mode]?.label || mode : '—'}`,
+  ]
+  if (job?.migrate_mode) {
+    const scope = job.migrate_mode === 'include' ? '仅迁移' : job.migrate_mode === 'exclude' ? '排除' : '全部表'
+    settings.push([scope, job.table_filter].filter(Boolean).join(' '), `每批最多 ${job.page_size} 行`, `并行 ${job.max_parallel} 张表`)
+  }
+  return { tables, settings, summary, preflight, warnings: [...warnings], errors: [...errors.values()] }
+}
+
+export function formatMongoMigrationReport(report: MigrationReport, job?: DataMigrationJob | null): string[] {
+  const result = mongoMigrationSummary(report.mongo_preflight, report, job)
+  const lines = ['=== MongoDB 集合迁移与数量核对 ===', result.settings.join(' · '), result.preflight, result.summary, '']
+  for (const row of result.tables) {
+    lines.push(`${row.table} → ${row.collection} · ${row.state} · _id 来源 ${row.idSource}`,
+      `  源行数 ${row.source} · 追加前 ${row.before} · 已提交 ${row.written} · 新增文档 ${row.increase} · ${row.verification}`)
+    if (row.failed_batch) lines.push(`  失败批次 ${row.failed_batch}`)
+    if (row.temporary_collection) lines.push(`  临时集合 ${row.temporary_collection}`)
+  }
+  for (const warning of result.warnings) lines.push(`告警 · ${warning}`)
+  for (const failure of result.errors) lines.push(`错误 · ${failure.table}`, failure.message)
+  return lines
 }
 
 export const xuguTrailingSpaceNotice = '本次迁移允许移除适用字符值末尾的半角空格。目标字符值可能与源值不同。'

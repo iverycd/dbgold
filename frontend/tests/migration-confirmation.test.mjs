@@ -18,7 +18,8 @@ const renderModal = new Function('Vue', compile(modalTemplate, { mode: 'function
 function page({ start, preflight, objectStart, clock = performance, copyText, createEventSource } = {}) {
   const starts = [], checks = [], errors = []
   const compiled = ts.transpileModule(`${descriptor.scriptSetup.content}
-    export { connections, dataMigrate, canStartMigration, requestDataMigration, confirmDataMigration,
+    export { connections, dataMigrate, supportedPairs, dataTargetConnections, srcConnections, pgConnections,
+      loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
@@ -522,4 +523,93 @@ test('a failed start releases the submission guard and can be retried with confi
     assert.equal(p.dataMigrate.logs[0], '[INFO] 正在提交迁移任务…')
     assert.equal(p.dataMigrate.logs.at(-1), '[INFO] 迁移任务已创建，耗时 12ms，正在连接日志流…')
   } finally { scope.stop() }
+})
+
+test('MongoDB is only a single-migration target and accepts an explicit database without target schema', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p } = scope.run(() => page())
+  const mongo = { id: 3, db_type: 'mongodb', host: 'm1', port: 27017, database: '', mongo_replica_set: 'rs0',
+    mongo_seeds: 'm2:27017,m3:27017', mongo_tls: true, mongo_auth_source: 'admin', username: 'migration' }
+  p.connections.value.push(mongo)
+  assert.equal(p.dataTargetConnections.value.some(c => c.id === 3), false)
+  p.supportedPairs.value = [{ source: 'mysql', target: 'mongodb', supports_view_migration: false }]
+  assert.equal(p.dataTargetConnections.value.some(c => c.id === 3), true)
+  assert.equal(p.srcConnections.value.some(c => c.id === 3), false)
+  assert.equal(p.pgConnections.value.some(c => c.id === 3), false)
+  p.dataMigrate.dstConnId = 3
+  p.checkPairSupport()
+  await p.loadDstSchemas(3)
+  assert.equal(p.dataMigrate.dstSchema, '')
+  assert.equal(p.canStartMigration.value, false)
+  p.connections.value[2].database = 'orders'
+  assert.equal(p.canStartMigration.value, true)
+  assert.equal(p.dataMigrate.mongoWriteMode, 'protect')
+  p.dataMigrate.mongoWriteMode = 'overwrite'
+  p.connections.value[2].database = 'other'
+  assert.equal(p.dataMigrate.mongoWriteMode, 'protect')
+  assert.deepEqual({ ...p.dataMigrationRequest().mongo_expected_target }, {
+    host: 'm1', port: 27017, database: 'other', mongo_replica_set: 'rs0', mongo_seeds: 'm2:27017,m3:27017', mongo_tls: true,
+  })
+  p.dataMigrate.dstConnId = 2
+  assert.equal('mongo_write_mode' in p.dataMigrationRequest(), false)
+  assert.equal('mongo_expected_target' in p.dataMigrationRequest(), false)
+})
+
+test('MongoDB manual preview and launch share the Mongo-only request and invalidate old checks', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const plan = { ready: false, write_mode: 'append', database: 'target_db', tables: [{ table: '商品', status: 'ready' }, { table: 'Audit', status: 'blocked' }] }
+  const { p, starts, checks, errors } = scope.run(() => page({ preflight: () => ({ data: { ready: false, mongo_preflight: plan } }) }))
+  p.connections.value[1].db_type = 'mongodb'
+  Object.assign(p.dataMigrate, { mode: 'include', filter: '  , ', dstSchema: '', content: 'schema_only', lowerCaseNames: true, changeOwner: true, validateData: true })
+  await Vue.nextTick()
+  p.requestDataMigration()
+  assert.equal(p.dataMigrationConfirmVisible.value, false)
+  p.dataMigrate.filter = '商品,Order.*,Audit'
+  p.dataMigrate.mongoWriteMode = 'append'
+  await Vue.nextTick()
+  await p.runPGCheck('data')
+  assert.equal(p.mongoCheck.value.tables[1].status, 'blocked')
+  assert.equal(starts.length, 0)
+  assert.deepEqual(structuredClone(checks[0]), { src_conn_id: 1, dst_conn_id: 2, src_database: 'source_db', migrate_content: 'both',
+    mongo_expected_target: { host: 'target', port: 5432, database: 'target_db', mongo_replica_set: '', mongo_seeds: '', mongo_tls: false },
+    migrate_mode: 'include', table_filter: '商品,Order.*,Audit', mongo_write_mode: 'append', page_size: 1000, max_parallel: 4 })
+  p.dataMigrate.mongoWriteMode = 'overwrite'
+  await Vue.nextTick()
+  assert.equal(p.mongoCheck.value, null)
+  p.dataMigrate.mongoWriteMode = 'append'
+  p.requestDataMigration()
+  await Promise.all([p.confirmDataMigration(), p.confirmDataMigration()])
+  assert.equal(starts.length, 1)
+  assert.equal(checks.length, 1)
+  assert.deepEqual(starts[0], checks[0])
+  assert.deepEqual(errors, [])
+})
+
+test('MongoDB confirms the selected write mode and reserves the destructive warning for replacement', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p, starts, checks } = scope.run(() => page())
+  p.connections.value[1].db_type = 'mongodb'
+  p.dataMigrate.dstSchema = ''
+  for (const [mode, status, warning] of [
+    ['protect', 'normal', /同名集合会阻止该表/],
+    ['append', 'normal', /无主键表重复追加/],
+    ['overwrite', 'danger', /原有数据、索引和集合配置会被替换/],
+  ]) {
+    p.dataMigrate.mongoWriteMode = mode
+    p.requestDataMigration()
+    const { html, modalProps } = await renderConfirmation(p)
+    assert.equal(modalProps.okButtonProps.status, status)
+    assert.match(html, /target_db/)
+    assert.match(html, warning)
+    assert.doesNotMatch(html, /目标 Schema|被删除重建/)
+    p.dataMigrationConfirmVisible.value = false
+  }
+  p.requestDataMigration()
+  await p.confirmDataMigration()
+  assert.equal(checks.length, 0)
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].mongo_write_mode, 'overwrite')
 })

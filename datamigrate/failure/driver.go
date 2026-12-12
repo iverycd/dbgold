@@ -11,6 +11,7 @@ import (
 	mysql "github.com/go-sql-driver/mysql"
 	mssql "github.com/microsoft/go-mssqldb"
 	oranetwork "github.com/sijms/go-ora/v2/network"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 // DriverError is the target's diagnostic, independent of migration context.
@@ -57,6 +58,12 @@ func DriverDiagnostic(err error) *DriverError {
 
 func driverDiagnosticFromCause(err error) *DriverError {
 	switch e := err.(type) {
+	case mongo.ServerError:
+		var code string
+		if codes := e.ErrorCodes(); len(codes) > 0 {
+			code = driverNumber(int64(codes[0]))
+		}
+		return &DriverError{Message: e.Error(), Code: code}
 	case *mysql.MySQLError:
 		var state string
 		if e.SQLState != [5]byte{} {

@@ -98,6 +98,7 @@ func recordMetadataFailure(category *CategoryReport, err error) {
 
 // MigrationReport 完整迁移报告
 type MigrationReport struct {
+	MongoPreflight *MongoPreflight `json:"mongo_preflight,omitempty"`
 	// Preserved when reading reports from the earlier Xugu opt-in trim mode.
 	XuguTrimTrailingSpaces  bool                                 `json:"xugu_trim_trailing_spaces,omitempty"`
 	SpatialCapabilities     *target.PGSpatialCapabilities        `json:"spatial_capabilities,omitempty"`
@@ -271,6 +272,9 @@ func newMigrationReport() MigrationReport {
 
 // HasFailures is shared by all job entrypoints; read/validation failures count.
 func (r MigrationReport) HasFailures() bool {
+	if p := r.MongoPreflight; p != nil && (!p.Ready || p.Error != "" || len(r.DataIssues) > 0) {
+		return true
+	}
 	for _, dependency := range r.TargetDependencies {
 		for _, status := range []string{dependency.DropStatus, dependency.RestoreStatus} {
 			if status == "failed" || status == "unknown" || status == "blocked" || status == "running" {

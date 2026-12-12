@@ -7,5 +7,5 @@ export function isPostgresDatabase(dbType: string): boolean {
 }
 
 export function supportsDatabaseEditing(dbType: string): boolean {
-  return dbType === 'mysql' || dbType === 'sqlserver' || dbType === 'oscar' || isPostgresDatabase(dbType)
+  return dbType === 'mysql' || dbType === 'sqlserver' || dbType === 'oscar' || dbType === 'mongodb' || isPostgresDatabase(dbType)
 }

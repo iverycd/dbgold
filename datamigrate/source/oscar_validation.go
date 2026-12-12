@@ -101,7 +101,13 @@ func (r *OscarReader) openOscarValidation(ctx context.Context, table, from strin
 	if err != nil {
 		return nil, err
 	}
-	return &oscarValidationCursor{reader: r, id: id, width: len(cols), bits: bits}, nil
+	fetch := r.bridge.FetchCursor
+	if validation.ScanRowByteLimit(ctx) > oscarCursorBytes {
+		// Keep the ordinary 8 MiB batch cap. The migration cursor can send
+		// a larger individual row alone for the BSON size check.
+		fetch = r.bridge.FetchMigrationCursor
+	}
+	return &oscarValidationCursor{reader: r, id: id, width: len(cols), bits: bits, fetch: fetch}, nil
 }
 
 type oscarValidationCursor struct {
@@ -127,11 +133,7 @@ func (s *oscarValidationCursor) Next(ctx context.Context) ([]any, error) {
 			return nil, io.EOF
 		}
 		var err error
-		fetch := s.fetch
-		if fetch == nil {
-			fetch = s.reader.bridge.FetchCursor
-		}
-		s.rows, s.done, err = fetch(ctx, s.id, oscarCursorRows, oscarCursorBytes)
+		s.rows, s.done, err = s.fetch(ctx, s.id, oscarCursorRows, oscarCursorBytes)
 		if err != nil {
 			return nil, err
 		}

@@ -36,12 +36,9 @@ func encodeExcludedObjects(objects []datamigrate.ObjectRef) string {
 	return string(b)
 }
 
-type preflightDataMigrationRequest struct {
-	startDataMigrationRequest
-	MigrateObjects []string `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments"`
-	TableNames     []string `json:"table_names"`
-	ViewNames      []string `json:"view_names"`
-}
+// Both endpoints must recognize object and view selections. Ignoring them
+// on a MongoDB start could accidentally widen a request to every table.
+type preflightDataMigrationRequest = startDataMigrationRequest
 
 // PreflightDataMigration is observational. Run performs the same checks again;
 // clients cannot supply a pre-approved DDL plan or bypass startup validation.
@@ -64,6 +61,14 @@ func PreflightDataMigration(c *gin.Context) {
 	native := isDamengNativePair(src.DBType, dst.DBType)
 	if !isSupportedPair(src.DBType, dst.DBType) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的源库与目标库迁移组合"})
+		return
+	}
+	if err := req.resolveMongoOptions(src, dst); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if dst.DBType == "mongodb" {
+		preflightMongoTask(c, src, dst, req)
 		return
 	}
 	if err := validateObjectMigrationOptions(src.DBType, dst.DBType, req.MigrateObjects); err != nil {
@@ -99,7 +104,7 @@ func PreflightDataMigration(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "达梦同库迁移仅支持整个 Schema 的全部对象和数据"})
 			return
 		}
-		if err := normalizeDamengNativeRequest(&req.startDataMigrationRequest); err != nil {
+		if err := normalizeDamengNativeRequest(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -111,7 +116,7 @@ func PreflightDataMigration(c *gin.Context) {
 		}
 	}
 	if isOscarDamengPair(src.DBType, dst.DBType) {
-		normalizeOscarDamengRequest(&req.startDataMigrationRequest)
+		normalizeOscarDamengRequest(&req)
 	}
 	reader, err := buildSrcReaderContext(c.Request.Context(), src, req.SrcDatabase, source.ConnPoolConfig{}, dst.DBType)
 	if err != nil {

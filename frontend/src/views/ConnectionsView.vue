@@ -82,7 +82,7 @@
       @cancel="modalVisible = false"
       :ok-loading="submitting"
     >
-      <a-form :model="form" layout="vertical" ref="formRef">
+      <a-form :model="form" layout="vertical" ref="formRef" :class="{ 'mongo-connection': isMongo }">
         <a-form-item label="名称" field="name" :rules="[{ required: true, message: '请输入名称' }]">
           <a-input v-model="form.name" placeholder="连接名称" />
         </a-form-item>
@@ -101,6 +101,7 @@
             <a-option value="kingbase">Kingbase（人大金仓）</a-option>
             <a-option value="xugu">Xugu（虚谷数据库）</a-option>
             <a-option value="oscar">Oscar（神通数据库）</a-option>
+            <a-option value="mongodb">MongoDB</a-option>
           </a-select>
         </a-form-item>
         <a-row :gutter="12">
@@ -108,6 +109,7 @@
             <a-form-item label="主机" field="host" :rules="[{ required: true }]">
               <a-input v-model="form.host" placeholder="localhost" />
               <template v-if="form.db_type === 'sqlserver'" #extra>支持主机地址或 主机\实例名</template>
+              <template v-if="isMongo" #extra>填写主机名或 IP，请勿粘贴连接 URI。</template>
             </a-form-item>
           </a-col>
           <a-col :span="8">
@@ -117,14 +119,35 @@
             </a-form-item>
           </a-col>
         </a-row>
-        <a-form-item :label="form.db_type === 'oracle' ? 'Service Name' : '数据库名'" field="database" :rules="[{ required: form.db_type !== 'mysql' && form.db_type !== 'dameng', message: '请输入数据库名' }]">
-          <a-input v-model="form.database" :placeholder="form.db_type === 'oracle' ? 'Oracle Service Name（不是 Schema）' : '数据库名'" />
+        <template v-if="isMongo">
+          <a-form-item label="附加节点" field="mongo_seeds">
+            <a-input v-model="form.mongo_seeds" placeholder="可选，如 db2:27017,db3:27017" />
+          </a-form-item>
+          <a-row :gutter="12">
+            <a-col :span="16">
+              <a-form-item label="副本集名称" field="mongo_replica_set">
+                <a-input v-model="form.mongo_replica_set" placeholder="可选，如 rs0" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="启用 TLS" field="mongo_tls">
+                <a-switch v-model="form.mongo_tls" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
+        <a-form-item :label="form.db_type === 'oracle' ? 'Service Name' : '数据库名'" field="database" :rules="[{ required: !isMongo && form.db_type !== 'mysql' && form.db_type !== 'dameng', message: '请输入数据库名' }]">
+          <a-input v-model="form.database" :placeholder="isMongo ? '可在单次迁移时指定目标库' : form.db_type === 'oracle' ? 'Oracle Service Name（不是 Schema）' : '数据库名'" />
         </a-form-item>
-        <a-form-item label="用户名" field="username" :rules="[{ required: true }]">
-          <a-input v-model="form.username" placeholder="用户名" />
+        <a-form-item v-if="isMongo" label="认证库（authSource）" field="mongo_auth_source">
+          <a-input v-model="form.mongo_auth_source" placeholder="默认 admin" />
         </a-form-item>
-        <a-form-item label="密码" field="password" :rules="editingId ? [] : [{ required: true }]">
-          <a-input-password v-model="form.password" :placeholder="editingId ? '留空不修改' : '密码'" />
+        <a-form-item label="用户名" field="username" :rules="[{ required: !isMongo || !!form.password }]">
+          <a-input v-model="form.username" :placeholder="isMongo ? '无认证时，用户名和密码同时留空' : '用户名'" />
+        </a-form-item>
+        <a-form-item label="密码" field="password" :rules="[{ required: !canRetainPassword && (!isMongo || !!form.username) }]">
+          <a-input-password v-model="form.password" :placeholder="canRetainPassword ? '留空不修改' : '密码'" />
+          <template v-if="isMongo && editingId && !form.username" #extra>保存时将清除已有认证凭据。</template>
         </a-form-item>
         <a-form-item label="环境" field="env">
           <a-auto-complete
@@ -172,9 +195,19 @@ const defaultForm = () => ({
   username: '',
   password: '',
   env: '',
+  mongo_seeds: '',
+  mongo_auth_source: '',
+  mongo_replica_set: '',
+  mongo_tls: false,
 })
 
 const form = reactive(defaultForm())
+const isMongo = computed(() => form.db_type === 'mongodb')
+const canRetainPassword = computed(() => {
+  const original = connections.value.find(c => c.id === editingId.value)
+  if (!original || (original.db_type === 'mongodb') !== isMongo.value) return false
+  return !isMongo.value || !!(form.username && original.username)
+})
 function isSQLServerInstance(connection: { db_type: string; host: string }): boolean {
   const separator = connection.host?.indexOf('\\') ?? -1
   return connection.db_type === 'sqlserver' && separator >= 0 && separator < connection.host.length - 1
@@ -243,6 +276,7 @@ const defaultPortMap: Record<string, number> = {
   kingbase: 54321,
   oscar: 2003,
   xugu: 5138,
+  mongodb: 27017,
 }
 
 watch(() => form.db_type, (newType) => {
@@ -299,6 +333,10 @@ function openEdit(conn: Connection) {
     username: conn.username,
     password: '',
     env: conn.env || '',
+    mongo_seeds: conn.mongo_seeds || '',
+    mongo_auth_source: conn.mongo_auth_source || '',
+    mongo_replica_set: conn.mongo_replica_set || '',
+    mongo_tls: !!conn.mongo_tls,
   })
   modalVisible.value = true
 }
@@ -311,17 +349,19 @@ async function handleSubmit(done: (closed: boolean) => void) {
   }
   submitting.value = true
   try {
+    const { mongo_seeds, mongo_auth_source, mongo_replica_set, mongo_tls, ...common } = form
+    const payload = isMongo.value ? { ...common, mongo_seeds, mongo_auth_source, mongo_replica_set, mongo_tls } : common
     if (editingId.value) {
-      await updateConnection(editingId.value, form)
+      await updateConnection(editingId.value, payload)
       Message.success('更新成功')
     } else {
-      await createConnection(form)
+      await createConnection(payload)
       Message.success('创建成功')
     }
     done(true)
     await loadConnections()
-  } catch {
-    Message.error('操作失败')
+  } catch (error: any) {
+    Message.error(error?.response?.data?.error || '操作失败')
     done(false)
   } finally {
     submitting.value = false
@@ -353,3 +393,8 @@ async function handleDelete(id: number) {
 
 onMounted(loadConnections)
 </script>
+
+<style scoped>
+.mongo-connection { max-height: calc(100vh - 200px); overflow-y: auto; padding-right: 8px; }
+.mongo-connection :deep(.arco-form-item) { margin-bottom: 12px; }
+</style>

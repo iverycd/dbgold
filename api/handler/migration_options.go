@@ -9,6 +9,9 @@ import (
 )
 
 func validateObjectMigrationOptions(src, dst string, objects []string) error {
+	if dst == "mongodb" {
+		return fmt.Errorf("MongoDB 不支持单独迁移关系型对象")
+	}
 	if dst == "xugu" && slices.Contains(objects, "sequences") {
 		return fmt.Errorf("虚谷自增列随建表迁移，暂不支持单独迁移序列")
 	}
@@ -70,6 +73,9 @@ func validateXuguContentScan(target string, enabled bool) error {
 }
 
 func validateViewMigration(src, dst string) error {
+	if dst == "mongodb" {
+		return fmt.Errorf("MongoDB 不支持迁移视图")
+	}
 	if isDamengNativePair(src, dst) {
 		return fmt.Errorf("达梦同库迁移请使用 Schema 全对象迁移，不支持仅迁移视图")
 	}

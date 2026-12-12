@@ -25,6 +25,11 @@ func TestTableTypeRepairSupportedDirectionDeclarations(t *testing.T) {
 			job := &store.DataMigrationJob{SrcDBType: pair.Source, DstDBType: pair.Target, Status: "failed"}
 			object := repair.Object{Kind: "table", SourceName: "T", TargetName: "T", Status: "failed"}
 			response := repairObjectResponse(job, object)
+			if pair.Target == "mongodb" {
+				require.False(t, response.TableTypeEditable)
+				require.False(t, response.TableAlterEditable)
+				return
+			}
 			editable := pair.Target != "xugu" || pair.Source == "mysql"
 			require.Equal(t, editable, response.TableTypeEditable)
 			require.Equal(t, editable, response.TableAlterEditable)

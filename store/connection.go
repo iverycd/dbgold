@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"errors"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 var (
@@ -11,8 +13,20 @@ var (
 	ErrConnectionInUse   = errors.New("该连接有未终止的增量任务，请先完成切换或放弃任务，再修改连接端点或删除连接")
 )
 
+// Keep GORM's slow-query and error diagnostics, but never interpolate a
+// connection password into the logged INSERT or UPDATE statement.
+type connectionWriteLogger struct{ logger.Interface }
+
+func (connectionWriteLogger) ParamsFilter(_ context.Context, query string, _ ...any) (string, []any) {
+	return query, nil
+}
+
+func connectionWrite(db *gorm.DB) *gorm.DB {
+	return db.Session(&gorm.Session{Logger: connectionWriteLogger{db.Logger}})
+}
+
 func CreateConnection(c *Connection) error {
-	return DB.Create(c).Error
+	return connectionWrite(DB).Create(c).Error
 }
 
 func ListConnections(ownerID uint, isAdmin bool) ([]Connection, error) {
@@ -65,7 +79,11 @@ func UpdateConnection(id uint, updates map[string]any) error {
 			return err
 		}
 		endpointChanged := false
-		for field, existing := range map[string]any{"db_type": current.DBType, "host": current.Host, "port": current.Port, "database": current.Database} {
+		for field, existing := range map[string]any{
+			"db_type": current.DBType, "host": current.Host, "port": current.Port, "database": current.Database,
+			"mongo_seeds": current.MongoSeeds, "mongo_replica_set": current.MongoReplicaSet, "mongo_tls": current.MongoTLS,
+			"mongo_auth_source": current.MongoAuthSource,
+		} {
 			if replacement, ok := updates[field]; ok && replacement != existing {
 				endpointChanged = true
 				break
@@ -76,7 +94,7 @@ func UpdateConnection(id uint, updates map[string]any) error {
 				return err
 			}
 		}
-		return tx.Model(&Connection{}).Where("id = ?", id).Updates(updates).Error
+		return connectionWrite(tx).Model(&Connection{}).Where("id = ?", id).Updates(updates).Error
 	})
 }
 
@@ -85,6 +103,8 @@ func UpdateConnection(id uint, updates map[string]any) error {
 func SameConnectionExecution(a, b *Connection) bool {
 	return a.ID == b.ID && a.OwnerID == b.OwnerID && a.DBType == b.DBType &&
 		a.Host == b.Host && a.Port == b.Port && a.Database == b.Database &&
+		a.MongoSeeds == b.MongoSeeds && a.MongoReplicaSet == b.MongoReplicaSet &&
+		a.MongoTLS == b.MongoTLS && a.MongoAuthSource == b.MongoAuthSource &&
 		a.Username == b.Username && a.Password == b.Password
 }
 
@@ -128,6 +148,8 @@ func UpdateConnectionDatabase(expected *Connection, database string) (*Connectio
 		result := tx.Model(&Connection{}).
 			Where("id = ? AND owner_id = ? AND db_type = ? AND host = ? AND port = ? AND database = ? AND username = ? AND password = ?",
 				expected.ID, expected.OwnerID, expected.DBType, expected.Host, expected.Port, expected.Database, expected.Username, expected.Password).
+			Where("mongo_seeds = ? AND mongo_replica_set = ? AND mongo_tls = ? AND mongo_auth_source = ?",
+				expected.MongoSeeds, expected.MongoReplicaSet, expected.MongoTLS, expected.MongoAuthSource).
 			Update("database", database)
 		if result.Error != nil {
 			return result.Error

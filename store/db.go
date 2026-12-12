@@ -23,17 +23,21 @@ type User struct {
 }
 
 type Connection struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	OwnerID   uint      `gorm:"index;not null;default:0" json:"owner_id"`
-	Name      string    `gorm:"not null" json:"name"`
-	DBType    string    `gorm:"not null" json:"db_type"`
-	Host      string    `gorm:"not null" json:"host"`
-	Port      int       `gorm:"not null" json:"port"`
-	Database  string    `gorm:"not null" json:"database"`
-	Username  string    `gorm:"not null" json:"username"`
-	Password  string    `gorm:"not null" json:"-"`
-	Env       string    `gorm:"index;default:''" json:"env"`
-	CreatedAt time.Time `json:"created_at"`
+	ID              uint      `gorm:"primaryKey" json:"id"`
+	OwnerID         uint      `gorm:"index;not null;default:0" json:"owner_id"`
+	Name            string    `gorm:"not null" json:"name"`
+	DBType          string    `gorm:"not null" json:"db_type"`
+	Host            string    `gorm:"not null" json:"host"`
+	Port            int       `gorm:"not null" json:"port"`
+	Database        string    `gorm:"not null" json:"database"`
+	Username        string    `gorm:"not null" json:"username"`
+	Password        string    `gorm:"not null" json:"-"`
+	MongoSeeds      string    `gorm:"not null;default:''" json:"mongo_seeds,omitempty"`
+	MongoAuthSource string    `gorm:"not null;default:''" json:"mongo_auth_source,omitempty"`
+	MongoReplicaSet string    `gorm:"not null;default:''" json:"mongo_replica_set,omitempty"`
+	MongoTLS        bool      `gorm:"not null;default:false" json:"mongo_tls,omitempty"`
+	Env             string    `gorm:"index;default:''" json:"env"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type LoginHistory struct {

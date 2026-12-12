@@ -267,8 +267,8 @@ function dataSource(record: DataMigrationJob): MigrationRouteEndpoint {
     name: record.src_conn?.name,
     host: record.src_conn?.host,
     port: record.src_conn?.port,
-    database: record.src_conn?.database,
-    schema: record.src_db_type === 'oscar' ? record.source_schema : undefined,
+    database: record.dst_db_type === 'mongodb' ? record.source_database || record.src_conn?.database : record.src_conn?.database,
+    schema: record.dst_db_type === 'mongodb' || record.src_db_type === 'oscar' ? record.source_schema : undefined,
     username: record.src_conn?.username,
   }
 }
@@ -281,7 +281,7 @@ function dataDestination(record: DataMigrationJob): MigrationRouteEndpoint {
     port: record.dst_conn?.port,
     database: record.dst_conn?.database,
     username: record.dst_conn?.username,
-    schema: record.dst_schema,
+    schema: record.dst_db_type === 'mongodb' ? undefined : record.dst_schema,
   }
 }
 

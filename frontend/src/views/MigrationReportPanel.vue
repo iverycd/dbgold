@@ -16,6 +16,8 @@
         </a-button>
       </div>
       <MigrationTimingSummary :job="timingJob" :loading="timingLoading" :unavailable="timingUnavailable" />
+      <MongoMigrationPanel v-if="report.mongo_preflight || timingJob?.dst_db_type === 'mongodb'" :result="report.mongo_preflight" :report="report" :job="timingJob" />
+      <template v-else>
       <div class="report-stats">
         <div><span>迁移表数</span><strong>{{ tableRows[0]?.totalLabel }}</strong></div>
         <div>
@@ -236,11 +238,13 @@
           </a-collapse-item>
         </a-collapse>
       </div>
+      </template>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
+import MongoMigrationPanel from '@/components/MongoMigrationPanel.vue'
 import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
 import { indexMigrationDataIssues, rowCountEntries, summarizeRowCounts } from '@/utils/migrationDataIssues'
@@ -252,7 +256,7 @@ import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrement
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
-import { reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -421,27 +425,31 @@ async function exportReport() {
     for (const line of formatMigrationTiming(timingJob.value, timingUnavailable.value)) lines.push(line)
     lines.push(`导出时间: ${new Date().toLocaleString('zh-CN')}`)
     lines.push('')
-    if (r.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
+    if (r.mongo_preflight || timingJob.value?.dst_db_type === 'mongodb') {
+      for (const line of formatMongoMigrationReport(r, timingJob.value)) lines.push(line)
+    } else {
+      if (r.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
 
-    for (const line of formatAutoRepairs(r.auto_repairs)) lines.push(line)
-    const preflight = migrationPGPreflight(r)
-    if (preflight) { lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '') }
-    if (r.partition_migration) {
-      const plan = r.partition_migration
-      const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
-      lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
-    }
-    for (const line of formatReportWarnings(r.warnings)) lines.push(line)
-    for (const line of formatReportCategories(r)) lines.push(line)
-    if (r.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(r.native_schema, null, 2), '')
-
-    for (const line of formatReportRowCounts(r)) lines.push(line)
-    for (const line of formatDataValidation(r.dataValidation)) lines.push(line)
-    if (repairPanel.value) {
-      try {
-        for (const line of await repairPanel.value.exportHistory()) lines.push(line)
+      for (const line of formatAutoRepairs(r.auto_repairs)) lines.push(line)
+      const preflight = migrationPGPreflight(r)
+      if (preflight) { lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '') }
+      if (r.partition_migration) {
+        const plan = r.partition_migration
+        const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
+        lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
       }
-      catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
+      for (const line of formatReportWarnings(r.warnings)) lines.push(line)
+      for (const line of formatReportCategories(r)) lines.push(line)
+      if (r.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(r.native_schema, null, 2), '')
+
+      for (const line of formatReportRowCounts(r)) lines.push(line)
+      for (const line of formatDataValidation(r.dataValidation)) lines.push(line)
+      if (repairPanel.value) {
+        try {
+          for (const line of await repairPanel.value.exportHistory()) lines.push(line)
+        }
+        catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
+      }
     }
     if (request !== reportRequest || jobID !== props.jobID) return
     const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })

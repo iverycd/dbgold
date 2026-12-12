@@ -67,7 +67,7 @@ func tableTypeRepairBlocker(j *store.DataMigrationJob, o repair.Object) string {
 	if j.Status == "running" {
 		return "原迁移仍在运行"
 	}
-	if o.Kind != "table" && o.Kind != "tables" || !isSupportedPair(j.SrcDBType, j.DstDBType) {
+	if o.Kind != "table" && o.Kind != "tables" || !isSQLMigrationPair(j.SrcDBType, j.DstDBType) {
 		return "当前记录没有可重新生成的表结构"
 	}
 	if strings.TrimSpace(o.TargetName) == "" || strings.TrimSpace(o.SourceName) == "" && strings.TrimSpace(o.SourceTable) == "" {

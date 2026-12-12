@@ -10,7 +10,7 @@ import (
 )
 
 func TestNewDriver_SupportedTypes(t *testing.T) {
-	types := []string{"mysql", "postgres", "oracle", "sqlserver", "highgo", "vastbase", "gbase"}
+	types := []string{"mysql", "postgres", "oracle", "sqlserver", "highgo", "vastbase", "gbase", "mongodb"}
 	for _, dbType := range types {
 		d, err := driver.NewDriver(dbType)
 		require.NoError(t, err, "dbType=%s", dbType)
@@ -25,6 +25,6 @@ func TestNewDriver_HighGoUsesDedicatedDriver(t *testing.T) {
 }
 
 func TestNewDriver_UnsupportedType(t *testing.T) {
-	_, err := driver.NewDriver("mongodb")
+	_, err := driver.NewDriver("unknown")
 	assert.ErrorContains(t, err, "unsupported db type")
 }

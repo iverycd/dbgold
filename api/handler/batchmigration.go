@@ -232,7 +232,7 @@ func validateBatchRow(br *batchRow, srcPortStr, dstPortStr string) {
 		br.Supported, br.Reason = false, err.Error()
 		return
 	}
-	if !isSupportedPair(br.SrcDBType, br.DstDBType) {
+	if !isSQLMigrationPair(br.SrcDBType, br.DstDBType) {
 		br.Supported = false
 		br.Reason = fmt.Sprintf("不支持 %s → %s 的数据迁移", br.SrcDBType, br.DstDBType)
 		return

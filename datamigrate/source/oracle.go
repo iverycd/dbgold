@@ -39,10 +39,14 @@ func NewOracle(dsn, owner string, pool ConnPoolConfig) (*OracleReader, error) {
 }
 
 func detectOracleMajorVersion(db *sql.DB) int {
+	return detectOracleMajorVersionContext(context.Background(), db)
+}
+
+func detectOracleMajorVersionContext(ctx context.Context, db *sql.DB) int {
 	// Migration users may not have access to V$INSTANCE. ROWNUM works on both
 	// old and new servers; only opt into OFFSET/FETCH after a reliable result.
 	var verStr string
-	if err := db.QueryRow(`SELECT VERSION FROM V$INSTANCE`).Scan(&verStr); err == nil {
+	if err := db.QueryRowContext(ctx, `SELECT VERSION FROM V$INSTANCE`).Scan(&verStr); err == nil {
 		if version, err := strconv.Atoi(strings.SplitN(strings.TrimSpace(verStr), ".", 2)[0]); err == nil && version > 0 {
 			return version
 		}
@@ -563,7 +567,7 @@ func (r *OracleReader) GetTriggerCount(ctx context.Context) (int, error) {
 func (r *OracleReader) CountRows(ctx context.Context, table string) (int64, error) {
 	var count int64
 	err := r.db.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT COUNT(*) FROM "%s"."%s"`, r.owner, table),
+		fmt.Sprintf(`SELECT COUNT(*) FROM %s.%s`, QuotePGIdent(r.owner), QuotePGIdent(table)),
 	).Scan(&count)
 	return count, err
 }

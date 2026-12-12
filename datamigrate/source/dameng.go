@@ -540,7 +540,7 @@ func (r *DaMengReader) GetTriggerCount(ctx context.Context) (int, error) {
 func (r *DaMengReader) CountRows(ctx context.Context, table string) (int64, error) {
 	var count int64
 	err := r.db.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT COUNT(*) FROM "%s"."%s"`, r.schema, table),
+		fmt.Sprintf(`SELECT COUNT(*) FROM %s.%s`, QuotePGIdent(r.schema), QuotePGIdent(table)),
 	).Scan(&count)
 	return count, err
 }

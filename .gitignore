@@ -10,6 +10,7 @@ docs
 !/docs/
 /docs/*
 !/docs/partition-migration.md
+!/docs/mongodb-migration.md
 !/docs/dameng-dameng.md
 !/docs/mysql-scan-benchmark.md
 !/docs/mysql-dameng-cdc.md

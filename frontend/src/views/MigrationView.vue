@@ -115,7 +115,7 @@
                     @change="(val) => { checkPairSupport(); loadDstSchemas(val as number) }"
                   >
                     <template #prefix><span class="migration-select-label">连接</span></template>
-                    <a-option v-for="c in pgConnections" :key="c.id" :value="c.id" :label="c.name">
+                    <a-option v-for="c in dataTargetConnections" :key="c.id" :value="c.id" :label="c.name">
                       <a-tag :color="getDbTypeColor(c.db_type)" size="small" style="margin-right:6px">{{ getDbTypeLabel(c.db_type) }}</a-tag>{{ c.name }}
                     </a-option>
                   </a-select>
@@ -126,7 +126,8 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ selectedDst.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="selectedDst" :disabled="migrationContextLocked('data')" />
-                <div v-if="dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql'" class="migration-schema-field">
+                <p v-if="isMongoTarget && !selectedDst?.database" class="adv-hint">请先输入并保存目标数据库名称。</p>
+                <div v-if="dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql' && !isMongoTarget" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="dataMigrate.dstSchema"
@@ -176,7 +177,7 @@
           <section class="migration-surface migration-settings"><div class="migration-section-heading"><h3>迁移设置</h3><span>选择范围与执行选项</span></div>
           <!-- 迁移范围 -->
           <a-form-item v-if="!isDamengNative" label="迁移范围" style="margin-bottom: 16px">
-            <a-radio-group v-model="dataMigrate.mode">
+            <a-radio-group v-model="dataMigrate.mode" :disabled="isMongoTarget && dataMigrate.running">
               <a-radio value="all">全库迁移</a-radio>
               <a-radio value="exclude">排除指定表</a-radio>
               <a-radio value="include">仅迁移指定表</a-radio>
@@ -184,6 +185,7 @@
             <template v-if="dataMigrate.mode !== 'all'">
               <a-input
                 v-model="dataMigrate.filter"
+                :disabled="isMongoTarget && dataMigrate.running"
                 placeholder="逗号分隔表名，支持 * 通配符，如：*_log,tmp_*"
                 style="margin-top: 8px; max-width: 400px"
                 @input="validateTableFilter"
@@ -195,7 +197,7 @@
           </a-form-item>
 
           <!-- 迁移内容 -->
-          <a-form-item v-if="!isDamengNative" label="迁移内容" style="margin-bottom: 16px">
+          <a-form-item v-if="!isDamengNative && !isMongoTarget" label="迁移内容" style="margin-bottom: 16px">
             <a-radio-group v-model="dataMigrate.content">
               <a-radio value="both">表结构 + 数据行</a-radio>
               <a-radio value="schema_only">仅创建表结构</a-radio>
@@ -211,8 +213,37 @@
             <a-checkbox v-model="dataMigrate.overwriteExisting">覆盖目标同名对象（删除后重建，默认关闭）</a-checkbox>
           </a-form-item>
 
+          <template v-if="isMongoTarget">
+            <a-form-item label="写入方式">
+              <a-radio-group v-model="dataMigrate.mongoWriteMode" :disabled="dataMigrate.running">
+                <a-radio value="protect">保护已有集合（默认）</a-radio>
+                <a-radio value="append">追加文档</a-radio>
+                <a-radio value="overwrite">覆盖集合</a-radio>
+              </a-radio-group>
+            </a-form-item>
+            <a-alert :type="dataMigrate.mongoWriteMode === 'protect' ? 'info' : 'warning'">
+              {{ mongoWriteModes[dataMigrate.mongoWriteMode].description }}
+            </a-alert>
+            <a-row :gutter="16" style="margin-top: 16px">
+              <a-col :xs="24" :sm="12" :lg="6">
+                <a-form-item label="每批行数">
+                  <a-input-number v-model="dataMigrate.mongoPageSize" :min="1" :max="100000" :precision="0" :disabled="dataMigrate.running" style="width: 100%" />
+                </a-form-item>
+              </a-col>
+              <a-col :xs="24" :sm="12" :lg="6">
+                <a-form-item label="并行迁移表数">
+                  <a-input-number v-model="dataMigrate.mongoMaxParallel" :min="1" :max="32" :precision="0" :disabled="dataMigrate.running" style="width: 100%" />
+                </a-form-item>
+              </a-col>
+            </a-row>
+            <div class="mongo-mapping">
+              <p>每张表对应同名集合，每行写入一个文档，表名和字段名保留大小写。新集合仅有 _id 索引，不复制源索引、约束及视图。</p>
+              <p>保留原主键列。单列主键直接作为 _id，联合主键按主键顺序生成 _id 子文档，无主键时生成 ObjectId。JSON 转为嵌套值，超出精度的数值保留为文本。</p>
+              <p>请暂停源库与目标库的业务写入和结构变更，直至文档数量核对完成。</p>
+            </div>
+          </template>
           <!-- 高级设置 -->
-          <a-collapse class="migration-advanced">
+          <a-collapse v-else class="migration-advanced">
             <a-collapse-item key="advanced">
               <template #header>
                 高级设置<span v-if="dataSupportsTriggers && dataMigrate.migrateTriggers && dataMigrate.content !== 'data_only'" class="adv-section-note">· 已启用触发器迁移</span>
@@ -339,6 +370,7 @@
 
           </section>
 
+          <MongoMigrationPanel v-if="isMongoTarget && mongoCheck" :result="mongoCheck" />
           <DamengNativePreflightPanel v-if="isDamengNative" :result="nativeCheck" :busy="nativeCheckBusy" :disabled="dataMigrate.running || databaseSelectionBlocked('data')" @check="runNativeCheck" />
           <PGPreflightPanel v-if="isPGPreflightSelection('data')" :target-type="pgTargetType('data')"
             :result="pgTaskSummaries.data ? (pgTaskSummaries.data.preflight ?? pgTaskSummaries.data.preview) : pgChecks.data"
@@ -414,11 +446,11 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMongoTarget"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
-            >{{ partitionCheckIssues ? '重新预检' : '运行预检' }}</a-button>
+            >{{ partitionCheckIssues || mongoCheck ? '重新预检' : '运行预检' }}</a-button>
             <a-button
               type="primary"
               :disabled="!canStartMigration"
@@ -1009,19 +1041,24 @@
       :esc-to-close="true"
       ok-text="确认并开始"
       cancel-text="取消"
-      :ok-button-props="{ status: isDamengNative ? (dataMigrate.overwriteExisting ? 'danger' : 'normal') : dataMigrate.content === 'data_only' ? 'normal' : 'danger' }"
+      :ok-button-props="{ status: selectedDst?.db_type === 'mongodb' ? (dataMigrate.mongoWriteMode === 'overwrite' ? 'danger' : 'normal') : isDamengNative ? (dataMigrate.overwriteExisting ? 'danger' : 'normal') : dataMigrate.content === 'data_only' ? 'normal' : 'danger' }"
       @ok="confirmDataMigration"
     >
       <dl class="migration-confirm-summary">
         <div><dt>目标连接</dt><dd>{{ selectedDst?.name }} <span class="migration-confirm-address">{{ selectedDst?.host }}:{{ selectedDst?.port }}</span></dd></div>
         <div><dt>目标数据库</dt><dd>{{ selectedDst ? targetDatabaseName(selectedDst, dataMigrate.dstSchema) : '未选择' }}</dd></div>
-        <div v-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
+        <div v-if="selectedDst?.db_type === 'mongodb'"><dt>写入方式</dt><dd>{{ mongoWriteModes[dataMigrate.mongoWriteMode].label }}</dd></div>
+        <div v-else-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
         <div><dt>迁移范围</dt><dd>{{ dataMigrationScopeLabel }}</dd></div>
         <div v-if="isDamengNative"><dt>同名对象覆盖</dt><dd>{{ dataMigrate.overwriteExisting ? '已启用：删除后重建' : '关闭：发现冲突将阻止迁移' }}</dd></div>
       </dl>
-      <a-alert :type="dataMigrate.content === 'data_only' ? 'info' : 'warning'">
-        <template v-if="isDamengNative">
+      <a-alert :type="selectedDst?.db_type === 'mongodb' ? (dataMigrate.mongoWriteMode === 'overwrite' ? 'error' : dataMigrate.mongoWriteMode === 'append' ? 'warning' : 'info') : dataMigrate.content === 'data_only' ? 'info' : 'warning'">
+        <template v-if="selectedDst?.db_type === 'mongodb'">
+          <strong>{{ mongoWriteModes[dataMigrate.mongoWriteMode].description }}</strong>
+          <div>请暂停源库和目标库的业务写入及结构变更，直到迁移和核对结束。</div>
+        </template>
+        <template v-else-if="isDamengNative">
           <template v-if="dataMigrate.overwriteExisting">计划内的目标同名对象将<strong>删除后重建</strong>，相关已有数据会被替换。请核对预检删除清单。</template>
           <template v-else>同名对象覆盖已关闭。发现冲突会在目标写入前阻止本次任务，请保持源库停写至迁移和核对完成。</template>
         </template>
@@ -1055,7 +1092,8 @@ import { copyText } from '@/utils/clipboard'
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import MigrationReportPanel from './MigrationReportPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
-import { compatibilityReportGroups, preflightCanStart, migrationPGPreflight } from '@/utils/migrationReport'
+import { compatibilityReportGroups, preflightCanStart, migrationPGPreflight, mongoWriteModes } from '@/utils/migrationReport'
+import MongoMigrationPanel from '@/components/MongoMigrationPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
 import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
@@ -1071,6 +1109,8 @@ import {
   preflightDataMigration,
   preflightDamengNative,
   type DamengNativePreflight,
+  type MongoPreflight,
+  type MongoWriteMode,
   type PGPreflight,
   type PGPreflightRequest,
   type MigrationObjectRef,
@@ -1109,6 +1149,9 @@ const dataMigrate = reactive({
   content: 'both' as 'both' | 'schema_only' | 'data_only',
   migrateTriggers: false,
   overwriteExisting: false,
+  mongoWriteMode: 'protect' as MongoWriteMode,
+  mongoPageSize: 1000,
+  mongoMaxParallel: 4,
   validateData: false,
   pageSize: 20000,
   maxParallel: 10,
@@ -1145,7 +1188,7 @@ const dataExecutionRoute = ref<{
   srcSchema: string
   dstSchema: string
 } | null>(null)
-const dataMigrationContentLabel = computed(() => isDamengNative.value ? 'Schema 全部对象 + 数据' : ({
+const dataMigrationContentLabel = computed(() => isMongoTarget.value ? '表数据写入同名集合' : isDamengNative.value ? 'Schema 全部对象 + 数据' : ({
   both: '表结构 + 数据行',
   schema_only: '仅创建表结构',
   data_only: '仅迁移数据行',
@@ -1158,16 +1201,21 @@ const dataMigrationScopeLabel = computed(() => {
 })
 
 function validateTableFilter(): boolean {
+  if (isMongoTarget.value && dataMigrate.mode !== 'all' && !dataMigrate.filter.split(',').some(name => name.trim())) {
+    tableFilterError.value = '请至少填写一个表名或通配符'
+    return false
+  }
   if (!dataMigrate.filter || dataMigrate.mode === 'all') {
     tableFilterError.value = ''
     return true
   }
   const parts = dataMigrate.filter.split(',')
-  const validName = isPGXugu.value ? /^[\p{L}\p{M}\p{N}_*%-]+$/u : /^[a-zA-Z0-9_*%-]+$/
+  const validName = isMongoTarget.value ? /^[\p{L}\p{M}\p{N}_.%*-]+$/u
+    : isPGXugu.value ? /^[\p{L}\p{M}\p{N}_*%-]+$/u : /^[a-zA-Z0-9_*%-]+$/
   for (const part of parts) {
     const trimmed = part.trim()
     if (trimmed && !validName.test(trimmed)) {
-      tableFilterError.value = '表名只能包含字母、数字、下划线和通配符 *，分隔符只能使用英文逗号'
+      tableFilterError.value = isMongoTarget.value ? '请输入表名或通配符 *，多个名称以英文逗号分隔' : '表名只能包含字母、数字、下划线和通配符 *，分隔符只能使用英文逗号'
       return false
     }
   }
@@ -1201,10 +1249,16 @@ const pgConnections = computed(() =>
 const selectedSrc = computed(() =>
   connections.value.find((c) => c.id === dataMigrate.srcConnId)
 )
+// Only the single migration form can target MongoDB. Views and objects share the SQL list.
+const dataTargetConnections = computed(() => {
+  const enabled = supportedPairs.value.some(p => p.target === 'mongodb' && (!selectedSrc.value || p.source === selectedSrc.value.db_type))
+  if (!enabled) return pgConnections.value
+  return pgConnections.value.concat(connections.value.filter(c => c.db_type === 'mongodb' && (!dstEnvFilter.value || c.env === dstEnvFilter.value)))
+})
 // 支持导出函数/存储过程/触发器的源库类型（与后端可选导出接口实现保持一致）
 const ROUTINE_EXPORT_TYPES = ['mysql', 'oracle', 'sqlserver', 'dameng', 'postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']
 const canExportRoutines = computed(() =>
-  !!selectedSrc.value && ROUTINE_EXPORT_TYPES.includes(selectedSrc.value.db_type)
+  !isMongoTarget.value && !!selectedSrc.value && ROUTINE_EXPORT_TYPES.includes(selectedSrc.value.db_type)
 )
 const exportingRoutines = ref(false)
 const handleExportRoutines = async () => {
@@ -1230,6 +1284,11 @@ function targetDatabaseName(connection: Connection, targetSchema: string): strin
 const selectedDst = computed(() =>
   connections.value.find((c) => c.id === dataMigrate.dstConnId)
 )
+const isMongoTarget = computed(() => selectedDst.value?.db_type === 'mongodb')
+const mongoCheck = ref<MongoPreflight | null>(null)
+watch([() => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId, () => selectedDst.value?.database], () => {
+  dataMigrate.mongoWriteMode = 'protect'
+}, { flush: 'sync' })
 function isOscarMySQL(source?: Connection, destination?: Connection): boolean {
   return source?.db_type === 'oscar' && destination?.db_type === 'mysql'
 }
@@ -1289,6 +1348,7 @@ const canStartMigration = computed(() =>
   dataMigrate.srcConnId !== undefined &&
   dataMigrate.dstConnId !== undefined &&
   dataMigrate.srcDatabase !== '' &&
+  (!isMongoTarget.value || (!!selectedDst.value?.database?.trim() && !pgBusy.data)) &&
   !databaseSelectionBlocked('data') &&
   !dataMigrate.unsupportedMsg &&
   !dataMigrate.running &&
@@ -1327,13 +1387,27 @@ function getLogClass(line: string): string {
   return ''
 }
 
-function requestDataMigration() {
-  if (!canStartMigration.value) return
-  if (!validateTableFilter()) return
-  if (dataMigrate.dstConnId && !dataMigrate.dstSchema && selectedDst.value?.db_type !== 'oracle') {
+function validDataMigrationSettings(): boolean {
+  if (!validateTableFilter()) return false
+  if (isMongoTarget.value) {
+    if (!selectedDst.value?.database?.trim()) {
+      Message.error('请先设置并保存 MongoDB 目标数据库')
+      return false
+    }
+    const { mongoPageSize: size, mongoMaxParallel: count } = dataMigrate
+    if (!Number.isInteger(size) || size < 1 || size > 100000 || !Number.isInteger(count) || count < 1 || count > 32) {
+      Message.error('每批行数须为 1 到 100000 的整数，并行迁移表数须为 1 到 32 的整数')
+      return false
+    }
+  } else if (dataMigrate.dstConnId && !dataMigrate.dstSchema && selectedDst.value?.db_type !== 'oracle') {
     Message.error('请选择目标 Schema')
-    return
+    return false
   }
+  return true
+}
+
+function requestDataMigration() {
+  if (!canStartMigration.value || !validDataMigrationSettings()) return
   dataMigrationConfirmVisible.value = true
 }
 
@@ -1353,12 +1427,8 @@ function elapsedLogTime(startedAt: number): string {
 }
 
 async function startDataMigration() {
-  if (databaseSelectionBlocked('data')) return
-  if (!validateTableFilter()) return
-  if (dataMigrate.dstConnId && !dataMigrate.dstSchema && selectedDst.value?.db_type !== 'oracle') {
-    Message.error('请选择目标 Schema')
-    return
-  }
+  if (databaseSelectionBlocked('data') || !validDataMigrationSettings()) return
+  if (isMongoTarget.value) clearPGCheck('data')
   const checkBeforeSubmit = isDamengNative.value
   dataMigrate.running = true
   dataMigrate.finished = false
@@ -1497,7 +1567,7 @@ onMounted(async () => {
   const srcQ = Number(route.query.src)
   const dstQ = Number(route.query.dst)
   const srcDbQ = typeof route.query.srcdb === 'string' ? route.query.srcdb : ''
-  if (srcQ && connections.value.some((c) => c.id === srcQ)) {
+  if (srcQ && connections.value.some((c) => c.id === srcQ && c.db_type !== 'mongodb')) {
     dataMigrate.srcConnId = srcQ
     checkPairSupport()
     // 等源库数据库列表加载完成后，再按工单携带的库名预选（目标 schema 不预选）。
@@ -1601,7 +1671,9 @@ function vmCheckPairSupport() {
   const dst = connections.value.find((c) => c.id === viewMigrate.dstConnId)
   if (!src || !dst) return
   const pair = supportedPairs.value.find((p) => p.source === src.db_type && p.target === dst.db_type)
-  if (src.db_type === 'dameng' && dst.db_type === 'dameng') {
+  if (dst.db_type === 'mongodb') {
+    viewMigrate.unsupportedMsg = 'MongoDB 仅支持单次表数据迁移'
+  } else if (src.db_type === 'dameng' && dst.db_type === 'dameng') {
     viewMigrate.unsupportedMsg = '达梦同库迁移请使用 Schema 全对象迁移'
   } else {
     viewMigrate.unsupportedMsg = pair && pair.supports_view_migration !== false ? '' : `当前不支持 ${src.db_type} → ${dst.db_type} 的视图迁移`
@@ -1792,7 +1864,7 @@ function omCheckPairSupport() {
   const src = connections.value.find((c) => c.id === objMigrate.srcConnId)
   const dst = connections.value.find((c) => c.id === objMigrate.dstConnId)
   if (!src || !dst) return
-  const supported = supportedPairs.value.some((p) => p.source === src.db_type && p.target === dst.db_type)
+  const supported = dst.db_type !== 'mongodb' && supportedPairs.value.some((p) => p.source === src.db_type && p.target === dst.db_type)
   objMigrate.unsupportedMsg = src.db_type === 'dameng' && dst.db_type === 'dameng' ? '达梦同库迁移请使用 Schema 全对象迁移' : supported ? '' : `当前不支持 ${src.db_type} → ${dst.db_type} 的对象迁移`
 }
 
@@ -2043,6 +2115,7 @@ async function loadSchemas(kind: PGCheckKind, side: SchemaSide, connId: number, 
     else clearPGCheck(kind, true)
   }
   if (!conn) return false
+  if (conn.db_type === 'mongodb') return kind === 'data' && !isSource
   if (isSource ? !sourceUsesSchema(conn) : conn.db_type === 'mysql') {
     if (!refresh) state[selection] = conn.database
     return true
@@ -2183,6 +2256,29 @@ function pgTargetType(kind: PGCheckKind): 'mysql' | 'oracle' | 'sqlserver' {
   return type === 'oracle' || type === 'sqlserver' ? type : 'mysql'
 }
 function dataMigrationRequest(): PGPreflightRequest {
+  const destination = selectedDst.value
+  if (destination?.db_type === 'mongodb') {
+    return {
+      src_conn_id: dataMigrate.srcConnId!,
+      dst_conn_id: dataMigrate.dstConnId!,
+      src_database: dataMigrate.srcDatabase,
+      migrate_mode: dataMigrate.mode,
+      table_filter: dataMigrate.mode === 'all' ? '' : dataMigrate.filter,
+      migrate_content: 'both',
+      mongo_write_mode: dataMigrate.mongoWriteMode,
+      // Bind both manual checks and launch to the destination shown in this workspace.
+      mongo_expected_target: {
+        host: destination.host,
+        port: destination.port,
+        database: destination.database,
+        mongo_replica_set: destination.mongo_replica_set || '',
+        mongo_seeds: destination.mongo_seeds || '',
+        mongo_tls: !!destination.mongo_tls,
+      },
+      page_size: dataMigrate.mongoPageSize,
+      max_parallel: dataMigrate.mongoMaxParallel,
+    }
+  }
 return {
       src_conn_id: dataMigrate.srcConnId!,
       dst_conn_id: dataMigrate.dstConnId!,
@@ -2266,6 +2362,7 @@ async function ensurePGCheck(kind: PGCheckKind) {
   return runPGCheck(kind)
 }
 function clearPGCheck(kind: PGCheckKind, clearExclusions = false) {
+  if (kind === 'data') mongoCheck.value = null
   pgAbort.get(kind)?.abort()
   pgAbort.delete(kind)
   pgBusy[kind] = false
@@ -2277,13 +2374,18 @@ function clearPGCheck(kind: PGCheckKind, clearExclusions = false) {
 async function runPGCheck(kind: PGCheckKind) {
   clearPGCheck(kind)
   if (isPGMySQLSelection(kind) || databaseSelectionBlocked(kind)) return
+  if (kind === 'data' && isMongoTarget.value && (!canStartMigration.value || !validDataMigrationSettings())) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)
   const controller = new AbortController(); pgAbort.set(kind, controller); pgBusy[kind] = true
   try {
-    const result = await preflightDataMigration(request, controller.signal)
+    const result = await preflightDataMigration<PGPreflight | { ready: boolean; mongo_preflight: MongoPreflight }>(request, controller.signal)
     if (controller.signal.aborted || databaseSelectionBlocked(kind) || contextKey !== databaseContextKey(kind) || requestKey !== JSON.stringify(pgRequest(kind))) return
+    if ('mongo_preflight' in result.data) {
+      mongoCheck.value = result.data.mongo_preflight
+      return
+    }
     pgChecks[kind] = result.data
     pgCheckRequests.set(kind, requestKey)
     return result.data
@@ -2337,6 +2439,8 @@ watch(() => objMigrate.currentJobId, () => { objMigrateResultTab.value = 'logs' 
 </script>
 
 <style scoped>
+.mongo-mapping { color: var(--color-text-2); font-size: 13px; line-height: 1.7; }
+.mongo-mapping p { margin: 4px 0; }
 /* 全局主题覆盖了所有 primary 按钮，在此保留删除重建的危险状态。 */
 :global(.migration-confirm-modal .arco-btn-primary.arco-btn-status-danger) {
   background: rgb(var(--danger-6)) !important;

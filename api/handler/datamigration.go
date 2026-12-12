@@ -34,6 +34,19 @@ type SupportedPair struct {
 
 // supportedPairs 列出后端已实现的迁移组合，新增实现时在此追加
 var supportedPairs = []SupportedPair{
+	{Source: "mysql", Target: "mongodb"},
+	{Source: "oracle", Target: "mongodb"},
+	{Source: "sqlserver", Target: "mongodb"},
+	{Source: "dameng", Target: "mongodb"},
+	{Source: "oscar", Target: "mongodb"},
+	{Source: "postgres", Target: "mongodb"},
+	{Source: "gaussdb", Target: "mongodb"},
+	{Source: "highgo", Target: "mongodb"},
+	{Source: "vastbase", Target: "mongodb"},
+	{Source: "gbase", Target: "mongodb"},
+	{Source: "seabox", Target: "mongodb"},
+	{Source: "kingbase", Target: "mongodb"},
+
 	{Source: "dameng", Target: "oracle"},
 	{Source: "dameng", Target: "sqlserver"},
 	{Source: "sqlserver", Target: "oracle"},
@@ -164,6 +177,12 @@ func validateDataValidationMode(content string, enabled bool) error {
 }
 
 type startDataMigrationRequest struct {
+	MigrateObjects []string `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments"`
+	TableNames     []string `json:"table_names"`
+	ViewNames      []string `json:"view_names"`
+
+	MongoExpectedTarget     *mongoExpectedTarget                 `json:"mongo_expected_target,omitempty"`
+	MongoWriteMode          string                               `json:"mongo_write_mode"`
 	DamengWriteStrategy     string                               `json:"dameng_write_strategy" binding:"omitempty,oneof=row batch"`
 	MySQLReadStrategy       string                               `json:"mysql_read_strategy" binding:"omitempty,oneof=offset stream"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
@@ -205,15 +224,6 @@ func StartDataMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if req.PageSize <= 0 {
-		req.PageSize = 20000
-	}
-	if req.MaxParallel <= 0 {
-		req.MaxParallel = 10
-	}
-	if req.IntraTableParallel <= 0 {
-		req.IntraTableParallel = 1
-	}
 	if req.MigrateContent == "" {
 		req.MigrateContent = "both"
 	}
@@ -232,6 +242,19 @@ func StartDataMigration(c *gin.Context) {
 		return
 	}
 
+	if err := req.resolveMongoOptions(srcConn, dstConn); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if req.PageSize <= 0 {
+		req.PageSize = 20000
+	}
+	if req.MaxParallel <= 0 {
+		req.MaxParallel = 10
+	}
+	if req.IntraTableParallel <= 0 {
+		req.IntraTableParallel = 1
+	}
 	if err := req.resolveCopyStrategies(srcConn.DBType, dstConn.DBType, req.MigrateContent); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -278,10 +301,12 @@ func StartDataMigration(c *gin.Context) {
 
 	// 持久化任务记录
 	srcConnDatabase := migrationSourceDisplayDatabase(srcConn, req.SrcDatabase)
-	if isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) ||
+		dstConn.DBType == "mongodb" && (source.IsPGFamily(srcConn.DBType) || srcConn.DBType == "oracle" || srcConn.DBType == "dameng") {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
+		MongoWriteMode:      req.MongoWriteMode,
 		DamengWriteStrategy: req.DamengWriteStrategy,
 		MySQLReadStrategy:   req.MySQLReadStrategy,
 
@@ -316,11 +341,12 @@ func StartDataMigration(c *gin.Context) {
 		DstConnDatabase:    dstConn.Database,
 		DstConnUsername:    dstConn.Username,
 	}
-	if srcConn.DBType == "oscar" || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
 		cancel()
+		datamigrate.Registry.Remove(jobID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "创建任务记录失败"})
 		return
 	}
@@ -410,6 +436,10 @@ type migrationParams struct {
 func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.DataMigrationJob,
 	srcConn, dstConn *store.Connection, p migrationParams) {
 
+	if dstConn.DBType == "mongodb" {
+		runMongoTask(ctx, job, dbJob, srcConn, dstConn, p)
+		return
+	}
 	startup := newMigrationStartup(ctx, job, dbJob)
 	started, proceed := startup.begin("连接源数据库")
 	if !proceed {
@@ -522,6 +552,10 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 	m := datamigrate.NewMigrator(reader, writer, job, cfg)
 	report := m.Run(ctx)
 
+	finishDataMigration(ctx, dbJob, report)
+}
+
+func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, report datamigrate.MigrationReport) {
 	if reportJSON, err := json.Marshal(report); err == nil {
 		if saveErr := store.CreateDataMigrationReport(&store.DataMigrationReport{JobID: dbJob.JobID, ReportJSON: string(reportJSON)}); saveErr != nil {
 			updateJobStatus(dbJob, "failed", "保存报告失败: "+saveErr.Error())
@@ -538,7 +572,14 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 	} else if report.HasFailures() {
 		status = "failed"
 	}
-	updateJobStatus(dbJob, status, "")
+	summary := ""
+	if p := report.MongoPreflight; p != nil {
+		summary = p.Error
+		if summary == "" && status == "failed" {
+			summary = fmt.Sprintf("MongoDB 迁移结束，成功 %d 张表，失败或受阻 %d 张表", report.Tables.Success, report.Tables.Failed)
+		}
+	}
+	updateJobStatus(dbJob, status, summary)
 }
 
 func updateJobStatus(job *store.DataMigrationJob, status, summary string) {
@@ -835,6 +876,13 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 			dsn = buildDSN(&selected)
 		}
 	}
+	if len(targetTypes) > 0 && targetTypes[0] == "mongodb" && conn.DBType != "oscar" {
+		scope := db
+		if source.IsPGFamily(conn.DBType) {
+			scope = srcDatabase
+		}
+		return source.NewMongoSourceContext(ctx, conn.DBType, dsn, scope, pool)
+	}
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "xugu" {
 		return source.NewMySQLForXugu(dsn, db, pool)
 	}
@@ -930,6 +978,8 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 	case "gaussdb":
 		// GaussDB 需 opengauss 驱动，其余逻辑与 PG 一致
 		return source.NewPostgresProduct(conn.DBType, "opengauss", dsn, srcDatabase, pool)
+	case "mongodb":
+		return nil, fmt.Errorf("MongoDB 仅支持作为单次迁移的目标库")
 	case "xugu":
 		return nil, fmt.Errorf("虚谷暂不支持作为迁移源库")
 	default: // mysql
@@ -961,6 +1011,8 @@ func buildDstWriter(dstConn *store.Connection, targetSchema string, pool target.
 func buildDstWriterContext(ctx context.Context, dstConn *store.Connection, targetSchema string, pool target.ConnPoolConfig, sourceTypes ...string) (target.Writer, error) {
 	dstDSN := buildDSN(dstConn)
 	switch dstConn.DBType {
+	case "mongodb":
+		return nil, fmt.Errorf("MongoDB 不支持 SQL 写入器")
 	case "sqlserver":
 		return target.NewSQLServer(dstDSN, targetSchema, pool)
 	case "oracle":
@@ -994,6 +1046,10 @@ func buildDstWriterContext(ctx context.Context, dstConn *store.Connection, targe
 	default: // postgres
 		return target.NewPostgres(dstDSN, targetSchema, pool)
 	}
+}
+
+func isSQLMigrationPair(src, dst string) bool {
+	return dst != "mongodb" && isSupportedPair(src, dst)
 }
 
 // isSupportedPair 校验源→目标迁移组合是否受支持
@@ -1057,6 +1113,10 @@ func ListConnectionTables(c *gin.Context) {
 	conn, err := store.GetConnectionOwned(uint(id), middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
+		return
+	}
+	if conn.DBType == "mongodb" {
+		listMongoCollections(c, conn)
 		return
 	}
 	reader, err := buildSrcReaderContext(c.Request.Context(), conn, c.Query("database"), source.ConnPoolConfig{}, c.Query("target_type"))

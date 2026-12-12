@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 
 	"dbgold/datamigrate/sqlsyntax"
@@ -46,30 +47,81 @@ func (r *DaMengReader) PartitionMetadata(ctx context.Context, table string) (*Pa
 // DM exposes physical partition storage as UTAB objects. Bind each physical
 // table through the native parent IDs; a partition label alone is not identity.
 func (r *DaMengReader) PartitionRoots(ctx context.Context) (map[string]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT physical.NAME,root.NAME FROM SYS.SYSHPARTTABLEINFO h JOIN SYS.SYSOBJECTS physical ON physical.ID=h.PART_TABLE_ID JOIN SYS.SYSOBJECTS root ON root.ID=h.BASE_TABLE_ID JOIN SYS.SYSOBJECTS owner ON owner.ID=root.SCHID WHERE owner.NAME=? ORDER BY physical.ID`, r.schema)
+	parents := map[string]string{}
+	if err := r.readPartitionParents(ctx, nil, parents); err != nil {
+		return nil, err
+	}
+	return r.resolvePartitionRoots(parents, nil)
+}
+
+// PartitionRootsForTables follows direct parent links one level at a time.
+// Ancestors needed for traversal are not themselves part of the user's scope.
+func (r *DaMengReader) PartitionRootsForTables(ctx context.Context, tables []string) (map[string]string, error) {
+	const batchSize = 500
+	requested := make(map[string]bool, len(tables))
+	visited := make(map[string]bool, len(tables))
+	var pending []string
+	for _, table := range tables {
+		if !requested[table] {
+			requested[table], visited[table] = true, true
+			pending = append(pending, table)
+		}
+	}
+	parents := map[string]string{}
+	for len(pending) > 0 {
+		var next []string
+		for batch := range slices.Chunk(pending, batchSize) {
+			if err := r.readPartitionParents(ctx, batch, parents); err != nil {
+				return nil, err
+			}
+			for _, child := range batch {
+				if parent := parents[child]; parent != "" && !visited[parent] {
+					visited[parent] = true
+					next = append(next, parent)
+				}
+			}
+		}
+		pending = next
+	}
+	return r.resolvePartitionRoots(parents, requested)
+}
+
+func (r *DaMengReader) readPartitionParents(ctx context.Context, tables []string, parents map[string]string) error {
+	query := `SELECT physical.NAME,root.NAME FROM SYS.SYSHPARTTABLEINFO h JOIN SYS.SYSOBJECTS physical ON physical.ID=h.PART_TABLE_ID JOIN SYS.SYSOBJECTS root ON root.ID=h.BASE_TABLE_ID JOIN SYS.SYSOBJECTS owner ON owner.ID=root.SCHID WHERE owner.NAME=?`
+	args := []any{r.schema}
+	if len(tables) > 0 {
+		query += " AND physical.NAME IN (" + strings.Repeat("?,", len(tables)-1) + "?)"
+		for _, table := range tables {
+			args = append(args, table)
+		}
+	}
+	rows, err := r.db.QueryContext(ctx, query+" ORDER BY physical.ID", args...)
 	if err != nil {
-		return nil, fmt.Errorf("读取达梦物理分区父链: %w", err)
+		return fmt.Errorf("读取达梦物理分区父链: %w", err)
 	}
 	defer rows.Close()
-	parents := map[string]string{}
 	for rows.Next() {
 		var child, parent string
 		if err = rows.Scan(&child, &parent); err != nil {
-			return nil, err
+			return err
 		}
 		if child == "" || parent == "" || child == parent {
-			return nil, fmt.Errorf("达梦物理分区父链不完整或存在自环")
+			return fmt.Errorf("达梦物理分区父链不完整或存在自环")
 		}
 		if previous, exists := parents[child]; exists && previous != parent {
-			return nil, fmt.Errorf("达梦物理分区 %s 的父对象不唯一", child)
+			return fmt.Errorf("达梦物理分区 %s 的父对象不唯一", child)
 		}
 		parents[child] = parent
 	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
+
+func (r *DaMengReader) resolvePartitionRoots(parents map[string]string, requested map[string]bool) (map[string]string, error) {
 	out := map[string]string{}
 	for child, parent := range parents {
+		if requested != nil && !requested[child] {
+			continue
+		}
 		seen := map[string]bool{child: true}
 		for {
 			if seen[parent] {

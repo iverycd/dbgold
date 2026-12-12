@@ -13,6 +13,7 @@ import (
 
 	"dbgold/datamigrate/source"
 	"dbgold/driver"
+	"dbgold/driver/mongodb"
 	"dbgold/store"
 	"github.com/gin-gonic/gin"
 )
@@ -23,7 +24,7 @@ type updateConnectionDatabaseRequest struct {
 }
 
 func supportsConnectionDatabase(dbType string) bool {
-	return source.IsPGFamily(dbType) || dbType == "mysql" || dbType == "sqlserver" || dbType == "oscar"
+	return source.IsPGFamily(dbType) || dbType == "mysql" || dbType == "sqlserver" || dbType == "oscar" || dbType == "mongodb"
 }
 
 func testDatabaseConnection(ctx context.Context, conn *store.Connection) error {
@@ -37,9 +38,7 @@ func testDatabaseConnection(ctx context.Context, conn *store.Connection) error {
 		return err
 	}
 	defer d.Close()
-	return d.Connect(ctx, driver.ConnectOptions{
-		DSN: buildDSN(conn), Username: conn.Username, Password: conn.Password,
-	})
+	return d.Connect(ctx, connectionOptions(conn))
 }
 
 // UpdateConnectionDatabase tests the candidate first and persists only its
@@ -75,6 +74,12 @@ func updateConnectionDatabase(c *gin.Context, test func(context.Context, *store.
 	if conn.DBType == "oscar" && strings.ContainsAny(req.Database, "/?;") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Oscar 数据库名称不能包含 JDBC 连接分隔符 /、? 或 ;"})
 		return
+	}
+	if conn.DBType == "mongodb" {
+		if err := mongodb.ValidateDatabase(req.Database); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	if conn.Database != *req.ExpectedDatabase {
 		c.JSON(http.StatusConflict, gin.H{"error": store.ErrConnectionChanged.Error()})
@@ -174,6 +179,14 @@ func connectionCatalogQuery(dbType string) (string, string) {
 func queryConnectionCatalogs(ctx context.Context, conn *store.Connection) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if conn.DBType == "mongodb" {
+		client, err := mongodb.Open(ctx, connectionOptions(conn))
+		if err != nil {
+			return nil, err
+		}
+		defer mongodb.Close(client)
+		return mongodb.ListDatabases(ctx, client)
+	}
 	driverName, query := connectionCatalogQuery(conn.DBType)
 	db, err := sql.Open(driverName, buildDSN(conn))
 	if err != nil {

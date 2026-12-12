@@ -1328,7 +1328,7 @@ async function openBinding() {
   try {
     const result = await listConnections()
     if (!current(scope, id) || busy.value || batchPreviewVisible.value) return
-    connections.value = result.data
+    connections.value = result.data.filter(conn => conn.db_type !== 'mongodb')
     bindingForm.src_conn_id = binding.value?.src_conn_id || undefined
     bindingForm.dst_conn_id = binding.value?.dst_conn_id || undefined
     const sourceConnection = connections.value.find(conn => conn.id === bindingForm.src_conn_id)

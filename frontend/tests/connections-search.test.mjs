@@ -230,3 +230,32 @@ test('deleting the last match leaves an empty first page with the search intact'
   assert.equal(view.page.value, 1)
   assert.equal(view.searchKeyword.value, '连接-1')
 })
+
+test('MongoDB keeps its separate authentication database, replica settings and TLS through editing', async t => {
+  const { view } = setup(t)
+  view.openCreate()
+  Object.assign(view.form, { db_type: 'mongodb', name: 'replica', database: 'warehouse', username: 'analyst',
+    password: 'original', mongo_seeds: 'db2:27017,db3:27017', mongo_replica_set: 'rs0', mongo_tls: true, mongo_auth_source: 'auth' })
+  await Vue.nextTick()
+  assert.equal(view.form.port, 27017)
+  await view.handleSubmit(closed => assert.equal(closed, true))
+  view.openEdit(view.connections.value[0])
+  assert.equal(view.form.password, '')
+  assert.equal(view.form.database, 'warehouse')
+  assert.equal(view.form.mongo_seeds, 'db2:27017,db3:27017')
+  assert.equal(view.form.mongo_auth_source, 'auth')
+  assert.equal(view.form.mongo_replica_set, 'rs0')
+  assert.equal(view.form.mongo_tls, true)
+  view.form.username = ''
+  await view.handleSubmit(closed => assert.equal(closed, true))
+  assert.equal(view.connections.value[0].username, '')
+  assert.equal(view.connections.value[0].password, '')
+  view.openCreate()
+  Object.assign(view.form, { db_type: 'mongodb', mongo_seeds: 'db4:27017' })
+  await Vue.nextTick()
+  view.form.db_type = 'postgres'
+  await Vue.nextTick()
+  await view.handleSubmit(closed => assert.equal(closed, true))
+  assert.equal(view.connections.value[1].port, 5432)
+  assert.ok(!Object.keys(view.connections.value[1]).some(key => key.startsWith('mongo_')))
+})

@@ -1,6 +1,13 @@
 import api from './index'
 
-export interface Connection {
+interface MongoConnectionOptions {
+  mongo_seeds?: string
+  mongo_auth_source?: string
+  mongo_replica_set?: string
+  mongo_tls?: boolean
+}
+
+export interface Connection extends MongoConnectionOptions {
   id: number
   name: string
   db_type: string
@@ -13,7 +20,7 @@ export interface Connection {
   env: string
 }
 
-export interface ConnectionForm {
+export interface ConnectionForm extends MongoConnectionOptions {
   name: string
   db_type: string
   host: string

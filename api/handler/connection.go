@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"dbgold/datamigrate/source"
 	"dbgold/driver"
+	"dbgold/driver/mongodb"
 	"dbgold/driver/xugu"
 	"dbgold/internal/pgschema"
 	"dbgold/middleware"
@@ -25,31 +26,75 @@ import (
 )
 
 type connectionRequest struct {
-	Name     string `json:"name" binding:"required"`
-	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu"`
-	Host     string `json:"host" binding:"required"`
-	Port     int    `json:"port" binding:"required,min=1,max=65535"`
-	Database string `json:"database"`
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password" binding:"required"`
-	Env      string `json:"env"`
+	Name            string `json:"name" binding:"required"`
+	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu mongodb"`
+	Host            string `json:"host" binding:"required"`
+	Port            int    `json:"port" binding:"required_unless=DBType mongodb,omitempty,min=1,max=65535"`
+	Database        string `json:"database"`
+	Username        string `json:"username" binding:"required_unless=DBType mongodb"`
+	Password        string `json:"password" binding:"required_unless=DBType mongodb"`
+	MongoSeeds      string `json:"mongo_seeds"`
+	MongoAuthSource string `json:"mongo_auth_source"`
+	MongoReplicaSet string `json:"mongo_replica_set"`
+	MongoTLS        bool   `json:"mongo_tls"`
+	Env             string `json:"env"`
 }
 
 type updateConnectionRequest struct {
-	Name     string `json:"name" binding:"required"`
-	DBType   string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu"`
-	Host     string `json:"host" binding:"required"`
-	Port     int    `json:"port" binding:"required,min=1,max=65535"`
-	Database string `json:"database"`
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password"`
-	Env      string `json:"env"`
+	Name            string `json:"name" binding:"required"`
+	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu mongodb"`
+	Host            string `json:"host" binding:"required"`
+	Port            int    `json:"port" binding:"required_unless=DBType mongodb,omitempty,min=1,max=65535"`
+	Database        string `json:"database"`
+	Username        string `json:"username" binding:"required_unless=DBType mongodb"`
+	Password        string `json:"password"`
+	MongoSeeds      string `json:"mongo_seeds"`
+	MongoAuthSource string `json:"mongo_auth_source"`
+	MongoReplicaSet string `json:"mongo_replica_set"`
+	MongoTLS        bool   `json:"mongo_tls"`
+	Env             string `json:"env"`
 }
 
 // connectionWithOwner 在连接基础上附带所属用户名，仅 admin 视角返回。
 type connectionWithOwner struct {
 	store.Connection
 	OwnerUsername string `json:"owner_username"`
+}
+
+func (body updateConnectionRequest) connection() *store.Connection {
+	conn := &store.Connection{
+		Name: body.Name, DBType: body.DBType, Host: body.Host, Port: body.Port,
+		Database: body.Database, Username: body.Username, Password: body.Password, Env: body.Env,
+	}
+	if body.DBType == "mongodb" {
+		if conn.Port == 0 {
+			conn.Port = 27017
+		}
+		conn.MongoSeeds = strings.TrimSpace(body.MongoSeeds)
+		conn.MongoReplicaSet = strings.TrimSpace(body.MongoReplicaSet)
+		conn.MongoAuthSource = strings.TrimSpace(body.MongoAuthSource)
+		conn.MongoTLS = body.MongoTLS
+	}
+	return conn
+}
+
+func connectionOptions(conn *store.Connection) driver.ConnectOptions {
+	opts := driver.ConnectOptions{Username: conn.Username, Password: conn.Password}
+	if conn.DBType == "mongodb" {
+		opts.Host, opts.Port, opts.Database = conn.Host, conn.Port, conn.Database
+		opts.MongoSeeds, opts.MongoReplicaSet = conn.MongoSeeds, conn.MongoReplicaSet
+		opts.MongoAuthSource, opts.MongoTLS = conn.MongoAuthSource, conn.MongoTLS
+	} else {
+		opts.DSN = buildDSN(conn)
+	}
+	return opts
+}
+
+func validateConnection(conn *store.Connection) error {
+	if conn.DBType == "mongodb" {
+		return mongodb.ValidateOptions(connectionOptions(conn))
+	}
+	return validateXuguConnection(conn)
 }
 
 func buildDSN(c *store.Connection) string {
@@ -164,14 +209,9 @@ func CreateConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	conn := &store.Connection{
-		OwnerID: middleware.GetCurrentUserID(c),
-		Name:    body.Name, DBType: body.DBType,
-		Host: body.Host, Port: body.Port,
-		Database: body.Database, Username: body.Username, Password: body.Password,
-		Env: body.Env,
-	}
-	if err := validateXuguConnection(conn); err != nil {
+	conn := updateConnectionRequest(body).connection()
+	conn.OwnerID = middleware.GetCurrentUserID(c)
+	if err := validateConnection(conn); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -197,23 +237,30 @@ func UpdateConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if body.DBType == "xugu" {
-		password := body.Password
-		if password == "" {
-			password = existing.Password
-		}
-		if _, err := xugu.BuildDSN(body.Host, body.Port, body.Database, body.Username, password); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	conn := body.connection()
+	// A blank password preserves the existing login. Clearing both MongoDB
+	// fields explicitly switches the connection back to anonymous access.
+	anonymous := conn.DBType == "mongodb" && conn.Username == "" && conn.Password == ""
+	if conn.Password == "" && !anonymous {
+		if (conn.DBType == "mongodb") != (existing.DBType == "mongodb") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "切换 MongoDB 与关系型数据库时请重新输入密码"})
 			return
 		}
+		conn.Password = existing.Password
+	}
+	if err := validateConnection(conn); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	updates := map[string]any{
 		"name": body.Name, "db_type": body.DBType,
-		"host": body.Host, "port": body.Port,
+		"host": conn.Host, "port": conn.Port,
 		"database": body.Database, "username": body.Username,
+		"mongo_seeds": conn.MongoSeeds, "mongo_replica_set": conn.MongoReplicaSet,
+		"mongo_auth_source": conn.MongoAuthSource, "mongo_tls": conn.MongoTLS,
 		"env": body.Env,
 	}
-	if body.Password != "" {
+	if body.Password != "" || anonymous {
 		updates["password"] = body.Password
 	}
 	// Serialize the final save with CDC's post-preflight snapshot check.
@@ -280,6 +327,16 @@ func ListConnectionDatabases(c *gin.Context) {
 	}
 	conn, ok := getOwnedConnection(c, uint(id))
 	if !ok {
+		return
+	}
+	if conn.DBType == "mongodb" {
+		catalogs, err := queryConnectionCatalogs(c.Request.Context(), conn)
+		if err != nil {
+			c.Error(err)
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, catalogs)
 		return
 	}
 	if conn.DBType == "oracle" {

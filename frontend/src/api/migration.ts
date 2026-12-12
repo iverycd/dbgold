@@ -20,7 +20,41 @@ export interface PGMySQLNumericOverride {
   scale?: number
 }
 
+export type MongoWriteMode = 'protect' | 'append' | 'overwrite'
+
+export interface MongoTableResult {
+  table: string
+  collection: string
+  status: 'ready' | 'blocked' | 'running' | 'done' | 'failed' | 'cancelled'
+  error?: string
+  warnings?: string[]
+  primary_key?: string[]
+  source_rows: number
+  baseline: number
+  committed: number
+  added: number
+  failed_batch?: number
+  temporary_collection?: string
+}
+
+export interface MongoPreflight {
+  ready: boolean
+  error?: string
+  write_mode: MongoWriteMode
+  database: string
+  tables: MongoTableResult[]
+}
+
 export interface StartDataMigrationRequest {
+  mongo_write_mode?: MongoWriteMode
+  mongo_expected_target?: {
+    host: string
+    port: number
+    database: string
+    mongo_replica_set: string
+    mongo_seeds: string
+    mongo_tls: boolean
+  }
   create_missing_only?: boolean
   pg_mysql_numeric_overrides?: PGMySQLNumericOverride[]
   overwrite_existing?: boolean
@@ -63,6 +97,7 @@ export interface ConnSnapshot {
 }
 
 export interface DataMigrationJob {
+  mongo_write_mode?: MongoWriteMode
   validate_data?: boolean
   migrate_triggers?: boolean
   id: number
@@ -283,6 +318,7 @@ export interface DataValidationReport {
 }
 
 export interface MigrationReport {
+  mongo_preflight?: MongoPreflight
   data_issues?: MigrationDataIssue[]
   partition_migration?: PartitionPreflight
   xugu_trim_trailing_spaces?: boolean

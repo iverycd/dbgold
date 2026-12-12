@@ -42,13 +42,18 @@
         :dst-db-type="job.dst_db_type"
         :src-conn="job.src_conn"
         :dst-conn="job.dst_conn"
-        :src-database="job.src_conn?.database"
-        :src-schema="job.src_db_type === 'oscar' ? job.source_schema : undefined"
-        :dst-database="job.dst_conn?.database"
-        :dst-schema="job.dst_schema"
+        :src-database="isMongo ? job.source_database || job.src_conn?.database : job.src_conn?.database"
+        :src-schema="isMongo || job.src_db_type === 'oscar' ? job.source_schema : undefined"
+        :dst-database="report?.mongo_preflight?.database || job.dst_conn?.database"
+        :dst-schema="isMongo ? undefined : job.dst_schema"
         :mode-label="migrationModeText"
       />
 
+      <template v-if="isMongo">
+        <a-alert v-if="reportError" type="warning">{{ reportError }}</a-alert>
+        <MongoMigrationPanel v-if="report" :result="report.mongo_preflight" :report="report" :job="job" />
+      </template>
+      <template v-else>
       <section class="metrics-grid" aria-label="报告指标">
         <div class="metric-item metric-highlight">
           <span class="metric-label">报告状态</span>
@@ -285,11 +290,13 @@
           </a-tab-pane>
         </a-tabs>
       </section>
+      </template>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
+import MongoMigrationPanel from '@/components/MongoMigrationPanel.vue'
 import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
 import { indexMigrationDataIssues, rowCountEntries, summarizeRowCounts } from '@/utils/migrationDataIssues'
@@ -300,7 +307,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
@@ -329,6 +336,7 @@ watch(repairPanel, panel => {
 }, { flush: 'post' })
 const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
+const isMongo = computed(() => job.value?.dst_db_type === 'mongodb' || !!report.value?.mongo_preflight)
 const savedPGPreflight = computed(() => migrationPGPreflight(report.value))
 const reportPreflightPanel = computed(() => migrationReportPreflightPanel(report.value))
 const loading = ref(false)
@@ -400,7 +408,13 @@ const reportHealthText = computed(() => {
   if (pendingTriggerCount.value) return '尚未完成'
   return '全部通过'
 })
-const summaryText = computed(() => job.value?.summary || (job.value?.status === 'running' ? '迁移正在执行，完成后将在此生成对象与行数校验报告。' : reportHealthText.value === '全部通过' ? (report.value?.dataValidation ? '迁移对象、行数与数据内容校验均已通过。' : '迁移对象与行数校验均已通过；数据内容校验未启用。') : pendingTriggerCount.value ? '迁移已结束，部分触发器尚未执行，请核对迁移概览。' : '迁移已结束，请核对失败对象、行数及数据内容校验结果。'))
+const summaryText = computed(() => {
+  if (job.value?.summary) return job.value.summary
+  if (isMongo.value) return job.value?.status === 'running' ? '正在写入 MongoDB，任务结束后将显示各集合的迁移结果。' : '请核对各集合的文档数量及迁移结果。'
+  if (job.value?.status === 'running') return '迁移正在执行，完成后将在此生成对象与行数校验报告。'
+  if (reportHealthText.value === '全部通过') return report.value?.dataValidation ? '迁移对象、行数与数据内容校验均已通过。' : '迁移对象与行数校验均已通过；数据内容校验未启用。'
+  return pendingTriggerCount.value ? '迁移已结束，部分触发器尚未执行，请核对迁移概览。' : '迁移已结束，请核对失败对象、行数及数据内容校验结果。'
+})
 const risks = computed<RiskItem[]>(() => {
   const items: RiskItem[] = []
   if (preparationFailures.value.length) items.push({ key: 'preparation', level: 'danger', title: `迁移准备有 ${preparationFailures.value.length} 个阻止项`, description: '查看阻止原因和相关对象。', tab: 'failures', action: '查看失败明细' })
@@ -482,24 +496,28 @@ async function exportReport() {
   if (!report.value || !job.value) return
   const current = job.value
   const lines = ['单次迁移报告', `Job ID: ${current.job_id}`, ...formatMigrationTiming(current), `导出时间: ${new Date().toLocaleString('zh-CN')}`, '']
-  if (report.value.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
-  for (const line of formatAutoRepairs(report.value.auto_repairs)) lines.push(line)
-  if (savedPGPreflight.value) lines.push('=== 兼容预检与计划 ===', JSON.stringify(savedPGPreflight.value, null, 2), '')
-  for (const line of formatReportWarnings(report.value.warnings)) lines.push(line)
-  for (const line of formatReportCategories(report.value)) lines.push(line)
-  if (report.value.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.value.native_schema, null, 2), '')
-  if (report.value.partition_migration) {
-    const plan = report.value.partition_migration
-    const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
-    lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
-  }
-  for (const line of formatReportRowCounts(report.value)) lines.push(line)
-  for (const line of formatDataValidation(report.value.dataValidation, job.value.validate_data)) lines.push(line)
-  if (repairPanel.value) {
-    try {
-      for (const line of await repairPanel.value.exportHistory()) lines.push(line)
+  if (isMongo.value) {
+    for (const line of formatMongoMigrationReport(report.value, current)) lines.push(line)
+  } else {
+    if (report.value.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
+    for (const line of formatAutoRepairs(report.value.auto_repairs)) lines.push(line)
+    if (savedPGPreflight.value) lines.push('=== 兼容预检与计划 ===', JSON.stringify(savedPGPreflight.value, null, 2), '')
+    for (const line of formatReportWarnings(report.value.warnings)) lines.push(line)
+    for (const line of formatReportCategories(report.value)) lines.push(line)
+    if (report.value.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.value.native_schema, null, 2), '')
+    if (report.value.partition_migration) {
+      const plan = report.value.partition_migration
+      const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
+      lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
     }
-    catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
+    for (const line of formatReportRowCounts(report.value)) lines.push(line)
+    for (const line of formatDataValidation(report.value.dataValidation, job.value.validate_data)) lines.push(line)
+    if (repairPanel.value) {
+      try {
+        for (const line of await repairPanel.value.exportHistory()) lines.push(line)
+      }
+      catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
+    }
   }
   if (disposed || current.job_id !== jobID.value) return
   const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })

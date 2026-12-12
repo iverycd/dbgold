@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,34 +37,65 @@ func (r *OscarReader) PartitionRoots(ctx context.Context) (map[string]string, er
 	if err := r.checkPartitionVersion(ctx); err != nil {
 		return nil, err
 	}
+	out := make(map[string]string)
+	if err := r.readPartitionRoots(ctx, nil, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PartitionRootsForTables restricts both native catalogs to physical candidates.
+func (r *OscarReader) PartitionRootsForTables(ctx context.Context, tables []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(tables) == 0 {
+		return out, nil
+	}
+	if err := r.checkPartitionVersion(ctx); err != nil {
+		return nil, err
+	}
+	// The JDBC bridge accepts 256 arguments. Each UNION arm binds a schema
+	// and the same list of names.
+	for batch := range slices.Chunk(tables, 127) {
+		if err := r.readPartitionRoots(ctx, batch, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (r *OscarReader) readPartitionRoots(ctx context.Context, tables []string, out map[string]string) error {
+	filter := ""
+	if len(tables) > 0 {
+		filter = " AND physical.RELNAME IN (" + strings.Repeat("?,", len(tables)-1) + "?)"
+	}
+	args := append([]string{r.schema}, tables...)
 	// A partition label alone cannot be used to suppress a separately named
 	// ordinary object. Join both root and physical storage identities by OID.
 	rows, err := r.query(ctx, `SELECT physical.RELNAME,root.RELNAME
 FROM V_SYS_TAB_PARTITIONS p JOIN SYS_CLASS physical ON physical.OID=p.OID
 JOIN SYS_CLASS root ON root.OID=p.BO JOIN SYS_NAMESPACE n ON n.OID=root.RELNAMESPACE
-WHERE n.NSPNAME=? AND root.RELKIND='f'
+WHERE n.NSPNAME=? AND root.RELKIND='f'`+filter+`
 UNION ALL
 SELECT physical.RELNAME,root.RELNAME
 FROM V_SYS_TAB_SUBPARTITIONS s JOIN V_SYS_TAB_PARTITIONS p ON p.OID=s.BO
 JOIN SYS_CLASS physical ON physical.OID=s.OID
 JOIN SYS_CLASS root ON root.OID=p.BO JOIN SYS_NAMESPACE n ON n.OID=root.RELNAMESPACE
-WHERE n.NSPNAME=? AND root.RELKIND='f'`, r.schema, r.schema)
+WHERE n.NSPNAME=? AND root.RELKIND='f'`+filter, append(args, args...)...)
 	if err != nil {
-		return nil, fmt.Errorf("读取神通原生物理分区父链: %w", err)
+		return fmt.Errorf("读取神通原生物理分区父链: %w", err)
 	}
-	out := make(map[string]string, 2*len(rows))
 	for _, row := range rows {
 		if len(row) != 2 {
-			return nil, fmt.Errorf("神通物理分区父链字段不完整")
+			return fmt.Errorf("神通物理分区父链字段不完整")
 		}
 		child, _ := row[0].(string)
 		root, _ := row[1].(string)
 		if child == "" || root == "" || child == root || out[child] != "" && out[child] != root {
-			return nil, fmt.Errorf("神通物理分区父链缺失或不唯一")
+			return fmt.Errorf("神通物理分区父链缺失或不唯一")
 		}
 		out[child], out[r.schema+"."+child] = root, root
 	}
-	return out, nil
+	return nil
 }
 
 func (r *OscarReader) PartitionMetadata(ctx context.Context, table string) (*PartitionSpec, error) {

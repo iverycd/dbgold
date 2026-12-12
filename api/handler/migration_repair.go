@@ -46,6 +46,10 @@ func ownedRepairJobWithXuguDDL(c *gin.Context, write, allowXuguDDL bool) (*store
 		c.JSON(404, gin.H{"error": "任务不存在"})
 		return nil, false
 	}
+	if j.DstDBType == "mongodb" {
+		repairError(c, fmt.Errorf("MongoDB 任务不支持 SQL 修复"))
+		return nil, false
+	}
 	if write && j.DstDBType == "xugu" && !(allowXuguDDL && j.SrcDBType == "mysql") {
 		repairError(c, fmt.Errorf("虚谷目前仅支持 MySQL 迁移任务的手工对象 DDL 修复"))
 		return nil, false

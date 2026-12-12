@@ -4,7 +4,8 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
-import { parse } from '@vue/compiler-sfc'
+import { parse, compileScript } from '@vue/compiler-sfc'
+import Arco from '@arco-design/web-vue'
 import { renderToString } from '@vue/server-renderer'
 import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
@@ -550,4 +551,58 @@ test('category formatter preserves a large source index definition and its compl
     seen++
   }
   assert.equal(seen, largeLineCount * 2, 'the isolated index and source table both retain every line')
+})
+
+for (const view of views) {
+  test(`${view} exports MongoDB evidence and original errors without SQL repair or DDL`, async () => {
+    const h = harness(view)
+    try {
+      h.page.report.value = {
+        ...emptyReport(),
+        mongo_preflight: {
+          ready: false, write_mode: 'append', database: 'orders', tables: [
+            { table: 'Order', collection: 'Order', status: 'failed', primary_key: ['Region', 'Id'], source_rows: 5, baseline: 11,
+              added: 3, committed: 3, failed_batch: 2, error: '写入失败', warnings: ['精度超限时使用文本'] },
+            { table: 'Blocked', collection: 'Blocked', status: 'blocked', error: '集合不支持追加' },
+          ],
+        },
+        rowCounts: [{ table: 'Order', src: 5, dst: 3, match: false }],
+        data_issues: [{ table: 'Order', kind: 'copy_error', message: '写入失败', driver_error: { message: 'E11000 duplicate key', code: '11000' } }],
+        warnings: [{ table: 'Order', column: 'Json', reason: '嵌套字段', count: 3 }],
+      }
+      h.page.repairPanel.value = { exportHistory() { assert.fail('MongoDB has no SQL repair history') } }
+      const text = await exportedText(h)
+      for (const detail of ['orders', '追加文档', 'Order → Order', 'Region、Id', '源行数 5', '追加前 11', '已提交 3', '新增文档 3',
+        '失败批次 2', '不一致', '精度超限时使用文本', '集合不支持追加', 'E11000 duplicate key', '嵌套字段']) assert.ok(text.includes(detail), detail)
+      assert.equal(text.split('写入失败').length, 2)
+      assert.doesNotMatch(text, /DDL|触发器|自动修复|数据内容校验/)
+    } finally { h.stop() }
+  })
+}
+
+test('MongoDB preview renders partial eligibility, warnings and blocking errors before submission', async () => {
+  const { descriptor } = parse(readFileSync(new URL('../src/components/MongoMigrationPanel.vue', import.meta.url), 'utf8'))
+  const script = compileScript(descriptor, { id: 'mongo-preview', inlineTemplate: true })
+  const { outputText } = ts.transpileModule(script.content, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+  const context = { exports: {}, require(id) {
+    if (id === 'vue') return Vue
+    if (id === '@/utils/migrationReport') return migrationReportUtils
+    if (id === './MigrationOriginalError.vue') return { default: MigrationOriginalError }
+    return {}
+  } }
+  vm.runInNewContext(outputText, context)
+  const result = { ready: false, database: 'inventory', write_mode: 'append', tables: [
+    { table: 'Products', collection: 'Products', status: 'ready', source_rows: 9, baseline: 6, warnings: ['无主键表重试可能重复'] },
+    { table: 'Blocked', collection: 'Blocked', status: 'blocked', error: '集合元数据读取失败' },
+  ] }
+  const app = Vue.createSSRApp(context.exports.default, { result })
+  app.use(Arco.default ?? Arco)
+  const html = await renderToString(app)
+  for (const detail of ['部分可执行', 'inventory', '追加文档', '可执行 1，阻止 1', 'Products', '无主键表重试可能重复', 'Blocked', '集合元数据读取失败']) {
+    assert.ok(html.includes(detail), detail)
+  }
+  const { tables } = migrationReportUtils.mongoMigrationSummary(result)
+  assert.equal(tables[0].idSource, '自动生成 ObjectId')
+  assert.equal(tables[0].before, 6)
+  assert.equal(tables[1].source, '—')
 })

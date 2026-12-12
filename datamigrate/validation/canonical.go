@@ -378,7 +378,7 @@ func canonicalTime(v any) (string, error) {
 }
 
 func canonicalJSON(s string) (string, error) {
-	if !utf8.ValidString(s) || !json.Valid([]byte(s)) || !validJSONSurrogates(s) {
+	if !utf8.ValidString(s) || !json.Valid([]byte(s)) || !ValidJSONSurrogates(s) {
 		return "", unsupported("JSON 不是可无损解释的 Unicode JSON")
 	}
 	d := json.NewDecoder(strings.NewReader(s))
@@ -485,7 +485,9 @@ func jsonValue(d *json.Decoder, depth int) ([]byte, error) {
 	}
 	return nil, unsupported("JSON token 无法解释")
 }
-func validJSONSurrogates(s string) bool {
+
+// ValidJSONSurrogates rejects isolated UTF-16 surrogates before JSON decoding can replace them.
+func ValidJSONSurrogates(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] != '\\' {
 			continue

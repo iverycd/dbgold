@@ -2,7 +2,7 @@
   <div v-if="connection && editor && supportsDatabaseEditing(connection.db_type)" class="database-editor">
     <div class="database-editor-label">
       <span>数据库</span>
-      <a-tooltip :trigger="['hover', 'focus']" content="修改后将更新此连接的默认数据库；数据库必须已存在。">
+      <a-tooltip :trigger="['hover', 'focus']" :content="connection.db_type === 'mongodb' ? '保存后更新连接的默认数据库。可指定新库，首次创建集合时建库。' : '修改后将更新此连接的默认数据库；数据库必须已存在。'">
         <button type="button" class="database-editor-help" aria-label="数据库修改说明">
           <icon-info-circle aria-hidden="true" />
         </button>
@@ -14,7 +14,7 @@
         :data="editor.catalogs"
         :disabled="locked || editor.saving"
         allow-clear
-        placeholder="选择或输入已有数据库名称"
+        :placeholder="connection.db_type === 'mongodb' ? '选择或输入目标库名，支持新库' : '选择或输入已有数据库名称'"
         aria-label="数据库名称"
         class="database-editor-input"
         @update:model-value="editor.setDraft"
@@ -54,7 +54,7 @@
     <p v-else-if="editor.dirty" class="database-editor-hint">
       数据库名称尚未保存，请验证并保存后继续。
     </p>
-    <p v-if="editor.dirty" class="database-editor-hint">历史任务修复仍需使用指向原数据库的连接。</p>
+    <p v-if="editor.dirty && connection.db_type !== 'mongodb'" class="database-editor-hint">历史任务修复仍需使用指向原数据库的连接。</p>
   </div>
 </template>
 
@@ -72,7 +72,8 @@ const editor = computed(() => props.connection && supportsDatabaseEditing(props.
   : undefined)
 const locked = computed(() => Boolean(props.disabled || editors.isLocked(props.connection?.id)))
 
-watch(() => [props.connection?.id, props.connection?.database, props.connection?.host, props.connection?.port, props.connection?.username], () => {
+watch(() => [props.connection?.id, props.connection?.database, props.connection?.host, props.connection?.port, props.connection?.username,
+  props.connection?.mongo_seeds, props.connection?.mongo_auth_source, props.connection?.mongo_replica_set, props.connection?.mongo_tls], () => {
   void editor.value?.loadCatalogs()
 }, { immediate: true })
 

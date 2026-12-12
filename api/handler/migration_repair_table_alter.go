@@ -21,7 +21,7 @@ var planTableAlter = target.PlanRepairTableAlter
 var executeTableAlter = target.ExecuteRepairTableAlter
 
 func tableAlterBlocker(j *store.DataMigrationJob, o repair.Object) string {
-	if (o.Kind != "table" && o.Kind != "tables") || !isSupportedPair(j.SrcDBType, j.DstDBType) || strings.TrimSpace(o.TargetName) == "" {
+	if (o.Kind != "table" && o.Kind != "tables") || !isSQLMigrationPair(j.SrcDBType, j.DstDBType) || strings.TrimSpace(o.TargetName) == "" {
 		return "记录缺少可核验的目标表"
 	}
 	if j.Status == "running" || o.Status == "running" || o.DataStatus == "running" {
@@ -37,7 +37,7 @@ func tableAlterBlocker(j *store.DataMigrationJob, o repair.Object) string {
 }
 
 func tableAlterScope(j *store.DataMigrationJob, b *store.MigrationRepairBinding, o *repair.Object) error {
-	if (o.Kind != "table" && o.Kind != "tables") || !isSupportedPair(j.SrcDBType, j.DstDBType) || strings.TrimSpace(o.TargetName) == "" {
+	if (o.Kind != "table" && o.Kind != "tables") || !isSQLMigrationPair(j.SrcDBType, j.DstDBType) || strings.TrimSpace(o.TargetName) == "" {
 		return fmt.Errorf("记录缺少可核验的目标表")
 	}
 	if b.TargetSchema == "" || o.Schema != "" && b.TargetSchema != o.Schema {
