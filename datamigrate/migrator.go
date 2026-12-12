@@ -88,6 +88,7 @@ func (c Config) requiresMatchingTables() bool {
 
 // Migrator 串联三阶段迁移：DDL → 数据 → Post-DDL
 type Migrator struct {
+	mysqlNative            *nativeMySQLRun
 	pgFamilyPlan           *PGFamilyPreflight
 	sqlServerMySQLKeyLimit int
 	sqlServerMySQLCopies   map[string]*sqlServerMySQLCopy
@@ -153,6 +154,24 @@ type sourceTypeSetter interface {
 
 // NewMigrator 创建 Migrator
 func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Config) *Migrator {
+	_, nativeReader := reader.(*source.MySQLReader)
+	_, nativeWriter := writer.(*target.MySQLWriter)
+	if nativeReader && nativeWriter && cfg.MigrationPurpose != "cdc" {
+		cfg.TargetDBType = "mysql"
+		if cfg.Mode == "" {
+			cfg.Mode = "all"
+		}
+		if cfg.Content == "" {
+			cfg.Content = "both"
+		}
+		if cfg.PageSize <= 0 {
+			cfg.PageSize = 20000
+		}
+		if cfg.MaxParallel <= 0 {
+			cfg.MaxParallel = 10
+		}
+		cfg.Distributed, cfg.ChangeOwner = false, false
+	}
 	if reader.DBType() == "sqlserver" && writer.DBType() == "mysql" {
 		if r, ok := reader.(*source.SQLServerReader); ok {
 			reader = source.WrapSQLServerForMySQL(r)
@@ -354,6 +373,13 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
 	m.resetViewMigrationState()
+	if m.isNativeMySQL() {
+		ctx = validation.WithNativeMySQL(ctx)
+		// RunSelectedViews still needs the planned SQL for its synchronous result.
+		if len(m.cfg.ViewNames) == 0 {
+			defer func() { m.mysqlNative = nil }()
+		}
+	}
 	if m.reader.DBType() == "mysql" {
 		m.mysqlForeignKeyCache = &mysqlForeignKeyRunCache{}
 		defer func() { m.mysqlForeignKeyCache = nil }()
@@ -442,6 +468,9 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 		m.finishPGFamilyTriggers(ctx, &report)
 		m.pgFamilyPlan = nil
 	}
+	if m.mysqlNative != nil {
+		m.finishNativeMySQL(ctx, &report)
+	}
 	m.createMySQLDamengTriggers(ctx, &report)
 	m.finishDamengBusinessFunctions(ctx, &report)
 	m.finalizeDamengNativeEvents(ctx, &report)
@@ -463,6 +492,9 @@ func (m *Migrator) logPreparationComplete(ctx context.Context) {
 }
 
 func (m *Migrator) runWithRepair(ctx context.Context) MigrationReport {
+	if m.isNativeMySQL() {
+		return m.runNativeMySQL(ctx)
+	}
 	if m.isPGFamilyMigration() {
 		return m.runPGFamily(ctx)
 	}
@@ -2076,7 +2108,7 @@ func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []Objec
 	if len(viewNames) == 0 {
 		return []ObjectResult{{Name: "视图范围", Error: "必须选择视图"}}
 	}
-	if m.isPGFamilyMigration() {
+	if m.isPGFamilyMigration() || m.isNativeMySQL() {
 		saved := m.cfg.ViewNames
 		m.cfg.ViewNames = viewNames
 		defer func() { m.cfg.ViewNames = saved }()

@@ -1,5 +1,5 @@
 import type { RepairAttempt, RepairBinding, RepairList, RepairObject, RepairRecord } from '@/api/migrationRepair'
-import { attemptRunning, canExecuteRepairDDL, cloneRepairExecutionUnits, isManualPGTrigger, unitCommitted } from '@/utils/migrationRepair'
+import { attemptRunning, canExecuteRepairDDL, cloneRepairExecutionUnits, isManualPGTrigger, repairStructureReady, unitCommitted } from '@/utils/migrationRepair'
 
 export type RepairBatchStatus = 'pending' | 'saving' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'stopped' | 'unknown'
 export interface RepairBatchItem {
@@ -44,6 +44,12 @@ export function batchBindingKey(binding: RepairBinding): string {
   return JSON.stringify([binding.src_conn_id, binding.dst_conn_id, binding.source_database, binding.source_schema, binding.target_schema, binding.configured, binding.legacy])
 }
 
+function dependencyReady(object: RepairObject, dependency: RepairObject): boolean {
+  if (!object.native_mysql || dependency.kind !== 'table') return unitCommitted(dependency.status)
+  if (!dependency.native_mysql || !['succeeded', 'not_required'].includes(dependency.data_status || '')) return false
+  return repairStructureReady(dependency)
+}
+
 /** Stable dependency-first ordering, retaining skipped items so the review explains every selection. */
 export function buildRepairBatch(records: RepairRecord[], selectedIDs: string[], newKey: () => string): RepairBatchItem[] {
   const all = new Map(records.map(record => [record.object.id, record]))
@@ -85,7 +91,8 @@ export function buildRepairBatch(records: RepairRecord[], selectedIDs: string[],
       const dependency = all.get(id)
       const chosen = selected.get(id)
       if (!dependency) item.reason = `缺少依赖对象：${id}`
-      else if (unitCommitted(dependency.object.status)) continue
+      else if (dependencyReady(item.record.object, dependency.object)) continue
+      else if (item.record.object.native_mysql && dependency.object.kind === 'table' && dependency.object.data_status !== 'not_required' && dependency.object.data_status !== 'succeeded') item.reason = `请先完成依赖表 ${label(dependency.object)} 的数据迁移`
       else if (!chosen) item.reason = `依赖未成功且未选入本次执行：${label(dependency.object)}`
       else if (chosen.status === 'skipped') item.reason = `依赖不可执行：${label(dependency.object)}（${chosen.reason}）`
       if (item.reason) { item.status = 'skipped'; break }
@@ -170,7 +177,7 @@ export function createRepairBatchQueue(input: RepairBatchItem[], expectedBinding
           if (reason) break
           const dependency = list.objects.find(record => record.object.id === dependencyID)
           if (!dependency) reason = `缺少依赖对象：${dependencyID}`
-          else if (!unitCommitted(dependency.object.status)) reason = `依赖尚未执行成功：${label(dependency.object)}`
+          else if (!dependencyReady(current.object, dependency.object)) reason = `依赖尚未执行成功：${label(dependency.object)}`
         }
         if (reason) { item.status = 'skipped'; item.reason = reason; publish(); continue }
         const saved = await awaitCurrent(deps.save(item.record.object.id, copy(item.record)))

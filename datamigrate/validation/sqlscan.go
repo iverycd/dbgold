@@ -237,6 +237,9 @@ func (s *SQLScanner) DescribeValidationTable(ctx context.Context, table string) 
 			attributeNames[ordinal] = c.Name
 		}
 		ClassifyColumn(s.family, &c)
+		if s.family == "mysql" && NativeMySQLEnabled(ctx) && nativeMySQLBinaryType(c.DatabaseType) {
+			c.Kind = Binary
+		}
 		out.Columns = append(out.Columns, c)
 	}
 	e = rows.Err()
@@ -512,8 +515,13 @@ func (s *SQLScanner) OpenValidationScan(ctx context.Context, table string, colum
 		return nil, e
 	}
 	expr := make([]string, len(columns))
+	mysqlNative := s.family == "mysql" && NativeMySQLEnabled(ctx)
 	for i, c := range columns {
-		expr[i], e = ValidationProjection(s.family, c)
+		if mysqlNative {
+			expr[i], e = nativeMySQLProjection(c)
+		} else {
+			expr[i], e = ValidationProjection(s.family, c)
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -525,6 +533,13 @@ func (s *SQLScanner) OpenValidationScan(ctx context.Context, table string, colum
 	cleanup := func() {}
 	// Use a dedicated session and restore changed settings before returning it to
 	// the pool, including cancellation paths.
+	if mysqlNative {
+		cleanup, e = MySQLReadUTC(ctx, conn)
+		if e != nil {
+			conn.Close()
+			return nil, e
+		}
+	}
 	if s.family == "postgres" {
 		var oldZone, oldDate string
 		if e = conn.QueryRowContext(ctx, `SELECT current_setting('TimeZone'), current_setting('DateStyle')`).Scan(&oldZone, &oldDate); e == nil {
@@ -580,7 +595,20 @@ func (s *SQLScanner) OpenValidationScan(ctx context.Context, table string, colum
 			return closeOnError(fmt.Errorf("%s 未实现分区原值内容读取", s.family))
 		}
 	}
-	rows, e := conn.QueryContext(ctx, query)
+	var rows *sql.Rows
+	if mysqlNative {
+		// Force the binary protocol. Text-protocol FLOAT formatting can hide
+		// differences between adjacent representable values.
+		stmt, err := conn.PrepareContext(ctx, query)
+		if err != nil {
+			return closeOnError(err)
+		}
+		restore := cleanup
+		cleanup = func() { _ = stmt.Close(); restore() }
+		rows, e = stmt.QueryContext(ctx)
+	} else {
+		rows, e = conn.QueryContext(ctx, query)
+	}
 	if e != nil {
 		cleanup()
 		conn.Close()

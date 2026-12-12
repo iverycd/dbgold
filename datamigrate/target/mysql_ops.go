@@ -10,10 +10,13 @@ import (
 	"dbgold/datamigrate/source"
 )
 
-// CopyData 每页提交一次。SQL Server 来源在同一事务中分块执行多行 INSERT。
+// CopyData 每页提交一次。SQL Server 和 MySQL 原值读取在同一事务中分块执行多行 INSERT。
 func (w *MySQLWriter) CopyData(ctx context.Context, table string, cols []string, colTypes []string, rows [][]interface{}) error {
 	if len(rows) == 0 {
 		return nil
+	}
+	if w.srcType == "mysql" && len(colTypes) > 0 && strings.HasPrefix(colTypes[0], source.NativeMySQLTypePrefix) {
+		return w.copyNativeMySQL(ctx, table, cols, colTypes, rows)
 	}
 	if w.srcType == "sqlserver" {
 		return w.copySQLServerMySQL(ctx, table, cols, colTypes, rows)

@@ -2,6 +2,8 @@
 
 第一次使用？请阅读 [DBGold：项目介绍与快速上手](docs/getting-started.md)，从 Windows、Linux 或 macOS 解压启动开始，按图完成 MySQL 到 PostgreSQL 内核系列或达梦的迁移。
 
+同为 MySQL 时，请查看 [MySQL → MySQL 迁移](docs/mysql-mysql.md)，了解目标保护、批量复制、校验和补迁。
+
 要迁移到 MongoDB，请参阅[关系型数据库到 MongoDB 的全量迁移指南](docs/mongodb-migration.md)，提前安排停写窗口并备份目标集合。
 
 数据库迁移工具：后端 Go + Gin，前端 Vue 3 + Vite + Arco Design。

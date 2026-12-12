@@ -31,6 +31,10 @@ type PartitionPreflight struct {
 }
 
 type PartitionTableResult struct {
+	ReadStrategy        string   `json:"read_strategy,omitempty"`
+	CommittedRows       int64    `json:"committed_rows,omitempty"`
+	AppendBaseline      int64    `json:"append_baseline,omitempty"`
+	TriggerDefiners     []string `json:"trigger_definers,omitempty"`
 	sourceDefinition    string
 	committed           int64
 	schemaExecuted      bool
@@ -115,7 +119,7 @@ func (m *Migrator) PreflightPartitions(ctx context.Context) *PartitionPreflight 
 func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
-	if m.isPGXugu() || m.isSQLServerMySQL() {
+	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() {
 		m.resetViewMigrationState()
 		m.xuguRebuild = nil
 	}
@@ -147,8 +151,16 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 		case "listing":
 			m.log.Info("正在读取源表清单…")
 		case "source":
+			if m.isNativeMySQL() {
+				m.log.Infof("检查 MySQL 表定义和写入条件：%d/%d 张表", progress.Checked, progress.Total)
+				return
+			}
 			m.log.Infof("检查源表分区：%d/%d 张表", progress.Checked, progress.Total)
 		case "target":
+			if m.isNativeMySQL() {
+				m.log.Info("正在核对目标库和对象依赖…")
+				return
+			}
 			m.log.Info("正在检查目标分区兼容性…")
 		}
 	})
@@ -162,7 +174,7 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 		m.log.Infof("SQL Server → MySQL 自动预检：共 %d 张表，可执行 %d 张，阻止 %d 张", len(result.Tables), len(result.Tables)-blocked, blocked)
 	}
 	for _, issue := range result.Issues {
-		if m.isSQLServerMySQL() {
+		if m.isSQLServerMySQL() || m.isNativeMySQL() {
 			m.log.Warnf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
 			continue
 		}
@@ -185,6 +197,9 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	p := &PartitionPreflight{Ready: true, SourceType: partitionSourceProduct(m.reader), TargetType: targetType, Issues: []CompatibilityIssue{}, Tables: []*PartitionTableResult{}}
 	s := &partitionRunState{preflight: p, roots: map[string]string{}, tables: map[string]*PartitionTableResult{}, blocked: map[string]bool{}}
 	m.partitionState = s
+	if m.isNativeMySQL() {
+		return m.planNativeMySQL(ctx, progress)
+	}
 	if m.isSQLServerMySQL() && len(m.cfg.ViewNames) > 0 {
 		m.preflightSQLServerMySQLViews(ctx, p)
 		return p
@@ -641,7 +656,9 @@ func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableR
 		baseInfo = plan.target
 	}
 	var base []dialect.Statement
-	if m.isPGMySQL() {
+	if m.isNativeMySQL() {
+		base = []dialect.Statement{{SQL: m.mysqlNative.tables[t.SourceTable].ddl.CreateSQL}}
+	} else if m.isPGMySQL() {
 		base, err = m.pgPartitionBaseStatements(ctx, t.SourceTable)
 	} else {
 		base, err = m.baseCreateTableStatements(ctx, t.SourceTable, baseInfo, dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2})
@@ -649,7 +666,7 @@ func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableR
 	if err != nil {
 		return err
 	}
-	opt := partition.Options{SourceType: partitionSourceProduct(m.reader), TargetType: m.writer.DBType(), TargetSchema: m.cfg.TargetSchema, Name: m.objName, ColumnName: func(c string) string { return m.targetColumn(t.SourceTable, c) }}
+	opt := partition.Options{NativeMySQL: m.isNativeMySQL(), SourceType: partitionSourceProduct(m.reader), TargetType: m.writer.DBType(), TargetSchema: m.cfg.TargetSchema, Name: m.objName, ColumnName: func(c string) string { return m.targetColumn(t.SourceTable, c) }}
 	if r, ok := m.reader.(interface {
 		OscarPartitionTemporalDomains(context.Context, string) (map[string]string, error)
 	}); m.isOscarMySQL() && ok {
@@ -666,6 +683,12 @@ func (m *Migrator) compilePartitionBase(ctx context.Context, t *PartitionTableRe
 	t.Plan, err = partition.Compile(info, base, m.partitionState.profile, opt)
 	if err != nil {
 		return err
+	}
+	if opt.NativeMySQL {
+		t.Plan, err = t.Plan.WithStatements(m.nativeTableStatements(m.mysqlNative.tables[t.SourceTable]))
+		if err != nil {
+			return err
+		}
 	}
 	if m.cfg.Distributed {
 		return fmt.Errorf("分区与分布列联合路由尚未完成等价适配，未执行该表")
@@ -1185,7 +1208,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		m.stopMigrationTask(ctx, e)
 		return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", e)}
 	}
-	if (m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && m.cfg.Content == "data_only" {
+	if (m.isNativeMySQL() || m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && m.cfg.Content == "data_only" {
 		counts, err := inspector.CountPartitionRows(ctx, t.TargetTable, t.Plan.Target)
 		if err != nil {
 			m.stopMigrationTask(ctx, err)
@@ -1198,6 +1221,12 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 				return dataCheckError{verificationError, fmt.Errorf("目标分区 %s 追加前行数已变化或无法核对", mapping.TargetName)}
 			}
 		}
+	}
+	if m.isNativeMySQL() {
+		var err error
+		t.committed, m.mysqlNative.tables[table].failedPage, err = m.copyNativeMySQLTable(ctx, table)
+		t.dataExecuted = err == nil
+		return err
 	}
 	if m.isPGFamilyMigration() {
 		err := m.copyPGFamilyRows(ctx, table, &t.committed)
@@ -1354,7 +1383,7 @@ func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTable
 	if p := m.dmPlans[t.SourceTable]; p != nil && len(p.numbers) != 0 && check.mismatch == "" && p.numberCommitted != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, p.numberCommitted, check.count.Dst)
 	}
-	if (m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && check.mismatch == "" && t.committed != check.count.Src {
+	if (m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration()) && check.mismatch == "" && t.committed != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, t.committed, check.count.Dst)
 	}
 	check.count.Match = check.mismatch == ""
@@ -1377,7 +1406,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 			}
 		}
 	}
-	if !m.isPGXugu() && !m.isSQLServerMySQL() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
+	if !m.isNativeMySQL() && !m.isPGXugu() && !m.isSQLServerMySQL() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
 		return
 	}
 	report.PartitionMigration = s.preflight
@@ -1385,7 +1414,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 		report.Tables.Total++
 		report.Tables.Failed++
 		name := "分区预检"
-		if m.isSQLServerMySQL() {
+		if m.isNativeMySQL() || m.isSQLServerMySQL() {
 			name = "迁移预检"
 		}
 		report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: name, Stage: "preflight", Error: s.preflight.FatalError})

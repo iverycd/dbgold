@@ -435,7 +435,7 @@ async function exportReport() {
       if (preflight) { lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '') }
       if (r.partition_migration) {
         const plan = r.partition_migration
-        const title = plan.source_type === 'sqlserver' && plan.target_type === 'mysql' ? 'SQL Server → MySQL 迁移预检与核验' : '分区迁移计划、名称映射与逐叶核验'
+        const title = plan.target_type === 'mysql' && ['sqlserver', 'mysql'].includes(plan.source_type) ? (plan.source_type === 'mysql' ? 'MySQL → MySQL 迁移预检与核验' : 'SQL Server → MySQL 迁移预检与核验') : '分区迁移计划、名称映射与逐叶核验'
         lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
       }
       for (const line of formatReportWarnings(r.warnings)) lines.push(line)

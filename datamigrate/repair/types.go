@@ -40,6 +40,8 @@ func AttemptUnits(units []Unit) []Unit {
 }
 
 type Object struct {
+	NativeMySQL              *NativeMySQLPlan       `json:"native_mysql,omitempty"`
+	NativeMySQLFingerprint   string                 `json:"native_mysql_fingerprint,omitempty"`
 	PGFamily                 bool                   `json:"pg_family,omitempty"`
 	PGFamilyFingerprint      string                 `json:"pg_family_fingerprint,omitempty"`
 	TableTypePlan            *TableTypePlan         `json:"table_type_plan,omitempty"`
@@ -236,6 +238,9 @@ func (o *Object) NormalizeLegacyExecution() bool {
 
 // CanEditDDL requires an object identity, not just a report category label.
 func (o Object) CanEditDDL() bool {
+	if o.NativeMySQL != nil || o.NativeMySQLFingerprint != "" {
+		return false
+	}
 	if o.PGFamily {
 		return false
 	}
@@ -270,6 +275,9 @@ func (o Object) CanEditDDL() bool {
 // Generated MySQL trigger programs can be retried as a complete immutable
 // transaction, while remaining unavailable to the general SQL draft editor.
 func (o Object) CanExecuteDDL() bool {
+	if o.NativeMySQL != nil || o.NativeMySQLFingerprint != "" {
+		return len(o.Units) > 0 && o.TrustedNativeMySQL()
+	}
 	if o.PGFamily {
 		return o.TrustedPGFamily()
 	}
@@ -337,7 +345,8 @@ func (o Object) TrustedNative() bool {
 }
 
 type RecoveryPreview struct {
-	TableTypePlan *TableTypePlan `json:"table_type_plan,omitempty"`
+	NativeMySQL   *NativeMySQLRecoveryPlan `json:"native_mysql,omitempty"`
+	TableTypePlan *TableTypePlan           `json:"table_type_plan,omitempty"`
 	// Fresh conversion metadata for PG → MySQL. SourceColumns remains the raw
 	// catalog shape used to verify old jobs and bind the persisted preview.
 	PGMySQLColumns       []source.ColumnInfo     `json:"-"`

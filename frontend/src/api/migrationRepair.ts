@@ -33,6 +33,8 @@ interface TableAlterPlan {
   units?: RepairUnit[]
 }
 export interface RepairObject {
+  native_mysql?: { source_uuid: string; target_uuid: string; source_schema: string }
+  native_mysql_fingerprint?: string
   pg_family?: boolean
   pg_family_fingerprint?: string
   manual_sql?: boolean

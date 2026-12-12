@@ -22,6 +22,15 @@ type MySQLVersion struct {
 var mysqlVersionRE = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)`)
 
 func ParseMySQLVersion(raw string) (MySQLVersion, error) {
+	return parseMySQLVersion(raw, false)
+}
+
+// ParseNativeMySQLVersion includes 8.4 only for native MySQL transfers.
+// Cross-product mappings retain their own supported-version boundary.
+func ParseNativeMySQLVersion(raw string) (MySQLVersion, error) {
+	return parseMySQLVersion(raw, true)
+}
+func parseMySQLVersion(raw string, native bool) (MySQLVersion, error) {
 	v := MySQLVersion{}
 	if strings.Contains(strings.ToLower(raw), "mariadb") {
 		return v, fmt.Errorf("MariaDB 未列入 MySQL 兼容认证")
@@ -33,7 +42,10 @@ func ParseMySQLVersion(raw string) (MySQLVersion, error) {
 	v.Major, _ = strconv.Atoi(m[1])
 	v.Minor, _ = strconv.Atoi(m[2])
 	v.Patch, _ = strconv.Atoi(m[3])
-	if !(v.Major == 5 && v.Minor == 7 || v.Major == 8 && v.Minor == 0) {
+	if !(v.Major == 5 && v.Minor == 7 || v.Major == 8 && (v.Minor == 0 || native && v.Minor == 4)) {
+		if native {
+			return v, fmt.Errorf("仅支持 MySQL 5.7 / 8.0 / 8.4，当前 %s", raw)
+		}
 		return v, fmt.Errorf("仅支持 MySQL 5.7 / 8.0，当前 %s", raw)
 	}
 	return v, nil

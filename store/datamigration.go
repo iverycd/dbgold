@@ -38,6 +38,9 @@ type PageResult[T any] struct {
 }
 
 type DataMigrationJob struct {
+	// Legacy MySQL copies could drop existing tables even when OverwriteExisting
+	// was false. Mark only tasks that actually apply the native protection rule.
+	MySQLNative              bool       `gorm:"column:mysql_native;not null;default:false" json:"mysql_native,omitempty"`
 	MongoWriteMode           string     `gorm:"not null;default:''" json:"mongo_write_mode,omitempty"`
 	DamengWriteStrategy      string     `gorm:"column:dameng_write_strategy;not null;default:''" json:"dameng_write_strategy,omitempty"`
 	MySQLReadStrategy        string     `gorm:"column:mysql_read_strategy;not null;default:''" json:"mysql_read_strategy,omitempty"`

@@ -126,7 +126,7 @@
           <a-button v-else-if="canEditTargetDDL(record.object)" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">{{ record.object.kind === 'trigger' ? '编辑 SQL' : hasRepairDDL(record.object) ? '编辑 DDL' : '编写 DDL' }}</a-button>
           <a-button v-else-if="record.object.manual_sql" type="text" size="mini" @click="openEditor(primaryRecord(record))">查看 SQL</a-button>
           <a-button v-else-if="xuguReadOnly || xuguLedger && !record.object.table_type_blocker" type="text" size="mini" @click="openErrorDetails(record)">查看诊断</a-button>
-          <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.pg_family && canExecuteTargetDDL(record.object) || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
+          <a-button v-else-if="isGeneratedMySQLTrigger(record.object) || record.object.pg_family && canExecuteTargetDDL(record.object) || record.object.native_mysql || record.object.native || record.object.manual_trigger" type="text" size="mini" :disabled="busy" @click="openEditor(primaryRecord(record))">查看 / 重试</a-button>
           <a-button v-else type="text" size="mini" @click="openEditor(primaryRecord(record))">查看诊断</a-button>
           <a-button v-if="!xuguLedger && isTableRepair(record.object) && (!record.object.diagnostic_only || Object.keys(record.object.applied_target_column_types || {}).length)" type="text" size="mini" :disabled="busy || !binding?.configured || recoveryBlockedByAlter(record.object)" @click="openRecovery(primaryRecord(record))">接续迁移</a-button>
           <a-button type="text" size="mini" @click="openHistory(record.object.id)">历史</a-button>
@@ -199,6 +199,7 @@
           <a-alert v-else-if="editing.object.manual_sql" type="info">以下为已保存的手工 SQL。</a-alert>
           <a-alert v-else-if="isManualPGTrigger(editing.object) && editing.object.status !== 'unknown'" type="info">以下为已保存的触发器函数和触发器 SQL。</a-alert>
           <a-alert v-else-if="editing.object.manual_trigger && !isManualPGTrigger(editing.object)" type="info">当前已保存的触发器 SQL 为只读；执行结果未知时可核对目标状态后重试同一份 SQL。</a-alert>
+          <a-alert v-else-if="editing.object.native_mysql" type="info">MySQL 互迁使用原任务保存的 SQL，只能重试尚未成功的创建或修改步骤。不会重放删除步骤或执行结果未知的 SQL。</a-alert>
           <a-alert v-else-if="editing.object.pg_family" type="info">PG 内核互迁的 SQL 为只读。重试会按原顺序在同一事务中执行完整计划。部分步骤已成功、执行结果未知或缺少原始计划时禁止重试。</a-alert>
           <a-alert v-else-if="editing.object.native" type="info">达梦原生 SQL 为只读，仅重试原任务冻结的完整执行单元；已成功步骤不会再次执行。</a-alert>
           <a-alert v-else-if="isMySQLDamengTrigger(editing.object)" type="info">触发器 SQL 为只读，按原生成的单个完整语句执行。达梦 DDL 可能自动提交；重试前会核对目标定义、编译状态和依赖，不会覆盖同名冲突对象。</a-alert>
@@ -210,7 +211,7 @@
         <a-alert v-else-if="editing.object.original_error ?? editing.object.error" type="error" class="repair-original-error">原始错误：{{ editing.object.original_error ?? editing.object.error }}</a-alert>
         <a-alert v-if="editing.object.original_error !== undefined && editing.object.error && editing.object.original_error !== editing.object.error" type="warning" class="repair-original-error">当前错误：{{ editing.object.error }}</a-alert>
         <a-alert v-if="!tableTypeMode && editing.object.table_type_blocker" type="warning">{{ editing.object.table_type_blocker }}</a-alert>
-        <a-alert v-if="!tableTypeMode && !xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !editing.object.pg_family && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
+        <a-alert v-if="!tableTypeMode && !xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !editing.object.native_mysql && !editing.object.pg_family && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
         <a-alert v-if="indexPlanMessage" type="info">{{ indexPlanMessage }}</a-alert>
         <a-alert v-if="sequencePlanMessage" type="info">{{ sequencePlanMessage }}</a-alert>
         <p v-if="editing.object.dependencies?.length">依赖：{{ dependencyNames(editing.object).join('、') }}</p>
@@ -321,7 +322,7 @@
           <a-space wrap><a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button><a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button><a-button v-if="draftUnits.some(unit => unit.original_sql && (!xuguLedger || unit.selected))" size="small" :disabled="busy || saving" @click="restoreOriginal">恢复原文</a-button><a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button><a-button v-if="!xuguLedger" size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">添加执行单元</a-button></a-space>
           <span class="muted">草稿版本 {{ editing.version }} · Ctrl / ⌘ + Enter 保存并执行</span>
         </div>
-        <div v-for="(unit, index) in !tableTypeMode && !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.pg_family || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
+        <div v-for="(unit, index) in !tableTypeMode && !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.pg_family || editing.object.native_mysql || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
           <div class="unit-heading"><strong>{{ !editing.object.manual_sql && (isMySQLPGTrigger(editing.object) || isManualPGTrigger(editing.object)) ? pgTriggerUnitLabel(index) : `执行步骤 ${index + 1}` }}</strong><a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag><a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button></div>
           <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
           <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
@@ -652,6 +653,7 @@ const relatedChoices = computed(() => {
     if (object.id === table.id || isTableRepair(object) || unitCommitted(object.status)) return false
     const sameTable = object.table && (object.table === table.target_name || object.table === table.name)
     const sameSchema = !object.schema || !table.schema || object.schema === table.schema
+    if (table.native_mysql) return object.table === table.table && object.source_table === table.source_table && sameSchema
     return object.dependencies?.includes(table.id) || (sameTable && sameSchema)
   }).map(({ object }) => ({ object, reason: recoveryUnavailableReason(object) }))
 })
@@ -668,7 +670,7 @@ const canRecover = computed(() => !!recoveryPlan.value && !recoveryIssue.value &
 const current = (scope: number, id: string) => !disposed && scope === epoch && id === props.jobID
 const errorText = (e: any) => e?.response?.data?.error || e?.message || '请求失败，请重试'
 function showError(e: unknown) { error.value = errorText(e); Message.error(error.value) }
-function statusColor(status: string) { return unitCommitted(status) ? 'green' : attemptRunning(status) ? 'blue' : status === 'failed' ? 'red' : status === 'not_required' ? 'gray' : 'orange' }
+function statusColor(status: string) { return unitCommitted(status) ? 'green' : attemptRunning(status) ? 'blue' : status === 'failed' ? 'red' : status === 'not_required' || status === 'reused' ? 'gray' : 'orange' }
 function primaryRecord(row: RepairDisplayRow): RepairRecord { return row.members.find(member => member.object.id === row.object.id)! }
 function openErrorDetails(row: RepairDisplayRow) { errorObjectID.value = row.object.id; errorDetailsVisible.value = true }
 function closeErrorDetails() { errorDetailsVisible.value = false; errorObjectID.value = '' }
@@ -748,7 +750,7 @@ async function confirmBatch() {
     },
     save: async (objectID, record) => {
       if (record.object.table_type_plan || record.object.manual_sql || record.object.manual_trigger && !record.object.requires_review) return record
-      if (!record.object.manual_trigger && (isGeneratedMySQLTrigger(record.object) || record.object.pg_family && canExecuteTargetDDL(record.object) || record.object.native)) return record
+      if (!record.object.manual_trigger && (isGeneratedMySQLTrigger(record.object) || record.object.pg_family && canExecuteTargetDDL(record.object) || record.object.native_mysql || record.object.native)) return record
       const manual = record.object.manual_trigger
       const units = manual ? [{ id: record.object.units.find(unit => unit.sql === manual.sql)?.id || 'manual-trigger', sql: manual.sql, original_sql: '', status: 'pending', selected: true, destructive: false }] : cloneRepairUnits(record.object.units)
       const saved = (await saveRepairDraft(id, objectID, { version: record.version, units, reviewed: true, ...(manual ? { mode: 'manual_trigger' as const } : {}) })).data
@@ -910,7 +912,7 @@ function invalidateTableTypeCatalog(reloadObject = false) {
   tableAlterReviewed.value = false
 }
 function tableTypeEditorAvailable(object: RepairObject) {
-  if (object.pg_family) return false
+  if (object.pg_family || object.native_mysql) return false
   return !!(object.table_type_editable || object.table_alter_editable || object.table_alter_plan || tableTypeOutcomeUnknown(object))
 }
 function tableTypeOutcomeUnknown(object: RepairObject) {
@@ -1295,7 +1297,7 @@ async function prepareExecute(retryOriginal = false) {
     } else if (isMySQLDamengTrigger(editing.value.object)) {
       if (!canRetryMySQLDamengTrigger(editing.value.object)) return
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
-    } else if (editing.value.object.native || editing.value.object.pg_family) {
+    } else if (editing.value.object.native || editing.value.object.native_mysql || editing.value.object.pg_family) {
       if (!canExecuteRepairDDL(editing.value.object)) return
       draftUnits.value = cloneRepairExecutionUnits(editing.value.object)
     }

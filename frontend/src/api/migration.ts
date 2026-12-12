@@ -99,6 +99,7 @@ export interface ConnSnapshot {
 }
 
 export interface DataMigrationJob {
+  mysql_native?: boolean
   routine_names?: string[]
   overwrite_existing?: boolean
   mongo_write_mode?: MongoWriteMode
@@ -717,6 +718,9 @@ export const validateBatch = (file: File) => {
 
 // 批量迁移整批共用的迁移选项（对齐单任务默认值）
 export interface BatchOptions {
+  mysql_native_overwrite_existing?: boolean
+  mysql_native_lower_case_names?: boolean
+  mysql_read_strategy?: 'stream' | 'offset'
   pg_family_overwrite_existing?: boolean
   pg_family_lower_case_names?: boolean
   pg_family_change_owner?: boolean
@@ -755,6 +759,9 @@ export const startBatch = (file: File, excludeRows: number[], opts: BatchOptions
     fd.append(key, String(enabled && opts[key]))
   }
   if (opts.migrate_triggers !== undefined) fd.append('migrate_triggers', String(opts.migrate_triggers))
+  if (opts.mysql_native_overwrite_existing !== undefined) fd.append('mysql_native_overwrite_existing', String(opts.migrate_content !== 'data_only' && opts.mysql_native_overwrite_existing))
+  if (opts.mysql_native_lower_case_names !== undefined) fd.append('mysql_native_lower_case_names', String(opts.mysql_native_lower_case_names))
+  if (opts.migrate_content !== 'schema_only' && opts.mysql_read_strategy) fd.append('mysql_read_strategy', opts.mysql_read_strategy)
   if (opts.dameng_write_strategy) fd.append('dameng_write_strategy', opts.dameng_write_strategy)
   fd.append('page_size', String(opts.page_size))
   fd.append('max_parallel', String(opts.max_parallel))
@@ -920,6 +927,10 @@ export interface PartitionPlan {
   interval_materialization?: { schema: string; table: string; columns: string[]; values: PartitionValue[]; key_index: number; seeds: { partition_name: string; value: PartitionValue }[] }
 }
 export interface PartitionTableResult {
+  read_strategy?: string
+  committed_rows?: number
+  append_baseline?: number
+  trigger_definers?: string[]
   source_table: string; target_table: string; status: string; error?: string; source?: PartitionSpec; plan?: PartitionPlan
   source_rows?: Record<string, number>; target_rows?: Record<string, number>; baseline?: Record<string, number>
 }

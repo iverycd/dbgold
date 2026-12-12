@@ -2804,3 +2804,38 @@ test('PG family retries are read-only and require the complete uncommitted progr
   object.units[1].sql = 'SELECT 1'
   assert.equal(utils.canExecuteRepairDDL(object), false)
 })
+
+test('native MySQL retries only frozen uncommitted SQL and never replays a DROP', () => {
+  const object = record({
+    native_mysql: { source_schema: 'app', source_uuid: 'source', target_uuid: 'target' },
+    native_mysql_fingerprint: 'hash', kind: 'trigger', units: [unit('TRIGGER', 'failed')],
+  }).object
+  assert.equal(utils.canEditRepairDDL(object), false)
+  assert.equal(utils.canExecuteRepairDDL(object), true)
+  assert.equal(utils.canExecuteRepairDDL({ ...object, native_mysql_fingerprint: '' }), false)
+  assert.equal(utils.canExecuteRepairDDL({ ...object, status: 'unknown' }), false)
+  assert.equal(utils.canExecuteRepairDDL({ ...object, units: [unit('TRIGGER', 'failed', { sql: 'CREATE changed' })] }), false)
+  const drop = unit('drop', 'failed', { sql: 'DROP TABLE t', original_sql: 'DROP TABLE t', destructive: true })
+  assert.equal(utils.canExecuteRepairDDL({ ...object, units: [drop, ...object.units] }), false)
+  const table = { ...object, kind: 'table', units: [{ ...drop, status: 'succeeded' }, unit('TABLE', 'failed')] }
+  assert.equal(utils.canExecuteRepairDDL(table), true)
+  assert.deepEqual(Array.from(utils.cloneRepairExecutionUnits(table), u => u.selected), [false, true])
+})
+
+test('native MySQL trigger batches require a ready table and successful or unnecessary data load', () => {
+  const batch = loadBatchUtils()
+  const native = { native_mysql: { source_schema: 'app', source_uuid: 'source', target_uuid: 'target' }, native_mysql_fingerprint: 'hash' }
+  const trigger = record({ ...native, id: 'trigger', kind: 'trigger', dependencies: ['table'], units: [unit('TRIGGER', 'failed')] })
+  const table = record({ ...native, id: 'table', kind: 'table', units: [], status: 'reused', data_status: 'not_required' })
+  const item = () => batch.buildRepairBatch([trigger, table], ['trigger'], () => 'x')[0]
+  assert.equal(utils.repairStatus(table.object.status), '沿用已有结构')
+  assert.equal(utils.needsRepairAttention(table.object), false)
+  assert.equal(utils.matchesRepairFilter(table.object, 'pending'), false)
+  assert.equal(utils.needsRepairAttention({ ...table.object, data_status: 'failed' }), true)
+  assert.equal(item().status, 'pending')
+  table.object.status = 'succeeded'
+  table.object.data_status = 'failed'
+  assert.equal(item().status, 'skipped')
+  table.object.data_status = 'succeeded'
+  assert.equal(item().status, 'pending')
+})

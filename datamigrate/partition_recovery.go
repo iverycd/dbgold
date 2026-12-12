@@ -83,7 +83,9 @@ func recoverPartitionRows(ctx context.Context, r source.Reader, w target.Writer,
 		return nil
 	}
 	var err error
-	if source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType()) {
+	if p.NativeMySQL != nil {
+		err = nativeRecoveryStream(r, p, "stream")(ctx, p.SourceTable, size, consume)
+	} else if source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType()) {
 		err = r.(*source.PostgresReader).StreamPGFamily(ctx, &source.TableDDLInfo{TableName: p.SourceTable, Columns: p.SourceColumns}, size, consume)
 	} else if pgMySQL {
 		err = streamPGMySQLPartitionRows(ctx, reader, p.SourceTable, size, p.SourceColumns, consume)
@@ -136,6 +138,18 @@ func recoverPartitionRows(ctx context.Context, r source.Reader, w target.Writer,
 		if !aok || !bok || a != b {
 			return fmt.Errorf("补迁叶分区 %s 行数核对失败: 源=%d 目标=%d", mapping.SourceName, a, b)
 		}
+		if p.NativeMySQL != nil {
+			frozen, ok := partitionRowCount(p.PartitionSourceRows, mapping.SourceSchema, mapping.SourceName, 0)
+			if !ok || frozen != a {
+				return fmt.Errorf("补迁期间源分区 %s 行数已变化", mapping.SourceName)
+			}
+		}
+	}
+	if p.NativeMySQL != nil {
+		res.SourceRows, res.TargetRows, err = nativeRecoveryPartitionTotals(p, sourceCounts, targetCounts)
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -153,7 +167,7 @@ type partitionRecoveryValidation struct {
 func freezePartitionRecoveryValidation(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview) (*partitionRecoveryValidation, error) {
 	pgOracle := source.IsPGFamily(r.DBType()) && w.DBType() == "oracle"
 	pgFamily := source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType())
-	if !cfg.ValidateData || p.PartitionPlan == nil && !pgOracle && !pgFamily {
+	if !cfg.ValidateData || p.PartitionPlan == nil && !pgOracle && !pgFamily && p.NativeMySQL == nil {
 		return nil, nil
 	}
 	src, sourceOK := validationSource(r)

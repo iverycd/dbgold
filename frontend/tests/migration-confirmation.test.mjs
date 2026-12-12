@@ -22,7 +22,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
-      isSQLServerMySQL, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -256,6 +256,14 @@ test('task detail renders saved MySQL stream settings and legacy OFFSET configur
   assert.match(pgDetails, /Calc\(integer, text\)、Calc\(text\)/)
   assert.doesNotMatch(pgDetails, /覆盖同名表|字符按长度映射/)
   assert.match(await html({ src_db_type: 'gaussdb', dst_db_type: 'postgres', migrate_content: 'both' }), /覆盖同名表/)
+  const native = await html({ dst_db_type: 'mysql', mysql_native: true, mysql_read_strategy: 'stream', batch_id: 'batch' })
+  assert.match(native, /单次扫描（静态源库）/)
+  assert.match(native, /表内写入并发数/)
+  assert.match(native, /覆盖同名表/)
+  assert.doesNotMatch(native, /字符按长度映射|NVARCHAR2|修改对象 Owner/)
+  const legacy = await html({ dst_db_type: 'mysql' })
+  assert.match(legacy, /分页读取（OFFSET）/)
+  assert.doesNotMatch(legacy, /覆盖同名表/)
   assert.match(await html({ dst_db_type: 'dameng', dameng_write_strategy: 'batch' }), /批量写入/)
   assert.match(await html({ dst_db_type: 'dameng' }), /逐行写入/)
   assert.doesNotMatch(await html({ dst_db_type: 'dameng', src_db_type: 'dameng' }), /达梦普通表写入方式/)
@@ -682,4 +690,47 @@ test('PG family data-only mode clears structural options and describes append an
     assert.equal(p.dataMigrationRequest().migrate_triggers, true)
     assert.equal(p.dataMigrationRequest().overwrite_existing, false)
   } finally { scope.stop() }
+})
+
+test('MySQL native confirmation preserves names, protects tables, and starts once with matching options', async () => {
+  for (const content of ['both', 'schema_only', 'data_only']) {
+    const scope = Vue.effectScope()
+    try {
+      const { p, starts, checks } = scope.run(() => page())
+      p.supportedPairs.value = [{ source: 'mysql', target: 'mysql', supports_triggers: true }]
+      p.connections.value[1].db_type = 'mysql'
+      Object.assign(p.dataMigrate, { content, mode: 'include', filter: 'Orders', dstSchema: 'app' })
+      await Vue.nextTick()
+      const request = p.dataMigrationRequest()
+      assert.equal(request.lower_case_names, false)
+      assert.equal(request.overwrite_existing, false)
+      assert.equal(request.migrate_triggers, content !== 'data_only')
+      assert.equal(request.mysql_read_strategy, content === 'schema_only' ? undefined : 'stream')
+      p.requestDataMigration()
+      const { html, modalProps } = await renderConfirmation(p)
+      assert.equal(modalProps.okButtonProps.status, 'normal')
+      assert.match(html, /暂停两端写入及结构变更/)
+      assert.doesNotMatch(html, /现有数据会丢失/)
+      if (content === 'data_only') {
+        assert.match(html, /新增行数/)
+        assert.match(html, /INSERT 触发器/)
+      } else {
+        assert.match(html, /跳过冲突表/)
+        assert.match(html, /DEFINER/)
+        p.dataMigrate.overwriteExisting = true
+        p.dataMigrate.migrateTriggers = false
+        const overwrite = await renderConfirmation(p)
+        assert.equal(overwrite.modalProps.okButtonProps.status, 'danger')
+        assert.match(overwrite.html, /DROP TABLE 无法回滚/)
+      }
+      if (content !== 'schema_only') p.dataMigrate.mysqlReadStrategy = 'offset'
+      await p.confirmDataMigration()
+      assert.equal(starts.length, 1)
+      assert.equal(checks.length, 0)
+      assert.equal(starts[0].overwrite_existing, content !== 'data_only')
+      assert.equal(starts[0].migrate_triggers, false)
+      assert.equal(starts[0].mysql_read_strategy, content === 'schema_only' ? undefined : 'offset')
+      assert.equal(starts[0].table_filter, 'Orders')
+    } finally { scope.stop() }
+  }
 })

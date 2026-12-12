@@ -17,6 +17,8 @@ type Profile struct {
 }
 
 type Options struct {
+	// NativeMySQL preserves RANGE vs RANGE COLUMNS in SHOW CREATE replay.
+	NativeMySQL  bool
 	SourceType   string
 	TargetType   string
 	TargetSchema string

@@ -109,7 +109,7 @@ var supportedPairs = withPGFamilyPairs([]SupportedPair{
 	{Source: "dameng", Target: "kingbase"},
 	{Source: "oracle", Target: "kingbase"},
 	{Source: "oracle", Target: "mysql"},
-	{Source: "mysql", Target: "mysql"},
+	{Source: "mysql", Target: "mysql", SupportsCheckConstraints: true},
 	{Source: "sqlserver", Target: "mysql"},
 	{Source: "dameng", Target: "mysql"},
 	{Source: "oscar", Target: "mysql"},
@@ -153,7 +153,7 @@ func isOraclePGSQLServerPair(src, dst string) bool {
 }
 
 func supportsTriggerMigration(src, dst string) bool {
-	return src == "mysql" && (source.IsPGFamily(dst) || dst == "dameng") || isDamengNativePair(src, dst) || isPGFamilyPair(src, dst)
+	return src == "mysql" && (source.IsPGFamily(dst) || dst == "dameng" || dst == "mysql") || isDamengNativePair(src, dst) || isPGFamilyPair(src, dst)
 }
 
 func validateTriggerMigration(src, dst, content string, enabled bool) error {
@@ -161,7 +161,7 @@ func validateTriggerMigration(src, dst, content string, enabled bool) error {
 		return nil
 	}
 	if !supportsTriggerMigration(src, dst) {
-		return fmt.Errorf("触发器迁移仅支持 MySQL → PG 内核目标、MySQL → 达梦、达梦 → 达梦或 PG 内核互迁")
+		return fmt.Errorf("触发器迁移仅支持 MySQL → PG 内核目标、MySQL → 达梦、MySQL → MySQL、达梦 → 达梦或 PG 内核互迁")
 	}
 	if content == "data_only" {
 		return fmt.Errorf("仅迁移数据时不能启用触发器迁移")
@@ -245,7 +245,7 @@ func StartDataMigration(c *gin.Context) {
 		return
 	}
 
-	if err := req.resolvePGFamilyOptions(srcConn.DBType, dstConn.DBType, false); err != nil {
+	if err := req.resolveMigrationOptions(srcConn.DBType, dstConn.DBType, false); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -314,6 +314,7 @@ func StartDataMigration(c *gin.Context) {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
+		MySQLNative:         isMySQLNativePair(srcConn.DBType, dstConn.DBType),
 		MongoWriteMode:      req.MongoWriteMode,
 		DamengWriteStrategy: req.DamengWriteStrategy,
 		MySQLReadStrategy:   req.MySQLReadStrategy,
@@ -687,6 +688,7 @@ func StartObjectMigration(c *gin.Context) {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
+		MySQLNative:     isMySQLNativePair(srcConn.DBType, dstConn.DBType),
 		MigrateTriggers: slices.Contains(req.MigrateObjects, "triggers"),
 		MigrateRoutines: selectsRoutines(req.MigrateObjects),
 		RoutineNames:    req.RoutineNames,
@@ -715,7 +717,7 @@ func StartObjectMigration(c *gin.Context) {
 		DstConnDatabase: dstConn.Database,
 		DstConnUsername: dstConn.Username,
 	}
-	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
+	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
 		dbJob.TableFilter = strings.Join(req.TableNames, ",")
 	}
 	if srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
@@ -803,7 +805,7 @@ func StartObjectMigration(c *gin.Context) {
 			ChangeOwner:          changeOwner,
 			TargetDBType:         dstConn.DBType,
 		}
-		if isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
+		if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
 			cfg.Content = "schema_only"
 		}
 		started, proceed = startup.begin("初始化迁移准备信息")
@@ -1229,6 +1231,12 @@ func MigrateViews(c *gin.Context) {
 		return
 	}
 
+	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+		if err := validateMySQLViewNames(req.ViewNames); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
 	if err := validateViewMigration(srcConn.DBType, dstConn.DBType); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -1311,11 +1319,15 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 	cfg.ViewNames = slices.Clone(req.ViewNames)
 	cfg.Content = "schema_only"
 	dbJob := &store.DataMigrationJob{
-		OwnerID: middleware.GetCurrentUserID(c), JobID: uuid.NewString(), Status: "running",
+		MySQLNative: isMySQLNativePair(srcConn.DBType, dstConn.DBType),
+		OwnerID:     middleware.GetCurrentUserID(c), JobID: uuid.NewString(), Status: "running",
 		SrcConnID: srcConn.ID, DstConnID: dstConn.ID, SrcDBType: srcConn.DBType, DstDBType: dstConn.DBType,
 		MigrateMode: cfg.Mode, MigrateContent: cfg.Content, MigrateObjects: "views", LowerCaseNames: cfg.LowerCaseNames, ChangeOwner: cfg.ChangeOwner, DstSchema: cfg.TargetSchema,
 		SrcConnName: srcConn.Name, SrcConnHost: srcConn.Host, SrcConnPort: srcConn.Port, SrcConnDatabase: srcConn.Database, SrcConnUsername: srcConn.Username,
 		DstConnName: dstConn.Name, DstConnHost: dstConn.Host, DstConnPort: dstConn.Port, DstConnDatabase: dstConn.Database, DstConnUsername: dstConn.Username,
+	}
+	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+		dbJob.TableFilter = strings.Join(req.ViewNames, ",")
 	}
 	sourceSchema := resolvedMigrationSourceScope(reader, srcConn.DBType, dstConn.DBType, req.SrcDatabase)
 	migrationSourceLocation(dbJob, srcConn, sourceSchema)

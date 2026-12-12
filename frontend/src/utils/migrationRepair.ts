@@ -11,8 +11,13 @@ export interface RepairSummary {
 }
 export type RepairFocusTarget = Pick<ObjectResult, 'name' | 'source_name' | 'target_name' | 'table' | 'target_table' | 'target_schema'> & { kind: string }
 
+export function repairStructureReady(object: RepairObject): boolean {
+  return unitCommitted(object.status) || !!object.native_mysql && object.kind === 'table' &&
+    object.status === 'reused' && !object.units?.length && !object.error
+}
+
 export function needsRepairAttention(object: RepairObject): boolean {
-  return !unitCommitted(object.status) || !!(object.data_status && object.data_status !== 'not_required' && !unitCommitted(object.data_status)) ||
+  return !repairStructureReady(object) || !!(object.data_status && object.data_status !== 'not_required' && !unitCommitted(object.data_status)) ||
     !!(object.table_alter_plan && !unitCommitted(object.table_alter_plan.status))
 }
 
@@ -45,7 +50,7 @@ export function matchesRepairFilter(object: RepairObject, filter: RepairFilter, 
         object.units?.some(unit => unitCommitted(unit.status)) ||
         attempts.some(attempt => attempt.object_id === object.id && ['ddl', 'recovery'].includes(attempt.kind) && unitCommitted(attempt.status))
       )
-    case 'pending': return !unitCommitted(object.status) && object.status !== 'blocked' ||
+    case 'pending': return !repairStructureReady(object) && object.status !== 'blocked' ||
       !!(object.table_alter_plan && !unitCommitted(object.table_alter_plan.status))
     case 'blocked': return object.status === 'blocked'
     case 'review': return false // Review depends on the complete table, including grouped data records.
@@ -75,7 +80,7 @@ export function matchingRepairRecords(records: RepairRecord[], target: RepairFoc
 }
 
 export function repairStatus(value: string) {
-  return ({ unverified: '执行结果未知', draft: '草稿待执行', not_required: '无需导入', succeeded: '执行成功', repaired: '执行成功', success: '成功', failed: '待修复', pending: '未执行', blocked: '依赖阻塞', running: '执行中', queued: '等待执行', cancelled: '已取消', unknown: '执行结果未知', needs_verification: '执行结果未知', needs_data: '待补数据', not_started: '未执行', skipped: '未执行' } as Record<string, string>)[value] || value || '未执行'
+  return ({ unverified: '执行结果未知', reused: '沿用已有结构', draft: '草稿待执行', not_required: '无需导入', succeeded: '执行成功', repaired: '执行成功', success: '成功', failed: '待修复', pending: '未执行', blocked: '依赖阻塞', running: '执行中', queued: '等待执行', cancelled: '已取消', unknown: '执行结果未知', needs_verification: '执行结果未知', needs_data: '待补数据', not_started: '未执行', skipped: '未执行' } as Record<string, string>)[value] || value || '未执行'
 }
 export function repairDataStatus(value: string): string {
   if (unitCommitted(value)) return '导入成功'
@@ -95,7 +100,7 @@ export const isMySQLPGTrigger = (object: RepairObject) => object.kind === 'trigg
 export const isMySQLDamengTrigger = (object: RepairObject) => object.kind === 'trigger' && !!object.mysql_dameng_trigger
 export const isGeneratedMySQLTrigger = (object: RepairObject) => isMySQLPGTrigger(object) || isMySQLDamengTrigger(object)
 export const isManualPGTrigger = (object: RepairObject) => object.kind === 'trigger' && !!object.manual_trigger?.function_sql
-export const canRegenerateTriggerPlan = (object: RepairObject): boolean => object.kind === 'trigger' && !object.mysql_dameng_trigger && !object.native && !!object.diagnostic_only && !object.mysql_pg_trigger && !!object.source_name && !!object.source_table && !!object.source_ddl?.trim() && !object.ddl?.trim() && !object.suggested_ddl?.trim() && !object.units?.length && ['failed', 'pending', 'blocked', 'cancelled'].includes(object.status)
+export const canRegenerateTriggerPlan = (object: RepairObject): boolean => object.kind === 'trigger' && !object.native_mysql && !object.mysql_dameng_trigger && !object.native && !!object.diagnostic_only && !object.mysql_pg_trigger && !!object.source_name && !!object.source_table && !!object.source_ddl?.trim() && !object.ddl?.trim() && !object.suggested_ddl?.trim() && !object.units?.length && ['failed', 'pending', 'blocked', 'cancelled'].includes(object.status)
 export function canRetryMySQLPGTrigger(object: RepairObject): boolean {
   if (!isMySQLPGTrigger(object) || object.diagnostic_only || !object.schema || !object.target_name || !['failed', 'pending', 'blocked', 'cancelled', 'rolled_back'].includes(object.status)) return false
   return object.units?.length === 2 && object.units.every(unit => !!unit.original_sql?.trim() && unit.sql === unit.original_sql && !unit.destructive && !['succeeded', 'success', 'repaired', 'unknown', 'unverified', 'needs_verification', 'running', 'queued'].includes(unit.status))
@@ -117,11 +122,19 @@ export function canRetryPGFamily(object: RepairObject): boolean {
     object.units.every(unit => !!unit.id && unit.selected && !unit.destructive && !!unit.original_sql?.trim() &&
       unit.sql === unit.original_sql && pgFamilyRetryable(unit.status))
 }
-export const canExecuteRepairDDL = (object: RepairObject) => object.pg_family ? canRetryPGFamily(object)
+export function canRetryNativeMySQL(object: RepairObject): boolean {
+  return !!object.native_mysql && !!object.native_mysql_fingerprint && !object.manual_sql && !object.diagnostic_only &&
+    !!object.schema && !!object.target_name && pgFamilyRetryable(object.status) &&
+    !!object.units?.some(unit => unit.status !== 'succeeded') &&
+    object.units.every(unit => !!unit.id && !!unit.original_sql?.trim() && unit.sql === unit.original_sql &&
+      (unit.status === 'succeeded' || unit.selected && !unit.destructive && pgFamilyRetryable(unit.status) && /^(CREATE|ALTER) /i.test(unit.sql.trim())))
+}
+export const canExecuteRepairDDL = (object: RepairObject) => object.native_mysql || object.native_mysql_fingerprint ? canRetryNativeMySQL(object)
+  : object.pg_family ? canRetryPGFamily(object)
   : canEditRepairDDL(object) || !object.manual_sql && (canRetryMySQLPGTrigger(object) || canRetryMySQLDamengTrigger(object) || canRetryNative(object) || canRetryManualTrigger(object))
 
 export function canEditRepairDDL(object: RepairObject): boolean {
-  if (object.pg_family) return false
+  if (object.pg_family || object.native_mysql || object.native_mysql_fingerprint) return false
   if (object.manual_sql) {
     const readOnly = (status: string) => ['unknown', 'unverified', 'needs_verification', 'running', 'queued'].includes(status)
     return !readOnly(object.status) && !object.units?.some(unit => readOnly(unit.status))
@@ -176,6 +189,7 @@ export function qualifiedRepairName(object: RepairObject) {
 }
 
 export function recoveryUnavailableReason(object: RepairObject) {
+  if (object.native_mysql && !canRetryNativeMySQL(object)) return '缺少可重试的 MySQL 互迁原始计划'
   if (object.pg_family && !canRetryPGFamily(object)) return '缺少可完整重试的 PG 内核互迁原始计划'
   if (object.manual_sql && object.native) return '请在对象修复弹窗中执行达梦原生对象的手工 SQL'
   if (isManualPGTrigger(object)) return '请在对象修复弹窗单独提交手工触发器'
@@ -202,7 +216,7 @@ export function firstRecoveryIssue(form: RecoveryForm, preview?: RecoveryPreview
   const mapping = inspectMapping(form.mapping)
   if (mapping) return { field: 'mapping', message: mapping.detail, index: mapping.index }
   if (!preview) return
-  const reviewIndex = preview.related?.findIndex(object => object.requires_review && !object.pg_family) ?? -1
+  const reviewIndex = preview.related?.findIndex(object => object.requires_review && !object.pg_family && !object.native_mysql) ?? -1
   if (reviewIndex >= 0) return { field: 'reviewDDL', message: `请先复核关联对象 ${qualifiedRepairName(preview.related[reviewIndex])} 的 DDL`, index: reviewIndex }
   if (preview.data_required && preview.target_rows > 0) {
     if (!form.truncate) return { field: 'truncate', message: '请确认清空目标表后完整重导' }

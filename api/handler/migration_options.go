@@ -51,7 +51,7 @@ func resolveOwnerAndDistribution(src, dst string, changeOwner, distributed bool)
 	if isPGFamilyPair(src, dst) {
 		return changeOwner, false
 	}
-	if dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
+	if isMySQLNativePair(src, dst) || dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
 		return false, false
 	}
 	return changeOwner, distributed
@@ -153,11 +153,27 @@ func (req *startDataMigrationRequest) resolveCopyStrategies(src, dst, content st
 		return fmt.Errorf("达梦普通表写入方式仅适用于包含表数据的迁移")
 	}
 	req.DamengWriteStrategy = write
+	if isMySQLNativePair(src, dst) {
+		if content == "schema_only" {
+			if req.MySQLReadStrategy != "" {
+				return fmt.Errorf("MySQL 读取方式仅适用于包含表数据的迁移")
+			}
+			return nil
+		}
+		switch req.MySQLReadStrategy {
+		case "":
+			req.MySQLReadStrategy = "stream"
+		case "stream", "offset":
+		default:
+			return fmt.Errorf("mysql_read_strategy 只支持 stream 或 offset")
+		}
+		return nil
+	}
 	if req.MySQLReadStrategy != "stream" {
 		return nil
 	}
 	if src != "mysql" || dst != "gaussdb" {
-		return fmt.Errorf("流式读取仅支持 MySQL → GaussDB 迁移")
+		return fmt.Errorf("流式读取仅支持 MySQL → GaussDB 或 MySQL → MySQL 迁移")
 	}
 	if content != "" && content != "both" && content != "data_only" {
 		return fmt.Errorf("流式读取仅适用于包含表数据的迁移")

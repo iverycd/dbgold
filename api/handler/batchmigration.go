@@ -287,7 +287,10 @@ func ValidateBatch(c *gin.Context) {
 // batchOptions 是整批共用的迁移选项，对齐单任务前端默认值（MigrationView.vue）。
 // 这些选项应用到批次内所有迁移对。
 type batchOptions struct {
-	DamengWriteStrategy string
+	MySQLReadStrategy    string
+	MySQLNativeOverwrite bool
+	MySQLNativeLowerCase bool
+	DamengWriteStrategy  string
 
 	OverwriteExisting   bool
 	ValidateData        bool
@@ -358,7 +361,10 @@ func parseBatchOptions(c *gin.Context) batchOptions {
 		pgLowerCase = optionalBool("lower_case_names")
 	}
 	return batchOptions{
-		DamengWriteStrategy: c.PostForm("dameng_write_strategy"),
+		MySQLReadStrategy:    c.PostForm("mysql_read_strategy"),
+		MySQLNativeOverwrite: boolOr("mysql_native_overwrite_existing", false),
+		MySQLNativeLowerCase: boolOr("mysql_native_lower_case_names", false),
+		DamengWriteStrategy:  c.PostForm("dameng_write_strategy"),
 
 		OverwriteExisting:   boolOr("overwrite_existing", false),
 		ValidateData:        boolOr("validate_data", false),
@@ -409,6 +415,30 @@ func (o batchOptions) forPGFamily(src, dst string) (batchOptions, error) {
 	o.ChangeOwner, o.Distributed = &owner, req.Distributed
 	o.IntraTableParallel = req.IntraTableParallel
 	o.CharInLength, o.UseNvarchar2, o.StripViewSchemas = false, false, ""
+	return o, nil
+}
+
+// The shared overwrite switch belongs to native DM jobs. In a mixed upload
+// neither that switch nor the generic lower-case default may affect MySQL.
+func (o batchOptions) forPair(src, dst string) (batchOptions, error) {
+	if !isMySQLNativePair(src, dst) {
+		o.MySQLReadStrategy = ""
+		return o.forPGFamily(src, dst)
+	}
+	req := startDataMigrationRequest{
+		MigrateMode: "all", MigrateContent: o.MigrateContent, MigrateTriggers: o.MigrateTriggers,
+		OverwriteExisting: o.MySQLNativeOverwrite, MySQLReadStrategy: o.MySQLReadStrategy,
+		ValidateData: o.ValidateData,
+	}
+	if err := req.resolveMigrationOptions(src, dst, false); err != nil {
+		return o, err
+	}
+	if err := req.resolveCopyStrategies(src, dst, req.MigrateContent); err != nil {
+		return o, err
+	}
+	o.OverwriteExisting, o.LowerCaseNames = o.MySQLNativeOverwrite, o.MySQLNativeLowerCase
+	o.MySQLReadStrategy, o.MigrateContent = req.MySQLReadStrategy, req.MigrateContent
+	o.ChangeOwner, o.Distributed, o.CharInLength, o.UseNvarchar2, o.StripViewSchemas = nil, false, false, false, ""
 	return o, nil
 }
 
@@ -469,7 +499,7 @@ func StartBatch(c *gin.Context) {
 		return
 	}
 	for _, row := range valid {
-		if _, err := opts.forPGFamily(row.SrcDBType, row.DstDBType); err != nil {
+		if _, err := opts.forPair(row.SrcDBType, row.DstDBType); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Excel 第 %d 行: %v", row.RowNum, err)})
 			return
 		}
@@ -512,7 +542,7 @@ func StartBatch(c *gin.Context) {
 // runBatch 串行执行一个批次内的所有迁移对，一个完成后再执行下一个。
 func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) {
 	for _, r := range rows {
-		rowOpts, _ := opts.forPGFamily(r.SrcDBType, r.DstDBType) // validated before creating the batch
+		rowOpts, _ := opts.forPair(r.SrcDBType, r.DstDBType) // validated before creating the batch
 		if isPGXuguPair(r.SrcDBType, r.DstDBType) {
 			rowOpts.IntraTableParallel, rowOpts.StripViewSchemas = 1, ""
 		}
@@ -556,6 +586,8 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 		migrateRoutines := resolveRoutineMigration(r.SrcDBType, r.DstDBType, rowOpts.MigrateContent, rowOpts.MigrateRoutines)
 		changeOwner, distributed := resolveOwnerAndDistribution(r.SrcDBType, r.DstDBType, rowOpts.changeOwnerFor(r.DstDBType), rowOpts.Distributed)
 		dbJob := &store.DataMigrationJob{
+			MySQLNative:         isMySQLNativePair(r.SrcDBType, r.DstDBType),
+			MySQLReadStrategy:   rowOpts.MySQLReadStrategy,
 			DamengWriteStrategy: rowOpts.DamengWriteStrategy,
 
 			ValidateData:       rowOpts.ValidateData,
@@ -604,6 +636,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			sourceSchema = r.SrcSchema
 		}
 		p := migrationParams{
+			MySQLReadStrategy:   rowOpts.MySQLReadStrategy,
 			DamengWriteStrategy: rowOpts.DamengWriteStrategy,
 
 			OverwriteExisting:  rowOpts.OverwriteExisting,

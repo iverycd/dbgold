@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"dbgold/datamigrate/validation"
+
 	"github.com/go-sql-driver/mysql"
 )
 
@@ -1140,7 +1142,7 @@ func (r *MySQLReader) GetTriggerCount(ctx context.Context) (int, error) {
 // CountRows 返回指定表的行数
 func (r *MySQLReader) CountRows(ctx context.Context, table string) (int64, error) {
 	quotedTable := mysqlOracleIdent(table)
-	if r.rawMySQLValues() {
+	if r.rawMySQLValues() || validation.NativeMySQLEnabled(ctx) {
 		quotedTable = mysqlOracleIdent(r.dbName) + "." + quotedTable
 	}
 	var count int64

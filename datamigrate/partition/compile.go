@@ -74,10 +74,13 @@ func Compile(info *source.TableDDLInfo, base []dialect.Statement, profile Profil
 	if err := c.validatePartitionKeyDDL(p.Statements[create].SQL); err != nil {
 		return nil, err
 	}
-	var keyDDLErr error
-	p.Statements[create].SQL, keyDDLErr = c.nativeMySQLKeyDDL(p.Statements[create].SQL, p.Target)
-	if keyDDLErr != nil {
-		return nil, keyDDLErr
+	native := opt.NativeMySQL && opt.SourceType == "mysql" && opt.TargetType == "mysql"
+	if !native {
+		var keyDDLErr error
+		p.Statements[create].SQL, keyDDLErr = c.nativeMySQLKeyDDL(p.Statements[create].SQL, p.Target)
+		if keyDDLErr != nil {
+			return nil, keyDDLErr
+		}
 	}
 	root := opt.Name(info.TableName)
 	if err := c.validateName(root); err != nil {
@@ -85,6 +88,10 @@ func Compile(info *source.TableDDLInfo, base []dialect.Statement, profile Profil
 	}
 	var err error
 	switch {
+	case native:
+		// SHOW CREATE already includes every partition clause. Keep it intact,
+		// using the compiler for the key domains and leaf mapping only.
+		p.Rule = "native-inline-partitions"
 	case profile.Features["inline_xugu"]:
 		var clause string
 		clause, err = c.xuguClause(p.Target, false)
@@ -213,7 +220,9 @@ func (c *compiler) prepare(dst, src *source.PartitionSpec, depth int, mapping *[
 	if c.profile.Features["inline_gauss"] {
 		dst.Algorithm = "pg_partition:" + c.opt.TargetType + ":" + strings.ToLower(b)
 	}
-	if c.profile.Features["inline_mysql"] && (strings.HasSuffix(m, " COLUMNS") || b == "RANGE" || b == "LIST") {
+	if c.opt.NativeMySQL && c.opt.SourceType == "mysql" && c.opt.TargetType == "mysql" {
+		dst.Method = m
+	} else if c.profile.Features["inline_mysql"] && (strings.HasSuffix(m, " COLUMNS") || b == "RANGE" || b == "LIST") {
 		// COLUMNS is required for lexicographic tuples and direct date/string keys.
 		if len(src.Keys) > 1 || src.Keys[0].Column != "" {
 			dst.Method = b + " COLUMNS"

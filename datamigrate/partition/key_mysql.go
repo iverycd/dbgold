@@ -23,7 +23,7 @@ func (c *compiler) prepareMySQLKey(dst, src *source.PartitionSpec, depth int, ma
 	if !c.profile.Features["inline_mysql"] || !c.profile.Features["mysql_key_innodb"] {
 		return fmt.Errorf("目标官方 MySQL InnoDB KEY 算法身份尚未验证")
 	}
-	targetVersion, err := dialect.ParseMySQLVersion(c.profile.Version)
+	targetVersion, err := dialect.ParseNativeMySQLVersion(c.profile.Version)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func mysqlKeyMethodSQL(s *source.PartitionSpec) (string, error) {
 		return m, nil
 	}
 	identity, version, ok := strings.Cut(s.Algorithm, ":")
-	if _, err := dialect.ParseMySQLVersion(version); !ok || err != nil {
+	if _, err := dialect.ParseNativeMySQLVersion(version); !ok || err != nil {
 		return "", fmt.Errorf("MySQL KEY 算法未包含可核验版本身份")
 	}
 	switch identity {

@@ -190,6 +190,9 @@ func ValidatePGUniqueConstraintRepair(obj repair.Object, units []repair.Unit, db
 // object-specific execution and verification.
 // Source function names, when available, are used to prepare PG-family views.
 func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []repair.Unit, onStep func([]repair.Unit) error, sourceFunctionNames ...string) ([]repair.Unit, error) {
+	if obj.NativeMySQL != nil || obj.NativeMySQLFingerprint != "" {
+		return executeNativeMySQLRepair(ctx, w, obj, units, onStep)
+	}
 	if obj.PGFamily || obj.PGFamilyFingerprint != "" {
 		return executePGFamilyRepair(ctx, w, obj, units, onStep)
 	}

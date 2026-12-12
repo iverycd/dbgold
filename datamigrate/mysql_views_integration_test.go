@@ -17,8 +17,8 @@ import (
 
 func TestMySQLOverdueViewIntegration(t *testing.T) {
 	myDSN, dmDSN := os.Getenv("DBGOLD_MYSQL_SCAN_SOURCE_DSN"), os.Getenv("DBGOLD_MYSQL_SCAN_DM_DSN")
-	if myDSN == "" || dmDSN == "" {
-		t.Skip("requires disposable MySQL and DM instances")
+	if myDSN == "" {
+		t.Skip("requires a disposable MySQL instance")
 	}
 	ctx := t.Context()
 	cfg, err := mysql.ParseDSN(myDSN)
@@ -84,6 +84,9 @@ func TestMySQLOverdueViewIntegration(t *testing.T) {
 			schema := dstName
 			var reader *source.MySQLReader
 			if kind == "dameng" {
+				if dmDSN == "" {
+					t.Skip("requires a disposable DM instance")
+				}
 				db, err = sql.Open("dm", dmDSN)
 				require.NoError(t, err)
 				t.Cleanup(func() { db.Close() })
@@ -109,6 +112,13 @@ func TestMySQLOverdueViewIntegration(t *testing.T) {
 			report := m.Run(ctx)
 			if report.HasFailures() {
 				t.Fatalf("migration failed: views %+v; logs %v", report.Views, drainLogs(job))
+			}
+			if kind == "mysql" {
+				require.Zero(t, report.Views.Total)
+				conf.ViewNames = []string{overdue, "view_cg_hetongandbiangeng", "ViewFns", "ViewText"}
+				selected := NewMigrator(reader, w, &Job{LogCh: make(chan string, 4096)}, conf)
+				report, _ = selected.RunSelectedViews(ctx)
+				require.False(t, report.HasFailures(), "%+v", report.Views)
 			}
 			require.Equal(t, 4, report.Views.Success)
 			var sourceBody, candidate string

@@ -62,6 +62,9 @@ func (i dbPartitionInspector) resolved(ctx context.Context) (dbPartitionInspecto
 }
 
 func (i dbPartitionInspector) profile(ctx context.Context) (partition.Profile, error) {
+	return i.profileFor(ctx, false)
+}
+func (i dbPartitionInspector) profileFor(ctx context.Context, nativeMySQL bool) (partition.Profile, error) {
 	p := partition.Profile{Product: i.product, Features: map[string]bool{}}
 	if i.db == nil {
 		return p, fmt.Errorf("目标分区检查缺少数据库连接")
@@ -81,7 +84,11 @@ func (i dbPartitionInspector) profile(ctx context.Context) (partition.Profile, e
 		if err := i.db.QueryRowContext(ctx, `SELECT VERSION(),@@SESSION.sql_mode,@@version_comment`).Scan(&p.Version, &p.Mode, &versionComment); err != nil {
 			return p, err
 		}
-		if _, err := dialect.ParseMySQLVersion(p.Version); err != nil {
+		parse := dialect.ParseMySQLVersion
+		if nativeMySQL {
+			parse = dialect.ParseNativeMySQLVersion
+		}
+		if _, err := parse(p.Version); err != nil {
 			return p, fmt.Errorf("目标 MySQL 分区版本尚未验证: %w", err)
 		}
 		_, p.Features["mysql_key_innodb"] = source.MySQLPartitionKeyVersion(p.Version, versionComment)
@@ -427,7 +434,7 @@ func (w *MySQLWriter) partitionInspector() dbPartitionInspector {
 	return dbPartitionInspector{w.db, w.DBType(), w.schema}
 }
 func (w *MySQLWriter) InspectPartitionProfile(ctx context.Context) (partition.Profile, error) {
-	return w.partitionInspector().profile(ctx)
+	return w.partitionInspector().profileFor(ctx, w.srcType == "mysql")
 }
 func (w *MySQLWriter) InspectPartitionTable(ctx context.Context, t string) (*source.PartitionSpec, error) {
 	return w.partitionInspector().table(ctx, t)
@@ -436,6 +443,10 @@ func (w *MySQLWriter) CountPartitionRows(ctx context.Context, t string, s *sourc
 	return w.partitionInspector().counts(ctx, t, s)
 }
 func (w *MySQLWriter) ValidatePartitionNames(ctx context.Context, t string, s *source.PartitionSpec) error {
+	// Native MySQL partition names are table-scoped.
+	if w.srcType == "mysql" {
+		return nil
+	}
 	return w.partitionInspector().names(ctx, t, s)
 }
 

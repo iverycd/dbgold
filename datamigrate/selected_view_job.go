@@ -11,6 +11,7 @@ import (
 // View preparation reads the source catalog and dependency failures from the current job.
 func (m *Migrator) resetViewMigrationState() {
 	m.repairs = nil
+	m.mysqlNative = nil
 	m.sqlServerSource = nil
 	m.compatibilityFunctions = nil
 	m.xuguRoutineInventory = nil
@@ -38,7 +39,7 @@ func (m *Migrator) RunSelectedViews(ctx context.Context) (MigrationReport, []Obj
 	previousContent := m.cfg.Content
 	m.cfg.Content = "schema_only"
 	defer func() { m.cfg.Content = previousContent }()
-	if m.isCrossOracle() || m.isOraclePGSQLServer() || m.isPGOracle() || m.isPGFamilyMigration() {
+	if m.isCrossOracle() || m.isOraclePGSQLServer() || m.isPGOracle() || m.isPGFamilyMigration() || m.isNativeMySQL() {
 		report = m.Run(ctx)
 		return report, m.plannedViewResults(report)
 	}
@@ -154,6 +155,9 @@ func (m *Migrator) plannedViewResults(report MigrationReport) []ObjectResult {
 		}) {
 			results = append(results, ObjectResult{Name: issue.Object.Name, SourceName: issue.Object.Name, Error: issue.Reason, SourceDDL: issue.Definition, Stage: "preflight"})
 		}
+	}
+	if m.isNativeMySQL() && report.Views.Success > 0 {
+		return m.nativeViewResults(report, results)
 	}
 	if report.Views.Total == len(m.cfg.ViewNames) && report.Views.Success > 0 {
 		for _, sourceName := range m.cfg.ViewNames {

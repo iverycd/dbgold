@@ -63,7 +63,7 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的源库与目标库迁移组合"})
 		return
 	}
-	if err := req.resolvePGFamilyOptions(src.DBType, dst.DBType, true); err != nil {
+	if err := req.resolveMigrationOptions(src.DBType, dst.DBType, true); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -162,7 +162,7 @@ func PreflightDataMigration(c *gin.Context) {
 		TableNames:              req.TableNames,
 		ViewNames:               req.ViewNames,
 	}
-	if src.DBType == "sqlserver" && dst.DBType == "mysql" && len(req.ViewNames) > 0 {
+	if (src.DBType == "sqlserver" || src.DBType == "mysql") && dst.DBType == "mysql" && len(req.ViewNames) > 0 {
 		for _, raw := range strings.Split(req.StripViewSchemas, ",") {
 			if name := strings.TrimSpace(raw); name != "" {
 				cfg.StripViewSchemas = append(cfg.StripViewSchemas, name)

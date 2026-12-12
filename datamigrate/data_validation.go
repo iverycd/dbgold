@@ -86,6 +86,9 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 		if frozen.err == nil && (m.isOscarMySQL() || m.isOscarDameng()) {
 			m.freezeOscarAppendContent(ctx, &frozen)
 		}
+		if frozen.err == nil && m.mysqlNative != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
+			m.freezeExistingAppendContent(ctx, &frozen, m.mysqlNative.tables[table].AppendBaseline)
+		}
 		if copy := m.sqlServerMySQLCopies[table]; copy != nil && m.cfg.Content == "data_only" && !m.hasPartitionPlan(table) {
 			if frozen.err == nil {
 				m.freezeExistingAppendContent(ctx, &frozen, copy.baseline)

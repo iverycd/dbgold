@@ -167,6 +167,10 @@ func (r *mysqlViewRewriter) Enter(node ast.Node) (ast.Node, bool) {
 			r.scopes[len(r.scopes)-1].ctes[n.Name.L] = true
 		}
 	case *ast.TableName:
+		if r.m.mysqlNative != nil && !r.local(n.Schema) {
+			r.err = fmt.Errorf("MySQL 视图引用未映射的外部库 %s.%s", n.Schema.O, n.Name.O)
+			return node, true
+		}
 		if r.xugu && !r.local(n.Schema) {
 			r.err = fmt.Errorf("虚谷视图引用未映射的源库 %s.%s", n.Schema.O, n.Name.O)
 			return node, true

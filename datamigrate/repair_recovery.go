@@ -16,6 +16,7 @@ import (
 	"dbgold/datamigrate/repair"
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"dbgold/datamigrate/validation"
 )
 
 // Dependencies are explicit so recovery ordering and its destructive boundary can
@@ -35,6 +36,9 @@ func defaultRecoveryOps() recoveryOps {
 // PreviewRecovery is read-only. It validates everything needed before a destructive
 // empty-and-reload operation and binds the exact metadata/counts to its fingerprint.
 func PreviewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Config, obj repair.Object, related []repair.Object, mapping map[string]string) (repair.RecoveryPreview, error) {
+	if obj.NativeMySQL != nil && !obj.TrustedNativeMySQL() {
+		return repair.RecoveryPreview{}, fmt.Errorf("缺少可信的 MySQL 同构补迁计划")
+	}
 	if plan := obj.TableAlterPlan; plan != nil {
 		switch plan.Status {
 		case "running", "unknown":
@@ -96,6 +100,18 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		return p, fmt.Errorf("目标有效 schema 已改变")
 	}
 	p.QualifiedTarget = w.Dialect().QualifyTable(schema, p.TargetTable)
+	p.DataRequired = cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus != "succeeded"
+	var nativeRun *nativeMySQLRun
+	if obj.NativeMySQL != nil {
+		ctx = validation.WithNativeMySQL(ctx)
+		nativeRun, err = previewNativeMySQLReload(ctx, r, w, obj, &p)
+		if err != nil {
+			return p, err
+		}
+		if cfg.skipTargetConstraintChecks() {
+			ctx = target.WithDeferredConstraintChecks(ctx)
+		}
+	}
 	// The generic SQL Server reader exposes names without schemas. Reject a
 	// duplicate name rather than selecting a different source relation by accident.
 	if scoped, ok := r.(sqlServerMySQLScope); sqlServerMySQL && ok {
@@ -210,7 +226,11 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 	if len(savedSource) > 0 && !recoverySourceColumnsMatch(r.DBType(), savedSource, currentSource) {
 		return p, fmt.Errorf("源表结构已偏离迁移快照，请重新核对并创建迁移任务")
 	}
-	p.TargetColumns, err = ops.inspect(ctx, w, p.TargetTable)
+	if nativeRun != nil {
+		p.TargetColumns, err = w.(*target.MySQLWriter).NativeMySQLRecoveryColumns(ctx, p.TargetTable, p.DataRequired)
+	} else {
+		p.TargetColumns, err = ops.inspect(ctx, w, p.TargetTable)
+	}
 	if err != nil {
 		return p, fmt.Errorf("读取目标表结构: %w", err)
 	}
@@ -227,8 +247,11 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 		}
 	}
 	skipConstraints := sqlServerMySQL && cfg.skipTargetConstraintChecks()
-	p.DataRequired = cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus != "succeeded"
-	if pgFamily {
+	if nativeRun != nil {
+		if err = checkNativeRecoveryDefinition(ctx, r, w, nativeRun, cfg, obj, &p); err != nil {
+			return p, err
+		}
+	} else if pgFamily {
 		m := &Migrator{reader: r, writer: w, cfg: cfg}
 		if p.TargetTable != m.objName(p.SourceTable) {
 			return p, fmt.Errorf("PG 互迁补迁必须沿用原目标表名")
@@ -378,16 +401,23 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 			}
 		}
 	}
-	p.SourceRows, err = r.CountRows(ctx, p.SourceTable)
-	if err != nil {
-		return p, fmt.Errorf("读取源表行数: %w", err)
-	}
-	p.TargetRows, err = w.CountRows(ctx, p.TargetTable)
-	if err != nil {
-		return p, fmt.Errorf("读取目标表行数: %w", err)
+	if nativeRun != nil && p.PartitionPlan != nil {
+		p.SourceRows, p.TargetRows, err = nativeRecoveryPartitionTotals(p, p.PartitionSourceRows, p.PartitionTargetRows)
+		if err != nil {
+			return p, err
+		}
+	} else {
+		p.SourceRows, err = r.CountRows(ctx, p.SourceTable)
+		if err != nil {
+			return p, fmt.Errorf("读取源表行数: %w", err)
+		}
+		p.TargetRows, err = w.CountRows(ctx, p.TargetTable)
+		if err != nil {
+			return p, fmt.Errorf("读取目标表行数: %w", err)
+		}
 	}
 
-	if pgFamily && p.DataRequired && cfg.Content == "data_only" && p.TargetRows > 0 {
+	if (pgFamily || nativeRun != nil) && p.DataRequired && cfg.Content == "data_only" && p.TargetRows > 0 {
 		return p, fmt.Errorf("追加目标非空，无法区分原有数据和已提交数据，请核对基线后另建迁移任务")
 	}
 	if sqlServerMySQL && p.DataRequired {
@@ -407,11 +437,18 @@ func previewRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg 
 			return p, err
 		}
 	}
-	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(cfg.Content == "data_only" && (oscarDameng || (sqlServerMySQL || pgFamily) && p.TargetRows >= p.SourceRows)) {
+	if !p.DataRequired && cfg.Content != "schema_only" && !cfg.objectMode() && len(cfg.ViewNames) == 0 && obj.DataStatus == "succeeded" && p.SourceRows != p.TargetRows && !(cfg.Content == "data_only" && (oscarDameng || (sqlServerMySQL || pgFamily || nativeRun != nil) && p.TargetRows >= p.SourceRows)) {
 		return p, fmt.Errorf("已完成的数据行数发生变化，请核对后另行恢复数据")
 	}
 	for _, o := range related {
 		if o.Status == "succeeded" {
+			continue
+		}
+		if nativeRun != nil {
+			if !o.TrustedNativeMySQL() || o.Schema != nativeRun.to.schema || o.NativeMySQL.SourceSchema != nativeRun.from.schema || o.NativeMySQL.SourceUUID != nativeRun.from.uuid || o.NativeMySQL.TargetUUID != nativeRun.to.uuid || o.Table != p.TargetTable || o.SourceTable != p.SourceTable {
+				return p, fmt.Errorf("关联对象 %s 不属于原 MySQL 同构计划", o.Name)
+			}
+			p.Related = append(p.Related, o)
 			continue
 		}
 		if o.ManualSQL || pgFamily {
@@ -643,6 +680,13 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 		return finish(fmt.Errorf("接续预览签名不匹配"))
 	}
 	obj := repair.Object{ID: p.ObjectID, Kind: "table", AppliedTargetColumnTypes: recoveryPreviewTargetTypes(p), SourceName: p.SourceTable, SourceTable: p.SourceTable, Table: p.TargetTable, TargetName: p.TargetTable, SourceColumns: p.SourceColumns, ColumnMapping: p.ColumnMapping, PartitionPlan: p.PartitionPlan}
+	if native := p.NativeMySQL; native != nil {
+		obj.NativeMySQL, obj.Schema, obj.SourceDDL = &native.Session, native.Schema, native.SourceDDL
+		ctx = validation.WithNativeMySQL(ctx)
+		if cfg.skipTargetConstraintChecks() {
+			ctx = target.WithDeferredConstraintChecks(ctx)
+		}
+	}
 	if !p.DataRequired {
 		obj.DataStatus = "succeeded"
 		if cfg.Content == "schema_only" || cfg.objectMode() || len(cfg.ViewNames) > 0 {
@@ -656,6 +700,9 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	}
 	if fresh.SourceRows != p.SourceRows || fresh.TargetRows != p.TargetRows || repair.Hash(fresh.SourceColumns) != repair.Hash(p.SourceColumns) || repair.Hash(fresh.TargetColumns) != repair.Hash(p.TargetColumns) {
 		return finish(fmt.Errorf("源／目标结构或行数已变化，请重新预览并确认"))
+	}
+	if p.NativeMySQL != nil && repair.Hash(fresh.NativeMySQL) != repair.Hash(p.NativeMySQL) {
+		return finish(fmt.Errorf("MySQL 补迁实例或表定义发生变化，请重新预览并确认"))
 	}
 	if repair.Hash(fresh.PartitionSourceRows) != repair.Hash(p.PartitionSourceRows) || repair.Hash(fresh.PartitionTargetRows) != repair.Hash(p.PartitionTargetRows) {
 		return finish(fmt.Errorf("源／目标逐分区行数已变化，请重新预览并确认"))
@@ -714,7 +761,24 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	for i := range mapped {
 		mapped[i].Name = p.ColumnMapping[mapped[i].Name]
 	}
-	if pgFamily {
+	if native := p.NativeMySQL; native != nil {
+		writer := w.(*target.MySQLWriter)
+		if e = checkNativeRecoveryTarget(ctx, writer, p); e != nil {
+			return finish(e)
+		}
+		p.SourceColumns = source.NativeMySQLWriteColumns(p.SourceColumns)
+		// Never empty a data-only target. A nonempty append has already
+		// failed the re-preview and an empty append needs no TRUNCATE.
+		truncate = truncate && cfg.Content != "data_only"
+		ops.truncate = func(ctx context.Context, _ target.Writer, table string) error {
+			if e := checkNativeRecoveryTarget(ctx, writer, p); e != nil {
+				return e
+			}
+			// This dedicated session checks the original server UUID and
+			// enforces foreign keys. Inbound references prevent TRUNCATE.
+			return writer.ExecuteNativeMySQLDDL(ctx, native.Schema, &native.Session, []dialect.Statement{{SQL: "TRUNCATE TABLE " + nativeQualified(native.Schema, table)}})
+		}
+	} else if pgFamily {
 		// The preview just verified all columns, including generated expressions.
 		// The native COPY stream must omit generated columns.
 		p.SourceColumns = slices.DeleteFunc(slices.Clone(p.SourceColumns), func(c source.ColumnInfo) bool { return c.Generated != "" })
@@ -729,6 +793,10 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	}
 	if p.PartitionPlan != nil {
 		if e = recoverPartitionRows(ctx, r, w, cfg, p, truncate, progress, ops, &res); e != nil {
+			return finish(e)
+		}
+	} else if p.NativeMySQL != nil {
+		if e = recoverStreamRows(ctx, nativeRecoveryStream(r, p, cfg.MySQLReadStrategy), w, cfg, p, truncate, progress, ops, &res); e != nil {
 			return finish(e)
 		}
 	} else if pgFamily {
@@ -849,13 +917,16 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 			}
 		}
 	}
-	res.TargetRows, e = w.CountRows(ctx, p.TargetTable)
-	if e != nil {
-		return finish(e)
-	}
-	after, e := r.CountRows(ctx, p.SourceTable)
-	if e != nil {
-		return finish(e)
+	after := res.SourceRows
+	if p.NativeMySQL == nil || p.PartitionPlan == nil {
+		res.TargetRows, e = w.CountRows(ctx, p.TargetTable)
+		if e != nil {
+			return finish(e)
+		}
+		after, e = r.CountRows(ctx, p.SourceTable)
+		if e != nil {
+			return finish(e)
+		}
 	}
 	if after != p.SourceRows || res.CommittedRows != p.SourceRows || res.TargetRows != res.CommittedRows {
 		return finish(fmt.Errorf("行数核验失败：预览源=%d 当前源=%d 已提交=%d 目标=%d", p.SourceRows, after, res.CommittedRows, res.TargetRows))
@@ -867,6 +938,14 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 		return finish(e)
 	}
 	res.DataStatus = "succeeded"
+	if p.NativeMySQL != nil {
+		if truncate {
+			if e = restoreNativeRecoverySeed(ctx, w.(*target.MySQLWriter), p); e != nil {
+				return finish(fmt.Errorf("数据已导入并核验，MySQL 自增校准失败: %w", e))
+			}
+		}
+		return finish(nil)
+	}
 	if pgFamily {
 		if _, e = target.AdvancePGFamilySequences(ctx, w, p.TargetTable); e != nil {
 			return finish(fmt.Errorf("数据已导入并核验，PG 序列校准失败: %w", e))
@@ -909,6 +988,9 @@ func runRecovery(ctx context.Context, r source.Reader, w target.Writer, cfg Conf
 	return finish(nil)
 }
 func RecoverySequences(ctx context.Context, r source.Reader, w target.Writer, cfg Config, p repair.RecoveryPreview) ([]source.SequenceInfo, error) {
+	if p.NativeMySQL != nil {
+		return nil, nil
+	}
 	if source.IsPGFamily(r.DBType()) && source.IsPGFamily(w.DBType()) {
 		return nil, nil
 	}

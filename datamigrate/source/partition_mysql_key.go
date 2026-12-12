@@ -29,7 +29,7 @@ func MySQLPartitionKeyVersion(version, comment string) (string, bool) {
 	if !supportedTriggerMySQLServer(version, comment) {
 		return "", false
 	}
-	v := regexp.MustCompile(`^(?:5\.7|8\.0)\.[0-9]+`).FindString(version)
+	v := regexp.MustCompile(`^(?:5\.7|8\.0|8\.4)\.[0-9]+`).FindString(version)
 	return v, v != ""
 }
 
@@ -72,7 +72,7 @@ func (r *MySQLReader) freezeMySQLPartitionKeys(ctx context.Context, table, ddl s
 	}
 	nativeVersion, supported := MySQLPartitionKeyVersion(version, comment)
 	if !supported {
-		return fmt.Errorf("KEY 原生算法仅适配官方 MySQL 5.7/8.0，当前 %s %s", version, comment)
+		return fmt.Errorf("KEY 原生算法仅适配官方 MySQL 5.7/8.0/8.4，当前 %s %s", version, comment)
 	}
 	if err := r.queryRowContext(ctx, `SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, r.dbName, table).Scan(&engine); err != nil {
 		return fmt.Errorf("读取 KEY 存储引擎失败: %w", err)

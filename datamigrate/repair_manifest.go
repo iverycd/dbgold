@@ -1404,7 +1404,7 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 					o.Error += "数据核验未通过: " + reason
 				}
 			}
-			if !o.PGFamily && len(o.Units) == 0 && (m.cfg.Content == "data_only" || m.cfg.objectMode()) {
+			if !o.PGFamily && o.NativeMySQL == nil && len(o.Units) == 0 && (m.cfg.Content == "data_only" || m.cfg.objectMode()) {
 				o.Status = "unknown"
 			}
 		}
@@ -1437,6 +1437,14 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 					legacy.RequiresReview = false
 					legacy.DataStatus = "failed"
 					legacy.Dependencies = []string{t.ID}
+					if t.NativeMySQL != nil {
+						legacy.NativeMySQL = t.NativeMySQL
+						legacy.SourceDDL = t.SourceDDL
+						legacy.Schema = t.Schema
+						legacy.PartitionPlan = t.PartitionPlan
+						legacy.DiagnosticOnly = t.DiagnosticOnly
+						legacy.NativeMySQLFingerprint = legacy.NativeMySQLDigest()
+					}
 					break
 				}
 			}
@@ -1465,7 +1473,7 @@ func (m *Migrator) finishRepair(_ context.Context, report *MigrationReport) {
 			if legacy.SourceDDL != "" {
 				o.SourceDDL = legacy.SourceDDL
 			}
-			if !o.PGFamily && legacy.Status != "blocked" && o.MySQLPGTrigger == nil && o.MySQLDamengTrigger == nil {
+			if !o.PGFamily && o.NativeMySQL == nil && legacy.Status != "blocked" && o.MySQLPGTrigger == nil && o.MySQLDamengTrigger == nil {
 				o.DiagnosticOnly = legacy.DiagnosticOnly
 			}
 			if o.Status == "pending" || o.Status == "blocked" {

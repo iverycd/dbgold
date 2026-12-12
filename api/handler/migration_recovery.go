@@ -83,6 +83,9 @@ func recoveryRelated(job *store.DataMigrationJob, o repair.Object, ids []string)
 				eligible = true
 			}
 		}
+		if nativeMySQLRepair(job, o) {
+			eligible = item.Table == o.Table && item.SourceTable == o.SourceTable
+		}
 		if ids != nil {
 			if want[item.ID] && !eligible {
 				return nil, nil, fmt.Errorf("不能选择本表范围外的关联对象")
@@ -100,6 +103,17 @@ func recoveryRelated(job *store.DataMigrationJob, o repair.Object, ids []string)
 		}
 		if item.Status == "succeeded" {
 			continue
+		}
+		if nativeMySQLRepair(job, o) {
+			if !sameMySQLRepairPlan(o, item) {
+				return nil, nil, fmt.Errorf("MySQL 关联对象 %s 不属于原任务", item.Name)
+			}
+			if len(item.Units) == 0 && ids == nil {
+				continue
+			}
+			if err := validateRepairObjectScope(item, item.Units, job.DstDBType); err != nil {
+				return nil, nil, err
+			}
 		}
 		if isPGFamilyPair(job.SrcDBType, job.DstDBType) {
 			if !item.PGFamily || item.Schema == "" || item.Schema != o.Schema {
@@ -199,7 +213,11 @@ func PreviewMigrationRecovery(c *gin.Context) {
 		repairError(c, store.ErrRepairConflict)
 		return
 	}
-	if o.Kind == "table" && o.Status != "succeeded" && len(o.AppliedTargetColumnTypes) == 0 {
+	if err := validateMySQLRepairBinding(j, b, o); err != nil {
+		repairError(c, err)
+		return
+	}
+	if o.Kind == "table" && o.Status != "succeeded" && !nativeMySQLReusedTable(o) && len(o.AppliedTargetColumnTypes) == 0 {
 		repairError(c, fmt.Errorf("请先成功执行表结构修复 DDL"))
 		return
 	}
@@ -320,6 +338,10 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 	if existingRepairRequest(c, j.JobID, req.RequestID, hash) {
 		return
 	}
+	if err := validateMySQLRepairBinding(j, b, o); err != nil {
+		repairError(c, err)
+		return
+	}
 	var saved store.MigrationRecoveryPreview
 	if e := store.DB.First(&saved, "token = ? AND job_id = ? AND object_id = ?", req.Token, j.JobID, o.ID).Error; e != nil {
 		repairError(c, fmt.Errorf("预检不存在，请重新预检"))
@@ -349,6 +371,17 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 		if e != nil || versions[related.ID] != rr.Version {
 			repairError(c, store.ErrRepairConflict)
 			return
+		}
+		if nativeMySQLRepair(j, o) {
+			if !sameMySQLRepairPlan(o, related) {
+				repairError(c, fmt.Errorf("MySQL 关联对象 %s 不属于原任务", related.Name))
+				return
+			}
+			if e = validateRepairObjectScope(related, related.Units, j.DstDBType); e != nil {
+				repairError(c, e)
+				return
+			}
+			continue
 		}
 		// PG programs are immutable and execute as one transaction. Validate the
 		// complete saved program, including procedural bodies and dependencies.
@@ -481,6 +514,12 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 			return
 		}
 		for _, item := range all {
+			if nativeMySQLRepair(j, o) {
+				if sameMySQLRepairPlan(o, item) && (item.Status == "succeeded" || nativeMySQLReusedTable(item)) && (item.DataStatus == "succeeded" || item.DataStatus == "not_required") {
+					completed[item.ID] = true
+				}
+				continue
+			}
 			if item.Status == "succeeded" && (!item.PGFamily || item.DataStatus == "" || item.DataStatus == "succeeded" || item.DataStatus == "not_required") {
 				completed[item.ID] = true
 			}

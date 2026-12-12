@@ -14,6 +14,9 @@ import (
 
 func validateRepairTriggerConfig(j *store.DataMigrationJob, cfg datamigrate.Config) error {
 	for _, kind := range cfg.Objects {
+		if j.MySQLNative && isMySQLNativePair(j.SrcDBType, j.DstDBType) && kind == "check_constraints" {
+			continue
+		}
 		if isPGFamilyPair(j.SrcDBType, j.DstDBType) && (kind == "functions" || kind == "procedures" || kind == "check_constraints") {
 			continue
 		}
@@ -21,7 +24,11 @@ func validateRepairTriggerConfig(j *store.DataMigrationJob, cfg datamigrate.Conf
 			return fmt.Errorf("不支持的对象迁移类型 %s", kind)
 		}
 	}
-	return validateTriggerMigration(j.SrcDBType, j.DstDBType, cfg.Content, cfg.MigrateTriggers || slices.Contains(cfg.Objects, "triggers"))
+	triggers := cfg.MigrateTriggers || slices.Contains(cfg.Objects, "triggers")
+	if triggers && !j.MySQLNative && isMySQLNativePair(j.SrcDBType, j.DstDBType) {
+		return fmt.Errorf("历史 MySQL 互迁任务没有原生触发器计划")
+	}
+	return validateTriggerMigration(j.SrcDBType, j.DstDBType, cfg.Content, triggers)
 }
 
 // A failed data load must be repaired before installing its business triggers.
@@ -160,10 +167,13 @@ func validateMigrationRepairDependencies(jobID string, object repair.Object) err
 	if object.ManualTrigger != nil {
 		return validateManualTriggerDependencies(jobID, object)
 	}
-	if object.PGFamily && len(object.Dependencies) == 0 {
+	if object.NativeMySQL != nil && object.Kind == "trigger" && len(object.Dependencies) == 0 {
+		return fmt.Errorf("MySQL 触发器缺少依赖表记录")
+	}
+	if (object.PGFamily || object.NativeMySQL != nil) && len(object.Dependencies) == 0 {
 		return nil
 	}
-	if object.Native == nil && !object.PGFamily {
+	if object.Native == nil && !object.PGFamily && object.NativeMySQL == nil {
 		return validateMySQLPGTriggerDependencies(jobID, object)
 	}
 	rows, err := store.ListMigrationRepairObjects(jobID)
@@ -178,18 +188,34 @@ func validateMigrationRepairDependencies(jobID string, object repair.Object) err
 		}
 		objects[item.ID] = item
 	}
+	needsTable := object.NativeMySQL != nil && object.Kind == "trigger"
 	for _, id := range object.Dependencies {
 		dependency, ok := objects[id]
+		if object.NativeMySQL != nil && ok {
+			if !sameMySQLRepairPlan(object, dependency) {
+				return fmt.Errorf("MySQL 依赖对象 %s 不属于原任务", id)
+			}
+			if dependency.Kind == "table" && object.SourceTable == dependency.SourceTable && object.Table == dependency.TargetName {
+				needsTable = false
+			}
+		}
 		// Native automatic policies remain pending until the entire job passes
 		// verification. A dependent installation needs their ordinary DDL/data,
 		// and must not force another MV or event to resume prematurely.
 		installed := ok && (dependency.Status == "succeeded" || dependency.Native != nil && nativeRecoveryInstallationComplete(dependency))
+		if object.NativeMySQL != nil && nativeMySQLReusedTable(dependency) {
+			installed = true
+		}
 		if !installed {
 			return fmt.Errorf("原生对象依赖尚未成功: %s", id)
 		}
-		if dependency.DataStatus != "" && dependency.DataStatus != "succeeded" && dependency.DataStatus != "not_required" {
+		requiresDataStatus := object.NativeMySQL != nil && object.Kind == "trigger" && dependency.Kind == "table"
+		if (requiresDataStatus || dependency.DataStatus != "") && dependency.DataStatus != "succeeded" && dependency.DataStatus != "not_required" {
 			return fmt.Errorf("原生对象依赖表的数据尚未迁移完成: %s", dependency.TargetName)
 		}
+	}
+	if needsTable {
+		return fmt.Errorf("MySQL 触发器缺少依赖表记录")
 	}
 	return nil
 }

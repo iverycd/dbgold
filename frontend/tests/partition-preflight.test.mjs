@@ -87,7 +87,7 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isOscarDameng, streamsTableRows, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -278,7 +278,7 @@ test('PG sources can preview XuGu table migration and submit the same selection 
 test('batch distinguishes SQL Server streaming tasks from mixed, schema-only and unsupported rows', async () => {
   const scope = Vue.effectScope()
   try {
-    const page = scope.run(() => load(batchDescriptor.scriptSetup.content + '\nexport { validateResult, options, onlySQLServerMySQLRows, sqlServerMySQLRows }', id => {
+    const page = scope.run(() => load(batchDescriptor.scriptSetup.content + '\nexport { validateResult, options, onlySQLServerMySQLRows, sqlServerMySQLRows, onlyMySQLNativeRows }', id => {
       if (id === 'vue') return { ...Vue, onUnmounted() {} }
       if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
       if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }
@@ -456,4 +456,96 @@ test('readonly history keeps partition definitions, mapping, verification, expor
   panel.download()
   assert.equal(clicked && revoked, true)
   assert.deepEqual(JSON.parse(await blob.text()), result)
+})
+
+test('MySQL native previews stay separate from launch and retain the selected table, view or object scope', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const manual = partitionPreflightResponse({
+      source_type: 'mysql', target_type: 'mysql', tables: [{
+        source_table: 'Orders', target_table: 'Orders', status: 'ordinary', read_strategy: 'stream',
+        append_baseline: 15, committed_rows: 7, trigger_definers: ['audit: app@localhost'],
+      }],
+    })
+    const { p, starts, checks } = scope.run(() => page(manual))
+    p.connections.value[1].db_type = 'mysql'
+    Object.assign(p.dataMigrate, { content: 'data_only', mode: 'include', filter: 'Orders', dstSchema: 'app' })
+    await Vue.nextTick()
+    const buttons = []
+    await renderPage(p, { buttons })
+    await buttons.find(button => button.label.trim() === '运行预检').click()
+    const html = await renderPage(p)
+    for (const text of ['MySQL → MySQL 迁移预检', '预检通过', 'Orders', '单次扫描', '追加前 15 行', '触发器 DEFINER audit: app@localhost']) assert.match(html, new RegExp(text))
+    assert.doesNotMatch(html, /已确认提交/)
+    const saved = await renderPanel(manual.data.partition_preflight, true)
+    assert.match(saved.html, /已确认提交 7 行/)
+    await p.startDataMigration()
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 1)
+    assert.equal(checks[0].mysql_read_strategy, 'stream')
+    assert.equal(JSON.stringify(starts[0]), JSON.stringify(checks[0]))
+    Object.assign(p.viewMigrate, { srcConnId: 1, dstConnId: 2, srcDatabase: 'source', dstSchema: 'app', selected: ['ViewSales'] })
+    Object.assign(p.objMigrate, { srcConnId: 1, dstConnId: 2, srcDatabase: 'source', dstSchema: 'app', selected: ['Orders'], objects: ['indexes'] })
+    await Vue.nextTick()
+    await p.runPGCheck('views')
+    await p.runPGCheck('objects')
+    assert.equal(checks.length, 3)
+    assert.deepEqual(Array.from(checks[1].view_names), ['ViewSales'])
+    assert.equal(checks[1].lower_case_names, false)
+    assert.deepEqual(Array.from(checks[2].table_names), ['Orders'])
+    assert.deepEqual(Array.from(checks[2].migrate_objects), ['indexes'])
+    assert.equal(checks[2].lower_case_names, false)
+    assert.equal(starts.length, 1)
+  } finally { scope.stop() }
+})
+
+test('native MySQL mixed Excel rows have independent protection and read options', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const page = scope.run(() => load(batchDescriptor.scriptSetup.content + '\nexport { validateResult, selectedFile, options, onlyMySQLNativeRows }', id => {
+      if (id === 'vue') return { ...Vue, onUnmounted() {} }
+      if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
+      if (id === '@/utils/migrationOptions') return { defaultBatchOwnerOptions: () => ({ change_owner: true }) }
+      return {}
+    }))
+    page.selectedFile.value = { name: 'pairs.xlsx' }
+    const native = { supported: true, src_db_type: 'mysql', dst_db_type: 'mysql' }
+    page.validateResult.value = { rows: [native, { ...native, dst_db_type: 'dameng' }] }
+    assert.equal(page.onlyMySQLNativeRows.value, false)
+    page.options.overwrite_existing = true
+    assert.equal(page.options.lower_case_names, true)
+    assert.equal(page.options.mysql_native_lower_case_names, false)
+    assert.equal(page.options.mysql_native_overwrite_existing, false)
+    assert.equal(page.options.mysql_read_strategy, 'stream')
+    const sent = []
+    const api = load(readFileSync(new URL('../src/api/migration.ts', import.meta.url), 'utf8'), () => ({ default: { post: (_, fd) => sent.push(fd) } }))
+    page.options.mysql_native_overwrite_existing = true
+    page.options.mysql_read_strategy = 'offset'
+    api.startBatch(new Blob(), [], page.options)
+    assert.equal(sent[0].get('mysql_native_overwrite_existing'), 'true')
+    assert.equal(sent[0].get('mysql_native_lower_case_names'), 'false')
+    assert.equal(sent[0].get('mysql_read_strategy'), 'offset')
+    page.options.migrate_content = 'data_only'
+    await Vue.nextTick()
+    assert.equal(page.options.mysql_native_overwrite_existing, false)
+    page.options.migrate_content = 'schema_only'
+    api.startBatch(new Blob(), [], page.options)
+    assert.equal(sent[1].has('mysql_read_strategy'), false)
+    page.options.migrate_content = 'both'
+    assert.equal(page.options.mysql_read_strategy, 'stream')
+    page.options.mysql_native_overwrite_existing = true
+    page.selectedFile.value = { name: 'replacement.xlsx' }
+    assert.equal(page.options.mysql_native_overwrite_existing, false)
+  } finally { scope.stop() }
+})
+
+test('native MySQL view failures show the reason even when there is no table plan', async () => {
+  const { html } = await renderPanel({
+    source_type: 'mysql', target_type: 'mysql', ready: false, can_start: true, tables: null,
+    issues: [{ object: { kind: 'view', name: 'V' }, severity: 'error', reason: '目标缺少依赖对象 Orders', definition: 'select id from Orders' }],
+  })
+  assert.match(html, /部分视图未通过预检/)
+  assert.match(html, /视图 V · 目标缺少依赖对象 Orders/)
+  assert.match(html, /select id from Orders/)
+  assert.doesNotMatch(html, /逻辑表 0/)
 })

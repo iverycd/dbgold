@@ -13,13 +13,13 @@ import (
 )
 
 func TestMySQLPGTriggerCapabilityAndValidation(t *testing.T) {
-	for _, dst := range []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase", "dameng"} {
+	for _, dst := range []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase", "dameng", "mysql"} {
 		require.True(t, supportsTriggerMigration("mysql", dst))
 		require.NoError(t, validateTriggerMigration("mysql", dst, "both", true))
 		require.NoError(t, validateTriggerMigration("mysql", dst, "schema_only", true))
 		require.ErrorContains(t, validateTriggerMigration("mysql", dst, "data_only", true), "仅迁移数据")
 	}
-	for _, pair := range [][2]string{{"oracle", "postgres"}, {"mysql", "mysql"}, {"mysql", "oscar"}} {
+	for _, pair := range [][2]string{{"oracle", "postgres"}, {"mysql", "oracle"}, {"mysql", "oscar"}} {
 		require.False(t, supportsTriggerMigration(pair[0], pair[1]))
 		require.Error(t, validateTriggerMigration(pair[0], pair[1], "both", true))
 		require.NoError(t, validateTriggerMigration(pair[0], pair[1], "both", false))
@@ -37,7 +37,7 @@ func TestMySQLPGTriggerCapabilityAndValidation(t *testing.T) {
 			require.True(t, pair.Source == "mysql" || isDamengNativePair(pair.Source, pair.Target))
 		}
 	}
-	require.Equal(t, 9, enabled)
+	require.Equal(t, 10, enabled)
 }
 
 func TestMySQLPGTriggerObjectRequest(t *testing.T) {
@@ -66,9 +66,9 @@ func TestMySQLPGTriggerInvalidRequestsDoNotCreateJobs(t *testing.T) {
 		name, dst, body string
 		objects         bool
 	}{
-		{"unsupported target", "mysql", `{"src_conn_id":1,"dst_conn_id":2,"migrate_mode":"all","migrate_triggers":true}`, false},
+		{"unsupported target", "oracle", `{"src_conn_id":1,"dst_conn_id":2,"migrate_mode":"all","migrate_triggers":true}`, false},
 		{"data only", "postgres", `{"src_conn_id":1,"dst_conn_id":2,"migrate_mode":"all","migrate_content":"data_only","migrate_triggers":true}`, false},
-		{"unsupported objects", "mysql", `{"src_conn_id":1,"dst_conn_id":2,"migrate_objects":["triggers"],"table_names":["Orders"]}`, true},
+		{"unsupported objects", "oracle", `{"src_conn_id":1,"dst_conn_id":2,"migrate_objects":["triggers"],"table_names":["Orders"]}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			migrationHandlerTestDB(t)

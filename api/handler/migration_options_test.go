@@ -66,7 +66,7 @@ func TestMySQLNewRequestTriggerDefaults(t *testing.T) {
 		for _, option := range []string{"", `,"migrate_triggers":false`, `,"migrate_triggers":true`} {
 			var req startDataMigrationRequest
 			require.NoError(t, json.Unmarshal([]byte(`{"migrate_content":"`+content+`"`+option+`}`), &req))
-			for _, dst := range []string{"dameng", "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"} {
+			for _, dst := range []string{"dameng", "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase", "mysql"} {
 				resolved := resolveTriggerMigration("mysql", dst, req.MigrateContent, req.MigrateTriggers)
 				want := option == `,"migrate_triggers":true` || option == "" && content != "data_only"
 				require.Equal(t, want, resolved, dst+content+option)
@@ -78,7 +78,7 @@ func TestMySQLNewRequestTriggerDefaults(t *testing.T) {
 			}
 		}
 	}
-	for _, pair := range [][2]string{{"mysql", "oracle"}, {"mysql", "sqlserver"}, {"mysql", "oscar"}, {"mysql", "mysql"}, {"oracle", "dameng"}} {
+	for _, pair := range [][2]string{{"mysql", "oracle"}, {"mysql", "sqlserver"}, {"mysql", "oscar"}, {"oracle", "dameng"}} {
 		require.False(t, resolveTriggerMigration(pair[0], pair[1], "both", nil))
 	}
 }
@@ -93,7 +93,7 @@ func TestBatchTriggerDefaultsResolvePerPair(t *testing.T) {
 		for _, content := range []string{"both", "schema_only", "data_only"} {
 			opts.MigrateContent = content
 			want := form == "migrate_triggers=true" || form == "" && content != "data_only"
-			for _, dst := range []string{"dameng", "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"} {
+			for _, dst := range []string{"dameng", "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase", "mysql"} {
 				require.Equal(t, want, opts.triggersFor("mysql", dst), dst+content+form)
 			}
 			require.False(t, opts.triggersFor("mysql", "oracle"))

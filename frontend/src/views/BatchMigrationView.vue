@@ -121,7 +121,7 @@
                     </a-form-item>
                   </a-col>
                   <a-col :span="8">
-                    <a-form-item :label="onlySQLServerMySQLRows ? '每批行数' : '每批行数 pageSize'">
+                    <a-form-item :label="onlySQLServerMySQLRows || onlyMySQLNativeRows && options.mysql_read_strategy === 'stream' ? '每批行数' : '每批行数 pageSize'">
                       <a-input-number v-model="options.page_size" :min="1000" :max="500000" :step="1000" style="width:160px" />
                     </a-form-item>
                   </a-col>
@@ -131,11 +131,11 @@
                     </a-form-item>
                   </a-col>
                   <a-col v-if="!onlyPGXuguRows && !onlyPGFamilyRows" :span="8">
-                    <a-form-item :label="onlySQLServerMySQLRows ? '表内写入并发数' : '表内并发 intraTableParallel'">
+                    <a-form-item :label="onlySQLServerMySQLRows || onlyMySQLNativeRows && options.mysql_read_strategy === 'stream' ? '表内写入并发数' : '表内并发 intraTableParallel'">
                       <a-input-number v-model="options.intra_table_parallel" :min="1" :max="20" style="width:160px" />
                     </a-form-item>
                   </a-col>
-                  <a-col v-if="!onlyPGXuguRows && !onlyPGFamilyRows" :span="16">
+                  <a-col v-if="!onlyPGXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" :span="16">
                     <a-form-item label="视图剥离 schema 前缀（逗号分隔，可选）">
                       <a-input v-model="options.strip_view_schemas" placeholder="如 dbo,public" allow-clear />
                     </a-form-item>
@@ -158,13 +158,30 @@
                     <a-option value="on">MySQL 触发器：支持的目标全部开启</a-option>
                     <a-option value="off">MySQL 触发器：全部关闭</a-option>
                   </a-select>
-                  <a-checkbox v-if="!onlyPGFamilyRows" v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写，PG 互迁单独设置）</a-checkbox>
+                  <a-checkbox v-if="!onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写，PG 互迁和 MySQL 互迁单独设置）</a-checkbox>
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle、虚谷和 PG 互迁）</a-checkbox>
                   <a-checkbox v-if="validateResult.rows.some(row => row.supported && row.dst_db_type === 'oscar')" v-model="options.oscar_change_owner">Oscar：更改对象 owner 为 Schema 同名角色</a-checkbox>
-                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
-                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.distributed">分布式模式（Oracle、虚谷和 PG 互迁不适用）</a-checkbox>
                 </a-space>
+                <a-form-item v-if="mysqlNativeRows.length" label="MySQL 互迁专用选项" style="margin-top: 16px">
+                  <a-space wrap>
+                    <a-checkbox v-model="options.mysql_native_lower_case_names">对象名转小写</a-checkbox>
+                    <a-checkbox v-if="options.migrate_content !== 'data_only'" v-model="options.mysql_native_overwrite_existing">覆盖目标同名表</a-checkbox>
+                    <a-radio-group v-if="options.migrate_content !== 'schema_only'" v-model="options.mysql_read_strategy" aria-label="MySQL 互迁普通表读取方式">
+                      <a-radio value="stream">单次扫描（默认）</a-radio>
+                      <a-radio value="offset">分页读取（OFFSET）</a-radio>
+                    </a-radio-group>
+                  </a-space>
+                  <template #extra>
+                    <span v-if="options.migrate_content === 'data_only'">按新增行数核对追加结果。目标表存在 INSERT 触发器时跳过该表。</span>
+                    <strong v-else-if="options.mysql_native_overwrite_existing" style="color:rgb(var(--danger-6))">同名目标表将删除重建，现有数据会丢失。DROP TABLE 无法回滚，请确认已备份。</strong>
+                    <span v-else>保留已有同名表，跳过冲突表。</span>
+                    <span v-if="options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'">使用目标连接账号作为触发器的 DEFINER，包含数据时在导入和校验完成后创建。</span>
+                    复制数据仅支持 InnoDB。分区表和无主键表始终使用单次扫描。迁移和校验期间请暂停两端写入及结构变更。
+                  </template>
+                </a-form-item>
                 <a-form-item v-if="pgFamilyRows.length" label="PG 内核互迁专用选项" style="margin-top: 16px">
                   <a-space wrap>
                     <a-checkbox v-model="options.pg_family_lower_case_names">对象名转小写</a-checkbox>
@@ -193,7 +210,7 @@
             <template v-if="options.validate_data">内容校验会全量读取两端数据<span v-if="options.migrate_content === 'data_only'">，包括目标表原有数据</span>，会增加耗时。</template>
             请暂停源库和目标库的业务写入，直到迁移和校验结束。
           </a-alert>
-          <a-alert v-if="!onlyXuguRows && !onlySQLServerMySQLRows && !onlyPGFamilyRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
+          <a-alert v-if="!onlyXuguRows && !onlySQLServerMySQLRows && !onlyPGFamilyRows && !onlyMySQLNativeRows && options.migrate_content !== 'data_only' && batchTriggerMode !== 'off'" type="info">MySQL 迁移到达梦或 PG 内核目标时，默认迁移所选表的触发器。有数据导入和校验时，触发器在这些步骤完成后创建。转换或创建失败会记录原因，其他对象继续迁移。达梦触发器所有者需有相关表的直接权限。PG 内核目标以 SECURITY INVOKER 执行触发器函数，请核对业务用户权限和会话时区。</a-alert>
           <a-alert v-if="nativeDamengRows.length" type="info">达梦同库行执行整个 Schema 的全部对象与数据迁移，自动保留原生定义与大小写。共享转换选项对这些行不生效；每行执行前重新预检，阻止项会记录到任务报告。源库需停写，目标 Schema 需提前创建。</a-alert>
           <a-card v-if="pgExclusionRows.length" title="PG 互迁和 PG → MySQL 对象排除（按 Excel 行生效）" size="small">
             <a-alert type="info">上传校验只检查迁移组合。每行任务的兼容性问题会记录在迁移报告中，可根据报告排除对象或整表后重新提交。源 Schema 可在 Excel 的 source_schema 列指定，默认使用 public。</a-alert>
@@ -340,6 +357,8 @@ const validateResult = ref<BatchValidateResult | null>(null)
 const options = reactive<BatchOptions>({
   migrate_content: 'both',
   overwrite_existing: false,
+  mysql_native_overwrite_existing: false,
+  mysql_native_lower_case_names: false,
   pg_family_overwrite_existing: false,
   pg_family_lower_case_names: false,
   pg_family_change_owner: false,
@@ -371,6 +390,11 @@ const exclusionKinds = [
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const mysqlNativeRows = computed(() => supportedRows.value.filter(row => row.src_db_type === 'mysql' && row.dst_db_type === 'mysql'))
+const onlyMySQLNativeRows = computed(() => mysqlNativeRows.value.length > 0 && mysqlNativeRows.value.length === supportedRows.value.length)
+watch([() => mysqlNativeRows.value.length > 0, () => options.migrate_content === 'schema_only'], ([hasNative, schemaOnly]) => {
+  options.mysql_read_strategy = hasNative && !schemaOnly ? 'stream' : undefined
+}, { flush: 'sync' })
 const pgFamilyRows = computed(() => supportedRows.value.filter(row => isPostgresDatabase(row.src_db_type) && isPostgresDatabase(row.dst_db_type)))
 const onlyPGFamilyRows = computed(() => pgFamilyRows.value.length > 0 && pgFamilyRows.value.length === supportedRows.value.length)
 const sqlServerMySQLRows = computed(() => supportedRows.value.filter(row => row.src_db_type === 'sqlserver' && row.dst_db_type === 'mysql'))
@@ -381,7 +405,7 @@ const onlyPGXuguRows = computed(() => onlyXuguRows.value && supportedRows.value.
 watch(hasXuguRows, present => { if (present) options.validate_data = false })
 const omitBatchOwnerAndDistribution = computed(() => {
   const rows = supportedRows.value
-  return rows.length > 0 && rows.every(row => row.dst_db_type === 'xugu' || row.src_db_type === 'oscar' && (row.dst_db_type === 'mysql' || row.dst_db_type === 'dameng'))
+  return rows.length > 0 && rows.every(row => row.dst_db_type === 'xugu' || row.src_db_type === 'mysql' && row.dst_db_type === 'mysql' || row.src_db_type === 'oscar' && (row.dst_db_type === 'mysql' || row.dst_db_type === 'dameng'))
 })
 const canSelectDamengWriteStrategy = computed(() =>
   options.migrate_content !== 'schema_only' &&
@@ -406,10 +430,17 @@ watch(() => options.migrate_content, content => {
   if (content === 'data_only') {
     options.migrate_triggers = false
     options.pg_family_overwrite_existing = false
+    options.mysql_native_overwrite_existing = false
   }
   if (content === 'schema_only') options.validate_data = false
 })
-watch(selectedFile, () => { options.pg_family_overwrite_existing = false; options.excluded_objects_by_row = {}; batchObjectDraft.row = undefined })
+watch(selectedFile, () => {
+  options.pg_family_overwrite_existing = false
+  options.mysql_native_overwrite_existing = false
+  options.mysql_native_lower_case_names = false
+  options.excluded_objects_by_row = {}
+  batchObjectDraft.row = undefined
+}, { flush: 'sync' })
 function addBatchObjectExclusion() {
   const draft = batchObjectDraft
   const needsTable = exclusionNeedsTable.value

@@ -26,9 +26,13 @@ func (w *MySQLWriter) SQLServerMySQLAppendColumns(ctx context.Context, table str
 	return inspectColumns(ctx, w, table)
 }
 
+func (w *MySQLWriter) CheckSQLServerMySQLLoad(ctx context.Context, table string) error {
+	return w.CheckMySQLLoad(ctx, table)
+}
+
 // INSERT triggers can rewrite values or write to other tables. Check only
 // the table being loaded, including before a recovery could truncate it.
-func (w *MySQLWriter) CheckSQLServerMySQLLoad(ctx context.Context, table string) error {
+func (w *MySQLWriter) CheckMySQLLoad(ctx context.Context, table string) error {
 	schema, err := ResolveRepairSchema(ctx, w)
 	if err != nil {
 		return err
