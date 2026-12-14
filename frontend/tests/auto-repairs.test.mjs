@@ -9,7 +9,7 @@ import { compile } from '@vue/compiler-dom'
 import { renderToString } from '@vue/server-renderer'
 import Arco from '@arco-design/web-vue'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 
 const repairs = [
   { type: 'column_rename', table: 'gj_data', target_table: 'APP.GJ_DATA', source: 'ROWID', target: 'ROW_ID_2', reason: '达梦禁用列名', status: 'applied' },
@@ -48,6 +48,7 @@ function execute(path, exported, props = {}) {
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
+      if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/api/migration' || id === '@/utils/clipboard') return {}
       if (id === '@arco-design/web-vue') return { Message: {} }
       throw new Error(`Unexpected import ${id}`)
@@ -319,26 +320,26 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       for (const key of ['tables','data','primaryKeys','indexes','constraints','comments','sequences','views','triggers']) report[key] = empty()
       h.values.report.value = report
       if (h.values.job) h.values.job.value = { job_id: 'job-repairs' }
-      h.values.exportReport()
+      await h.values.exportReport('txt')
       const text = await h.downloads[0].text()
       assert.match(text, /自动修复（2 张表，3 列）/)
       assert.match(text, /ROWID → ROW_ID_2/)
       assert.match(text, /复用已有映射/)
       delete h.values.report.value.auto_repairs
-      h.values.exportReport()
+      await h.values.exportReport('txt')
       assert.doesNotMatch(await h.downloads[1].text(), /自动修复|ROW_ID/)
       h.values.report.value.auto_repairs = largeRepairs
-      await h.values.exportReport()
+      await h.values.exportReport('txt')
       const complete = await h.downloads[2].text()
       assert.match(complete, /自动修复（20 张表，174 列）/)
       for (const item of largeRepairs) {
         assert.ok(complete.includes(`${item.source} → ${item.target}；${item.reason}`), item.source)
       }
       h.values.report.value.auto_repairs = [{ ...repairs[0], source_type: 'VARCHAR2(6000)' }]
-      await h.values.exportReport()
+      await h.values.exportReport('txt')
       assert.match(await h.downloads[3].text(), /ROWID VARCHAR2\(6000\) → ROW_ID_2/)
       h.values.report.value.auto_repairs = [commentRepair]
-      await h.values.exportReport()
+      await h.values.exportReport('txt')
       const commentExport = await h.downloads[4].text()
       assert.match(commentExport, /Title → title；注释截断；列注释由 1200 字符截断为 1024 字符/)
       assert.match(commentExport, /源列类型不适用/)
@@ -383,7 +384,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       } else {
         assert.equal(h.values.failedCount.value, 1)
       }
-      h.values.exportReport()
+      await h.values.exportReport('txt')
       const text = await h.downloads[0].text()
       assert.match(text, /兼容函数\s+总计 10\s+成功 10\s+失败 0/)
       assert.match(text, /兼容存储过程\s+总计 1\s+成功 0\s+失败 1/)
@@ -425,7 +426,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       assert.deepEqual(await pageLabels(1), ['表', '数据迁移', '主键', '视图', '索引', '外键', '序列', '注释', '兼容函数', '兼容存储过程'])
       assert.deepEqual(await pageLabels(2), ['触发器'])
 
-      await h.values.exportReport()
+      await h.values.exportReport('txt')
       const text = await h.downloads[0].text()
       assert.match(text, /^触发器[^\n]*\n兼容函数\s+总计 17[^\n]*\n兼容存储过程\s+总计 3\s+成功 2\s+失败 1/m)
     } finally { scope.stop() }
@@ -445,7 +446,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       for (const key of ['tables', 'data', 'primaryKeys', 'views', 'indexes', 'constraints', 'sequences', 'comments', 'triggers']) r[key] = empty()
       h.values.report.value = r
       if (h.values.job) h.values.job.value = { job_id: 'job-repairs' }
-      await h.values.exportReport()
+      await h.values.exportReport('txt')
       const text = await h.downloads[0].text()
       for (const value of ['saved_schema.get_uuid：复用', 'saved_schema.GET_UUID：失败', 'SAVED DEFINITION', 'SAVED FAILED DDL', 'permission denied']) assert.ok(text.includes(value), value)
       const rows = h.values.categoryRows?.value ?? h.values.tableRows.value

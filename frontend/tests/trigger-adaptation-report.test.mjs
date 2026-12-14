@@ -5,7 +5,7 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
-import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 
 const { reportCategories, formatReportCategories } = migrationReportUtils
@@ -103,6 +103,7 @@ function viewHarness(view) {
       if (id === 'vue-router') return { useRoute: () => ({ params: { jobId: 'trigger-report' } }), useRouter: () => ({}) }
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
+      if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@/api/migration' || id === '@/utils/clipboard') return {}
       if (id === '@arco-design/web-vue') return { Message: { error: message => assert.fail(message), success() {} } }
@@ -132,7 +133,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
         assert.equal(panel.failedItems.value.some(item => item.category === 'trigger_adaptation'), false)
         assert.match(descriptor.template.content, /record\.isInformational \|\| record\.total <= 0/, 'informational trigger rows do not display a business success rate')
       }
-      await panel.exportReport()
+      await panel.exportReport('txt')
       const text = await downloads[0].text()
       assert.match(text, /源端触发器\s+总计 77\s+（仅统计源端数量）/)
       assert.match(text, /序列关联触发器\s+总计 62\s+成功 55\s+失败 3\s+状态：部分适配，失败3个，阻塞4个/)

@@ -10,10 +10,7 @@
     <template v-else-if="report">
       <div class="report-heading">
         <div><h3>迁移报告</h3><span>任务 {{ jobID }}</span></div>
-        <a-button size="small" :loading="exporting" @click="exportReport">
-          <template #icon><icon-download /></template>
-          导出报告
-        </a-button>
+        <MigrationReportExportButton size="small" :loading="exporting" @export="exportReport" />
       </div>
       <MigrationTimingSummary :job="timingJob" :loading="timingLoading" :unavailable="timingUnavailable" />
       <MongoMigrationPanel v-if="report.mongo_preflight || timingJob?.dst_db_type === 'mongodb'" :result="report.mongo_preflight" :report="report" :job="timingJob" />
@@ -244,6 +241,8 @@
 </template>
 
 <script setup lang="ts">
+import MigrationReportExportButton from '@/components/MigrationReportExportButton.vue'
+import { downloadMigrationReport, type MigrationReportExportFormat } from '@/utils/migrationReportExport'
 import MongoMigrationPanel from '@/components/MongoMigrationPanel.vue'
 import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
@@ -255,8 +254,8 @@ import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPane
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
-import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
-import { formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, preflightStatusLabel, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { groupAutoRepairs } from '@/utils/autoRepairs'
+import { reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, preflightStatusLabel, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -409,56 +408,22 @@ async function loadReport() {
   }
 }
 
-async function exportReport() {
+async function exportReport(format: MigrationReportExportFormat = 'html') {
   if (!report.value || exporting.value) return
   const request = reportRequest
   const jobID = props.jobID
-  const r = report.value
+  const currentReport = report.value
+  const isCurrent = () => request === reportRequest && jobID === props.jobID
   exporting.value = true
   try {
     if (timingPromise) await timingPromise
-    if (request !== reportRequest || jobID !== props.jobID) return
-    const lines: string[] = []
-
-    lines.push('单次迁移报告')
-    lines.push(`Job ID: ${jobID}`)
-    for (const line of formatMigrationTiming(timingJob.value, timingUnavailable.value)) lines.push(line)
-    lines.push(`导出时间: ${new Date().toLocaleString('zh-CN')}`)
-    lines.push('')
-    if (r.mongo_preflight || timingJob.value?.dst_db_type === 'mongodb') {
-      for (const line of formatMongoMigrationReport(r, timingJob.value)) lines.push(line)
-    } else {
-      if (r.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
-
-      for (const line of formatAutoRepairs(r.auto_repairs)) lines.push(line)
-      const preflight = migrationPGPreflight(r)
-      if (preflight) { lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '') }
-      if (r.partition_migration) {
-        const plan = r.partition_migration
-        const title = plan.target_type === 'mysql' && ['sqlserver', 'mysql'].includes(plan.source_type) ? (plan.source_type === 'mysql' ? 'MySQL → MySQL 迁移预检与核验' : 'SQL Server → MySQL 迁移预检与核验') : '分区迁移计划、名称映射与逐叶核验'
-        lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
-      }
-      for (const line of formatReportWarnings(r.warnings)) lines.push(line)
-      for (const line of formatReportCategories(r)) lines.push(line)
-      if (r.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(r.native_schema, null, 2), '')
-
-      for (const line of formatReportRowCounts(r)) lines.push(line)
-      for (const line of formatDataValidation(r.dataValidation)) lines.push(line)
-      if (repairPanel.value) {
-        try {
-          for (const line of await repairPanel.value.exportHistory()) lines.push(line)
-        }
-        catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
-      }
-    }
-    if (request !== reportRequest || jobID !== props.jobID) return
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `migration-report-${jobID.slice(0, 8)}.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    if (!isCurrent()) return
+    await downloadMigrationReport({
+      origin: 'panel', jobID, job: timingJob.value, report: currentReport, timingUnavailable: timingUnavailable.value,
+      repairPanel: repairPanel.value, isCurrent,
+    }, format)
+  } catch (error: any) {
+    if (isCurrent()) Message.error(error?.response?.data?.error || error?.message || '导出报告失败，请重试')
   } finally {
     exporting.value = false
   }

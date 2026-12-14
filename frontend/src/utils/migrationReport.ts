@@ -489,31 +489,22 @@ export function formatReportRowCounts(report: MigrationReport): string[] {
   return lines
 }
 
-export function formatReportCategories(report: MigrationReport): string[] {
-  const categories = reportCategories(report)
-  const lines = ['=== 迁移概览 ===']
-  const originalFailures = categories.reduce((sum, row) => sum + (row.isInformational ? 0 : row.failed), 0)
-  lines.push(`原始报告记录失败 ${originalFailures} 项`)
-  for (const row of categories) {
-    if (row.isTrigger) {
-      lines.push(`${row.label.padEnd(6)} 总计 ${row.total === -1 ? '获取失败' : row.totalLabel}  （${row.sourceInventoryOnly ? row.statusLabel : '未迁移'}）`)
-    } else {
-      lines.push(`${row.label.padEnd(6)} 总计 ${row.totalLabel}  成功 ${row.successLabel}  失败 ${row.failedLabel}  状态：${row.statusLabel}`)
-    }
-  }
+export function reportSpecialSections(report: MigrationReport) {
+  const sections: { title: string; lines: string[] }[] = []
   if (report.trigger_adaptation?.mode === 'mysql_auto_increment' && report.trigger_adaptation.items?.length) {
-    lines.push('', '=== 自增列形式的触发器明细 ===')
+    const lines: string[] = []
     for (const item of report.trigger_adaptation.items) {
       lines.push(`  ${item.trigger}：${item.sequence_owner}.${item.sequence} → ${item.target_table}.${item.target_column} AUTO_INCREMENT`)
       lines.push(`    源列：${item.table}.${item.column}；转换：${autoIncrementStatus(item.conversion_status)}；校准：${autoIncrementStatus(item.calibration_status)}；起点：${item.start ?? '未记录'}`)
       if (item.shared_sequence) lines.push('    共享序列：转换后各表独立自增，新 ID 不再保证跨表唯一')
       if (item.error) lines.push(`    原因：${item.error}`)
     }
+    sections.push({ title: '自增列形式的触发器明细', lines })
   }
   for (const group of compatibilityReportGroups(report.compatibility_functions)) {
     const compatibility = group.report
     const routineLabel = group.kind === 'procedure' ? '存储过程' : '函数'
-    lines.push('', `=== ${group.label}明细 ===`, `新建 ${compatibility.created}，复用 ${compatibility.reused}`)
+    const lines = [`新建 ${compatibility.created}，复用 ${compatibility.reused}`]
     for (const item of compatibility.items) {
       const status = item.status === 'reused' && item.definition_warning === '已存在，跳过，未校验定义'
         ? '已存在，跳过，未校验定义'
@@ -534,6 +525,54 @@ export function formatReportCategories(report: MigrationReport): string[] {
       const driver = formatDriverError(extension.driver_error)
       if (driver) lines.push(`    数据库驱动异常：\n${driver}`)
     }
+    sections.push({ title: `${group.label}明细`, lines })
+  }
+  return sections
+}
+
+type FailureField = { label: string; value: string; kind?: 'ddl' | 'driver' | 'error' }
+
+export function reportFailureFields(category: string, item: ReturnType<typeof reportCategories>[number]['items'][number]) {
+  const fields: FailureField[] = []
+  if (category === 'indexes') {
+    if (item.source_name) fields.push({ label: '源索引名称：', value: item.source_name })
+    if (item.target_name) fields.push({ label: item.targetNameLabel, value: item.target_name })
+    if (item.targetTableLabel) fields.push({ label: '目标表：', value: item.targetTableLabel })
+  }
+  if (item.table) fields.push({ label: '所属表：', value: item.table })
+  fields.push({ label: '失败阶段：', value: item.stageLabel })
+  if (item.error && item.error !== item.driver_error?.message) fields.push({ label: '失败原因：', value: item.error, kind: 'error' })
+  const driver = formatDriverError(item.driver_error)
+  if (driver) fields.push({ label: '数据库驱动异常：', value: driver, kind: 'driver' })
+  if (item.ddl?.trim()) fields.push({ label: '目标 DDL：', value: item.ddl, kind: 'ddl' })
+  else if (item.showTargetDDL) fields.push({ label: '目标 DDL：', value: item.emptyDDLMessage })
+  if (item.source_ddl?.trim()) {
+    if (item.sourceIndexDDL) fields.push({ label: '源端失败索引定义（仅供参考，需适配目标库）：', value: item.sourceIndexDDL, kind: 'ddl' })
+    fields.push({ label: `${item.sourceDDLLabel}：`, value: item.source_ddl, kind: 'ddl' })
+  }
+  if (item.suggestion) fields.push({ label: '建议：', value: item.suggestion })
+  for (const rename of item.column_renames ?? []) {
+    fields.push({ label: '建议列名：', value: `${rename.source} → ${rename.target}` })
+  }
+  if (item.suggested_ddl) fields.push({ label: `${item.suggestedDDLLabel}：`, value: item.suggested_ddl, kind: 'ddl' })
+  return fields
+}
+
+export function formatReportCategories(report: MigrationReport): string[] {
+  const categories = reportCategories(report)
+  const lines = ['=== 迁移概览 ===']
+  const originalFailures = categories.reduce((sum, row) => sum + (row.isInformational ? 0 : row.failed), 0)
+  lines.push(`原始报告记录失败 ${originalFailures} 项`)
+  for (const row of categories) {
+    if (row.isTrigger) {
+      lines.push(`${row.label.padEnd(6)} 总计 ${row.total === -1 ? '获取失败' : row.totalLabel}  （${row.sourceInventoryOnly ? row.statusLabel : '未迁移'}）`)
+    } else {
+      lines.push(`${row.label.padEnd(6)} 总计 ${row.totalLabel}  成功 ${row.successLabel}  失败 ${row.failedLabel}  状态：${row.statusLabel}`)
+    }
+  }
+  for (const section of reportSpecialSections(report)) {
+    lines.push('', `=== ${section.title} ===`)
+    for (const line of section.lines) lines.push(line)
   }
   lines.push('')
   const failedCategories = categories.filter(row => !row.isInformational && !row.isCompatibility && row.failed > 0 && row.items.length > 0)
@@ -543,31 +582,9 @@ export function formatReportCategories(report: MigrationReport): string[] {
     lines.push('', `【${row.label}】`)
     for (const item of row.items) {
       lines.push(`  ● ${item.nameLabel}${item.name}`)
-      if (row.key === 'indexes') {
-        if (item.source_name) lines.push(`    源索引名称：${item.source_name}`)
-        if (item.target_name) lines.push(`    ${item.targetNameLabel}${item.target_name}`)
-        if (item.targetTableLabel) lines.push(`    目标表：${item.targetTableLabel}`)
-      }
-      if (item.table) lines.push(`    所属表：${item.table}`)
-      lines.push(`    失败阶段：${item.stageLabel}`)
-      if (item.error && item.error !== item.driver_error?.message) lines.push(`    失败原因：${item.error}`)
-      const driver = formatDriverError(item.driver_error)
-      if (driver) lines.push(`    数据库驱动异常：\n${driver}`)
-      if (item.ddl?.trim()) {
-        appendReportDDL(lines, '    目标 DDL：', item.ddl)
-      } else if (item.showTargetDDL) {
-        lines.push(`    目标 DDL：${item.emptyDDLMessage}`)
-      }
-      if (item.source_ddl?.trim()) {
-        if (item.sourceIndexDDL) appendReportDDL(lines, '    源端失败索引定义（仅供参考，需适配目标库）：', item.sourceIndexDDL)
-        appendReportDDL(lines, `    ${item.sourceDDLLabel}：`, item.source_ddl)
-      }
-      if (item.suggestion) lines.push(`    建议：${item.suggestion}`)
-      for (const rename of item.column_renames ?? []) {
-        lines.push(`    建议列名：${rename.source} → ${rename.target}`)
-      }
-      if (item.suggested_ddl) {
-        appendReportDDL(lines, `    ${item.suggestedDDLLabel}：`, item.suggested_ddl)
+      for (const { label, value, kind } of reportFailureFields(row.key, item)) {
+        if (kind === 'ddl') appendReportDDL(lines, `    ${label}`, value)
+        else lines.push(`    ${label}${kind === 'driver' ? '\n' : ''}${value}`)
       }
     }
   }
@@ -609,6 +626,17 @@ export function formatDataValidationValue(value?: DataValidationValue): string {
   return `${JSON.stringify(value.text)}${value.truncated ? `（已截断，原长度 ${value.length ?? '未知'}）` : ''}`
 }
 
+export function formatValidationSamples(table: DataValidationReport['tables'][number]): string[] {
+  const lines: string[] = []
+  for (const sample of table.samples || []) {
+    const type = ({ missing: '目标缺失', extra: '目标多余', changed: '字段变化', duplicate_key: '重复主键' } as Record<string, string>)[sample.type] || sample.type
+    if (sample.key) lines.push(`  主键：${Object.entries(sample.key).map(([column, value]) => `${column}=${formatDataValidationValue(value)}`).join('，')}`)
+    for (const field of sample.fields || []) lines.push(`  ${field.column}：源 ${formatDataValidationValue(field.source)} / 目标 ${formatDataValidationValue(field.target)}`)
+    lines.push(`  ${type}：主键指纹 ${sample.key_hash || '—'}；行指纹 ${sample.row_hash || '—'}${sample.columns?.length ? `；字段 ${sample.columns.join('、')}` : ''}`)
+  }
+  return lines
+}
+
 export function formatDataValidation(report?: DataValidationReport, enabled = false): string[] {
   const lines = ['', '=== 数据内容校验 ===', dataValidationLabel(report, enabled)]
   if (!report) {
@@ -618,12 +646,7 @@ export function formatDataValidation(report?: DataValidationReport, enabled = fa
   for (const table of report.tables) {
     lines.push(`${table.source_table} → ${table.target_table}：${dataValidationStatus(table.status).label}；源 ${table.source_rows} / 目标 ${table.target_rows}，缺失 ${table.missing_rows}，多余 ${table.extra_rows}，字段变化 ${table.changed_rows}，重复主键 ${table.duplicate_keys}`)
     if (table.error) lines.push(`  原因：${table.error}`)
-    for (const sample of table.samples || []) {
-      const type = ({ missing: '目标缺失', extra: '目标多余', changed: '字段变化', duplicate_key: '重复主键' } as Record<string, string>)[sample.type] || sample.type
-      if (sample.key) lines.push(`  主键：${Object.entries(sample.key).map(([column, value]) => `${column}=${formatDataValidationValue(value)}`).join('，')}`)
-      for (const field of sample.fields || []) lines.push(`  ${field.column}：源 ${formatDataValidationValue(field.source)} / 目标 ${formatDataValidationValue(field.target)}`)
-      lines.push(`  ${type}：主键指纹 ${sample.key_hash || '—'}；行指纹 ${sample.row_hash || '—'}${sample.columns?.length ? `；字段 ${sample.columns.join('、')}` : ''}`)
-    }
+    for (const line of formatValidationSamples(table)) lines.push(line)
   }
   return lines
 }
@@ -651,7 +674,8 @@ function formatMigrationDate(date: Date | null): string {
   return `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
-export function migrationTimingSummary(job?: MigrationTiming | null): { startedAt: string; finishedAt: string; duration: string } {
+export function migrationTimingSummary(job?: MigrationTiming | null, unavailable = false): { startedAt: string; finishedAt: string; duration: string } {
+  if (unavailable) return { startedAt: '时间信息暂不可用', finishedAt: '时间信息暂不可用', duration: '—' }
   const start = migrationDate(job?.created_at)
   const end = migrationDate(job?.finished_at)
   const running = job?.status === 'running' && !end
@@ -676,7 +700,6 @@ export function migrationTimingSummary(job?: MigrationTiming | null): { startedA
 }
 
 export function formatMigrationTiming(job?: MigrationTiming | null, unavailable = false): string[] {
-  if (unavailable) return ['迁移开始时间：时间信息暂不可用', '迁移结束时间：时间信息暂不可用', '总耗时：—']
-  const timing = migrationTimingSummary(job)
+  const timing = migrationTimingSummary(job, unavailable)
   return [`迁移开始时间：${timing.startedAt}`, `迁移结束时间：${timing.finishedAt}`, `总耗时：${timing.duration}`]
 }

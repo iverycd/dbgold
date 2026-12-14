@@ -7,7 +7,7 @@ import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
 import { compile } from '@vue/compiler-dom'
 import { renderToString } from '@vue/server-renderer'
-import { migrationDataIssueUtils, migrationReportUtils as utils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils as utils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 import { connectionDatabaseUtils, connectionDatabaseEditors } from './helpers/connection-database.mjs'
 
@@ -93,6 +93,7 @@ function reportView(name) {
       if (id === 'vue-router') return { useRoute: () => ({ params: { jobId: 'content-report' } }), useRouter: () => ({}) }
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return utils
+      if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@arco-design/web-vue') return { Message: { error: message => assert.fail(message) } }
       return {}
@@ -111,7 +112,7 @@ for (const name of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       for (const key of ['tables', 'data', 'primaryKeys', 'views', 'indexes', 'constraints', 'sequences', 'comments', 'triggers']) report[key] = { total: 0, success: 0, failed: 0, items: [] }
       page.report.value = report
       if (page.job) page.job.value = { job_id: 'content-report', validate_data: false }
-      await page.exportReport()
+      await page.exportReport('txt')
       assert.match(await downloads.at(-1).text(), /数据内容校验[\s\S]*未启用/)
       report.dataValidation = { status: 'mismatch', tables: [] }
       page.report.value = { ...report }
@@ -121,7 +122,7 @@ for (const name of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
         assert.equal(page.contentValidationLabel.value, '内容不一致')
         assert.ok(page.risks.value.some(risk => risk.key === 'content-validation' && risk.tab === 'validation'))
       }
-      await page.exportReport()
+      await page.exportReport('txt')
       assert.match(await downloads.at(-1).text(), /数据内容校验[\s\S]*内容不一致/)
     } finally { scope.stop() }
   })

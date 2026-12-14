@@ -36,7 +36,7 @@
           <a-button v-if="job.status !== 'running' && !job.migrate_objects" @click="router.push({ path: '/data-compare', query: { migration: job.job_id } })">
             <template #icon><icon-swap /></template>数据比对
           </a-button>
-          <a-button :disabled="!report" @click="exportReport"><template #icon><icon-download /></template>导出报告</a-button>
+          <MigrationReportExportButton :disabled="!report" :loading="exporting" @export="exportReport" />
           <a-button :loading="refreshing" @click="load"><template #icon><icon-refresh /></template>刷新</a-button>
         </div>
       </header>
@@ -308,6 +308,8 @@
 </template>
 
 <script setup lang="ts">
+import MigrationReportExportButton from '@/components/MigrationReportExportButton.vue'
+import { downloadMigrationReport, type MigrationReportExportFormat } from '@/utils/migrationReportExport'
 import MongoMigrationPanel from '@/components/MongoMigrationPanel.vue'
 import MigrationRowCountPanel from '@/components/MigrationRowCountPanel.vue'
 import MigrationWarningsTable from '@/components/MigrationWarningsTable.vue'
@@ -319,10 +321,10 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { isPGFamilyJob, formatMongoMigrationReport, reportCategories, migrationOverviewRows, overviewRowHasDetails, formatReportCategories, formatReportRowCounts, formatReportWarnings, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, formatDataValidation, formatMigrationTiming, migrationTimingSummary, migrationPGPreflight, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { isPGFamilyJob, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
-import { formatAutoRepairs, groupAutoRepairs } from '@/utils/autoRepairs'
+import { groupAutoRepairs } from '@/utils/autoRepairs'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
@@ -350,7 +352,7 @@ const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
 const pgFamilyJob = computed(() => isPGFamilyJob(job.value))
 const isMongo = computed(() => job.value?.dst_db_type === 'mongodb' || !!report.value?.mongo_preflight)
-const savedPGPreflight = computed(() => migrationPGPreflight(report.value))
+const exporting = ref(false)
 const reportPreflightPanel = computed(() => migrationReportPreflightPanel(report.value))
 const loading = ref(false)
 const refreshing = ref(false)
@@ -509,41 +511,21 @@ async function load() {
   }
 }
 
-async function exportReport() {
-  if (!report.value || !job.value) return
+async function exportReport(format: MigrationReportExportFormat = 'html') {
+  if (!report.value || !job.value || exporting.value) return
   const current = job.value
-  const lines = ['单次迁移报告', `Job ID: ${current.job_id}`, ...formatMigrationTiming(current), `导出时间: ${new Date().toLocaleString('zh-CN')}`, '']
-  if (isMongo.value) {
-    for (const line of formatMongoMigrationReport(report.value, current)) lines.push(line)
-  } else {
-    if (report.value.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
-    for (const line of formatAutoRepairs(report.value.auto_repairs)) lines.push(line)
-    if (savedPGPreflight.value) lines.push('=== 兼容预检与计划 ===', JSON.stringify(savedPGPreflight.value, null, 2), '')
-    for (const line of formatReportWarnings(report.value.warnings)) lines.push(line)
-    for (const line of formatReportCategories(report.value)) lines.push(line)
-    if (report.value.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.value.native_schema, null, 2), '')
-    if (report.value.partition_migration) {
-      const plan = report.value.partition_migration
-      const title = plan.target_type === 'mysql' && ['sqlserver', 'mysql'].includes(plan.source_type) ? (plan.source_type === 'mysql' ? 'MySQL → MySQL 迁移预检与核验' : 'SQL Server → MySQL 迁移预检与核验') : '分区迁移计划、名称映射与逐叶核验'
-      lines.push('=== ' + title + ' ===', JSON.stringify(plan, null, 2), '')
-    }
-    for (const line of formatReportRowCounts(report.value)) lines.push(line)
-    for (const line of formatDataValidation(report.value.dataValidation, job.value.validate_data)) lines.push(line)
-    if (repairPanel.value) {
-      try {
-        for (const line of await repairPanel.value.exportHistory()) lines.push(line)
-      }
-      catch (error: any) { Message.error(error?.response?.data?.error || error?.message || '修复历史加载失败，请重试导出'); return }
-    }
+  const isCurrent = () => !disposed && current.job_id === jobID.value
+  exporting.value = true
+  try {
+    await downloadMigrationReport({
+      origin: 'detail', jobID: current.job_id, job: current, report: report.value,
+      repairPanel: repairPanel.value, isCurrent,
+    }, format)
+  } catch (error: any) {
+    if (isCurrent()) Message.error(error?.response?.data?.error || error?.message || '导出报告失败，请重试')
+  } finally {
+    exporting.value = false
   }
-  if (disposed || current.job_id !== jobID.value) return
-  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = `migration-report-${current.job_id.slice(0, 8)}.txt`
-  anchor.click()
-  URL.revokeObjectURL(url)
 }
 
 function backToHistory() { router.push({ path: '/history', query: { tab: 'data' } }) }

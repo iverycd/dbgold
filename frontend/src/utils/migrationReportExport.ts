@@ -1,0 +1,92 @@
+import type { DataMigrationJob, MigrationReport } from '@/api/migration'
+import { formatAutoRepairs } from './autoRepairs'
+import {
+  formatDataValidation, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
+  formatReportRowCounts, formatReportWarnings, migrationPGPreflight, xuguTrailingSpaceNotice,
+} from './migrationReport'
+import { renderMigrationReportHtml } from './migrationReportHtml'
+
+export type MigrationReportExportFormat = 'html' | 'txt'
+
+interface ReportSource {
+  jobID: string
+  job: DataMigrationJob | null
+  report: MigrationReport
+  timingUnavailable?: boolean
+}
+
+export interface ReportSnapshot extends ReportSource {
+  exportedAt: string
+  mongo: boolean
+  history: string[]
+  preflight: ReturnType<typeof migrationPGPreflight>
+  partitionTitle: string
+}
+
+interface ExportOptions extends ReportSource {
+  origin: 'panel' | 'detail'
+  repairPanel: { exportHistory(): Promise<string[]> } | null
+  isCurrent(): boolean
+}
+
+function partitionTitle(plan: MigrationReport['partition_migration']) {
+  if (plan?.target_type === 'mysql') {
+    if (plan.source_type === 'mysql') return 'MySQL → MySQL 迁移预检与核验'
+    if (plan.source_type === 'sqlserver') return 'SQL Server → MySQL 迁移预检与核验'
+  }
+  return '分区迁移计划、名称映射与逐叶核验'
+}
+
+function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin']) {
+  const { jobID, job, report, timingUnavailable, exportedAt, mongo, history, preflight, partitionTitle } = snapshot
+  const lines = ['单次迁移报告', `Job ID: ${jobID}`, ...formatMigrationTiming(job, timingUnavailable), `导出时间: ${exportedAt}`, '']
+  // A single section may exceed the JavaScript argument count limit.
+  function append(section: string[]) {
+    for (const line of section) lines.push(line)
+  }
+  function appendPartition() {
+    if (report.partition_migration) lines.push(`=== ${partitionTitle} ===`, JSON.stringify(report.partition_migration, null, 2), '')
+  }
+  if (mongo) {
+    append(formatMongoMigrationReport(report, job))
+  } else {
+    if (report.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
+    append(formatAutoRepairs(report.auto_repairs))
+    if (preflight) lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '')
+    // Keep each entry point's historical TXT section order and validation labels.
+    if (origin === 'panel') appendPartition()
+    append(formatReportWarnings(report.warnings))
+    append(formatReportCategories(report))
+    if (report.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.native_schema, null, 2), '')
+    if (origin === 'detail') appendPartition()
+    append(formatReportRowCounts(report))
+    append(formatDataValidation(report.dataValidation, origin === 'detail' && job?.validate_data))
+    append(history)
+  }
+  return lines.join('\n')
+}
+
+export async function downloadMigrationReport(options: ExportOptions, format: MigrationReportExportFormat = 'html') {
+  const { jobID, job, report, timingUnavailable, origin, repairPanel, isCurrent } = options
+  const mongo = !!report.mongo_preflight || job?.dst_db_type === 'mongodb'
+  const exportedAt = new Date().toLocaleString('zh-CN')
+  const history = !mongo && repairPanel ? await repairPanel.exportHistory() : []
+  if (!isCurrent()) return
+
+  const snapshot: ReportSnapshot = {
+    jobID, job, report, timingUnavailable, exportedAt, mongo, history,
+    preflight: migrationPGPreflight(report), partitionTitle: partitionTitle(report.partition_migration),
+  }
+  const html = format === 'html'
+  const content = html ? renderMigrationReportHtml(snapshot) : renderText(snapshot, origin)
+  const blob = new Blob([content], { type: html ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `migration-report-${jobID.slice(0, 8)}.${format}`
+    anchor.click()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}

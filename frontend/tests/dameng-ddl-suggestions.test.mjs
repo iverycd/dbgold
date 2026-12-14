@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -18,7 +18,7 @@ const script = ts.transpileModule(`${descriptor.scriptSetup.content}
 export {
   report, loading, fetchError, noReport, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary,
   showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, copyDDL, copyReportText, exportReport, activeTab,
-  repairSummary, updateRepairSummary, goToRepair, repairPanel, getFailurePagination, setFailurePage, setFailurePageSize,
+  exporting, repairSummary, updateRepairSummary, goToRepair, repairPanel, getFailurePagination, setFailurePage, setFailurePageSize,
   pagedFailureItems, originalFailuresVisible, originalFailurePage, originalFailures, visibleOriginalFailures, showOriginalFailures, recordedFailureDDL,
 };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -39,6 +39,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
+      if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/utils/clipboard') return { copyText: async value => copied.push(value) }
       if (id === '@arco-design/web-vue') return { Message: { success() {}, error: msg => assert.fail(msg) } }
       throw new Error(`Unexpected import ${id}`)
@@ -49,7 +50,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
   const render = vm.runInNewContext(`(function() { ${renderCode} })()`, { Vue })
   const app = Vue.createSSRApp({ setup: () => ({ ...migrationReportUtils, ...p, jobID: 'job-manual-ddl' }), render })
   const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
-  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'icon-download', 'a-spin', 'a-table-column', 'PGPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
+  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'MigrationReportExportButton', 'a-spin', 'a-table-column', 'PGPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
   app.component('a-tabs', {
     props: ['activeKey', 'lazyLoad', 'destroyOnHide'],
     setup: (props, { slots }) => () => {
@@ -316,7 +317,7 @@ test('real Arco pagination navigates later failures, copies and repairs the visi
     for (const button of repairButtons) await button.handler()
     assert.deepEqual(focused.map(target => target.name).sort(), expectedNames.slice().sort())
     assert.ok(focused.every(target => target.kind === 'tables'))
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     const exported = await h.downloads[0].text()
     for (let index = 0; index < 350; index++) assert.ok(exported.includes(`CREATE TABLE Orders_${index} (id INT)`), `export contains object ${index}`)
     assert.equal((exported.match(/CREATE TABLE Orders_\d+ \(id INT\)/g) || []).length, 350)
@@ -381,7 +382,7 @@ test('mounted Arco tabs retain repair execution state and export history before 
     app.mount(host.root); await Vue.nextTick()
     const repairInstance = h.p.repairPanel.value
     assert.ok(repairInstance, 'hidden repair tab exposes its history immediately')
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     assert.match(await h.downloads[0].text(), /修复执行状态：running/)
     await h.p.goToRepair('tables', { name: 'Orders' })
     assert.equal(focused[0].name, 'Orders')
@@ -390,7 +391,7 @@ test('mounted Arco tabs retain repair execution state and export history before 
     assert.deepEqual(lifecycle, ['mounted'])
     complete(); await Vue.nextTick()
     assert.equal(h.p.repairSummary.value.repaired, 1, 'hidden repair still updates the report')
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     assert.match(await h.downloads[1].text(), /修复执行状态：succeeded/)
     app.unmount(); app = null
     assert.deepEqual(lifecycle, ['mounted', 'unmounted'])
@@ -415,7 +416,7 @@ test('report renders overview first and mounts repair in an inactive persistent 
     assert.match(html, /class="arco-tabs-content-item"><div class="arco-tabs-pane"><!--\[-->[^]*修复操作面板/)
     const focused = []
     h.p.repairPanel.value = { focusObject: target => focused.push(target), exportHistory: async () => ['修复导出记录'] }
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     assert.match(await h.downloads[0].text(), /修复导出记录/)
     assert.equal(h.p.activeTab.value, 'overview', 'export does not open the repair tab')
     const link = h.clicks.find(button => button.label === '去修复')
@@ -468,7 +469,7 @@ test('failure details render manual DDL, copy exactly the suggestion, and export
     assert.ok(copy)
     await copy.handler()
     assert.deepEqual(h.copied, [suggested])
-    h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     assert.ok(text.includes(original.split('\n')[0]))
     assert.ok(text.includes('建议 DDL（手动创建）：'))
@@ -489,7 +490,7 @@ test('data copy errors show and export a manual ALTER for the existing table', a
     assert.match(html, /页内第 41 行/)
     await h.clicks.find(button => button.label === '复制建议 DDL').handler()
     assert.deepEqual(h.copied, [sql])
-    h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     assert.ok(text.includes('建议 DDL（手动执行）'))
     assert.ok(text.includes(sql))
@@ -504,7 +505,7 @@ test('old reports omit the suggestion section and remain exportable', async () =
     const html = await renderToString(h.app)
     assert.match(html, /old failure/)
     assert.doesNotMatch(html, /建议 DDL|复制建议|column-renames/)
-    h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     assert.ok(text.includes('CREATE TABLE T (id INT)'))
     assert.ok(!text.includes('建议 DDL'))
@@ -528,7 +529,7 @@ test('unsupported SQL Server view keeps its source and manual candidate distinct
     await sourceCopy.handler(); await suggestionCopy.handler()
     assert.deepEqual(h.copied, [source, suggested])
     assert.equal(h.p.report.value.views.items[0].ddl, '', 'candidate is not executable target DDL')
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     for (const value of [source, suggested, diagnostic, '源端视图定义（仅供参考，需适配目标库）']) assert.ok(text.includes(value), value)
   } finally { scope.stop() }
@@ -545,7 +546,7 @@ test('data failures display and export multiline column diagnostics without an e
     assert.match(html, /numeric field overflow\nSQLSTATE: 22003\nDetail: precision 8, scale 2\nWhere: COPY cg_purchasebudgetandou, line 42, column Amount/)
     assert.doesNotMatch(html, /目标 DDL：|失败阶段未记录/)
     assert.ok(!h.clicks.some(c => c.label === '复制 DDL'))
-    h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     assert.ok(text.includes(error))
     assert.match(text, /失败阶段：数据待核对/)
@@ -598,7 +599,7 @@ test('unsupported index renders and copies source definition separately from tar
     await copy.handler()
     await indexCopy.handler()
     assert.deepEqual(h.copied, [sourceDDL, 'KEY `idx_expr` ((abs(`id`)))'])
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     const text = await h.downloads[0].text()
     assert.ok(text.includes(sourceDDL))
     assert.match(text, /源端表定义（仅供参考，需适配目标库）：/)
@@ -618,7 +619,7 @@ test('legacy metadata failure explains absent DDL and keeps counting failure eve
     assert.equal(h.p.tableRows.value[0].failedLabel, '未知')
     assert.equal(h.p.failedCount.value, 1)
     assert.deepEqual(h.clicks.filter(c => c.label.includes('复制')).map(c => c.label), ['复制报错'])
-    await h.p.exportReport()
+    await h.p.exportReport('txt')
     assert.match(await h.downloads[0].text(), /总计 未知\s+成功 0\s+失败 未知/)
   } finally { scope.stop() }
 })
@@ -648,7 +649,7 @@ for (const status of ['created', 'reused']) {
    assert.equal(copies.length, 1)
    await copies[0].handler()
    assert.deepEqual(h.copied, [ddl])
-   await h.p.exportReport()
+   await h.p.exportReport('txt')
    const exported = await h.downloads[0].text()
    assert.match(exported, /兼容函数\s+总计 1\s+成功 1\s+失败 0/)
    assert.ok(exported.includes(`新建 ${created}，复用 ${reused}`))
@@ -677,7 +678,7 @@ test('historical successful compatibility functions expand, copy actual DDL and 
   assert.ok(copy)
   await copy.handler()
   assert.equal(h.copied[0], ddl)
-  await h.p.exportReport()
+  await h.p.exportReport('txt')
   const exported = await h.downloads[0].text()
   assert.ok(exported.includes(ddl))
   assert.ok(exported.includes('app.GET_UUID：复用'))

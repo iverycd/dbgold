@@ -2,11 +2,17 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { connectionDatabaseUtils } from './connection-database.mjs'
+import { autoRepairUtils } from './auto-repairs.mjs'
 
-function loadUtility(name, require) {
-  const source = readFileSync(new URL(`../../src/utils/${name}.ts`, import.meta.url), 'utf8')
-  const context = { exports: {}, require }
-  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, context)
+const scripts = new Map()
+function loadUtility(name, require, globals = {}) {
+  if (!scripts.has(name)) {
+    const source = readFileSync(new URL(`../../src/utils/${name}.ts`, import.meta.url), 'utf8')
+    const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+    scripts.set(name, new vm.Script(outputText, { filename: name + '.ts' }))
+  }
+  const context = { exports: {}, require, ...globals }
+  scripts.get(name).runInNewContext(context)
   return context.exports
 }
 export const migrationDataIssueUtils = loadUtility('migrationDataIssues')
@@ -15,3 +21,14 @@ export const migrationReportUtils = loadUtility('migrationReport', id => {
   if (id === './migrationDataIssues') return migrationDataIssueUtils
   throw new Error(`Unexpected report import ${id}`)
 })
+
+export function loadMigrationReportExport({ Blob, document, URL }, overrides = {}) {
+  function require(id) {
+    if (id === './autoRepairs') return { ...autoRepairUtils, ...overrides.autoRepairUtils }
+    if (id === './migrationReport') return { ...migrationReportUtils, ...overrides.reportUtils }
+    if (id === './migrationDataIssues') return migrationDataIssueUtils
+    if (id === './migrationReportHtml') return loadUtility('migrationReportHtml', require)
+    throw new Error(`Unexpected report export import ${id}`)
+  }
+  return loadUtility('migrationReportExport', require, { Blob, document, URL })
+}

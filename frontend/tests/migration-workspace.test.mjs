@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -31,6 +31,7 @@ function panel(name, props, exports, { api = {}, emit = () => {}, copied = [], l
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
+      if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/utils/clipboard') return { copyText: async text => copied.push(text) }
       if (id === '@arco-design/web-vue') return { Message: { success() {}, error() {} } }
       throw new Error(`Unexpected import ${id}`)
@@ -423,7 +424,7 @@ test('PG to MySQL report hides the preflight panel while showing preparation fai
     assert.equal(p.originalFailuresVisible.value, true)
     assert.equal(p.visibleOriginalFailures.value[0].category, '迁移准备问题')
     assert.equal(p.visibleOriginalFailures.value[0].item.error, reason)
-    await p.exportReport()
+    await p.exportReport('txt')
     assert.equal(downloads.length, 1)
     assert.ok((await downloads[0].text()).includes(JSON.stringify(plan, null, 2)))
   } finally { scope.stop() }

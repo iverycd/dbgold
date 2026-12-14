@@ -2,7 +2,7 @@ import { partitionPreflightResponse } from './helpers/partition-preflight.mjs'
 import { connectionDatabaseUtils, connectionDatabaseEditors } from './helpers/connection-database.mjs'
 import assert from 'node:assert/strict'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationReportUtils } from './helpers/migration-report.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -86,24 +86,29 @@ test('Oracle is selectable in all three forms and submits fixed target defaults'
 test('report export includes Oracle warnings and still accepts historical reports', async () => {
   const blobs = []
   const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationReportPanel.vue', import.meta.url), 'utf8'))
+  const globals = {
+    Blob,
+    URL: { createObjectURL: blob => { blobs.push(blob); return 'blob:test' }, revokeObjectURL() {} },
+    document: { createElement: () => ({ click() {} }) },
+  }
   const panel = execute(`${descriptor.scriptSetup.content}\nexport { report, exportReport };`, name => {
     if (name === '@/utils/autoRepairs') return autoRepairUtils
     if (name === '@/utils/migrationReport') return migrationReportUtils
+    if (name === '@/utils/migrationReportExport') return loadMigrationReportExport(globals)
     if (name === 'vue') return { ...Vue, onMounted() {}, onUnmounted() {} }
     return {}
   }, {
     defineProps: () => ({ jobID: 'oracle-report' }),
     defineEmits: () => () => {},
     defineExpose() {},
-    URL: { createObjectURL: blob => { blobs.push(blob); return 'blob:test' }, revokeObjectURL() {} },
-    document: { createElement: () => ({ click() {} }) },
+    ...globals,
   })
   const report = { rowCounts: [] }
   for (const key of ['tables', 'data', 'primaryKeys', 'views', 'indexes', 'constraints', 'sequences', 'comments', 'triggers']) report[key] = { total: 0, success: 0, failed: 0, items: [] }
   panel.report.value = report
-  panel.exportReport()
+  await panel.exportReport('txt')
   assert.equal((await blobs[0].text()).includes('迁移告警'), false)
   panel.report.value = { ...report, warnings: [{ table: 'ORDERS', column: 'LABEL', reason: '空字符串转 NULL', count: 3 }] }
-  panel.exportReport()
+  await panel.exportReport('txt')
   assert.match(await blobs[1].text(), /ORDERS.LABEL: 空字符串转 NULL（3）/)
 })

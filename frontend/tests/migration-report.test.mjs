@@ -8,7 +8,7 @@ import { createSSRApp, h } from 'vue'
 import { parse } from '@vue/compiler-sfc'
 import { renderToString } from '@vue/server-renderer'
 import { createCompatibilityPanel } from './helpers/compatibility-functions.mjs'
-import { migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 
 const { failureStage, describeFailure, categoryPresentation, compatibilityReportGroups, reportCategories, formatReportCategories, sourceIndexDefinition, migrationReportPreflightPanel, migrationPGPreflight, pgMySQLPreparationFailures } = migrationReportUtils
@@ -258,6 +258,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
           if (id === 'vue-router') return { useRoute: () => ({ params: { jobId: 'known-sequences' } }), useRouter: () => ({}) }
           if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
           if (id === '@/utils/migrationReport') return migrationReportUtils
+          if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
           if (id === '@/utils/autoRepairs') return autoRepairUtils
           if (id === '@/api/migration' || id === '@/utils/clipboard') return {}
           if (id === '@arco-design/web-vue') return { Message: { error: message => assert.fail(message), success() {} } }
@@ -275,7 +276,7 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       assert.equal(row.success, 30)
       assert.equal(row.failedLabel, '4')
       assert.equal(row.statusLabel, '部分失败')
-      await panel.exportReport()
+      await panel.exportReport('txt')
       assert.equal(downloads.length, 1)
       const text = await downloads[0].text()
       assert.match(text, /序列\s+总计 34\s+成功 30\s+失败 4\s+状态：部分失败/)
