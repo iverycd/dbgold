@@ -188,6 +188,141 @@ function browser(t, overrides = {}, cap = { catalog_mode: 'list', namespace_mode
   return { b, api, draft, m }
 }
 
+function fireSearchTimer() {
+  Array.from(timers.values()).at(-1).fn()
+  return tick()
+}
+
+test('object groups follow browser order, start closed and expand independently unless empty', async t => {
+  const order = ['table', 'view', 'materialized_view', 'sequence', 'trigger', 'function', 'procedure', 'index', 'constraint']
+  const { b } = browser(t, { listQueryObjects: async () => data([{ type: 'table', name: 't' }, { type: 'view', name: 'v' }]) },
+    { catalog_mode: 'list', namespace_mode: 'schema', object_types: [...order].reverse() })
+  await b.refresh()
+  assert.deepEqual(Array.from(b.groups.value, g => g.type), order)
+  assert.ok(b.groups.value.every(g => !g.isOpen && !g.items.length))
+  b.toggleGroup('table')
+  b.toggleGroup('view')
+  b.toggleGroup('sequence')
+  assert.deepEqual(Array.from(b.groups.value.slice(0, 4), g => [g.count, g.isOpen, g.items.length]),
+    [[1, true, 1], [1, true, 1], [0, false, 0], [0, false, 0]])
+  b.toggleGroup('table')
+  assert.equal(b.groups.value[1].items[0].name, 'v')
+})
+
+test('large groups reveal 100 objects at a time without refetching, losing column cache or limiting completions', async t => {
+  const tables = Array.from({ length: 3341 }, (_, i) => ({ type: 'table', name: 't' + i }))
+  let reads = 0, columnReads = 0
+  const { b, m } = browser(t, {
+    listQueryObjects: async () => { reads++; return data(tables) },
+    listQueryColumns: async () => { columnReads++; return data([{ name: 'id' }]) },
+  })
+  await b.refresh()
+  const group = () => b.groups.value[0]
+  assert.equal(group().count, 3341)
+  assert.equal(group().items.length, 0)
+  b.toggleGroup('table')
+  assert.equal(group().items.length, 100)
+  assert.equal(columnReads, 0)
+  await b.toggle(group().items[0])
+  b.loadMore('table')
+  assert.equal(group().items.length, 200)
+  assert.equal(group().items[100].name, 't100')
+  for (let n = 200; n <= tables.length; n += 100) b.loadMore('table')
+  assert.deepEqual(Array.from(group().items, item => item.name), tables.map(item => item.name))
+  b.toggleGroup('table')
+  assert.equal(group().items.length, 0)
+  assert.equal(b.columns[m.queryObjectKey(tables[0])][0].name, 'id')
+  assert.equal(Object.keys(b.completionSchema.value.app).length, 3341)
+  b.toggleGroup('table')
+  assert.equal(group().items.length, 100)
+  assert.equal(reads, 1)
+  assert.equal(columnReads, 1)
+})
+
+test('only fresh search hits open groups, and clearing the search restores the original groups', async t => {
+  const table = { type: 'table', name: 'orders' }, view = { type: 'view', name: 'summary' }, late = deferred()
+  const { b } = browser(t, { listQueryObjects: async (_, q) => {
+    if (q === 'old') return late.promise
+    if (q === 'customer') return data([{ ...table, matched_columns: ['customer_id'] }])
+    return data(q ? [] : [table, view])
+  } })
+  await b.refresh()
+  b.toggleGroup('view')
+  b.query.value = 'old'
+  assert.ok(!b.groups.value.some(g => g.type === 'table' && g.isOpen))
+  await fireSearchTimer()
+  b.query.value = 'customer'
+  await fireSearchTimer()
+  assert.deepEqual(Array.from(b.groups.value, g => [g.type, g.isOpen, g.count]), [['table', true, 1]])
+  assert.equal(b.groups.value[0].items[0].matched_columns[0], 'customer_id')
+  b.toggleGroup('table')
+  assert.equal(b.groups.value[0].isOpen, false)
+  b.query.value = 'absent'
+  await fireSearchTimer()
+  assert.equal(b.groups.value.length, 0)
+  b.query.value = ''
+  await fireSearchTimer()
+  late.resolve(data([table]))
+  await tick()
+  assert.deepEqual(Array.from(b.groups.value, g => [g.type, g.isOpen]), [['table', false], ['view', true], ['trigger', false]])
+})
+
+test('search typed while loading a schema survives initialization and refresh without filtering SQL completions', async t => {
+  const schemas = deferred()
+  const table = { type: 'table', name: 'orders' }, view = { type: 'view', name: 'summary' }
+  const { b } = browser(t, {
+    listQueryNamespaces: () => schemas.promise,
+    listQueryObjects: async (_, q) => data(q ? [table] : [table, view]),
+  })
+  const first = b.refresh()
+  await tick()
+  b.query.value = 'orders'
+  schemas.resolve(data(['app']))
+  await first
+  assert.equal(b.query.value, 'orders')
+  assert.deepEqual(Array.from(b.groups.value, g => [g.type, g.isOpen]), [['table', true]])
+  await b.refresh()
+  assert.deepEqual(Object.keys(b.completionSchema.value.app), ['orders', 'summary'])
+  assert.equal(b.groups.value.length, 1)
+})
+
+test('an initial catalog arriving after search populates completions without replacing the matches', async t => {
+  const catalog = deferred(), table = { type: 'table', name: 'orders' }
+  const { b } = browser(t, { listQueryObjects: (_, q) => q ? Promise.resolve(data([table])) : catalog.promise })
+  const pending = b.refresh()
+  await tick()
+  b.query.value = 'orders'
+  await fireSearchTimer()
+  catalog.resolve(data([table, { type: 'view', name: 'summary' }]))
+  await pending
+  assert.deepEqual(Array.from(b.groups.value, g => g.type), ['table'])
+  assert.deepEqual(Object.keys(b.completionSchema.value.app), ['orders', 'summary'])
+})
+
+test('refresh keeps only valid open groups in the same context and failed requests do not invent empty groups', async t => {
+  const table = { type: 'table', name: 'orders' }, view = { type: 'view', name: 'summary' }
+  const { b, api, draft } = browser(t, { listQueryObjects: async () => data([table, view]) })
+  await b.refresh()
+  b.toggleGroup('table')
+  b.toggleGroup('view')
+  api.listQueryObjects = async () => data([table])
+  await b.refresh()
+  assert.deepEqual(Array.from(b.groups.value, g => g.isOpen), [true, false, false])
+  for (const change of [{ namespace: 'archive' }, { catalog: 'history' }, { connectionId: 2 }, { id: 'other' }]) {
+    Object.assign(draft.value, change)
+    await b.refresh(true)
+    assert.equal(b.groups.value[0].isOpen, false)
+    b.toggleGroup('table')
+  }
+  api.listQueryObjects = () => reject(500, 'catalog unavailable')
+  await b.refresh(true)
+  assert.equal(b.error.value, 'catalog unavailable')
+  assert.equal(b.groups.value.length, 0)
+  api.listQueryObjects = async () => data([])
+  await b.refresh(true)
+  assert.deepEqual(Array.from(b.groups.value, g => [g.type, g.count]), [['table', 0], ['view', 0], ['trigger', 0]])
+})
+
 test('stale catalog and object requests after fast connection/schema switching cannot populate the current scope', async t => {
   const oldCatalog = deferred(), oldObjects = deferred()
   const { b, draft } = browser(t, { listQueryCatalogs: id => id === 1 ? oldCatalog.promise : Promise.resolve(data(['db'])),
@@ -214,9 +349,7 @@ test('object and field search goes to the selected schema; unexpanded matched fi
   }, getQueryDefinition: async (context, obj) => { defs.push([context.namespace, obj]); return data({ definition: 'definition', format: 'source' }) } })
   await b.refresh()
   b.query.value = 'customer'
-  const lastTimer = Array.from(timers.values()).at(-1)
-  await lastTimer.fn()
-  await tick()
+  await fireSearchTimer()
   assert.deepEqual(calls, [['app', ''], ['app', 'customer']])
   assert.equal(b.completionSchema.value.app.orders[0], 'customer_id')
   const routine = { name: 'calc', type: 'function', signature: '(int)' }

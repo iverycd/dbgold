@@ -16,9 +16,11 @@ export interface QueryDraft {
 }
 
 export const objectLabels: Record<string, string> = {
-  table: '数据表', view: '视图', materialized_view: '物化视图', function: '函数', procedure: '存储过程',
-  trigger: '触发器', sequence: '序列', index: '索引', constraint: '约束',
+  table: '数据表', view: '视图', materialized_view: '物化视图', sequence: '序列', trigger: '触发器',
+  function: '函数', procedure: '存储过程', index: '索引', constraint: '约束',
 }
+const groupOrder = Object.keys(objectLabels)
+const groupBatchSize = 100
 
 export function queryObjectKey(object: QueryObject) {
   return JSON.stringify([object.type, object.name, object.parent, object.signature])
@@ -40,19 +42,32 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
   capability: ComputedRef<QueryCapability | undefined>, pinned: () => boolean) {
   const catalogs = ref<string[]>([]), namespaces = ref<string[]>([])
   const objects = ref<QueryObject[]>([]), completionObjects = ref<QueryObject[]>([])
+  // Only open groups have a limit. Searches must not overwrite the user's browsing state.
+  const browseLimits = reactive(new Map<string, number>()), searchLimits = reactive(new Map<string, number>())
+  const loadedQuery = ref<string>()
+  const limits = computed(() => loadedQuery.value ? searchLimits : browseLimits)
   const columns = reactive<Record<string, QueryColumn[]>>({})
   const expanded = reactive(new Set<string>()), loadingColumns = reactive(new Set<string>())
   const query = ref(''), state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle'), loadingObjects = ref(false), error = ref('')
-  let generation = 0, searchGeneration = 0
+  let generation = 0, searchGeneration = 0, catalogGeneration = 0
   let timer: ReturnType<typeof setTimeout> | undefined, completionTimer: ReturnType<typeof setTimeout> | undefined
   let completionVersion = 0
+
+  watch([() => draft.value.id, () => draft.value.connectionId, () => draft.value.catalog, () => draft.value.namespace], () => {
+    browseLimits.clear()
+    // Resolving the default catalog or schema must not erase text typed while it loads.
+    if (state.value !== 'loading') query.value = ''
+  }, { flush: 'sync' })
 
   function invalidate() {
     ++generation
     ++searchGeneration
+    catalogGeneration = 0
     clearTimeout(timer)
     clearTimeout(completionTimer)
     ++completionVersion
+    loadedQuery.value = undefined
+    searchLimits.clear()
     objects.value = []
     completionObjects.value = []
     error.value = ''
@@ -95,7 +110,7 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
         }
       }
       state.value = 'ready'
-      await search()
+      await search(true)
     } catch (cause) {
       if (generation !== version) return
       state.value = 'error'
@@ -103,18 +118,37 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
     }
   }
 
-  async function search() {
+  async function search(refreshing = false) {
     clearTimeout(timer)
     const version = ++searchGeneration
     if (state.value !== 'ready' || !draft.value.namespace) return
     const q = query.value.trim()
     loadingObjects.value = true
+    loadedQuery.value = undefined
     error.value = ''
     try {
-      const { data } = await listQueryObjects(draftContext(draft.value), q)
+      const context = draftContext(draft.value)
+      // A newer filtered search can supersede the list without superseding SQL completion.
+      if (refreshing || !q) catalogGeneration = version
+      const [result, catalog] = await Promise.all([
+        listQueryObjects(context, q),
+        refreshing && q ? listQueryObjects(context, '') : undefined,
+      ])
+      if (version === catalogGeneration) completionObjects.value = (catalog ?? result).data ?? []
       if (version !== searchGeneration) return
-      objects.value = data ?? []
-      if (!q) completionObjects.value = objects.value
+      objects.value = result.data ?? []
+      loadedQuery.value = q
+      if (q) {
+        searchLimits.clear()
+        for (const [type, items] of groupedObjects.value) {
+          if (items.length) searchLimits.set(type, groupBatchSize)
+        }
+      } else {
+        for (const type of browseLimits.keys()) {
+          if (!groupedObjects.value.get(type)?.length) browseLimits.delete(type)
+          else browseLimits.set(type, groupBatchSize)
+        }
+      }
     } catch (cause) {
       if (version !== searchGeneration) return
       objects.value = []
@@ -184,12 +218,39 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
     }
   }
 
-  const groups = computed(() => (capability.value?.object_types ?? [])
-    .map(type => ({ type, label: objectLabels[type] ?? type, items: objects.value.filter(o => o.type === type) }))
-    .filter(group => group.items.length))
+  const groupedObjects = computed(() => {
+    const supported = new Set(capability.value?.object_types)
+    const grouped = new Map<string, QueryObject[]>()
+    for (const type of groupOrder) {
+      if (supported.delete(type)) grouped.set(type, [])
+    }
+    for (const type of supported) grouped.set(type, [])
+    for (const object of objects.value) grouped.get(object.type)?.push(object)
+    return grouped
+  })
+  const groups = computed(() => {
+    // Use the query that produced these objects, not the text still being debounced.
+    if (loadedQuery.value === undefined) return []
+    return Array.from(groupedObjects.value, ([type, items]) => {
+      const limit = limits.value.get(type) ?? 0
+      return { type, label: objectLabels[type] ?? type, count: items.length, isOpen: limit > 0, items: items.slice(0, limit) }
+    }).filter(group => !loadedQuery.value || group.count)
+  })
+
+  function toggleGroup(type: string) {
+    if (!groupedObjects.value.get(type)?.length) return
+    if (!limits.value.delete(type)) limits.value.set(type, groupBatchSize)
+  }
+
+  function loadMore(type: string) {
+    const limit = limits.value.get(type)
+    if (limit && limit < (groupedObjects.value.get(type)?.length ?? 0)) limits.value.set(type, limit + groupBatchSize)
+  }
+
   const completionSchema = computed(() => {
     const schema: Record<string, string[]> = Object.create(null)
-    for (const object of [...completionObjects.value, ...objects.value]) {
+    const candidates = objects.value === completionObjects.value ? objects.value : [...completionObjects.value, ...objects.value]
+    for (const object of candidates) {
       // CodeMirror accepts an escaped dot in an identifier, an unescaped dot denotes a nested namespace.
       const key = object.name.replace(/\./g, '\\.')
       if (hasColumns(object)) schema[key] = columns[queryObjectKey(object)]?.map(col => col.name) ?? object.matched_columns ?? []
@@ -198,5 +259,5 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
     return draft.value.namespace ? { [draft.value.namespace.replace(/\./g, '\\.')]: schema } : schema
   })
   return { catalogs, namespaces, objects, columns, expanded, loadingColumns, query, state, loadingObjects, error,
-    groups, completionSchema, refresh, toggle, definition, invalidate }
+    groups, toggleGroup, loadMore, completionSchema, refresh, toggle, definition, invalidate }
 }

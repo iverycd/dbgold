@@ -32,32 +32,42 @@
         </a-input>
         <small v-if="capability?.namespace_mode === 'qualify'">SQL Server 的 Schema 仅用于浏览和补全，请使用限定名执行 SQL。</small>
       </div>
-      <div class="object-tree">
+      <div ref="objectTree" class="object-tree">
         <a-alert v-if="startupError || metadataError" type="error">{{ startupError || metadataError }}</a-alert>
         <a-spin v-if="booting || metadataState === 'loading' || loadingObjects" />
         <a-empty v-else-if="!activeConnection" description="请选择可用于查询的连接" />
         <a-empty v-else-if="!objectGroups.length && !metadataError" description="没有匹配的数据库对象" />
         <div v-for="group in objectGroups" :key="group.type" class="object-group">
-          <div class="group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
-          <div v-for="obj in group.items" :key="queryObjectKey(obj)" class="object-entry">
-            <div class="object-line">
-              <button class="object-row" :title="objectLabel(obj)" @click="hasColumns(obj) && toggleObject(obj)"
-                @dblclick="insertObject(obj)">
-                <icon-down v-if="hasColumns(obj) && expanded.has(queryObjectKey(obj))" /><icon-right v-else-if="hasColumns(obj)" /><icon-code v-else />
-                <span>{{ objectLabel(obj) }}</span>
-              </button>
-              <button class="object-definition" :aria-label="'查看 ' + obj.name + ' 的定义'" title="查看定义" @click="showDefinition(obj)"><icon-code /></button>
-              <button class="object-definition" :aria-label="'插入 ' + obj.name" title="插入限定名" @click="insertObject(obj)"><icon-plus /></button>
+          <button type="button" class="group-title" :disabled="!group.count" :aria-expanded="group.isOpen" @click="toggleGroup(group.type, $event)">
+            <icon-right class="group-arrow" aria-hidden="true" />
+            <component :is="groupIcons[group.type] ?? 'icon-folder'" class="group-icon" aria-hidden="true" />
+            <span>{{ group.label }}</span>
+            <span class="group-count">{{ group.count }}</span>
+          </button>
+          <div v-if="group.isOpen" class="group-items">
+            <div v-for="obj in group.items" :key="queryObjectKey(obj)" class="object-entry">
+              <div class="object-line">
+                <button class="object-row" :title="objectLabel(obj)" @click="hasColumns(obj) && toggleObject(obj)"
+                  :aria-expanded="hasColumns(obj) ? expanded.has(queryObjectKey(obj)) : undefined" @dblclick="insertObject(obj)">
+                  <icon-down v-if="hasColumns(obj) && expanded.has(queryObjectKey(obj))" /><icon-right v-else-if="hasColumns(obj)" />
+                  <span>{{ objectLabel(obj) }}</span>
+                </button>
+                <button class="object-definition" :aria-label="'查看 ' + objectLabel(obj) + ' 的定义'" title="查看定义" @click="showDefinition(obj)"><icon-code /></button>
+                <button class="object-definition" :aria-label="'插入 ' + objectLabel(obj)" title="插入限定名" @click="insertObject(obj)"><icon-plus /></button>
+              </div>
+              <small v-if="obj.matched_columns?.length" class="matches">{{ obj.matched_columns.join(' · ') }}</small>
+              <div v-if="expanded.has(queryObjectKey(obj))" class="column-list">
+                <a-spin v-if="loadingColumns.has(queryObjectKey(obj))" :size="14" />
+                <button v-for="column in columns[queryObjectKey(obj)]" :key="column.name" class="column-row"
+                  :title="'插入字段 ' + column.name" @dblclick="insertName(column.name)" @keydown.enter.prevent="insertName(column.name)">
+                  <span class="column-name">{{ column.name }}</span>
+                  <span v-if="column.primary_key" class="pk-icon" title="主键">PK</span>
+                  <span class="column-type" :title="column.data_type">{{ column.data_type }}</span>
+                </button>
+              </div>
             </div>
-            <small v-if="obj.matched_columns?.length" class="matches">{{ obj.matched_columns.join(' · ') }}</small>
-            <div v-if="expanded.has(queryObjectKey(obj))" class="column-list">
-              <a-spin v-if="loadingColumns.has(queryObjectKey(obj))" :size="14" />
-              <button v-for="column in columns[queryObjectKey(obj)]" :key="column.name" class="column-row"
-                :title="'插入字段 ' + column.name" @dblclick="insertName(column.name)" @keydown.enter.prevent="insertName(column.name)">
-                <icon-key v-if="column.primary_key" class="pk-icon" />
-                <span class="column-name">{{ column.name }}</span><span class="column-type">{{ column.data_type }}</span>
-              </button>
-            </div>
+            <button v-if="group.items.length < group.count" ref="groupEnds" class="group-more" :data-type="group.type"
+              type="button" @click="loadMore(group.type)">加载更多{{ group.label }}（{{ group.items.length }} / {{ group.count }}）</button>
           </div>
         </div>
       </div>
@@ -174,7 +184,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, watchPostEffect } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import SqlEditor from '@/components/SqlEditor.vue'
@@ -213,8 +223,33 @@ const contextLabel = computed(() => [activeConnection.value?.name || '未选择�
   tab.value.namespace === tab.value.catalog ? '' : tab.value.namespace].filter(Boolean).join(' / '))
 const isProd = computed(() => /生产|prod/i.test(activeConnection.value?.env ?? ''))
 const { catalogs, namespaces, columns, expanded, loadingColumns, query: searchText, state: metadataState, loadingObjects,
-  error: metadataError, groups: objectGroups, completionSchema, refresh, toggle: toggleObject, definition, invalidate } =
+  error: metadataError, groups: objectGroups, toggleGroup: toggleGroupState, loadMore, completionSchema, refresh, toggle: toggleObject, definition, invalidate } =
   useQueryBrowser(tab, activeConnection, capability, () => Boolean(run.value.session))
+const groupIcons: Record<string, string> = {
+  table: 'icon-storage', view: 'icon-eye', materialized_view: 'icon-layers', sequence: 'icon-ordered-list',
+  trigger: 'icon-thunderbolt', function: 'icon-code', procedure: 'icon-code-square', index: 'icon-search', constraint: 'icon-safe',
+}
+const objectTree = ref<HTMLElement>()
+const groupEnds = ref<HTMLButtonElement[]>([])
+async function toggleGroup(type: string, event: MouseEvent) {
+  const heading = event.currentTarget as HTMLElement
+  toggleGroupState(type)
+  // A collapsed sticky heading can otherwise jump far above the next open group.
+  await nextTick()
+  heading.scrollIntoView({ block: 'nearest' })
+}
+
+watchPostEffect(onCleanup => {
+  if (!objectTree.value || !groupEnds.value.length || typeof IntersectionObserver === 'undefined') return
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const type = entry.target.getAttribute('data-type')
+      if (type && entry.isIntersecting && entry.target.isConnected) loadMore(type)
+    }
+  }, { root: objectTree.value, rootMargin: '0px 0px 200px' })
+  for (const button of groupEnds.value) observer.observe(button)
+  onCleanup(() => observer.disconnect())
+})
 const canExecute = computed(() => capability.value && metadataState.value === 'ready' && !isRunning(run.value)
   && !run.value.closing && !run.value.confirmation && !run.value.uncertainInput && !!tab.value.sql.trim())
 const resultChoices = computed(() => resultsFor(run.value))
@@ -418,20 +453,7 @@ onBeforeUnmount(() => {
 })
 </script>
 
-<style scoped src="@/styles/query-workspace.css">
-.tab-label, .plain, .object-definition { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
-.tab-label { display: inline-flex; align-items: center; gap: 6px; font: inherit; }
-.object-line, .catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
-.object-row { flex: 1; min-width: 0; }
-.object-definition { flex: none; padding: 4px; color: var(--fg-muted); }
-.matches { display: block; padding-left: 16px; color: var(--fg-muted); }
-.steps { flex: 0 1 auto; max-height: 32%; min-height: 32px; overflow: auto; padding: 4px 10px; border-bottom: 1px solid var(--border); }
-.step { display: flex; flex-wrap: wrap; gap: 10px; padding: 3px 0; color: var(--fg-secondary); font-size: 12px; }
-.step-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #b91c1c; width: 100%; }
-.result-choice { flex-shrink: 0; justify-content: space-between; padding: 4px 10px; color: var(--fg-muted); font-size: 12px; }
-.result-choice .arco-select { width: min(100%, 230px); }
-.connection-controls small { color: var(--fg-muted); }
-</style>
+<style scoped src="@/styles/query-workspace.css"></style>
 <style scoped>
 .object-panel,
 .editor-card,
@@ -447,22 +469,66 @@ onBeforeUnmount(() => {
 .panel-title { font-size: 14px; font-weight: 600; }
 .panel-subtitle { margin-top: 3px; color: var(--fg-muted); font-size: 11px; }
 .connection-controls { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); background: var(--bg-surface2); }
-.object-tree { flex: 1; overflow: auto; padding: 8px; }
+.object-tree { flex: 1; overflow: auto; padding: 0 8px 8px; scroll-padding-top: 40px; }
 .object-tree > .arco-spin, .object-tree > .arco-empty { display: flex; justify-content: center; margin-top: 48px; }
-.object-group { margin-bottom: 10px; }
-.group-title { display: flex; align-items: center; gap: 6px; padding: 7px 8px; color: var(--fg-secondary); font-size: 12px; font-weight: 600; }
-.group-title span:last-child { margin-left: auto; color: var(--fg-muted); font-weight: 400; }
-.object-entry { margin: 1px 0; }
-.object-row, .column-row { width: 100%; border: 0; background: transparent; color: var(--fg-secondary); cursor: pointer; text-align: left; }
-.object-row { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; }
-.object-row:hover, .column-row:hover { background: var(--accent-indigo-dim); color: var(--accent-indigo); }
-.object-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.column-list { margin-left: 18px; border-left: 1px solid var(--border); }
-.column-row { display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 12px; font-size: 11px; }
-.column-name { overflow: hidden; text-overflow: ellipsis; }
-.column-type { margin-left: auto; color: var(--fg-muted); font-family: var(--font-mono); font-size: 10px; }
-.column-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--border-strong); }
-.pk-icon { color: #F59E0B; }
+.object-tree button { border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-secondary); cursor: pointer; }
+.object-tree button:focus-visible { outline: 2px solid var(--accent-indigo); outline-offset: -2px; }
+.object-group { padding-top: 3px; }
+.object-group:first-child { padding-top: 8px; }
+.object-group .group-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 0 8px 0 6px;
+  background: var(--bg-surface);
+  font-size: 13px;
+  font-weight: 500;
+}
+.group-title[aria-expanded="false"]:hover:not(:disabled) { background: var(--bg-surface2); color: var(--accent-indigo); }
+.group-arrow { font-size: 12px; color: var(--fg-muted); transition: transform 150ms ease; }
+.group-icon { font-size: 16px; color: var(--fg-muted); }
+.group-count {
+  margin-left: auto;
+  min-width: 24px;
+  padding: 0 7px;
+  border-radius: 10px;
+  background: var(--bg-muted);
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.group-title[aria-expanded="true"] {
+  background: linear-gradient(var(--accent-indigo-dim), var(--accent-indigo-dim)), var(--bg-surface);
+  color: var(--accent-indigo);
+  font-weight: 600;
+}
+.group-title[aria-expanded="true"] .group-arrow { transform: rotate(90deg); }
+.group-title[aria-expanded="true"] .group-count { color: inherit; background: var(--bg-surface); }
+.group-title:is(:hover, [aria-expanded="true"]) :is(.group-arrow, .group-icon) { color: inherit; }
+.group-title:disabled { color: var(--fg-muted); cursor: default; opacity: 0.7; }
+.group-title:disabled .group-arrow { visibility: hidden; }
+.group-items, .column-list { margin: 3px 0 3px 12px; padding-left: 5px; border-left: 1px solid var(--border); }
+.object-line, .object-row, .column-row { display: flex; align-items: center; border-radius: var(--radius-sm); }
+.object-line:hover, .object-line:focus-within, .column-row:hover { background: var(--bg-surface2); }
+.object-row, .column-row { gap: 5px; padding: 0 6px; text-align: left; }
+.object-row { flex: 1; min-width: 0; height: 30px; font-size: 12px; }
+.object-row :deep(svg) { flex: none; color: var(--fg-muted); }
+.object-row span, .column-name, .column-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.object-tree .object-definition { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; color: var(--fg-muted); opacity: 0.68; }
+.object-line:is(:hover, :focus-within) .object-definition { opacity: 1; }
+.object-definition:is(:hover, :focus-visible), .group-more:hover { background: var(--accent-indigo-dim); }
+.object-tree button:is(.object-row, .object-definition, .column-row):is(:hover, :focus-visible) { color: var(--accent-indigo); }
+.matches { display: block; padding: 0 6px 5px 23px; color: var(--fg-muted); font-size: 11px; overflow-wrap: anywhere; }
+.column-row { width: 100%; min-height: 26px; font-size: 11px; }
+.column-type { margin-left: auto; max-width: 50%; color: var(--fg-muted); font: 10px var(--font-mono); }
+.pk-icon { flex: none; padding: 1px 3px; border-radius: 3px; background: #fef3c7; color: #92400e; font-size: 9px; font-weight: 600; }
+.object-tree .group-more { width: 100%; padding: 6px 0; color: var(--accent-indigo); font-size: 12px; }
 .editor-card, .result-card { display: flex; flex-direction: column; min-height: 0; }
 .tab-strip { flex: 0 0 38px; display: flex; align-items: flex-end; padding: 0 8px; border-bottom: 1px solid var(--border); background: var(--bg-surface2); overflow-x: auto; }
 .query-tab, .add-tab { height: 32px; border: 0; background: transparent; color: var(--fg-muted); cursor: pointer; }
@@ -533,12 +599,9 @@ onBeforeUnmount(() => {
   .query-toolbar { flex-wrap: wrap; }
 }
 
-.tab-label, .plain, .object-definition { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
+.tab-label, .plain { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
 .tab-label { display: inline-flex; align-items: center; gap: 6px; font: inherit; }
-.object-line, .catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
-.object-row { flex: 1; min-width: 0; }
-.object-definition { flex: none; padding: 4px; color: var(--fg-muted); }
-.matches { display: block; padding-left: 16px; color: var(--fg-muted); }
+.catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
 .steps { flex: 0 1 auto; max-height: 32%; min-height: 32px; overflow: auto; padding: 4px 10px; border-bottom: 1px solid var(--border); }
 .step { display: flex; flex-wrap: wrap; gap: 10px; padding: 3px 0; color: var(--fg-secondary); font-size: 12px; }
 .step-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #b91c1c; width: 100%; }
