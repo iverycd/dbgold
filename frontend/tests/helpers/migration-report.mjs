@@ -21,12 +21,25 @@ export const migrationReportUtils = loadUtility('migrationReport', id => {
   if (id === './migrationDataIssues') return migrationDataIssueUtils
   throw new Error(`Unexpected report import ${id}`)
 })
+export const migrationReportPlanUtils = loadUtility('migrationReportPlanDetails', id => {
+  if (id === './migrationReport') return migrationReportUtils
+  if (id === './migrationDataIssues') return migrationDataIssueUtils
+  throw new Error(`Unexpected plan import ${id}`)
+})
+
+export function loadRepairUtils() {
+  return loadUtility('migrationRepair', id => {
+    if (id === './migrationDataIssues') return migrationDataIssueUtils
+    throw new Error(`Unexpected repair import ${id}`)
+  })
+}
 
 export function loadMigrationReportExport({ Blob, document, URL }, overrides = {}) {
   function require(id) {
     if (id === './autoRepairs') return { ...autoRepairUtils, ...overrides.autoRepairUtils }
     if (id === './migrationReport') return { ...migrationReportUtils, ...overrides.reportUtils }
     if (id === './migrationDataIssues') return migrationDataIssueUtils
+    if (id === './migrationReportPlanDetails') return migrationReportPlanUtils
     if (id === './migrationReportHtml') return loadUtility('migrationReportHtml', require)
     throw new Error(`Unexpected report export import ${id}`)
   }

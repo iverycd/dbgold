@@ -226,6 +226,58 @@ export function firstRecoveryIssue(form: RecoveryForm, preview?: RecoveryPreview
   if (!form.targetQuiesced) return { field: 'targetQuiesced', message: '请确认目标表已停止写入' }
   if (!form.reviewed) return { field: 'reviewed', message: '请确认已核对列映射和关联对象 DDL' }
 }
+
+function repairHistoryStatus(row: RepairDisplayRow, object = row.object) {
+  return repairDisplayStatuses(row)
+    .filter(status => object.kind !== 'data' || status.label === '数据')
+    .map(({ label, text }) => `${label ? `${label}：` : ''}${text}`).join('；')
+}
+
+function appendRepairRecordDetails(lines: string[], row: RepairDisplayRow, object: RepairObject) {
+  if (row.object.id === object.id) {
+    for (const detail of reportDataDetails(row)) {
+      if (detail.text && detail.text !== detail.driver?.message) lines.push(`原始数据核对：${detail.text}`)
+      if (!row.members.some(member => member.object.original_driver_error?.message &&
+        sameMigrationError(detail.text, detail.driver, member.object.original_error ?? member.object.error, member.object.original_driver_error))) {
+        appendRepairDriverError(lines, detail.driver)
+      }
+    }
+  }
+  const original = object.original_error ?? object.error
+  if (original && original !== object.original_driver_error?.message) lines.push(`原始错误：${original}`)
+  appendRepairDriverError(lines, object.original_driver_error)
+  if (object.original_error !== undefined && object.error && object.original_error !== object.error) lines.push(`当前错误：${object.error}`)
+  if (object.ddl) lines.push(`原始 DDL：\n${object.ddl}`)
+  if (object.source_ddl) lines.push(`源端定义（仅供参考）：\n${object.source_ddl}`)
+  for (const [src, dst] of Object.entries(object.column_mapping || {})) lines.push(`列映射：${src} → ${dst}`)
+  for (const [name, type] of Object.entries(object.applied_target_column_types || {})) lines.push(`已应用目标类型：${name} ${type}`)
+  if (object.table_alter_plan) {
+    lines.push(`列类型调整：${repairStatus(object.table_alter_plan.status)}`)
+    if (object.table_alter_plan.error) lines.push(`错误：${object.table_alter_plan.error}`)
+    for (const unit of object.table_alter_plan.units || []) {
+      lines.push(`调整步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
+      appendRepairError(lines, unit.error, unit.driver_error)
+    }
+  }
+  for (const unit of object.units || []) {
+    lines.push(`草稿步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
+    if (!sameMigrationError(original, object.original_driver_error, unit.error, unit.driver_error)) {
+      appendRepairError(lines, unit.error, unit.driver_error)
+    }
+  }
+}
+
+function appendRepairAttemptDetails(lines: string[], attempt: RepairAttempt) {
+  if (attempt.kind === 'manual_verification') lines.push(`确认人：用户 #${attempt.owner_id}；确认时间：${attempt.finished_at || attempt.created_at}；核验依据：${attempt.verification?.message || ''}`)
+  for (const unit of attempt.units || []) {
+    lines.push(`步骤 ${unit.id}（${repairExecutionStatus(unit.status)}）：\n${unit.sql}`)
+    appendRepairError(lines, unit.error, unit.driver_error)
+  }
+  if (attempt.verification) lines.push(`历史核验（旧版本，${repairVerificationStatus(attempt.verification.status)}）：${attempt.verification.message}`)
+  if (attempt.result) lines.push(`已提交 ${attempt.result.committed_rows} 行；源 ${attempt.result.source_rows} 行 / 目标 ${attempt.result.target_rows} 行`)
+  for (const error of repairAttemptErrors(attempt)) appendRepairError(lines, error.text, error.driver)
+}
+
 export function formatRepairHistory(records: RepairRecord[], attempts: RepairAttempt[], report?: MigrationReport | null): string[] {
   const lines = ['','=== 对象修复记录（原始迁移结果保留） ===']
   if (!records.length) lines.push('无对象修复记录')
@@ -235,54 +287,110 @@ export function formatRepairHistory(records: RepairRecord[], attempts: RepairAtt
   }
   for (const { object, version } of records) {
     const row = rowsByID.get(object.id)!
-    const statuses = repairDisplayStatuses(row).filter(status => object.kind !== 'data' || status.label === '数据').map(({ label, text }) => `${label ? `${label}：` : ''}${text}`).join('；')
-    lines.push(`【${repairKind(object.kind)}】${object.schema ? `${object.schema}.` : ''}${object.target_name}：${statuses}；草稿版本 ${version}`)
-    if (row.object.id === object.id) {
-      for (const detail of reportDataDetails(row)) {
-        if (detail.text && detail.text !== detail.driver?.message) lines.push(`原始数据核对：${detail.text}`)
-        if (!row.members.some(member => member.object.original_driver_error?.message &&
-          sameMigrationError(detail.text, detail.driver, member.object.original_error ?? member.object.error, member.object.original_driver_error))) {
-          appendRepairDriverError(lines, detail.driver)
-        }
-      }
-    }
-    const original = object.original_error ?? object.error
-    if (original && original !== object.original_driver_error?.message) lines.push(`原始错误：${original}`)
-    appendRepairDriverError(lines, object.original_driver_error)
-    if (object.original_error !== undefined && object.error && object.original_error !== object.error) lines.push(`当前错误：${object.error}`)
-    if (object.ddl) lines.push(`原始 DDL：\n${object.ddl}`)
-    if (object.source_ddl) lines.push(`源端定义（仅供参考）：\n${object.source_ddl}`)
-    for (const [src, dst] of Object.entries(object.column_mapping || {})) lines.push(`列映射：${src} → ${dst}`)
-    for (const [name, type] of Object.entries(object.applied_target_column_types || {})) lines.push(`已应用目标类型：${name} ${type}`)
-    if (object.table_alter_plan) {
-      lines.push(`列类型调整：${repairStatus(object.table_alter_plan.status)}`)
-      if (object.table_alter_plan.error) lines.push(`错误：${object.table_alter_plan.error}`)
-      for (const unit of object.table_alter_plan.units || []) {
-        lines.push(`调整步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
-        appendRepairError(lines, unit.error, unit.driver_error)
-      }
-    }
-    for (const unit of object.units || []) {
-      lines.push(`草稿步骤 ${unit.id}（${repairStatus(unit.status)}）：\n${unit.sql}`)
-      if (!sameMigrationError(original, object.original_driver_error, unit.error, unit.driver_error)) {
-        appendRepairError(lines, unit.error, unit.driver_error)
-      }
-    }
+    const statuses = repairHistoryStatus(row, object)
+    lines.push(`【${repairKind(object.kind)}】${qualifiedRepairName(object)}：${statuses}；草稿版本 ${version}`)
+    appendRepairRecordDetails(lines, row, object)
   }
   lines.push('', '=== 执行历史（提交时的 SQL 快照） ===')
   if (!attempts.length) lines.push('尚未执行修复')
   for (const attempt of attempts) {
     lines.push(`${attempt.created_at} ${attempt.id} 对象 ${attempt.object_id} ${repairAttemptKind(attempt.kind)}：${repairAttemptStatus(attempt)}`)
-    if (attempt.kind === 'manual_verification') lines.push(`确认人：用户 #${attempt.owner_id}；确认时间：${attempt.finished_at || attempt.created_at}；核验依据：${attempt.verification?.message || ''}`)
-    for (const unit of attempt.units || []) {
-      lines.push(`步骤 ${unit.id}（${repairExecutionStatus(unit.status)}）：\n${unit.sql}`)
-      appendRepairError(lines, unit.error, unit.driver_error)
-    }
-    if (attempt.verification) lines.push(`历史核验（旧版本，${repairVerificationStatus(attempt.verification.status)}）：${attempt.verification.message}`)
-    if (attempt.result) lines.push(`已提交 ${attempt.result.committed_rows} 行；源 ${attempt.result.source_rows} 行 / 目标 ${attempt.result.target_rows} 行`)
-    for (const error of repairAttemptErrors(attempt)) appendRepairError(lines, error.text, error.driver)
+    appendRepairAttemptDetails(lines, attempt)
   }
   return lines
+}
+
+export interface HtmlRepairHistory {
+  total: number
+  attention: number
+  records: { name: string; kind: string; status: string; attention: boolean; lines: string[] }[]
+  attempts: { name: string; status: string; lines: string[] }[]
+}
+
+// The migration itself seeds version 1 with DDL, column mappings and execution
+// units, even for objects that never needed a repair.
+function hasRepairDetails({ object, version }: RepairRecord, attempted: Set<string>): boolean {
+  if (version > 1 || attempted.has(object.id) || object.status === 'repaired' || object.data_status === 'repaired') return true
+  if (object.original_status && object.original_status !== object.status && !unitCommitted(object.original_status)) return true
+  if (object.original_error || object.original_driver_error?.message || object.error || object.suggested_ddl ||
+      object.diagnostic_only || object.requires_review || object.verification || object.manual_verification) return true
+  if (object.manual_sql || object.manual_trigger || object.native_view_draft || object.table_type_manual_draft ||
+      object.table_type_plan || object.table_alter_plan || Object.keys(object.applied_target_column_types ?? {}).length) return true
+  return !!object.units?.some(unit => unit.error || unit.driver_error?.message || !unitCommitted(unit.status) ||
+    (unit.original_sql && unit.sql !== unit.original_sql))
+}
+
+function appendHtmlRepairDetails(lines: string[], row: RepairDisplayRow, { object, version }: RepairRecord) {
+  const prefix = row.members.length > 1 ? `【${repairKind(object.kind)}】` : ''
+  lines.push(`${prefix}草稿版本 ${version}`)
+  if (object.original_status && object.original_status !== object.status) lines.push(`原始状态：${repairStatus(object.original_status)}`)
+  if (object.dependencies?.length) lines.push(`依赖对象：${object.dependencies.join('、')}`)
+  appendRepairRecordDetails(lines, row, object)
+  if (object.suggested_ddl) lines.push(`建议 DDL：\n${object.suggested_ddl}`)
+  // Older manual trigger drafts and native views may keep SQL outside the normal units.
+  if (object.manual_trigger || object.native_view_draft) {
+    const included = new Set([object.ddl, object.source_ddl, object.suggested_ddl])
+    for (const unit of object.units ?? []) {
+      included.add(unit.sql)
+      included.add(unit.original_sql)
+    }
+    const appendSQL = (label: string, sql?: string) => {
+      if (!sql || included.has(sql)) return
+      lines.push(`${label}：\n${sql}`)
+      included.add(sql)
+    }
+    appendSQL('触发器函数草稿', object.manual_trigger?.function_sql)
+    appendSQL('触发器草稿', object.manual_trigger?.sql)
+    for (const unit of object.native_view_draft?.original?.units ?? []) appendSQL('视图原始 SQL', unit.sql)
+  }
+  for (const unit of object.units ?? []) {
+    if (unit.original_sql && unit.original_sql !== unit.sql && unit.original_sql !== object.ddl) {
+      lines.push(`步骤 ${unit.id} 原始 SQL：\n${unit.original_sql}`)
+    }
+    // The TXT formatter deduplicates identical error text even when only the unit has the raw driver error.
+    if (unit.error && unit.error === (object.original_error ?? object.error) && !object.original_driver_error?.message) {
+      appendRepairDriverError(lines, unit.driver_error)
+    }
+  }
+  for (const [column, type] of Object.entries(object.table_alter_plan?.column_types ?? {})) lines.push(`调整列类型：${column} ${type}`)
+  for (const [column, type] of Object.entries(object.table_type_plan?.column_types ?? {})) lines.push(`草稿列类型：${column} ${type}`)
+  const manual = object.table_type_manual_draft
+  if (manual) {
+    for (const [src, dst] of Object.entries(manual.column_mapping ?? {})) lines.push(`手工草稿列映射：${src} → ${dst}`)
+    for (const unit of manual.units ?? []) {
+      lines.push(`手工草稿步骤 ${unit.id}：\n${unit.sql}`)
+      appendRepairError(lines, unit.error, unit.driver_error)
+    }
+  }
+  if (object.verification?.message) lines.push(`历史核验（旧版本，${repairVerificationStatus(object.verification.status)}）：${object.verification.message}`)
+  if (object.manual_verification?.evidence) lines.push(`历史人工核验（旧版本）：${object.manual_verification.evidence}`)
+}
+
+export function formatHtmlRepairHistory(records: RepairRecord[], attempts: RepairAttempt[], report?: MigrationReport | null): HtmlRepairHistory {
+  const rows = presentRepairRecords(records, attempts, report)
+  const attempted = new Set(attempts.map(attempt => attempt.object_id))
+  const names = new Map<string, string>()
+  const result: HtmlRepairHistory = { total: rows.length, attention: 0, records: [], attempts: [] }
+  for (const row of rows) {
+    const attention = needsRepairDisplayAttention(row)
+    if (!attention && !row.evidence?.issues.length && !row.members.some(member => hasRepairDetails(member, attempted))) continue
+    if (attention) result.attention++
+    const name = qualifiedRepairName(row.object) || row.object.name || row.object.id
+    const lines: string[] = []
+    for (const member of row.members) {
+      if (attempted.has(member.object.id)) names.set(member.object.id, name)
+      appendHtmlRepairDetails(lines, row, member)
+    }
+    result.records.push({ name, kind: repairKind(row.object.kind), status: repairHistoryStatus(row), attention, lines })
+  }
+  for (const attempt of attempts) {
+    const name = [attempt.created_at, names.get(attempt.object_id) || attempt.object_id, repairAttemptKind(attempt.kind)].filter(Boolean).join(' · ')
+    const lines = [`执行 ID：${attempt.id}`, `对象 ID：${attempt.object_id}`]
+    if (attempt.finished_at) lines.push(`结束时间：${attempt.finished_at}`)
+    appendRepairAttemptDetails(lines, attempt)
+    result.attempts.push({ name, status: repairAttemptStatus(attempt), lines })
+  }
+  return result
 }
 
 function appendRepairDriverError(lines: string[], error?: MigrationDriverError) {

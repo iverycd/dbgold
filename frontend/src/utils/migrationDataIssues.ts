@@ -254,8 +254,12 @@ export function summarizeRowCounts(report?: MigrationReport | null, index = inde
   return { checked, mismatched, fewer, more, countErrors, unknown, text: parts.join('，') + '。' }
 }
 
-export function reportDataIssueLines(report?: MigrationReport | null, index = indexMigrationDataIssues(report)): string[] {
-  const lines = new Set<string>()
+export function reportDataIssueDetails(report?: MigrationReport | null, index = indexMigrationDataIssues(report)) {
+  const details = new Map<string, { table: string; label: string; line: string }>()
+  function add(table: string, label: string, detail?: string, driver?: string) {
+    const line = `${table} · ${label}${detail ? ' · ' + detail : ''}${driver ? '\n    数据库驱动异常：\n' + driver : ''}`
+    details.set(line, { table, label, line })
+  }
   const shownInCategories = new Set<TableIssue>()
   if (report?.data?.failed) {
     for (const item of report.data.items || []) {
@@ -272,12 +276,16 @@ export function reportDataIssueLines(report?: MigrationReport | null, index = in
       ? formatRowCountDetail(counts[0]!) : issue.message
     const driver = shownInCategories.has(issue) ? '' : formatDriverError(issue.driver_error)
     const context = detail === issue.driver_error?.message ? '' : detail
-    lines.add(`${issue.table} · ${issueLabels[issue.kind]}${context ? ' · ' + context : ''}${driver ? '\n    数据库驱动异常：\n' + driver : ''}`)
+    add(issue.table, issueLabels[issue.kind], context, driver)
   }
   for (const row of report?.rowCounts || []) {
     if (row.match || index.byName.get(row.table)?.some(issue => issue.kind === 'row_count_mismatch' || issue.kind === 'row_count_error')) continue
     const result = rowCountPresentation(index, row)
-    lines.add(`${row.table} · ${result.label}${result.detail ? ' · ' + result.detail : ''}`)
+    add(row.table, result.label, result.detail)
   }
-  return [...lines]
+  return [...details.values()]
+}
+
+export function reportDataIssueLines(report?: MigrationReport | null, index = indexMigrationDataIssues(report)): string[] {
+  return reportDataIssueDetails(report, index).map(detail => detail.line)
 }

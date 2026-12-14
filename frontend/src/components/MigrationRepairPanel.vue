@@ -420,7 +420,7 @@ import { Message } from '@arco-design/web-vue'
 import { getDataMigrationJob, type DataMigrationJob, type MigrationReport } from '@/api/migration'
 import { listConnections, type Connection } from '@/api/connections'
 import { bindRepairConnections, cancelRepairAttempt, executeRepair, getRepairAttempt, listRepairAttempts, listRepairs, previewRecovery, previewTableTypeRepairPlan, previewTriggerRepairPlan, saveTriggerRepairPlan, refreshSequenceRepairPlan, refreshIndexRepairPlan, saveRepairDraft, startRecovery, type TableTypeColumn, type TableTypeOperation, type TableTypeRepairPlan, type TriggerRepairPlan, type RepairAttempt, type RepairBinding, type RepairConfig, type RepairObject, type RepairRecord, type RepairUnit, type RecoveryPlan } from '@/api/migrationRepair'
-import { attemptRunning, canEditRepairDDL, canExecuteRepairDDL, canRegenerateTriggerPlan, canRetryMySQLPGTrigger, canRetryMySQLDamengTrigger, canRetryManualTrigger, isMySQLPGTrigger, isMySQLDamengTrigger, isGeneratedMySQLTrigger, isManualPGTrigger, cloneRepairUnits, cloneRepairExecutionUnits, formatRepairHistory, firstRecoveryIssue, qualifiedRepairName as qualified, recoveryUnavailableReason, repairAttemptErrors, showRepairUnitError, type RecoveryForm, presentRepairRecords, hasRepairDDL, isTableRepair, mappingError, matchesRepairDisplayFilter, matchingRepairRecords, needsRepairDisplayAttention, repairAttemptKind, repairAttemptStatus, repairCategories, repairCountDifference, repairDisplayErrors, repairDisplayStatuses, repairExecutionStatus, repairKind, repairStatus, repairVerificationStatus, unitCommitted, type RepairCategory, type RepairDisplayRow, type RepairFilter, type RepairFocusTarget, type RepairSummary } from '@/utils/migrationRepair'
+import { attemptRunning, canEditRepairDDL, canExecuteRepairDDL, canRegenerateTriggerPlan, canRetryMySQLPGTrigger, canRetryMySQLDamengTrigger, canRetryManualTrigger, isMySQLPGTrigger, isMySQLDamengTrigger, isGeneratedMySQLTrigger, isManualPGTrigger, cloneRepairUnits, cloneRepairExecutionUnits, formatHtmlRepairHistory, formatRepairHistory, firstRecoveryIssue, qualifiedRepairName as qualified, recoveryUnavailableReason, repairAttemptErrors, showRepairUnitError, type RecoveryForm, presentRepairRecords, hasRepairDDL, isTableRepair, mappingError, matchesRepairDisplayFilter, matchingRepairRecords, needsRepairDisplayAttention, repairAttemptKind, repairAttemptStatus, repairCategories, repairCountDifference, repairDisplayErrors, repairDisplayStatuses, repairExecutionStatus, repairKind, repairStatus, repairVerificationStatus, unitCommitted, type RepairCategory, type RepairDisplayRow, type RepairFilter, type RepairFocusTarget, type RepairSummary } from '@/utils/migrationRepair'
 import TableRecoveryModal from './TableRecoveryModal.vue'
 import MigrationOriginalError from './MigrationOriginalError.vue'
 import { getDbTypeLabel } from '@/utils/dbType'
@@ -1463,13 +1463,15 @@ async function refreshHistory() {
   finally { if (current(scope, id) && serial === historySerial) loadingHistory.value = false }
 }
 function openHistory(objectID = '') { historyObjectID.value = objectID; historyVisible.value = true; void refreshHistory() }
-async function exportHistory() {
+async function exportRepairData<T>(format: (records: RepairRecord[], attempts: RepairAttempt[], report?: MigrationReport | null) => T) {
   const scope = epoch, id = props.jobID
   const [objects, history] = await Promise.all([listRepairs(id), listRepairAttempts(id)])
   if (!current(scope, id)) throw new Error('任务已切换，请重新导出')
-  return formatRepairHistory(objects.data.objects || [], history.data.items || [], props.report)
+  return format(objects.data.objects || [], history.data.items || [], props.report)
 }
-defineExpose({ exportHistory, focusObject })
+const exportHistory = () => exportRepairData(formatRepairHistory)
+const exportHtmlHistory = () => exportRepairData(formatHtmlRepairHistory)
+defineExpose({ exportHistory, exportHtmlHistory, focusObject })
 watch(summary, value => emit('summary-change', value), { immediate: true })
 watch(errorDetailRecord, value => { if (!value) closeErrorDetails() })
 watch(loading, value => { if (!value) void applyPendingFocus() })

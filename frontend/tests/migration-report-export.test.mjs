@@ -8,7 +8,7 @@ import { parse, compileScript } from '@vue/compiler-sfc'
 import Arco from '@arco-design/web-vue'
 import { renderToString } from '@vue/server-renderer'
 import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
-import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { loadMigrationReportExport, loadRepairUtils, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
 
 const views = ['MigrationReportPanel', 'DataMigrationJobDetailView']
@@ -608,6 +608,10 @@ test('MongoDB preview renders partial eligibility, warnings and blocking errors 
   assert.equal(tables[1].source, '—')
 })
 
+function htmlHistory(lines) {
+  return { total: 0, attention: 0, records: [], attempts: [{ name: '执行记录', status: '执行成功', lines }] }
+}
+
 async function exportedHtml(h) {
   const index = h.downloads.length
   await h.page.exportReport()
@@ -616,7 +620,10 @@ async function exportedHtml(h) {
   assert.equal(h.downloads[index].type, 'text/html;charset=utf-8')
   assert.deepEqual(h.clicks[index], { href: 'blob:report-export', download: 'migration-report-12345678.html' })
   assert.equal(h.revoked[index], 'blob:report-export')
-  return h.downloads[index].text()
+  const html = await h.downloads[index].text()
+  const opened = html.match(/<details\b[^>]*\bopen\b[^>]*>/g)
+  assert.deepEqual(opened, ['<details class="section" id="overview" open>'])
+  return html
 }
 
 for (const view of views) {
@@ -635,7 +642,10 @@ for (const view of views) {
       assert.match(html, /^<!doctype html>/i)
       assert.match(html, /<meta charset="utf-8">/)
       assert.match(html, /<title>DBGold 迁移报告 · 12345678-report-export<\/title>/)
-      assert.match(html, /@media print/)
+      assert.match(html, /position:sticky/)
+      assert.match(html, /@media print[\s\S]*details:not\(\[open\]\)[\s\S]*max-height:none;overflow:visible/)
+      assert.match(html, /<details class="section" id="counts"><summary>/)
+      assert.doesNotMatch(html, /id="(?:warnings|failures|repairs|history)"/)
       assert.match(html, /<table>/)
       assert.doesNotMatch(html, /<script|<link| src=|href="(?!#)/i)
       for (const [, anchor] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${anchor}"`))
@@ -676,12 +686,14 @@ for (const view of views) {
         ] }],
       }] }
       h.page.report.value = report
-      h.page.repairPanel.value = { exportHistory: async () => ['=== 执行历史 ===', '修复 SQL\n  ' + attack] }
+      h.page.repairPanel.value = { exportHtmlHistory: async () => htmlHistory(['修复 SQL\n  ' + attack]) }
       const html = await exportedHtml(h)
       assert.doesNotMatch(html, /<script|<img|<bad>|<值>|<改名>/i)
+      assert.match(html, /id="validation">[\s\S]*?<\/table><\/div><details class="object">[\s\S]*?差异样本/)
+      assert.match(html, /id="history">[\s\S]*?<details class="object">[\s\S]*?修复 SQL/)
       for (const detail of ['部分失败', '订单&lt;&amp;&gt;', '执行失败 &lt;/pre&gt;&lt;script&gt;', '数据库错误 &lt;bad&gt;', 'SQLSTATE：42000',
         'CREATE TABLE orders (\n  label TEXT DEFAULT &#39;A&amp;B&#39;\n);', '原始定义 &quot;orders&quot;', '建议 SQL &lt;改名&gt;', 'ID → ID_2',
-        '半角空格', 'CHECK (price &gt; 0)', 'FROM_1', '准备阶段失败', '部分可执行', '分区 SQL &lt;/pre&gt;', 'dst_p', 'committed_rows', '达梦清单',
+        '半角空格', 'CHECK (price &gt; 0)', 'FROM_1', '准备阶段失败', '部分可执行', '分区 SQL &lt;/pre&gt;', 'dst_p', '已提交 3 行', '达梦清单',
         '1 张行数不一致', '读取超时', '内容不一致', 'sample-hash', '原始&lt;值&gt;', '修复 SQL\n  &lt;/pre&gt;']) assert.ok(html.includes(detail), detail)
       assert.match(html, /<td>未知表<\/td><td>—<\/td><td>—<\/td>/)
     } finally { h.stop() }
@@ -698,11 +710,12 @@ for (const view of views) {
         rowCounts: [{ table: 'Order', src: 4, dst: 3, match: false }],
         data_issues: [{ table: 'Order', kind: 'copy_error', message: '写入失败 <文档>', driver_error: { message: 'E11000 duplicate key' } }],
       }
-      h.page.repairPanel.value = { exportHistory: () => assert.fail('MongoDB must not load SQL repair history') }
+      h.page.repairPanel.value = { exportHtmlHistory: () => assert.fail('MongoDB must not load SQL repair history') }
       const html = await exportedHtml(h)
       for (const detail of ['MongoDB 集合迁移与数量核对', '追加文档', 'Order → 订单', 'Region、Id', '追加前文档', '<td>10</td>',
         '失败批次 2', '不一致', '精度告警', 'E11000 duplicate key', '写入失败 &lt;文档&gt;']) assert.ok(html.includes(detail), detail)
       assert.equal(html.split('写入失败').length, 2)
+      assert.match(html, /id="errors">[\s\S]*?<details class="object">[\s\S]*?E11000/)
       assert.doesNotMatch(html, /DDL|触发器|自动修复|数据内容校验/)
     } finally { h.stop() }
   })
@@ -716,7 +729,7 @@ for (const view of views) {
       assert.match(html, /未启用/)
       assert.doesNotMatch(html, /undefined|null|对象修复与执行历史/)
       let rejectHistory, requests = 0
-      h.page.repairPanel.value = { exportHistory: () => new Promise((_, reject) => { requests++; rejectHistory = reject }) }
+      h.page.repairPanel.value = { exportHtmlHistory: () => new Promise((_, reject) => { requests++; rejectHistory = reject }) }
       const first = h.page.exportReport()
       await h.page.exportReport('txt')
       assert.equal(requests, 1)
@@ -734,12 +747,12 @@ for (const view of views) {
     const h = harness(view)
     try {
       let finish
-      h.page.repairPanel.value = { exportHistory: () => new Promise(resolve => { finish = resolve }) }
+      h.page.repairPanel.value = { exportHtmlHistory: () => new Promise(resolve => { finish = resolve }) }
       const pending = h.page.exportReport()
       if (h.page.job) h.route.params.jobId = 'next-task'
       else h.props.jobID = 'next-task'
       await Vue.nextTick()
-      finish(['previous job'])
+      finish(htmlHistory(['previous job']))
       await pending
       assert.deepEqual([h.downloads, h.clicks, h.messages], [[], [], []])
     } finally { h.stop() }
@@ -768,7 +781,7 @@ test('HTML preserves every line of a large DDL and repair history as text blocks
   const h = harness('MigrationReportPanel')
   try {
     h.page.report.value = failureReport({ ddl: numberedText('DDL_LINE_') })
-    h.page.repairPanel.value = { exportHistory: async () => Array.from({ length: largeLineCount }, (_, i) => 'REPAIR_LINE_' + i) }
+    h.page.repairPanel.value = { exportHtmlHistory: async () => htmlHistory(Array.from({ length: largeLineCount }, (_, i) => 'REPAIR_LINE_' + i)) }
     const html = await exportedHtml(h)
     for (const prefix of ['DDL_LINE_', 'REPAIR_LINE_']) {
       const block = Array.from(html.matchAll(/<pre><code>([\s\S]*?)<\/code><\/pre>/g), m => m[1]).find(text => text.startsWith(prefix))
@@ -789,5 +802,46 @@ test('HTML includes every failed object beyond the argument limit', async () => 
     for (const match of html.matchAll(/FAILED_OBJECT_(\d+)/g)) assert.equal(Number(match[1]), seen++)
     assert.equal(seen, count)
     assert.ok(html.includes('CREATE TABLE t49999 (id INT)'))
+  } finally { h.stop() }
+})
+
+test('HTML stays below 1 MB for 2,525 tables and 18,084 objects without losing any affected object', async () => {
+  const h = harness('MigrationReportPanel')
+  try {
+    const { formatHtmlRepairHistory } = loadRepairUtils()
+    const report = emptyReport()
+    report.tables = { total: 2525, success: 2525, failed: 0, items: [] }
+    report.rowCounts = Array.from({ length: 2525 }, (_, i) => ({ table: 'test_table_' + i, src: i, dst: i, match: true }))
+    const records = Array.from({ length: 18084 }, (_, i) => {
+      const status = i < 3 ? 'failed' : i < 5 ? 'blocked' : 'succeeded'
+      return { version: 1, object: {
+        id: 'idx' + i, kind: 'index', name: 'IDX_' + i, status, original_status: status,
+        ddl: i < 5 ? 'SQL for affected index ' + i : 'REDUNDANT_DDL',
+        original_error: i < 5 ? '数据库错误 ' + i : '', column_mapping: i < 5 ? { id: 'ID' } : { skip: 'REDUNDANT_MAPPING' },
+      } }
+    })
+    h.page.report.value = report
+    h.page.repairPanel.value = {
+      exportHistory: () => assert.fail('HTML must not generate the full TXT history'),
+      exportHtmlHistory: async () => formatHtmlRepairHistory(records, [], report),
+    }
+    const html = await exportedHtml(h)
+    assert.ok(h.downloads[0].size < 1_000_000)
+    assert.doesNotMatch(html, /REDUNDANT_|id="history"/)
+    assert.match(html, /5 项待处理/)
+    assert.equal((html.match(/待修复/g) || []).length, 3)
+    assert.equal((html.match(/依赖阻塞/g) || []).length, 2)
+    for (let i = 0; i < 5; i++) {
+      assert.ok(html.includes('SQL for affected index ' + i))
+      assert.ok(html.includes('数据库错误 ' + i))
+    }
+    let count = 0
+    for (const [, name, src, dst] of html.matchAll(/<td>test_table_(\d+)<\/td><td>([\d,]+)<\/td><td>([\d,]+)<\/td>/g)) {
+      assert.equal(Number(name), count)
+      assert.equal(src, count.toLocaleString('zh-CN'))
+      assert.equal(dst, src)
+      count++
+    }
+    assert.equal(count, 2525)
   } finally { h.stop() }
 })

@@ -1,4 +1,5 @@
 import type { DataMigrationJob, MigrationReport } from '@/api/migration'
+import type { HtmlRepairHistory } from './migrationRepair'
 import { formatAutoRepairs } from './autoRepairs'
 import {
   formatDataValidation, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
@@ -18,14 +19,15 @@ interface ReportSource {
 export interface ReportSnapshot extends ReportSource {
   exportedAt: string
   mongo: boolean
-  history: string[]
-  preflight: ReturnType<typeof migrationPGPreflight>
   partitionTitle: string
 }
 
 interface ExportOptions extends ReportSource {
   origin: 'panel' | 'detail'
-  repairPanel: { exportHistory(): Promise<string[]> } | null
+  repairPanel: {
+    exportHistory(): Promise<string[]>
+    exportHtmlHistory(): Promise<HtmlRepairHistory>
+  } | null
   isCurrent(): boolean
 }
 
@@ -37,8 +39,8 @@ function partitionTitle(plan: MigrationReport['partition_migration']) {
   return '分区迁移计划、名称映射与逐叶核验'
 }
 
-function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin']) {
-  const { jobID, job, report, timingUnavailable, exportedAt, mongo, history, preflight, partitionTitle } = snapshot
+function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin'], history: string[]) {
+  const { jobID, job, report, timingUnavailable, exportedAt, mongo, partitionTitle } = snapshot
   const lines = ['单次迁移报告', `Job ID: ${jobID}`, ...formatMigrationTiming(job, timingUnavailable), `导出时间: ${exportedAt}`, '']
   // A single section may exceed the JavaScript argument count limit.
   function append(section: string[]) {
@@ -52,6 +54,7 @@ function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin']) {
   } else {
     if (report.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
     append(formatAutoRepairs(report.auto_repairs))
+    const preflight = migrationPGPreflight(report)
     if (preflight) lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '')
     // Keep each entry point's historical TXT section order and validation labels.
     if (origin === 'panel') appendPartition()
@@ -70,15 +73,16 @@ export async function downloadMigrationReport(options: ExportOptions, format: Mi
   const { jobID, job, report, timingUnavailable, origin, repairPanel, isCurrent } = options
   const mongo = !!report.mongo_preflight || job?.dst_db_type === 'mongodb'
   const exportedAt = new Date().toLocaleString('zh-CN')
-  const history = !mongo && repairPanel ? await repairPanel.exportHistory() : []
+  const html = format === 'html'
+  const repairs = mongo ? null : repairPanel
+  const htmlHistory = html && repairs ? await repairs.exportHtmlHistory() : undefined
+  const textHistory = !html && repairs ? await repairs.exportHistory() : []
   if (!isCurrent()) return
 
   const snapshot: ReportSnapshot = {
-    jobID, job, report, timingUnavailable, exportedAt, mongo, history,
-    preflight: migrationPGPreflight(report), partitionTitle: partitionTitle(report.partition_migration),
+    jobID, job, report, timingUnavailable, exportedAt, mongo, partitionTitle: partitionTitle(report.partition_migration),
   }
-  const html = format === 'html'
-  const content = html ? renderMigrationReportHtml(snapshot) : renderText(snapshot, origin)
+  const content = html ? renderMigrationReportHtml(snapshot, htmlHistory) : renderText(snapshot, origin, textHistory)
   const blob = new Blob([content], { type: html ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   try {

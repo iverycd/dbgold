@@ -28,7 +28,7 @@ const descriptor = parse(readFileSync(new URL('../src/components/MigrationRepair
 const recoveryDescriptor = parse(readFileSync(new URL('../src/components/TableRecoveryModal.vue', import.meta.url), 'utf8')).descriptor
 const recoveryContext = { exports: {}, require: id => id === 'vue' ? Vue : utils }
 vm.runInNewContext(transpile(compileScript(recoveryDescriptor, { id: 'table-recovery', inlineTemplate: true }).content), recoveryContext)
-const fields = 'records, binding, job, activeAttempt, editing, draftUnits, mappingForm, addColumnMapping, editorVisible, executionSnapshot, executionKey, recoveryVisible, recoveryObject, recoveryForm, recoveryPlan, canRecover, canExecute, stats, addUnit, restoreOriginal, attempts, openEditor, closeEditor, useSuggested, prepareExecute, confirmExecute, saveDraft, openRecovery, reviewRelated, loadPreview, invalidatePreview, confirmRecovery, refresh, refreshHistory, exportHistory, bindingForm, openBinding, saveBinding, summary, focusObject, page, highlightedObjectID, pendingFocus, showAllObjects, repairSection, errorDetailsVisible, errorObjectID, errorDetailRecord, openErrorDetails, closeErrorDetails'
+const fields = 'records, binding, job, activeAttempt, editing, draftUnits, mappingForm, addColumnMapping, editorVisible, executionSnapshot, executionKey, recoveryVisible, recoveryObject, recoveryForm, recoveryPlan, canRecover, canExecute, stats, addUnit, restoreOriginal, attempts, openEditor, closeEditor, useSuggested, prepareExecute, confirmExecute, saveDraft, openRecovery, reviewRelated, loadPreview, invalidatePreview, confirmRecovery, refresh, refreshHistory, exportHistory, exportHtmlHistory, bindingForm, openBinding, saveBinding, summary, focusObject, page, highlightedObjectID, pendingFocus, showAllObjects, repairSection, errorDetailsVisible, errorObjectID, errorDetailRecord, openErrorDetails, closeErrorDetails'
 const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, copyRepairError, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
 const batchFields = 'selectedObjectIDs, batchPreviewVisible, batchReviewed, batchPreparing, batchRunning, batchItems, batchStopped, batchHasRun, batchError, selectAllFiltered, clearBatchSelection, prepareBatch, confirmBatch, stopBatch, batchIneligibleReason, batchExecutableCount, batchCompletedCount, batchItemStatus, leaveBatchPage, restoreBatchPage'
 const xuguFields = 'xuguLedger, repairBindingReady, xuguDraftReady, canEditTargetDDL, canExecuteTargetDDL'
@@ -148,6 +148,121 @@ test('repair history keeps the migration driver error and each later attempt wit
   const noUnitError = utils.repairAttemptErrors({ ...attempt, units: [] })
   assert.equal(noUnitError.length, 1)
   assert.equal(noUnitError[0].driver, latest)
+})
+
+test('HTML skips initial successes before formatting mappings or DDL and keeps all blocked/failed diagnostics', () => {
+  const healthy = Array.from({ length: 18079 }, (_, i) => {
+    const item = record({ id: 'ok' + i, kind: 'comment', status: 'succeeded', original_status: 'succeeded', units: [unit('initial', 'succeeded')] })
+    Object.defineProperties(item.object, {
+      ddl: { get() { assert.fail('HTML must not read successful DDL') } },
+      column_mapping: { get() { assert.fail('HTML must not enumerate successful mappings') } },
+    })
+    return item
+  })
+  const failures = Array.from({ length: 5 }, (_, i) => record({
+    id: 'bad' + i, target_name: 'Order' + i, status: i < 3 ? 'failed' : 'blocked',
+    original_error: '拒绝 ' + i, original_driver_error: { message: 'DB error ' + i, sql_state: '42000' },
+    column_mapping: { id: 'ID' }, suggested_ddl: 'suggested DDL ' + i,
+  }))
+  const html = utils.formatHtmlRepairHistory([...healthy, ...failures], [])
+  assert.equal(html.total, 18084)
+  assert.equal(html.attention, 5)
+  assert.equal(html.records.length, 5)
+  assert.equal(html.attempts.length, 0)
+  for (const [i, entry] of html.records.entries()) {
+    assert.equal(entry.name, 'public.Order' + i)
+    assert.equal(entry.status, i < 3 ? '表结构：待修复' : '表结构：依赖阻塞')
+    assert.equal(entry.attention, true)
+    const body = entry.lines.join('\n')
+    for (const detail of ['拒绝 ' + i, 'DB error ' + i, 'SQLSTATE：42000', '列映射：id → ID', 'CREATE TABLE Orders', 'suggested DDL ' + i]) assert.ok(body.includes(detail), detail)
+  }
+})
+
+test('HTML distinguishes repaired objects, edited drafts and immutable SQL snapshots from normal successful objects', () => {
+  const done = (id, extra = {}) => record({ id, target_name: id, kind: 'index', status: 'succeeded', original_status: 'succeeded', units: [unit('initial', 'succeeded')], ...extra })
+  const records = [
+    done('initial'), done('legacy', { original_status: undefined }),
+    done('repaired', { original_status: 'failed', original_error: 'original failure' }),
+    { ...done('edited', {
+      original_error: 'revision rejected', dependencies: ['public.base'],
+      units: [unit('edit', 'succeeded', { original_sql: 'CREATE old', error: 'revision rejected', driver_error: { message: 'raw detail' } })],
+      table_type_plan: { column_types: { total: 'NUMERIC' } },
+    }), version: 2 }, done('attempted'),
+    done('types', { table_alter_plan: { status: 'succeeded', units: [unit('alter', 'succeeded')] } }),
+    done('unverified', { status: 'unknown' }), done('diagnostic', { diagnostic_only: true, error: 'diagnosis' }),
+    done('manual', { table_type_manual_draft: { column_mapping: { name: 'newName' }, units: [unit('manual', 'draft')] } }),
+  ]
+  const attempts = [
+    { id: 'recent', created_at: 'today', object_id: 'attempted', kind: 'ddl', status: 'succeeded', units: [unit('new', 'succeeded')] },
+    { id: 'previous', created_at: 'yesterday', object_id: 'attempted', kind: 'ddl', status: 'failed', units: [unit('old', 'failed', { driver_error: { message: 'old failure' } })] },
+    { id: 'orphan', object_id: 'missing-object', kind: 'recovery', status: 'failed', result: { committed_rows: 4, source_rows: 10, target_rows: 4, error: 'stopped' } },
+  ]
+  const html = utils.formatHtmlRepairHistory(records, attempts)
+  assert.equal(html.attention, 1)
+  assert.deepEqual(Array.from(html.records, r => r.name), ['public.repaired', 'public.edited', 'public.attempted', 'public.types', 'public.unverified', 'public.diagnostic', 'public.manual'])
+  assert.match(html.records[0].lines.join('\n'), /original failure/)
+  const edited = html.records[1].lines.join('\n')
+  for (const detail of ['草稿版本 2', 'public.base', 'CREATE old', 'CREATE edit', 'revision rejected', 'raw detail', 'total NUMERIC']) assert.ok(edited.includes(detail), detail)
+  assert.match(html.records[3].lines.join('\n'), /CREATE alter/)
+  assert.match(html.records[5].lines.join('\n'), /diagnosis/)
+  assert.match(html.records[6].lines.join('\n'), /name → newName[\s\S]*CREATE manual/)
+  assert.equal(html.attempts.length, 3)
+  assert.match(html.attempts[0].name, /today.*public.attempted.*DDL 修复/)
+  assert.match(html.attempts[0].lines.join('\n'), /CREATE new/)
+  assert.match(html.attempts[1].lines.join('\n'), /CREATE old[\s\S]*old failure/)
+  assert.match(html.attempts[2].name, /missing-object/)
+  assert.match(html.attempts[2].lines.join('\n'), /已提交 4 行[\s\S]*stopped/)
+})
+
+test('HTML keeps SQL from legacy manual trigger and native view drafts when it is missing from the current units', () => {
+  const trigger = record({ id: 'trigger', kind: 'trigger', units: [], manual_trigger: { sql: 'CREATE TRIGGER t', function_sql: 'CREATE FUNCTION f' } })
+  const view = record({ id: 'view', kind: 'view', units: [unit('view', 'failed', { sql: 'CREATE VIEW new_v' })],
+    native_view_draft: { original: { units: [{ sql: 'CREATE VIEW old_v' }] } } })
+  const [first, second] = utils.formatHtmlRepairHistory([trigger, view], []).records
+  assert.match(first.lines.join('\n'), /CREATE FUNCTION f[\s\S]*CREATE TRIGGER t/)
+  assert.match(second.lines.join('\n'), /CREATE VIEW new_v[\s\S]*CREATE VIEW old_v/)
+})
+
+test('HTML groups related data failures and retains original counts even when the table now succeeds', () => {
+  const [table, data] = tableDataFailure()
+  const report = { rowCounts: [{ table: 'orders', src: 8, dst: 5, match: false }] }
+  const history = utils.formatHtmlRepairHistory([table, data], [], report)
+  assert.equal(history.total, 1)
+  assert.equal(history.attention, 1)
+  assert.equal(history.records.length, 1)
+  assert.match(history.records[0].lines.join('\n'), /numeric field overflow: updatetime/)
+  const success = record({ status: 'succeeded', data_status: 'succeeded', original_status: 'succeeded', target_name: 'orders', units: [] })
+  const updated = utils.formatHtmlRepairHistory([success], [], report)
+  assert.equal(updated.attention, 0)
+  assert.match(updated.records[0].lines.join('\n'), /源 8 行，目标 5 行，少 3 行/)
+})
+
+test('HTML and TXT load a fresh repair snapshot once per export and reject stale history', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const props = Vue.reactive({ jobID: 'job' })
+    let objectCalls = 0, attemptCalls = 0, finish
+    const p = scope.run(() => panel(props, {
+      listRepairs: async () => { objectCalls++; return repairList([record({ status: 'succeeded', original_status: 'succeeded', units: [], column_mapping: { n: 'm' } })]) },
+      listRepairAttempts: async () => {
+        if (++attemptCalls === 3) return new Promise(resolve => { finish = resolve })
+        return { data: { items: [] } }
+      },
+    }))
+    await tick()
+    objectCalls = attemptCalls = 0
+    assert.equal((await p.exportHtmlHistory()).records.length, 0)
+    assert.deepEqual([objectCalls, attemptCalls], [1, 1])
+    const txt = (await p.exportHistory()).join('\n')
+    assert.equal(txt, '\n=== 对象修复记录（原始迁移结果保留） ===\n【表】public.Orders：表结构：执行成功；草稿版本 1\n原始 DDL：\nCREATE TABLE Orders (id INT)\n列映射：n → m\n\n=== 执行历史（提交时的 SQL 快照） ===\n尚未执行修复')
+    assert.deepEqual([objectCalls, attemptCalls], [2, 2])
+    const pending = p.exportHtmlHistory()
+    props.jobID = 'next'
+    await tick()
+    finish({ data: { items: [] } })
+    await assert.rejects(pending, /任务已切换/)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
 })
 
 test('pure row-count differences are actionable review items and the original numbers survive recovery', async () => {
