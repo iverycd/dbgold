@@ -71,7 +71,7 @@
       </a-tooltip>
     </a-layout-sider>
 
-    <a-layout>
+    <a-layout :class="{ 'dashboard-layout': currentRoute === '/dashboard' }">
       <a-layout-header class="app-header">
         <span class="page-title">{{ pageTitle }}</span>
 
@@ -246,7 +246,7 @@ function handleLogout() {
   cursor: default;
 }
 
-/* ─── Header（浅色）─── */
+/* ─── Header ─── */
 .app-header {
   background: #FFFFFF !important;
   border-bottom: 1px solid #E2E8F0 !important;
@@ -342,11 +342,66 @@ function handleLogout() {
   background: rgba(220, 38, 38, 0.08);
 }
 
-/* ─── Content（银灰底）─── */
+/* ─── Content ─── */
 .main-content {
   padding: 24px;
   overflow: auto;
   background: #F1F5F9 !important;
+}
+
+/* ─── 实时监控 ─── */
+.dashboard-layout .main-content {
+  background: #081422 !important;
+}
+.dashboard-layout .app-header {
+  --mint: #29D8C5;
+  --stroke: #233A50;
+  gap: 12px;
+  white-space: nowrap;
+  background: #101F31 !important;
+  border-bottom-color: var(--stroke) !important;
+  box-shadow: none !important;
+}
+.dashboard-layout .header-right,
+.dashboard-layout .header-user {
+  min-width: 0;
+}
+.dashboard-layout .page-title {
+  font-weight: 500;
+}
+.dashboard-layout .page-title,
+.dashboard-layout .status-label,
+.dashboard-layout .logout-btn {
+  color: #97ADC2;
+}
+.dashboard-layout .header-divider {
+  background: var(--stroke);
+}
+.dashboard-layout .status-dot {
+  background: var(--mint);
+  box-shadow: 0 0 5px rgba(41, 216, 197, 0.6);
+}
+.dashboard-layout .user-avatar-sm {
+  background: #133A49 !important;
+  color: var(--mint) !important;
+}
+.dashboard-layout .header-username {
+  color: #E2EEF9;
+}
+.dashboard-layout .logout-btn:hover,
+.dashboard-layout .logout-btn:focus-visible {
+  color: #FCA5A5;
+  background: rgba(248, 113, 113, 0.12);
+}
+
+@media (max-width: 760px) {
+  .dashboard-layout .app-header {
+    padding-inline: 12px !important;
+  }
+  /* 与监控面板在窄屏下的负外边距对应 */
+  .dashboard-layout .main-content {
+    padding: 16px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
