@@ -147,7 +147,11 @@ const filterID = computed(() => {
 function selectTrend(id: string) {
   void router.replace({ path: '/dashboard', query: id && filterID.value !== id ? {job_id:id} : {} })
 }
-const windows = [{key:'1h',label:'1 小时'},{key:'24h',label:'24 小时'},{key:'7d',label:'7 天'},{key:'30d',label:'30 天'}] as const
+const windows = [
+  { key:'1m', label:'1 分钟' }, { key:'5m', label:'5 分钟' },
+  { key:'1h', label:'1 小时' }, { key:'24h', label:'24 小时' },
+  { key:'7d', label:'7 天' }, { key:'30d', label:'30 天' },
+] as const
 const statuses = [
   { key:'running', label:'运行中', color:'#639efc' },
   { key:'completed', label:'已完成', color:'#29d8c5' },

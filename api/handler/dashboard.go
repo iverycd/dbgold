@@ -109,11 +109,12 @@ func GetMigrationDashboard(c *gin.Context) {
 
 func GetMigrationTrends(c *gin.Context) {
 	windows := map[string]struct{ seconds, step int64 }{
+		"1m": {60, 5}, "5m": {300, 5},
 		"1h": {3600, 5}, "24h": {86400, 60}, "7d": {7 * 86400, 600}, "30d": {30 * 86400, 3600},
 	}
 	window, ok := windows[c.DefaultQuery("range", "1h")]
 	if !ok {
-		c.JSON(400, gin.H{"error": "时间范围支持 1h、24h、7d、30d"})
+		c.JSON(400, gin.H{"error": "时间范围支持 1m、5m、1h、24h、7d、30d"})
 		return
 	}
 	end := time.Now().Unix()

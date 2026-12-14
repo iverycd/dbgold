@@ -46,7 +46,7 @@ button:disabled { opacity:.5; cursor:wait }
 .board-numbers span { color:#b4c9db; font-size:13px }
 .board-numbers strong { display:block; color:var(--tint); font-size:clamp(21px,1.85vw,36px); letter-spacing:-.02em; line-height:1.15; margin-top:6px; white-space:nowrap }
 .board-numbers :deep(svg) { color:var(--tint); opacity:.85; font-size:clamp(20px,1.65vw,32px) }
-.board-grid { display:grid; flex:1; min-height:0; gap:var(--gap); grid-template-columns:repeat(4,minmax(0,1fr)); grid-template-rows:minmax(187px,1.2fr) minmax(142px,1fr) minmax(126px, .87fr) minmax(126px, .87fr); grid-template-areas:"speed speed overview products" "running running running running" "cdc cdc alerts alerts" "batches batches slow slow" }
+.board-grid { display:grid; flex:1; min-height:0; gap:var(--gap); grid-template-columns:repeat(4,minmax(0,1fr)); grid-template-rows:1.2fr minmax(142px,1fr) minmax(126px, .87fr) minmax(126px, .87fr); grid-template-areas:"speed speed overview products" "running running running running" "cdc cdc alerts alerts" "batches batches slow slow" }
 .speed { grid-area:speed } .overview { grid-area:overview } .products { grid-area:products } .running { grid-area:running } .cdc { grid-area:cdc } .alerts { grid-area:alerts } .batches { grid-area:batches } .slow { grid-area:slow }
 .surface { padding:clamp(11px,1.3vh,18px) clamp(12px,1.15vw,22px); display:flex; flex-direction:column; min-height:0 }
 .heading { min-height:22px; gap:8px; margin-bottom:10px; flex:none }
@@ -55,9 +55,16 @@ h2 { color:#e7f3ff; font-size:clamp(14px,1vw,18px); line-height:1.3; font-weight
 .type { white-space:nowrap; flex-shrink:0 }
 small,.empty,.pending { color:var(--muted); font-size:12px }
 .empty,.pending { display:grid; flex:1; place-items:center }
+.speed .heading { flex-wrap:wrap; container-type:inline-size }
 .ranges { display:flex; margin-left:auto; gap:3px; background:#0a192a; padding:3px; border-radius:7px }
 .ranges button,.filter { font-size:12px; border:none; white-space:nowrap; padding:4px 8px; border-radius:5px }
 .ranges button:not([aria-pressed=true]) { background:transparent; color:var(--muted) }
+@container (max-width:480px) {
+  .ranges button { font-size:11px; padding:3px 5px }
+}
+@container (max-width:285px) {
+  .ranges { display:grid; grid-template-columns:repeat(3,1fr); width:100% }
+}
 .filter { padding:3px 6px; gap:4px }
 .rates { margin-bottom:6px; flex-wrap:wrap; font-size:12px; color:#bccee1; gap:8px 16px }
 .legend { gap:6px }
@@ -95,6 +102,8 @@ a:hover,.heading a { color:#78d6ff }
 @media(min-width:1100px) {
   .monitor { height:calc(100dvh - 64px); min-height:810px }
   .monitor.expanded,.monitor:fullscreen { min-height:0 }
+  .speed { min-height:min-content }
+  .speed > .empty { min-height:76px }
 }
 @media(max-height:840px) and (min-width:1100px) {
   .monitor { --gap:9px; padding:10px 14px; min-height:656px }
@@ -102,7 +111,7 @@ a:hover,.heading a { color:#78d6ff }
   .heading { margin-bottom:6px }
   .board-numbers article { padding:8px 14px }
   .board-numbers strong { font-size:21px }
-  .board-grid { grid-template-rows:minmax(151px,1.2fr) minmax(112px,1fr) minmax(106px,.9fr) minmax(106px,.9fr) }
+  .board-grid { grid-template-rows:1.2fr minmax(112px,1fr) minmax(106px,.9fr) minmax(106px,.9fr) }
   .entry { min-height:29px }
 }
 @media(max-width:1250px) {
@@ -123,6 +132,5 @@ a:hover,.heading a { color:#78d6ff }
   .board-actions { flex-wrap:wrap; font-size:12px }
   .live { display:none }
   .heading { flex-wrap:wrap }
-  .ranges button { font-size:11px; padding:3px 5px }
   .total-rows { display:none }
 }

@@ -138,3 +138,55 @@ func TestDashboardSampleDeltaAndResume(t *testing.T) {
 	require.EqualValues(t, 9, d.Rows)
 	require.EqualValues(t, 25, d.Bytes)
 }
+
+func TestDashboardTrendRanges(t *testing.T) {
+	setupAnalysisDB(t)
+	now := time.Now().Unix()
+	require.NoError(t, store.SaveMetricUpdates([]store.MetricUpdate{
+		{MetricTotal: store.MetricTotal{JobID: "a", OwnerID: 1, UpdatedUnix: now - 360, RowCount: 10}},
+		{MetricTotal: store.MetricTotal{JobID: "a", OwnerID: 1, UpdatedUnix: now - 120, RowCount: 20}},
+		{MetricTotal: store.MetricTotal{JobID: "a", OwnerID: 1, UpdatedUnix: now - 20, RowCount: 30}},
+		{MetricTotal: store.MetricTotal{JobID: "b", OwnerID: 1, UpdatedUnix: now - 20, RowCount: 40}},
+		{MetricTotal: store.MetricTotal{JobID: "c", OwnerID: 2, UpdatedUnix: now - 20, RowCount: 50}},
+	}))
+	request := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("userID", uint(1))
+		c.Request = httptest.NewRequest(http.MethodGet, "/migration/dashboard/trends"+query, nil)
+		GetMigrationTrends(c)
+		return rec
+	}
+	for _, tc := range []struct {
+		query   string
+		seconds int64
+		step    int64
+		rows    []int64
+	}{
+		{"?range=1m", 60, 5, []int64{70}},
+		{"?range=5m", 300, 5, []int64{20, 70}},
+		{"?range=5m&job_id=a", 300, 5, []int64{20, 30}},
+		{"", 3600, 5, []int64{10, 20, 70}},
+		{"?range=1h", 3600, 5, []int64{10, 20, 70}},
+		{"?range=24h", 86400, 60, []int64{10, 20, 70}},
+		{"?range=7d&job_id=b", 7 * 86400, 600, []int64{40}},
+		{"?range=30d&job_id=c", 30 * 86400, 3600, nil},
+	} {
+		res := request(tc.query)
+		require.Equal(t, http.StatusOK, res.Code, tc.query)
+		var trend struct {
+			From, To, Step int64
+			Points         []store.MetricPoint
+		}
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &trend))
+		require.Equal(t, tc.seconds, trend.To-trend.From, tc.query)
+		require.Equal(t, tc.step, trend.Step, tc.query)
+		require.Len(t, trend.Points, len(tc.rows), tc.query)
+		for i, rows := range tc.rows {
+			require.Equal(t, rows, trend.Points[i].Rows, tc.query)
+		}
+	}
+	res := request("?range=2m")
+	require.Equal(t, http.StatusBadRequest, res.Code)
+	require.Contains(t, res.Body.String(), "1m、5m")
+}

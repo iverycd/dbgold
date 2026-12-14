@@ -50,9 +50,35 @@ test('trends convert deltas to decimal MB/s, retain zeroes and break lines acros
   assert.equal(series[1].value, 2)
 })
 
-test('dashboard pauses background requests, retries errors with the last snapshot visible and exits fullscreen', async () => {
+test('monitor charts show seconds for minute ranges and retain the longer range labels', () => {
+  const { descriptor } = parse(source('components/MonitorChart.vue'))
+  const from = new Date(2026, 0, 2, 9, 5, 30).getTime() / 1000
+  const props = vue.reactive({ trends: { from, to: from + 60, step: 5, points: [] }, lag: false })
+  const chart = load(descriptor.scriptSetup.content + '\nexport {time, primary, secondary}',
+    { vue, '@/utils/dashboard': utils }, { defineProps: () => props })
+  for (const [seconds, step, label] of [
+    [60, 5, '09:05:30'], [300, 5, '09:05:30'], [3600, 5, '09:05'],
+    [86400, 60, '09:05'], [7 * 86400, 600, '1/2'], [30 * 86400, 3600, '1/2'],
+  ]) {
+    props.trends = { from, to: from + seconds, step, points: [] }
+    assert.equal(chart.time(from), label)
+    assert.equal(chart.time(from, true), '1/2 09:05:30')
+  }
+  props.trends = { from, to: from + 60, step: 5, points: [] }
+  assert.equal(chart.primary.value.length, 0)
+  props.trends.points = [from, from + 5].map(bucket => ({ bucket, rows: 5, bytes: 500, lag_seconds: 1 }))
+  assert.equal(chart.primary.value.length, 1)
+  assert.equal(chart.secondary.value.length, 1)
+  props.lag = true
+  assert.equal(chart.primary.value.length, 1)
+  assert.equal(chart.secondary.value.length, 0)
+})
+
+test('dashboard switches ranges with the task filter, refreshes, retries and pauses in the background', async () => {
   const { descriptor } = parse(source('views/DashboardView.vue'))
   const events = new Map()
+  const route = vue.reactive({query:{}})
+  const requests = []
   let mount, unmount, scheduled, fail = false, calls = 0
   const document = {
     hidden: false, fullscreenElement: null,
@@ -67,17 +93,19 @@ test('dashboard pauses background requests, retries errors with the last snapsho
   }
   const deps = {
     vue: { ...vue, onMounted: cb => { mount = cb }, onBeforeUnmount: cb => { unmount = cb } },
-    'vue-router': { useRoute: () => ({query:{}}), useRouter: () => ({}) },
+    'vue-router': { useRoute: () => route, useRouter: () => ({}) },
     '@/api/dashboard': {
       async getDashboard() { calls++; if (fail) throw Error('offline'); return {data:{today: calls}} },
-      async getTrends() { return {data:{points:[]}} },
+      async getTrends(range, jobID) { requests.push([range, jobID]); return {data:{points:[]}} },
     },
     '@/utils/dashboard': utils, '@/components/MonitorChart.vue': {}, '@/utils/dbType': {},
   }
-  const ui = load(descriptor.scriptSetup.content + '\nexport {board, expanded, fullscreen, data, error, range}', deps, { document, window, AbortController })
+  const ui = load(descriptor.scriptSetup.content + '\nexport {board, expanded, fullscreen, data, error, range, windows}', deps, { document, window, AbortController })
   const settle = () => new Promise(resolve => setImmediate(resolve))
   mount()
   await settle()
+  assert.deepEqual(Array.from(ui.windows, w => w.key), ['1m','5m','1h','24h','7d','30d'])
+  assert.deepEqual(requests[0], ['1h', ''])
   assert.equal(ui.data.value.today, 1)
   fail = true
   await scheduled()
@@ -95,6 +123,14 @@ test('dashboard pauses background requests, retries errors with the last snapsho
   await settle()
   assert.equal(ui.data.value.today, 3)
   assert.equal(ui.error.value, '')
+  const jobID = 'abcdef01-2345-6789-abcd-ef0123456789'
+  route.query.job_id = jobID
+  for (const range of ['1m', '5m']) {
+    ui.range.value = range
+    await settle()
+    await scheduled()
+    assert.deepEqual(requests.slice(-2), [[range, jobID], [range, jobID]])
+  }
   ui.board.value = { async requestFullscreen() { document.fullscreenElement = ui.board.value; events.get('fullscreenchange')() } }
   await ui.fullscreen()
   assert.equal(ui.expanded.value, true)

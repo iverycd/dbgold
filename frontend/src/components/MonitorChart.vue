@@ -44,7 +44,10 @@ const primary = computed(() => chartPaths(left.value, props.trends, leftMax.valu
 const secondary = computed(() => chartPaths(right.value, props.trends, rightMax.value))
 function time(unix: number, full = false) {
   const date = new Date(unix * 1000)
-  const stamp = date.toLocaleTimeString('zh-CN', { hour12: false }).slice(0, full ? 8 : 5)
+  const showSeconds = full || props.trends.to - props.trends.from <= 5 * 60
+  const stamp = date.toLocaleTimeString('zh-CN', {
+    hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: showSeconds ? '2-digit' : undefined,
+  })
   const day = (date.getMonth() + 1) + '/' + date.getDate()
   if (full) return day + ' ' + stamp
   return props.trends.step > 60 ? day : stamp
@@ -80,7 +83,7 @@ function inspect(e: PointerEvent) {
 .plot { display:flex; gap:10px; padding:5px 0 23px; flex:1; min-height:48px; font-size:11px; color:#8da5bc; font-variant-numeric:tabular-nums }
 .scale { display:flex; flex-direction:column; justify-content:space-between; align-items:end; min-width:30px; line-height:1 }
 .right { align-items:start }
-.area { flex:1; position:relative; min-width:0 }
+.area { flex:1; position:relative; min-width:0; container-type:inline-size }
 svg { width:100%; height:100%; position:absolute; overflow:visible }
 .series { vector-effect:non-scaling-stroke; stroke-width:2.2; fill:none; stroke-linecap:round; stroke-linejoin:round }
 .isolated { stroke-width:6 }
@@ -90,5 +93,8 @@ svg { width:100%; height:100%; position:absolute; overflow:visible }
 .hint.flip { left:auto; right:8px }
 .hint strong { display:block; color:#e5f8ff }
 .times { position:absolute; top:calc(100% + 8px); width:100%; display:flex; justify-content:space-between }
+@container (max-width:285px) {
+  .plot:not(.compact) .times span:nth-child(even) { display:none }
+}
 .compact .scale { min-width:22px }
 </style>

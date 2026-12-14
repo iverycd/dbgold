@@ -1,6 +1,6 @@
 import api from './index'
 
-export type TrendRange = '1h' | '24h' | '7d' | '30d'
+export type TrendRange = '1m' | '5m' | '1h' | '24h' | '7d' | '30d'
 export type JobKind = 'data' | 'incremental' | 'assessment' | 'data-compare'
 
 export interface DashboardTask {
