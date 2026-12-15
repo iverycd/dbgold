@@ -216,7 +216,7 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 	var preferredErr error
 	for attempt, native := range []bool{preferNative, !preferNative} {
 		item.DDL = buildDDL(native)
-		err = compatibilityProbe(ctx, tx, func() error {
+		createFailed, err := runCompatibilityProbe(ctx, tx, func() error {
 			_, createErr := executeTargetSQL(ctx, tx, item.DDL)
 			return createErr
 		})
@@ -226,6 +226,9 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 		// Only a syntax error can justify trying the other procedure header.
 		// Permission, schema and catalog errors retain their original meaning.
 		if compatibilitySQLState(err) != "42601" || attempt == 1 {
+			if createFailed {
+				item.markCreateFailure(ctx, err)
+			}
 			if preferredErr != nil {
 				// Keep both diagnostics while wrapping only the terminal error:
 				// its SQLSTATE still determines whether a bounded retry is safe.

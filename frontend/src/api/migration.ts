@@ -129,6 +129,7 @@ export interface DataMigrationJob {
   use_nvarchar2?: boolean
   change_owner?: boolean
   status: 'running' | 'done' | 'failed' | 'cancelled'
+  outcome?: 'warning'
   summary: string
   created_at: string
   finished_at?: string
@@ -197,7 +198,7 @@ export interface ObjectResult {
   target_table?: string
   target_schema?: string
   table?: string
-  stage?: 'metadata' | 'preflight' | 'unsupported' | 'execute' | 'validation' | 'dependency' | 'task'
+  stage?: 'metadata' | 'preflight' | 'unsupported' | 'execute' | 'create' | 'compile' | 'validation' | 'dependency' | 'task'
   ddl: string
   source_ddl?: string
   error: string
@@ -234,6 +235,7 @@ export interface MigrationDataIssue {
 
 export interface CompatibilityFunctionResult extends ObjectResult {
   kind?: 'function' | 'procedure'
+  stage?: 'create' | 'compile'
   signature?: string
   schema: string
   status: 'created' | 'reused' | 'failed'

@@ -139,7 +139,9 @@ func TestMySQLDamengBusinessFunctionsContinueAfterObjectFailures(t *testing.T) {
 	require.Contains(t, dmFunctionResult(t, report, "GETOUNAMEBYUSERGUID").Error, "create denied")
 	require.Contains(t, dmFunctionResult(t, report, "GETQUESTIONTEXT").Error, "4:2 invalid column")
 	require.Contains(t, dmFunctionResult(t, report, "GETUSERNAMEBYUSERGUID").Error, sql.ErrNoRows.Error())
+	stages := map[string]string{"GETOUNAMEBYUSERGUID": "create", "GETQUESTIONTEXT": "compile"}
 	for _, item := range report.Items {
+		require.Equal(t, stages[item.Name], item.Stage, item.Name)
 		if item.Kind == "procedure" {
 			continue
 		}
@@ -180,6 +182,9 @@ func TestMySQLDamengBusinessFunctionsStopOnTaskFailure(t *testing.T) {
 			report, err := w.EnsureMySQLDamengBusinessFunctions(ctx, nil)
 			require.Error(t, err)
 			require.Equal(t, 9, report.Failed)
+			for _, item := range report.Items {
+				require.Empty(t, item.Stage, item.Name)
+			}
 			require.Contains(t, dmFunctionResult(t, report, "FUN_GETPY").Error, "任务已终止")
 		})
 	}

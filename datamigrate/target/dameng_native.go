@@ -952,7 +952,7 @@ func (w *DaMengNativeWriter) VerifyDamengNative(ctx context.Context, expected *d
 			continue
 		}
 		if strings.EqualFold(got.Status, "INVALID") || strings.EqualFold(got.Status, "ERROR") {
-			issues = append(issues, damengnative.Issue{ObjectID: want.ID, Kind: want.Kind, Name: want.Name, Severity: "error", Reason: "目标对象编译状态为 " + got.Status})
+			issues = append(issues, damengnative.Issue{ObjectID: want.ID, Kind: want.Kind, Name: want.Name, Stage: "compile", Severity: "error", Reason: "目标对象编译状态为 " + got.Status})
 		}
 		if (strings.EqualFold(want.Status, "DISABLED") || strings.EqualFold(want.Status, "ENABLED")) && got.Status != want.Status {
 			issues = append(issues, damengnative.Issue{ObjectID: want.ID, Kind: want.Kind, Name: want.Name, Severity: "error", Reason: "目标对象启停状态与源端不同"})

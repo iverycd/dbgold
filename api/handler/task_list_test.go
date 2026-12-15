@@ -50,3 +50,38 @@ func TestTaskListHandlersReturnPagesAndValidateQueries(t *testing.T) {
 	}
 	require.Equal(t, http.StatusBadRequest, taskListRequest(ListIncremental, "/jobs?status=running").Code)
 }
+
+func TestDataMigrationListSeparatesCompletionWarnings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store.Init(&config.Config{SQLitePath: ":memory:"})
+	t.Cleanup(func() { store.Close() })
+	const summary = "2 个存储过程、3 个函数创建失败"
+	for _, job := range []store.DataMigrationJob{
+		{OwnerID: 1, JobID: "success", Status: "done"},
+		{OwnerID: 1, JobID: "legacy", Status: "failed", Summary: summary},
+		{OwnerID: 1, JobID: "warned", BatchID: "batch", Status: "done", Outcome: "warning", Summary: summary},
+		{OwnerID: 2, JobID: "private", Status: "done", Outcome: "warning"},
+	} {
+		require.NoError(t, store.CreateDataMigrationJob(&job))
+	}
+	for _, tc := range []struct{ filter, jobID, status, outcome string }{
+		{"warning", "warned", "done", "warning"},
+		{"done", "success", "done", ""},
+		{"failed", "legacy", "failed", ""},
+	} {
+		response := taskListRequest(ListDataMigrationJobs, "/jobs?status="+tc.filter)
+		require.Equal(t, http.StatusOK, response.Code)
+		var page store.PageResult[store.DataMigrationJobWithConn]
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &page))
+		require.EqualValues(t, 1, page.Total)
+		require.Len(t, page.Items, 1)
+		job := page.Items[0]
+		require.Equal(t, tc.jobID, job.JobID)
+		require.Equal(t, tc.status, job.Status)
+		require.Equal(t, tc.outcome, job.Outcome)
+		if tc.filter == "warning" {
+			require.Equal(t, summary, job.Summary)
+		}
+	}
+	require.Equal(t, http.StatusBadRequest, taskListRequest(ListIncremental, "/jobs?status=warning").Code)
+}

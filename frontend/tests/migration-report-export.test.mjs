@@ -16,7 +16,7 @@ const largeLineCount = 200000
 const jobID = '12345678-report-export'
 const scripts = new Map(views.map(view => {
   const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8'))
-  const fields = `report, repairPanel, exportReport, overviewRows, rowSummary, rowPanel, showRowDifference, activeTab${view === 'DataMigrationJobDetailView' ? ', job, reportPreflightPanel, reportHealthText, failedItems, filteredFailedItems, failedObjectCount, failedCategoryOptions, failureCategory, failureKeyword, risks' : ', loadReport, timingJob, timingLoading, timingUnavailable, exporting'}`
+  const fields = `report, repairPanel, exportReport, overviewRows, rowSummary, rowPanel, showRowDifference, activeTab${view === 'DataMigrationJobDetailView' ? ', job, hasWarning, summaryText, reportPreflightPanel, reportHealthText, failedItems, filteredFailedItems, failedObjectCount, failedCategoryOptions, failureCategory, failureKeyword, risks' : ', loadReport, timingJob, timingLoading, timingUnavailable, exporting'}`
   return [view, ts.transpileModule(`${descriptor.scriptSetup.content}\nexport { ${fields} };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText]
@@ -100,6 +100,63 @@ async function exportedText(h) {
   assert.equal(h.downloads[0].type, 'text/plain;charset=utf-8')
   return h.downloads[0].text()
 }
+
+test('routine warnings distinguish the completed table migration from failed objects and preserve their errors', async () => {
+  const h = harness('DataMigrationJobDetailView')
+  const { job, report, hasWarning, summaryText, failedItems, risks, reportHealthText } = h.page
+  try {
+    const summary = '2 个存储过程、3 个函数创建失败'
+    job.value = { job_id: jobID, dst_db_type: 'postgres', status: 'done', outcome: 'warning', summary }
+    const denied = { name: 'add_order', stage: 'create', ddl: 'CREATE PROCEDURE add_order()', error: 'creation failed', driver_error: { sql_state: '42501', message: 'permission denied' } }
+    report.value.procedures = { total: 2, success: 0, failed: 2, items: [denied] }
+    report.value.functions = { total: 5, success: 2, failed: 3, items: [] }
+    assert.equal(hasWarning.value, true)
+    assert.equal(summaryText.value, '表迁移已完成。目标库未能创建 2 个存储过程和 3 个函数，请查看下方错误详情，确认失败原因并进行相应处理。')
+    assert.equal(reportHealthText.value, '需要处理')
+    assert.equal(risks.value.length, 1)
+    assert.equal(risks.value[0].level, 'warning')
+    assert.equal(risks.value[0].tab, 'failures')
+    assert.equal(failedItems.value[0].stageLabel, '目标对象创建失败')
+    const text = await exportedText(h)
+    for (const value of ['permission denied', '42501', denied.ddl, '目标对象创建失败']) assert.ok(text.includes(value), value)
+
+    job.value = { job_id: jobID, status: 'failed', summary }
+    assert.equal(hasWarning.value, false)
+    assert.equal(summaryText.value, summary)
+    assert.ok(risks.value.some(item => item.key === 'job-failed'))
+    job.value = { job_id: jobID, status: 'done', outcome: 'warning', summary }
+    report.value = null
+    assert.equal(summaryText.value, summary)
+    assert.equal(reportHealthText.value, '暂无报告')
+  } finally { h.stop() }
+})
+
+test('native and compatibility routine warnings preserve the correct detail links and require driver evidence for syntax advice', () => {
+  const h = harness('DataMigrationJobDetailView')
+  const { job, report, summaryText, risks, failedItems } = h.page
+  try {
+    job.value = { job_id: jobID, dst_db_type: 'dameng', status: 'done', outcome: 'warning' }
+    const item = { name: 'find_order', stage: 'compile', ddl: 'CREATE FUNCTION find_order()', error: 'syntax error', driver_error: { message: 'syntax error', code: '1064', sql_state: '42000' } }
+    report.value.native_schema = { categories: [{ kind: 'function', label: '函数', total: 1, success: 0, failed: 1, items: [item] }] }
+    assert.match(summaryText.value, /未能创建 1 个函数，/)
+    assert.doesNotMatch(summaryText.value, /存储过程|不兼容/)
+    assert.equal(failedItems.value[0].stageLabel, '目标对象编译失败')
+    assert.equal(risks.value[0].tab, 'failures')
+
+    job.value.dst_db_type = 'postgres'
+    report.value = { ...emptyReport(), compatibility_functions: { total: 1, success: 0, created: 0, reused: 0, failed: 1,
+      items: [{ kind: 'procedure', name: 'update_order', stage: 'create', status: 'failed', driver_error: { message: 'syntax error', sql_state: '42601' } }],
+    } }
+    assert.match(summaryText.value, /未能创建 1 个存储过程。该存储过程的 SQL 语法与目标数据库不兼容/)
+    assert.equal(risks.value[0].tab, 'overview')
+    assert.equal(risks.value[0].action, '查看兼容存储过程')
+    assert.equal(risks.value[0].level, 'warning')
+    assert.equal(failedItems.value.length, 0)
+    job.value.dst_db_type = 'mysql'
+    report.value = { ...emptyReport(), functions: { total: 1, success: 0, failed: 1, items: [item] } }
+    assert.match(summaryText.value, /SQL 语法与目标数据库不兼容/)
+  } finally { h.stop() }
+})
 
 test('history shows a saved PG to MySQL preparation failure without counting it as an executed object', async () => {
   const h = harness('DataMigrationJobDetailView')

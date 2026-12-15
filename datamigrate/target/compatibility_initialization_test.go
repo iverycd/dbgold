@@ -192,12 +192,36 @@ func TestCompatibilityFunctionFailuresDoNotRollbackOtherFunctions(t *testing.T) 
 			require.Equal(t, len(builtinCompatibilitySpecs)+len(compatibilityProcedureSpecs), report.Success)
 			require.Equal(t, 1, report.Failed)
 			require.Equal(t, "failed", report.Items[failed+1].Status)
+			if failed < 0 {
+				require.Empty(t, report.Items[0].Stage, "transaction failed before CREATE")
+			} else {
+				require.Equal(t, "create", report.Items[failed+1].Stage)
+				require.Equal(t, "42501", report.Items[failed+1].DriverError.SQLState)
+			}
 			for i, item := range report.Items {
 				if i != failed+1 {
 					require.Contains(t, []string{"created", "reused"}, item.Status)
+					require.Empty(t, item.Stage)
 					require.Empty(t, item.Error)
 				}
 			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestBuiltinInterruptedCreateDoesNotReportRoutineFailureStage(t *testing.T) {
+	for _, state := range []string{"08006", "40003", "57014", "57P01"} {
+		t.Run(state, func(t *testing.T) {
+			w, mock := repairPGMock(t)
+			spec := builtinCompatibilitySpecs[0]
+			cause := &pq.Error{Code: pq.ErrorCode(state), Message: "interrupted"}
+			expectBuiltinCreatedForInitialization(mock, "app", spec, cause)
+			report, err := ensurePGBuiltinCompatibility(t.Context(), w.db, "app", "postgres", spec)
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, "failed", report.Items[0].Status)
+			require.Empty(t, report.Items[0].Stage)
+			require.Equal(t, state, report.Items[0].DriverError.SQLState)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

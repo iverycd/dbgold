@@ -244,6 +244,7 @@ func TestCompatibilityByteaGeneratorAndRollback(t *testing.T) {
 	require.Zero(t, r.Created)
 	require.Zero(t, r.Success)
 	require.Equal(t, 1, r.Failed)
+	require.Equal(t, "create", r.Items[0].Stage)
 	require.Contains(t, r.Items[0].DDL, "raw_guid bytea")
 	require.Contains(t, r.Items[0].DDL, "encode(raw_guid")
 	require.Contains(t, r.Items[0].DDL, "convert_from(raw_guid")
@@ -302,6 +303,7 @@ func TestHighGoUUIDExtensionInstallReuseAndRollback(t *testing.T) {
 				require.Equal(t, 1, r.Created)
 			}
 			require.Len(t, r.Extensions, 1)
+			require.Equal(t, map[string]string{"rollback": "create"}[state], r.Items[0].Stage)
 			want := map[string]string{"install": "installed", "reuse": "reused", "rollback": "rolled_back", "denied": "failed", "missing files": "failed"}[state]
 			require.Equal(t, want, r.Extensions[0].Status)
 			require.NoError(t, m.ExpectationsWereMet())
@@ -317,6 +319,7 @@ func TestCompatibilityConcurrentFunctionCreationRetriesDiscovery(t *testing.T) {
 	r, err := ensurePGUUIDCompatibility(context.Background(), w.db, w.schema, w.DBType())
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Reused)
+	require.Empty(t, r.Items[0].Stage)
 	require.Zero(t, r.Created)
 	require.NoError(t, m.ExpectationsWereMet())
 }
@@ -360,6 +363,7 @@ func TestCompatibilityCommitFailureDoesNotClaimCreated(t *testing.T) {
 	r, err := ensurePGUUIDCompatibility(context.Background(), w.db, w.schema, w.DBType())
 	require.ErrorContains(t, err, "需核验")
 	require.Equal(t, 1, r.Failed)
+	require.Empty(t, r.Items[0].Stage)
 	require.Zero(t, r.Created)
 	require.NoError(t, m.ExpectationsWereMet())
 }

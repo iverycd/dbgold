@@ -37,6 +37,8 @@ type PageResult[T any] struct {
 	PageSize int   `json:"page_size"`
 }
 
+const DataMigrationOutcomeWarning = "warning"
+
 type DataMigrationJob struct {
 	// Legacy MySQL copies could drop existing tables even when OverwriteExisting
 	// was false. Mark only tasks that actually apply the native protection rule.
@@ -70,6 +72,7 @@ type DataMigrationJob struct {
 	MaxParallel              int        `json:"max_parallel"`
 	IntraTableParallel       int        `json:"intra_table_parallel"`
 	Status                   string     `json:"status"` // running / done / failed / cancelled
+	Outcome                  string     `gorm:"not null;default:''" json:"outcome,omitempty"`
 	Summary                  string     `json:"summary"`
 	CreatedAt                time.Time  `json:"created_at"`
 	FinishedAt               *time.Time `json:"finished_at,omitempty"`
@@ -173,7 +176,14 @@ func QueryDataMigrationJobsWithConn(ownerID uint, isAdmin bool, filter JobListFi
 	if !isAdmin {
 		query = query.Where("data_migration_jobs.owner_id = ?", ownerID)
 	}
-	if filter.Status != "" {
+	switch filter.Status {
+	case DataMigrationOutcomeWarning:
+		query = query.Where("data_migration_jobs.status = 'done' AND data_migration_jobs.outcome = ?", DataMigrationOutcomeWarning)
+	case "done":
+		query = query.Where("data_migration_jobs.status = 'done' AND COALESCE(data_migration_jobs.outcome, '') <> ?", DataMigrationOutcomeWarning)
+	case "":
+		// All statuses.
+	default:
 		query = query.Where("data_migration_jobs.status = ?", filter.Status)
 	}
 	switch filter.Origin {

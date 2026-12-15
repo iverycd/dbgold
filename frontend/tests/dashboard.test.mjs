@@ -7,6 +7,7 @@ import { parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ts from 'typescript'
+import { migrationReportUtils } from './helpers/migration-report.mjs'
 
 const source = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 function load(code, deps, globals = {}) {
@@ -17,7 +18,7 @@ function load(code, deps, globals = {}) {
   vm.runInNewContext(outputText, context)
   return context.exports
 }
-const utils = load(source('utils/dashboard.ts'), { '@/utils/dbType': { getDbTypeLabel: name => name } })
+const utils = load(source('utils/dashboard.ts'), { '@/utils/dbType': { getDbTypeLabel: name => name }, '@/utils/migrationReport': migrationReportUtils })
 
 test('dashboard formats committed counts, unknown progress and job routes', () => {
   assert.equal(utils.scaledBytes(null), '—')
@@ -29,6 +30,8 @@ test('dashboard formats committed counts, unknown progress and job routes', () =
   assert.equal(utils.progress({ stage: 'validation', total_rows: 40, rows: 40, total: 4, done: 3 }).percent, 75)
   assert.equal(utils.taskStatus({ kind: 'assessment', stage: '检查基础环境' }, true), '检查基础环境')
   assert.equal(utils.taskStatus({ status: 'done', outcome: 'warning' }), '风险告警')
+  assert.equal(utils.taskStatus({ kind: 'data', status: 'done', outcome: 'warning' }), '已完成（有警告）')
+  assert.equal(utils.taskStatus({ kind: 'data', status: 'failed', outcome: 'warning' }), '执行失败')
   for (const kind of ['data','incremental','assessment','data-compare']) {
     const prefix = ['data','incremental'].includes(kind) ? '/history/' : '/'
     assert.equal(utils.taskPath({ kind, job_id:'abc/123' }), prefix + kind + '/abc%2F123')

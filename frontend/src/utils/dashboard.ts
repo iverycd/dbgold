@@ -1,5 +1,6 @@
 import type { DashboardTask, JobKind, Trends } from '@/api/dashboard'
 import { getDbTypeLabel } from '@/utils/dbType'
+import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
 
 const stages: Record<string, string> = {
   preflight: '预检', schema: '创建结构', data: '复制数据', objects: '关联对象', validation: '校验',
@@ -18,6 +19,7 @@ export function taskPath(t: {kind: JobKind; job_id: string}) {
 export function taskStatus(t: DashboardTask, active = false) {
   if (active && (t.kind === 'assessment' || t.kind === 'data-compare')) return t.stage || '运行中'
   if (active) return stages[t.stage] || stages[t.status] || '运行中'
+  if (t.kind === 'data' && isMigrationWarning(t)) return migrationWarningLabel
   return stages[t.status] || stages[t.outcome || ''] || '待处理'
 }
 export const routeName = (t: DashboardTask) =>

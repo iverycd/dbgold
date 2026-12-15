@@ -145,6 +145,7 @@ func (m *Migrator) executePGFamily(ctx context.Context, p *PGFamilyPreflight, re
 		}
 	}
 	obj := m.pgFamilyRepairObject(p, o)
+	failureStage := "execute"
 	err := m.captureRepairCall(ctx, obj, o.Statements, func(c context.Context) error {
 		if ref.Kind == "comment" && m.cfg.objectMode() && !p.reused[ref] {
 			same, e := target.PGFamilyReuse(c, m.writer, ref.Kind, obj.Table, obj.TargetName, o.Statements[0].SQL)
@@ -173,11 +174,22 @@ func (m *Migrator) executePGFamily(ctx context.Context, p *PGFamilyPreflight, re
 			}
 			return nil
 		}
+		// Only the first routine statement creates it. A later ALTER OWNER,
+		// session setup, or a failed commit must still fail the job.
+		if isRoutineKind(ref.Kind) && len(o.Statements) > 0 {
+			parent := c
+			c = repair.WithObserver(parent, func(event repair.Event) error {
+				if event.Status == "failed" && event.SQL == o.Statements[0].SQL {
+					failureStage = "create"
+				}
+				return repair.ObserveEvent(parent, event)
+			})
+		}
 		return target.ExecPGFamily(c, m.writer, o.Statements)
 	})
 	if err != nil {
 		m.stopMigrationTask(ctx, err)
-		m.pgFamilyFailure(report, p, o, "execute", err)
+		m.pgFamilyFailure(report, p, o, failureStage, err)
 		return
 	}
 	if ref.Kind == "table" {

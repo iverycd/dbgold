@@ -20,7 +20,8 @@
           </a-button>
           <div class="title-line">
             <h1>单次迁移报告</h1>
-            <a-tag :color="statusColor(job.status)">{{ statusText(job.status) }}</a-tag>
+            <a-tag v-if="hasWarning" color="orange">{{ migrationWarningLabel }}</a-tag>
+            <a-tag v-else :color="statusColor(job.status)">{{ statusText(job.status) }}</a-tag>
             <span v-if="refreshing" class="refreshing"><icon-loading /> 正在刷新</span>
           </div>
           <div class="job-identity">
@@ -97,7 +98,7 @@
       <section v-if="risks.length" class="risk-section">
         <div class="section-heading">
           <div><span class="eyebrow">需要处理</span><h2>报告风险与下一步</h2></div>
-          <a-tag color="red">{{ risks.length }} 项</a-tag>
+          <a-tag :color="hasWarning ? 'orange' : 'red'">{{ risks.length }} 项</a-tag>
         </div>
         <div class="risk-list">
           <article v-for="risk in risks" :key="risk.key" class="risk-item" :class="`risk-${risk.level}`">
@@ -321,7 +322,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { isPGFamilyJob, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { isPGFamilyJob, isMigrationWarning, migrationWarningLabel, routineWarningSummary, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { groupAutoRepairs } from '@/utils/autoRepairs'
@@ -350,6 +351,7 @@ watch(repairPanel, panel => {
 }, { flush: 'post' })
 const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
+const hasWarning = computed(() => isMigrationWarning(job.value))
 const pgFamilyJob = computed(() => isPGFamilyJob(job.value))
 const isMongo = computed(() => job.value?.dst_db_type === 'mongodb' || !!report.value?.mongo_preflight)
 const exporting = ref(false)
@@ -421,6 +423,7 @@ const pendingTriggerCount = computed(() => report.value?.trigger_migration_enabl
   ? Math.max(0, report.value.triggers.total - report.value.triggers.success - report.value.triggers.failed) : 0)
 const reportHealthText = computed(() => {
   if (!report.value) return job.value?.status === 'running' ? '生成中' : '暂无报告'
+  if (hasWarning.value) return '需要处理'
   const plan = report.value.preflight
   const mysqlTaskFailed = plan && !reportPreflightPanel.value && (plan.can_start === false || job.value?.status === 'failed')
   if (mysqlTaskFailed || report.value.pg_family_preflight && (!report.value.pg_family_preflight.ready || job.value?.status === 'failed') || nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || preparationFailures.value.length || rowIssueCount.value || contentValidationAttention.value) return '需要处理'
@@ -428,6 +431,9 @@ const reportHealthText = computed(() => {
   return '全部通过'
 })
 const summaryText = computed(() => {
+  if (hasWarning.value && job.value) {
+    return routineWarningSummary(categoryRows.value, job.value.dst_db_type) || job.value.summary || migrationWarningLabel
+  }
   if (job.value?.summary) return job.value.summary
   if (isMongo.value) return job.value?.status === 'running' ? '正在写入 MongoDB，任务结束后将显示各集合的迁移结果。' : '请核对各集合的文档数量及迁移结果。'
   if (job.value?.status === 'running') return '迁移正在执行，完成后将在此生成对象与行数校验报告。'
@@ -436,12 +442,13 @@ const summaryText = computed(() => {
 })
 const risks = computed<RiskItem[]>(() => {
   const items: RiskItem[] = []
+  const objectLevel = hasWarning.value ? 'warning' : 'danger'
   if (preparationFailures.value.length) items.push({ key: 'preparation', level: 'danger', title: `迁移准备有 ${preparationFailures.value.length} 个阻止项`, description: '查看阻止原因和相关对象。', tab: 'failures', action: '查看失败明细' })
   else if (job.value?.status === 'failed' && (failedObjectCount.value || !rowIssueCount.value)) items.push({ key: 'job-failed', level: 'danger', title: '迁移任务以失败状态结束', description: '请核对原始报告记录的失败原因。', tab: failedItems.value.length ? 'failures' : 'overview', action: '查看结果' })
   for (const row of categoryRows.value.filter(row => row.isCompatibility && row.failed > 0)) {
-    items.push({ key: row.key, level: 'danger', title: `${row.label}初始化失败`, description: `在迁移概览展开${row.label}，查看初始化结果、DDL 和错误明细。`, tab: 'overview', action: `查看${row.label}` })
+    items.push({ key: row.key, level: objectLevel, title: `${row.label}初始化失败`, description: `在迁移概览展开${row.label}，查看初始化结果、DDL 和错误明细。`, tab: 'overview', action: `查看${row.label}` })
   }
-  if (failedBusinessObjectCount.value > 0) items.push({ key: 'objects', level: 'danger', title: `原始报告记录失败 ${failedBusinessObjectCount.value} 项`, description: failedItems.value.length ? '可按对象查看原始错误与发生阶段。' : '报告记录了失败对象，但没有保存可展开的错误明细，请结合任务日志进一步定位。', tab: failedItems.value.length ? 'failures' : 'overview', action: failedItems.value.length ? '查看失败对象' : '查看迁移概览' })
+  if (failedBusinessObjectCount.value > 0) items.push({ key: 'objects', level: objectLevel, title: `原始报告记录失败 ${failedBusinessObjectCount.value} 项`, description: failedItems.value.length ? '可按对象查看原始错误与发生阶段。' : '报告记录了失败对象，但没有保存可展开的错误明细，请结合任务日志进一步定位。', tab: failedItems.value.length ? 'failures' : 'overview', action: failedItems.value.length ? '查看失败对象' : '查看迁移概览' })
   if (pendingTriggerCount.value) items.push({ key: 'pending-triggers', level: 'warning', title: `${pendingTriggerCount.value} 个触发器尚未执行`, description: '原任务结束前未完成这些触发器，请核对对象修复记录后重试原生成 SQL。', tab: 'overview', action: '查看迁移概览' })
   if (rowIssueCount.value) items.push({ key: 'rows', level: 'warning', title: '行数校验需核对', description: rowSummary.value.text, tab: 'rowcounts', action: rowSummary.value.mismatched ? '查看行数差异' : '查看行数校验' })
   if (report.value && contentValidationAttention.value) items.push({ key: 'content-validation', level: 'danger', title: `数据内容校验：${contentValidationLabel.value}`, description: '请核查未通过的表、数据差异与失败原因；只有全量校验完整通过才表示本次内容比对通过。', tab: 'validation', action: '查看内容校验' })

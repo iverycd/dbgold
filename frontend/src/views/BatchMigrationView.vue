@@ -285,11 +285,15 @@
               </template>
             </a-table-column>
             <a-table-column title="目标 Schema" data-index="dst_schema" :width="110" />
-            <a-table-column title="状态" :width="120">
+            <a-table-column title="状态" :width="150">
               <template #cell="{ record }">
                 <a-tag v-if="record.status === 'running'" color="blue">
                   <icon-loading /> 运行中
                 </a-tag>
+                <template v-else-if="isMigrationWarning(record)">
+                  <a-tag color="orange">{{ migrationWarningLabel }}</a-tag>
+                  <div v-if="record.summary" class="warning-summary">{{ record.summary }}</div>
+                </template>
                 <a-tag v-else-if="record.status === 'done'" color="green">✓ 完成</a-tag>
                 <a-tag v-else-if="record.status === 'failed'" color="red">✕ 失败</a-tag>
                 <a-tag v-else-if="record.status === 'cancelled'" color="gray">已取消</a-tag>
@@ -333,6 +337,7 @@ import type { FileItem } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
 import { isPostgresDatabase } from '@/utils/connectionDatabase'
 import { defaultBatchOwnerOptions } from '@/utils/migrationOptions'
+import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
 import {
   validateBatch,
   startBatch,
@@ -581,6 +586,7 @@ onUnmounted(stopPolling)
 </script>
 
 <style scoped>
+.warning-summary { color: rgb(var(--warning-8)); white-space: normal; text-wrap: balance; font-size: 11px; margin-top: 5px; }
 .batch-migration h2 {
   margin-bottom: 16px;
 }

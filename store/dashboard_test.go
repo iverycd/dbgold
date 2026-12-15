@@ -64,6 +64,34 @@ func TestDashboardScopedCountsAndSampling(t *testing.T) {
 	require.EqualValues(t, 177, global.Bytes)
 }
 
+func TestDashboardMigrationWarningNeedsAttentionAndCountsAsFinished(t *testing.T) {
+	setupTestDB(t)
+	now := time.Now()
+	require.NoError(t, CreateBatchMigration(&BatchMigration{OwnerID: 1, BatchID: "group", Total: 2, Status: "done", CreatedAt: now}))
+	for _, job := range []DataMigrationJob{
+		{JobID: "success", OwnerID: 1, BatchID: "group", Status: "done", CreatedAt: now},
+		{JobID: "warned", OwnerID: 1, BatchID: "group", Status: "done", Outcome: "warning", CreatedAt: now},
+		{JobID: "private", OwnerID: 2, Status: "done", Outcome: "warning", CreatedAt: now},
+	} {
+		require.NoError(t, CreateDataMigrationJob(&job))
+	}
+	d, err := LoadDashboard(1, false, now)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, d.Today)
+	require.Equal(t, map[string]int64{"completed": 1, "attention": 1}, d.TodayStatuses)
+	require.Len(t, d.Attention, 1)
+	require.Equal(t, "warned", d.Attention[0].JobID)
+	require.Equal(t, "done", d.Attention[0].Status)
+	require.Equal(t, "warning", d.Attention[0].Outcome)
+	require.Len(t, d.Batches, 1)
+	require.Equal(t, 2, d.Batches[0].Done)
+	require.Zero(t, d.Batches[0].Failed)
+	children, err := ListJobsByBatch("group")
+	require.NoError(t, err)
+	require.Len(t, children, 2)
+	require.Equal(t, "warning", children[1].Outcome)
+}
+
 func TestDashboardIndependentCopyRankings(t *testing.T) {
 	setupTestDB(t)
 	now := time.Now().Truncate(time.Minute).Add(23 * time.Second)

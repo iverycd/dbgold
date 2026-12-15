@@ -76,7 +76,7 @@ func TestDamengBusinessProceduresPreserveOriginalSQL(t *testing.T) {
 }
 
 func TestDamengBusinessProceduresInstallation(t *testing.T) {
-	for _, scenario := range []string{"created", "reused", "missing_table", "missing_column", "blocked", "ddl_error", "invalid", "connection", "cancel_between"} {
+	for _, scenario := range []string{"created", "reused", "missing_table", "missing_column", "blocked", "ddl_error", "invalid", "error", "unknown", "connection", "cancel_between"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, m := mockDM(t)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -118,8 +118,8 @@ func TestDamengBusinessProceduresInstallation(t *testing.T) {
 						stopped = true
 					}
 					m.ExpectExec(regexp.QuoteMeta(w.dmBusinessRoutineDDL(spec))).WillReturnError(err)
-				case "invalid":
-					expectDMProcedureCreate(m, w, spec, "INVALID")
+				case "invalid", "error", "unknown":
+					expectDMProcedureCreate(m, w, spec, strings.ToUpper(scenario))
 				case "cancel_between":
 					expectDMFunctionDependencies(m, spec.dmBusinessFunction)
 					m.ExpectExec(regexp.QuoteMeta(w.dmBusinessRoutineDDL(spec))).WillReturnError(context.Canceled)
@@ -134,6 +134,8 @@ func TestDamengBusinessProceduresInstallation(t *testing.T) {
 			second := dmFunctionResult(t, report, "GETCURRENTNUMBER")
 			require.Equal(t, "procedure", first.Kind)
 			require.Equal(t, "procedure", second.Kind)
+			require.Equal(t, map[string]string{"ddl_error": "create", "invalid": "compile", "error": "compile"}[scenario], first.Stage)
+			require.Empty(t, second.Stage)
 			require.Contains(t, second.Signature, "CurrentNumber out nvarchar2")
 			if scenario == "created" || scenario == "reused" {
 				require.NoError(t, err)

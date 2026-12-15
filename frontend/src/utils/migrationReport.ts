@@ -6,6 +6,12 @@ export function isPGFamilyJob(job?: Pick<DataMigrationJob, 'src_db_type' | 'dst_
   return !!job && isPostgresDatabase(job.src_db_type) && isPostgresDatabase(job.dst_db_type)
 }
 
+export const migrationWarningLabel = '已完成（有警告）'
+
+export function isMigrationWarning(job?: { status: string; outcome?: string } | null) {
+  return job?.status === 'done' && job.outcome === 'warning'
+}
+
 // Historical PG/MySQL reports keep their original field and wire shape.
 export function migrationPGPreflight(report?: Pick<MigrationReport, 'preflight' | 'pg_oracle_preflight' | 'pg_family_preflight' | 'cross_preflight'> | null) {
   return report?.pg_family_preflight ?? report?.cross_preflight ?? report?.pg_oracle_preflight ?? report?.preflight ?? null
@@ -92,6 +98,8 @@ export function describeFailure(item: ObjectResult, category?: string, dataIssue
     : stage === 'unsupported' ? '不支持自动转换'
     : category === 'data' ? dataFailureLabel(item, dataIssues)
     : stage === 'validation' ? (category === 'views' || category === 'native:view' ? '目标视图有效性校验失败' : '目标对象校验失败')
+    : stage === 'create' ? '目标对象创建失败'
+    : stage === 'compile' ? '目标对象编译失败'
     : stage === 'execute' ? 'DDL 执行失败' : '失败阶段未记录'
   const emptyDDLMessage = stage === 'metadata' ? '元数据读取失败，尚未生成目标 DDL。'
     : stage === 'preflight' ? '该对象预检未通过，尚未执行该对象的目标写入。'
@@ -99,6 +107,7 @@ export function describeFailure(item: ObjectResult, category?: string, dataIssue
     : stage === 'task' ? '任务已终止，后续对象未执行；此前已成功提交的对象和分页予以保留。'
     : stage === 'unsupported' ? '该对象暂不支持自动转换，未生成目标 DDL。'
     : stage === 'validation' ? '目标校验失败，报告未记录目标 DDL。'
+    : stage === 'create' || stage === 'compile' ? `${stageLabel}，报告未记录目标 DDL。`
     : stage === 'execute' ? 'DDL 执行失败，但报告未记录目标 DDL。' : '未记录 DDL。'
   const sourceKind = category === 'functions' ? '函数' : category === 'procedures' ? '存储过程' : category === 'triggers' ? '触发器' : category === 'views' ? '视图' : '表'
   return { stageLabel, emptyDDLMessage, sourceDDLLabel: `源端${sourceKind}定义（仅供参考，需适配目标库）`, sourceDDLCopyLabel: `复制源端${sourceKind}定义`, showTargetDDL: category !== 'data' || !!item.ddl?.trim() }
@@ -267,6 +276,28 @@ export function reportCategories(report: MigrationReport) {
       })),
     }
   })
+}
+
+export function routineWarningSummary(rows: ReturnType<typeof reportCategories>, targetType: string) {
+  let procedures = 0, functions = 0
+  let syntaxError = false
+  for (const row of rows) {
+    if (!row.failed) continue
+    if (row.key === 'procedures' || row.key === 'native:procedure' || row.compatibilityKind === 'procedure') procedures += row.failed
+    else if (row.key === 'functions' || row.key === 'native:function' || row.compatibilityKind === 'function') functions += row.failed
+    else continue
+    const failures = row.compatibilityReport
+      ? row.compatibilityReport.items.filter(item => item.status === 'failed')
+      : row.items
+    if (failures.some(({ driver_error }) => driver_error?.sql_state === '42601' ||
+        targetType === 'mysql' && driver_error?.code === '1064')) syntaxError = true
+  }
+  const counts = [procedures && `${procedures} 个存储过程`, functions && `${functions} 个函数`].filter(Boolean)
+  if (!counts.length) return ''
+  const summary = `表迁移已完成。目标库未能创建 ${counts.join('和 ')}`
+  if (!syntaxError) return `${summary}，请查看下方错误详情，确认失败原因并进行相应处理。`
+  const kind = procedures && functions ? '存储过程或函数' : procedures ? '存储过程' : '函数'
+  return `${summary}。${procedures + functions === 1 ? '该' : '部分'}${kind}的 SQL 语法与目标数据库不兼容，请调整相关语句后重试。`
 }
 
 export function migrationOverviewRows(rows: ReturnType<typeof reportCategories>) {

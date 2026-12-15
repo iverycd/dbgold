@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/dialect"
+	xg "gitee.com/XuguDB/go-xugu-driver"
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +92,7 @@ func TestXuguCompatibilityReservedRelationNames(t *testing.T) {
 				Functions:         []string{"get_uuid"},
 				ReservedRelations: []string{test.relation},
 			})
+			require.Empty(t, report.Items[0].Stage)
 			if test.conflict {
 				require.ErrorContains(t, err, "目标名称与本次选择的表或视图")
 				require.Equal(t, 1, report.Failed)
@@ -97,6 +100,62 @@ func TestXuguCompatibilityReservedRelationNames(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, 1, report.Created)
+			}
+		})
+	}
+}
+
+func TestXuguRoutineCreationFailureStage(t *testing.T) {
+	for _, scenario := range []string{"existing_invalid", "create_failed", "created_invalid", "read_failed", "race_reused", "race_read_failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, mock := newXuguRebuildMock(t)
+			spec := xuguCompatibilityFunctions(w.schema)[0]
+			mock.ExpectQuery("SHOW cata_case_sensitive").WillReturnRows(sqlmock.NewRows([]string{"sensitive"}).AddRow(false))
+			columns := []string{"schema", "name", "ret", "valid", "system", "pipelined", "definition"}
+			lookup := func() *sqlmock.ExpectedQuery {
+				return mock.ExpectQuery(xuguRoutineCatalogSQL).WithArgs(w.schema, spec.name)
+			}
+			existing := func(valid bool) *sqlmock.Rows {
+				return sqlmock.NewRows(columns).AddRow(w.schema, spec.name, "VARCHAR", valid, false, false, spec.ddl)
+			}
+			if scenario == "existing_invalid" {
+				lookup().WillReturnRows(existing(false))
+			} else {
+				lookup().WillReturnRows(sqlmock.NewRows(columns))
+				create := mock.ExpectExec(spec.ddl)
+				switch scenario {
+				case "create_failed":
+					create.WillReturnError(&xg.ServerError{Code: "E5021", Message: "DDL rejected"})
+				case "race_reused", "race_read_failed":
+					create.WillReturnError(&xg.ServerError{Code: "E9016", Message: "already exists"})
+					if scenario == "race_reused" {
+						lookup().WillReturnRows(existing(true))
+					} else {
+						lookup().WillReturnError(errors.New("catalog unavailable"))
+					}
+				default:
+					create.WillReturnResult(sqlmock.NewResult(0, 0))
+					if scenario == "created_invalid" {
+						lookup().WillReturnRows(existing(false))
+					} else {
+						lookup().WillReturnError(errors.New("catalog unavailable"))
+					}
+				}
+			}
+			report, err := EnsureCompatibilityFunctions(t.Context(), w, CompatibilityRoutineNames{Functions: []string{spec.name}})
+			require.Len(t, report.Items, 1)
+			item := report.Items[0]
+			require.Equal(t, map[string]string{"create_failed": "create", "created_invalid": "compile"}[scenario], item.Stage)
+			if scenario == "race_reused" {
+				require.NoError(t, err)
+				require.Equal(t, "reused", item.Status)
+			} else {
+				require.Error(t, err)
+				require.Equal(t, "failed", item.Status)
+			}
+			if scenario == "create_failed" {
+				require.Equal(t, "E5021", item.DriverError.Code)
+				require.Contains(t, item.Error, "DDL rejected")
 			}
 		})
 	}

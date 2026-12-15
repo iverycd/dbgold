@@ -149,6 +149,7 @@ func TestProcedureHeaderFallbackOnlyOnSyntaxError(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, 1, report.Created)
 					require.Equal(t, fallback, report.Items[0].DDL)
+					require.Empty(t, report.Items[0].Stage)
 					require.NoError(t, mock.ExpectationsWereMet())
 				})
 			}
@@ -167,6 +168,37 @@ func TestProcedureHeaderFallbackOnlyOnSyntaxError(t *testing.T) {
 	}
 }
 
+func TestProcedureSavepointFailureDoesNotReportCreateFailure(t *testing.T) {
+	for _, scenario := range []string{"before", "rollback", "release"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, mock := repairPGMock(t)
+			spec := compatibilityProcedureSpecs[0]
+			expectProcedureMissingForInitialization(mock, "app", spec)
+			expectProcedureWritableCTEForInitialization(mock, nil)
+			cause := errors.New("savepoint failed")
+			if scenario == "before" {
+				mock.ExpectExec("SAVEPOINT uuid_probe").WillReturnError(cause)
+			} else {
+				expectUUIDSavepoint(mock)
+				create := mock.ExpectExec(regexp.QuoteMeta(spec.ddl("app", "pg_catalog", false)))
+				if scenario == "rollback" {
+					create.WillReturnError(&pq.Error{Code: "42601", Message: "rejected"})
+					mock.ExpectExec("ROLLBACK TO SAVEPOINT uuid_probe").WillReturnError(cause)
+				} else {
+					create.WillReturnResult(sqlmock.NewResult(0, 0))
+					mock.ExpectExec("RELEASE SAVEPOINT uuid_probe").WillReturnError(cause)
+				}
+			}
+			mock.ExpectRollback()
+			report, err := ensurePGProcedureSpecCompatibility(t.Context(), w.db, "app", "postgres", spec)
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, 1, report.Failed)
+			require.Empty(t, report.Items[0].Stage)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestProcedureWritableCTEUnsupportedDoesNotCreateOrCallProcedure(t *testing.T) {
 	for _, spec := range compatibilityProcedureSpecs {
 		if !spec.writableCTE {
@@ -180,6 +212,7 @@ func TestProcedureWritableCTEUnsupportedDoesNotCreateOrCallProcedure(t *testing.
 			report, err := ensurePGProcedureSpecCompatibility(context.Background(), w.db, "app", "postgres", spec)
 			require.ErrorContains(t, err, "DELETE RETURNING")
 			require.ErrorContains(t, err, "data-modifying CTE unsupported")
+			require.Empty(t, report.Items[0].Stage)
 			require.Equal(t, 1, report.Failed)
 			require.Empty(t, report.Items[0].DDL)
 			require.NoError(t, mock.ExpectationsWereMet())
@@ -359,6 +392,8 @@ func TestProcedureHeaderFailuresRetainBothDiagnosticsAndTerminalClassification(t
 					require.Equal(t, code, compatibilitySQLState(err))
 					require.Equal(t, 1, report.Failed)
 					require.Contains(t, report.Items[0].Error, "preferred header rejected")
+					require.Equal(t, "create", report.Items[0].Stage)
+					require.Equal(t, code, report.Items[0].DriverError.SQLState)
 					require.NoError(t, mock.ExpectationsWereMet())
 				})
 			}
@@ -369,6 +404,7 @@ func TestProcedureHeaderFailuresRetainBothDiagnosticsAndTerminalClassification(t
 				report, err := ensurePGProcedureSpecCompatibility(context.Background(), w.db, "app", "postgres", spec)
 				require.NoError(t, err)
 				require.Equal(t, 1, report.Reused)
+				require.Empty(t, report.Items[0].Stage)
 				require.NoError(t, mock.ExpectationsWereMet())
 			})
 		})

@@ -155,6 +155,7 @@ func (w *DaMengWriter) ensureDMBusinessRoutine(ctx context.Context, spec dmBusin
 	}
 	// DMSQL is one execution unit. No DELIMITER, client slash, or splitting.
 	if _, err := executeTargetSQL(ctx, w.db, item.DDL); err != nil {
+		item.markCreateFailure(ctx, err)
 		return fmt.Errorf("创建%s %s: %w", label, spec.name, err)
 	}
 	var status string
@@ -175,6 +176,10 @@ func (w *DaMengWriter) ensureDMBusinessRoutine(ctx context.Context, spec dmBusin
 				return err
 			}
 			details = append(details, fmt.Sprintf("%d:%d %s", line, pos, detail))
+		}
+		state := strings.ToUpper(strings.TrimSpace(status))
+		if (state == "INVALID" || state == "ERROR") && rows.Err() == nil && ctx.Err() == nil {
+			item.Stage = "compile"
 		}
 		return errors.Join(fmt.Errorf("%s编译状态 %s: %s", label, status, strings.Join(details, "; ")), rows.Err())
 	}

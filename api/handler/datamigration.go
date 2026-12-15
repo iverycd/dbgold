@@ -573,6 +573,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 }
 
 func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, report datamigrate.MigrationReport) {
+	dbJob.Outcome = ""
 	if reportJSON, err := json.Marshal(report); err == nil {
 		if saveErr := store.CreateDataMigrationReport(&store.DataMigrationReport{JobID: dbJob.JobID, ReportJSON: string(reportJSON)}); saveErr != nil {
 			updateJobStatus(dbJob, "failed", "保存报告失败: "+saveErr.Error())
@@ -584,12 +585,17 @@ func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, rep
 	}
 
 	status := "done"
+	summary := ""
 	if ctx.Err() != nil {
 		status = "cancelled"
 	} else if report.HasFailures() {
 		status = "failed"
+		if dbJob.MigrateObjects == "" && report.MongoPreflight == nil {
+			if warning := report.RoutineCreationWarning(dbJob.MigrateContent); warning != "" {
+				status, dbJob.Outcome, summary = "done", store.DataMigrationOutcomeWarning, warning
+			}
+		}
 	}
-	summary := ""
 	if p := report.MongoPreflight; p != nil {
 		summary = p.Error
 		if summary == "" && status == "failed" {

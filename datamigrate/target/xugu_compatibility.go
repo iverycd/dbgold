@@ -313,6 +313,8 @@ const xuguRoutineCatalogSQL = `SELECT s.SCHEMA_NAME,p.PROC_NAME,p.RET_TYPE,p.VAL
  FROM ALL_PROCEDURES p JOIN ALL_SCHEMAS s ON s.DB_ID=p.DB_ID AND s.SCHEMA_ID=p.SCHEMA_ID
  WHERE s.DB_ID=CURRENT_DB_ID AND s.SCHEMA_NAME=? AND LOWER(p.PROC_NAME)=?`
 
+type xuguInvalidRoutineError struct{ error }
+
 func (w *XuguWriter) inspectXuguRoutine(ctx context.Context, spec xuguRoutineSpec, sensitive bool) (string, error) {
 	rows, err := w.db.QueryContext(ctx, xuguRoutineCatalogSQL, w.schema, strings.ToLower(spec.name))
 	if err != nil {
@@ -333,10 +335,15 @@ func (w *XuguWriter) inspectXuguRoutine(ctx context.Context, spec xuguRoutineSpe
 		if existing != "" {
 			return "", fmt.Errorf("目录中存在多个同名例程，无法确认调用签名")
 		}
-		if !valid.Valid || !valid.Bool || system.Bool || pipelined.Bool ||
-			(ret.Valid && strings.TrimSpace(ret.String) != "") != (spec.kind == "function") ||
-			!ddl.Valid || !xuguRoutineSignaturesMatch(spec.ddl, ddl.String) {
-			return "", fmt.Errorf("已有同名例程 %q 的类型、签名或有效状态不兼容或无法核验", name)
+		matches := !system.Bool && !pipelined.Bool &&
+			(ret.Valid && strings.TrimSpace(ret.String) != "") == (spec.kind == "function") &&
+			ddl.Valid && xuguRoutineSignaturesMatch(spec.ddl, ddl.String)
+		if !valid.Valid || !valid.Bool || !matches {
+			err := fmt.Errorf("已有同名例程 %q 的类型、签名或有效状态不兼容或无法核验", name)
+			if matches && valid.Valid && !valid.Bool {
+				return "", xuguInvalidRoutineError{err}
+			}
+			return "", err
 		}
 		existing = ddl.String
 	}
@@ -372,11 +379,18 @@ func (w *XuguWriter) ensureXuguRoutine(ctx context.Context, item *CompatibilityF
 			if existing, lookupErr := w.inspectXuguRoutine(ctx, spec, sensitive); lookupErr == nil {
 				item.Status, item.DDL = "reused", existing
 				return nil
+			} else if !errors.Is(lookupErr, sql.ErrNoRows) {
+				return err
 			}
 		}
+		item.markCreateFailure(ctx, err)
 		return err
 	}
 	if _, err = w.inspectXuguRoutine(ctx, spec, sensitive); err != nil {
+		var invalid xuguInvalidRoutineError
+		if ctx.Err() == nil && errors.As(err, &invalid) {
+			item.Stage = "compile"
+		}
 		return fmt.Errorf("核验创建后的目标例程失败: %w", err)
 	}
 	item.Status = "created"

@@ -238,7 +238,36 @@ func nativeReportKind(o damengnative.Object) string {
 	return o.Kind
 }
 
+func nativeRoutineCompileIssue(issue damengnative.Issue) bool {
+	return issue.Severity == "error" && issue.Stage == "compile" && isRoutineKind(issue.Kind) && issue.ObjectID != ""
+}
+
+// Session, checkpoint and unknown outcomes have no confirmed failed SQL unit.
+func nativeExecutionStage(o damengnative.Object, units []repair.Unit) string {
+	if isRoutineKind(o.Kind) {
+		for _, u := range units {
+			if u.Status != "failed" {
+				continue
+			}
+			if o.CompileSQL != "" && u.SQL == o.CompileSQL {
+				return "compile"
+			}
+			if len(o.Units) > 0 && u.SQL == o.Units[0].SQL {
+				return "create"
+			}
+		}
+	}
+	return "execute"
+}
+
 func (m *Migrator) collectNativeResults(report *MigrationReport, p *damengnative.Preflight, states map[string]error) {
+	// A routine can still be INVALID after both statements committed. Report
+	// the object failure without rewriting its committed units or replaying SQL.
+	for _, issue := range report.NativeSchema.Verification {
+		if nativeRoutineCompileIssue(issue) && states[issue.ObjectID] == nil {
+			states[issue.ObjectID] = nativeObjectFailure("compile", fmt.Errorf("%s", issue.Reason))
+		}
+	}
 	status := map[string]string{}
 	ledger := map[string]repair.Object{}
 	if m.repairs != nil {
@@ -290,6 +319,10 @@ func (m *Migrator) collectNativeResults(report *MigrationReport, p *damengnative
 			result := ObjectResult{Name: o.Name, TargetName: o.Name, TargetSchema: o.Schema, Table: o.Table, DDL: strings.Join(ddl, "\n"), Stage: nativeFailureStage(err), Error: err.Error()}
 			if result.Stage == "execute" {
 				result = result.withDriverError(err)
+				result.Stage = nativeExecutionStage(o, ledger[o.ID].Units)
+			}
+			if result.Stage == "compile" && o.CompileSQL != "" {
+				result.DDL += "\n" + o.CompileSQL
 			}
 			cat.Items = append(cat.Items, result)
 		}
@@ -330,7 +363,7 @@ func (m *Migrator) collectNativeResults(report *MigrationReport, p *damengnative
 			if state, ok := status[o.ID]; ok {
 				cause := states[o.ID]
 				markNativeBlockedRecord(o, cause)
-				if cause != nil && nativeFailureStage(cause) == "validation" {
+				if cause != nil && (nativeFailureStage(cause) == "validation" || nativeFailureStage(cause) == "compile") {
 					o.Error, o.RequiresReview = cause.Error(), true
 				}
 				if cause != nil && nativeFailureStage(cause) == "execute" && o.OriginalDriverError == nil {

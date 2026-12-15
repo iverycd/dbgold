@@ -22,6 +22,7 @@ type Issue struct {
 	ObjectID string `json:"object_id,omitempty"`
 	Kind     string `json:"kind,omitempty"`
 	Name     string `json:"name,omitempty"`
+	Stage    string `json:"stage,omitempty"`
 	Severity string `json:"severity"`
 	Reason   string `json:"reason"`
 }

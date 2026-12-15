@@ -19,8 +19,13 @@ type compatibilityTestWriter struct {
 	mockWriter
 	calls          []string
 	failedFunction string
+	ownerErr       error
 	names          target.CompatibilityRoutineNames
 	product        string
+}
+
+func (w *compatibilityTestWriter) ChangeOwner(context.Context, string, string, string) error {
+	return w.ownerErr
 }
 
 func (w *compatibilityTestWriter) DBType() string {
@@ -75,6 +80,7 @@ func (w *compatibilityTestWriter) EnsureCompatibilityFunctions(_ context.Context
 		r.Created--
 		r.Failed++
 		r.Items[i].Status = "failed"
+		r.Items[i].Stage = "create"
 		r.Items[i].Error = "function " + w.failedFunction + " unavailable"
 		return r, errors.New(r.Items[i].Error)
 	}
@@ -227,6 +233,7 @@ func TestCompatibilityFailureContinuesTablesDataAndIndependentViews(t *testing.T
 				require.Equal(t, 1, report.Views.Success)
 				require.Equal(t, 1, report.Views.Failed)
 				require.Equal(t, "dependent", report.Views.Items[0].Name)
+				require.Empty(t, report.RoutineCreationWarning("both"))
 				require.Contains(t, report.Views.Items[0].Error, function+" does not exist")
 				if capture {
 					require.NotNil(t, report.RepairManifest)
@@ -368,6 +375,7 @@ func TestCompatibilityDiscoveryFailureContinuesMigration(t *testing.T) {
 			} else {
 				report := m.Run(context.Background())
 				require.True(t, report.HasFailures())
+				require.Empty(t, report.RoutineCreationWarning("both"))
 				require.Equal(t, 1, report.Tables.Success)
 				require.Equal(t, 1, report.Data.Success)
 				require.Equal(t, 1, report.Views.Success)
@@ -398,8 +406,10 @@ func TestCompatibilityProcedureFailureContinuesMigration(t *testing.T) {
 			}, views: []source.ViewInfo{{ViewName: "independent", Definition: "SELECT 1"}}, procedureNames: []string{procedure}}
 			w := &compatibilityTestWriter{failedFunction: procedure}
 			m, _ := newTestMigrator(reader, w)
+			m.cfg.CaptureRepair = true
 			report := m.Run(context.Background())
 			require.True(t, report.HasFailures())
+			require.Equal(t, "1 个存储过程创建失败", report.RoutineCreationWarning("both"))
 			total := len(compatibilityTestItems(w.names))
 			require.Equal(t, total, report.CompatibilityFunctions.Total)
 			require.Equal(t, total-1, report.CompatibilityFunctions.Success)
@@ -415,6 +425,12 @@ func TestCompatibilityProcedureFailureContinuesMigration(t *testing.T) {
 				}
 			}
 			require.Equal(t, []string{"prepare", "table", "data", "view"}, w.calls)
+			w.ownerErr = errors.New("owner denied")
+			m.cfg.ChangeOwner, m.cfg.TargetSchema = true, "app"
+			mixed := m.Run(t.Context())
+			require.Zero(t, mixed.Tables.Failed)
+			require.Equal(t, 1, mixed.CompatibilityFunctions.Failed)
+			require.Empty(t, mixed.RoutineCreationWarning("both"))
 		})
 	}
 }

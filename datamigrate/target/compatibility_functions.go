@@ -31,12 +31,25 @@ type CompatibilityFunctionResult struct {
 	Kind              string               `json:"kind,omitempty"`
 	Signature         string               `json:"signature,omitempty"`
 	Schema            string               `json:"schema"`
-	Status            string               `json:"status"` // created | reused | failed
+	Status            string               `json:"status"`          // created | reused | failed
+	Stage             string               `json:"stage,omitempty"` // create | compile for confirmed routine failures
 	Generator         string               `json:"generator,omitempty"`
 	DDL               string               `json:"ddl"`
 	Error             string               `json:"error"`
 	DriverError       *failure.DriverError `json:"driver_error,omitempty"`
 	DefinitionWarning string               `json:"definition_warning,omitempty"`
+}
+
+// DDL can be populated before catalog and dependency checks. Mark only the
+// final rejected CREATE, leaving interrupted or uncertain writes unclassified.
+func (item *CompatibilityFunctionResult) markCreateFailure(ctx context.Context, err error) {
+	if err == nil || ctx.Err() != nil || failure.IsTaskError(err) || errors.Is(err, sql.ErrTxDone) || uncertainRepairError(err) {
+		return
+	}
+	if d := failure.DriverDiagnostic(err); d != nil && (d.SQLState == "57014" || d.SQLState == "40003") {
+		return
+	}
+	item.Stage = "create"
 }
 
 type CompatibilityExtensionResult struct {
@@ -227,17 +240,23 @@ func (r *CompatibilityFunctionsReport) extensionCommitUnknown(err error) {
 
 // Failed probes must not poison the surrounding PostgreSQL transaction.
 func compatibilityProbe(ctx context.Context, tx *sql.Tx, fn func() error) error {
+	_, err := runCompatibilityProbe(ctx, tx, fn)
+	return err
+}
+
+// statementFailed excludes failures setting up or cleaning up the savepoint.
+func runCompatibilityProbe(ctx context.Context, tx *sql.Tx, fn func() error) (statementFailed bool, err error) {
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT uuid_probe"); err != nil {
-		return err
+		return false, err
 	}
-	err := fn()
+	err = fn()
 	if err != nil {
 		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT uuid_probe"); e != nil {
-			return errors.Join(err, e)
+			return false, errors.Join(err, e)
 		}
 	}
 	_, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT uuid_probe")
-	return errors.Join(err, releaseErr)
+	return err != nil && releaseErr == nil, errors.Join(err, releaseErr)
 }
 
 func preparePGUUIDCompatibility(ctx context.Context, db *sql.DB, schema, product string) (report *CompatibilityFunctionsReport, resultErr error) {
@@ -324,6 +343,7 @@ func preparePGUUIDCompatibility(ctx context.Context, db *sql.DB, schema, product
 	item.Generator = generator
 	item.DDL = uuidFunctionDDL(schema, item.Name, generator, typ)
 	if _, err = executeTargetSQL(ctx, tx, item.DDL); err != nil {
+		item.markCreateFailure(ctx, err)
 		return report, fmt.Errorf("创建 %s.%s 失败: %w", schema, item.Name, err)
 	}
 	item.Status = "created"

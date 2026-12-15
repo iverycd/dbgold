@@ -53,6 +53,20 @@ func TestQueryDataMigrationJobsWithConnFiltersAndPaginates(t *testing.T) {
 	assert.Equal(t, "legacy-source", legacy.Items[0].SrcConn.Name)
 }
 
+func TestDataMigrationOutcomeUpgradePreservesHistoricalStatus(t *testing.T) {
+	setupTestDB(t)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN outcome").Error)
+	require.NoError(t, DB.Exec(`INSERT INTO data_migration_jobs (job_id, status, owner_id) VALUES ('ok', 'done', 1), ('old', 'failed', 1)`).Error)
+	require.NoError(t, DB.AutoMigrate(&DataMigrationJob{}))
+	for _, status := range []string{"done", "failed"} {
+		page, err := QueryDataMigrationJobsWithConn(1, false, JobListFilter{Page: 1, PageSize: 20, Status: status})
+		require.NoError(t, err)
+		require.Len(t, page.Items, 1)
+		require.Equal(t, status, page.Items[0].Status)
+		require.Empty(t, page.Items[0].Outcome)
+	}
+}
+
 func TestQueryIncrementalJobsWithConnStatusGroupsAndSearch(t *testing.T) {
 	setupTestDB(t)
 	src := &Connection{OwnerID: 1, Name: "cdc-source", DBType: "mysql", Host: "10.1.0.10", Port: 3306, Database: "source_db", Username: "reader", Password: "secret"}

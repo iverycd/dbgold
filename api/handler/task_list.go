@@ -10,7 +10,7 @@ import (
 )
 
 var dataMigrationListStatuses = map[string]struct{}{
-	"running": {}, "done": {}, "failed": {}, "cancelled": {},
+	"running": {}, "done": {}, store.DataMigrationOutcomeWarning: {}, "failed": {}, "cancelled": {},
 }
 
 var incrementalListStatuses = map[string]struct{}{

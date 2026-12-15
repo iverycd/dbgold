@@ -70,21 +70,20 @@ type dashboardSource struct {
 	model             any
 	columns           string
 	active, attention []string
+	attentionOutcomes []string
 }
 
-var analysisAttention = []string{"blocked", "warning", "mismatch", "incomplete"}
-
 var dashboardSources = []dashboardSource{
-	{&DataMigrationJob{}, "'data' AS kind,src_db_type AS source_type,dst_db_type AS target_type,batch_id", []string{"running"}, []string{"failed"}},
-	{&IncrementalMigrationJob{}, "'incremental' AS kind,src_db_type AS source_type,dst_db_type AS target_type,phase AS stage,CASE WHEN caught_up THEN 0 WHEN last_event_at IS NOT NULL THEN lag_seconds END AS lag_seconds", incrementalStatusGroups["active"], incrementalStatusGroups["attention"]},
-	{&AnalysisJob{}, "kind,source_type,target_type,stage,done,total,outcome", []string{"running"}, []string{"failed", "interrupted"}},
+	{&DataMigrationJob{}, "'data' AS kind,src_db_type AS source_type,dst_db_type AS target_type,batch_id,outcome", []string{"running"}, []string{"failed"}, []string{DataMigrationOutcomeWarning}},
+	{&IncrementalMigrationJob{}, "'incremental' AS kind,src_db_type AS source_type,dst_db_type AS target_type,phase AS stage,CASE WHEN caught_up THEN 0 WHEN last_event_at IS NOT NULL THEN lag_seconds END AS lag_seconds", incrementalStatusGroups["active"], incrementalStatusGroups["attention"], nil},
+	{&AnalysisJob{}, "kind,source_type,target_type,stage,done,total,outcome", []string{"running"}, []string{"failed", "interrupted"}, []string{"blocked", "warning", "mismatch", "incomplete"}},
 }
 
 func (s dashboardSource) group(status, outcome string) string {
 	switch {
 	case slices.Contains(s.active, status):
 		return "running"
-	case slices.Contains(s.attention, status) || status == "done" && slices.Contains(analysisAttention, outcome):
+	case slices.Contains(s.attention, status) || status == "done" && slices.Contains(s.attentionOutcomes, outcome):
 		return "attention"
 	case status == "aborted" || status == "cancelled":
 		return "cancelled"
@@ -99,6 +98,8 @@ func (d *Dashboard) tasks(owner uint, admin bool, since time.Time) error {
 		outcome := "''"
 		if _, ok := s.model.(*AnalysisJob); ok {
 			target = "target_type"
+		}
+		if len(s.attentionOutcomes) > 0 {
 			outcome = "outcome"
 		}
 		var groups []struct {
@@ -122,8 +123,8 @@ func (d *Dashboard) tasks(owner uint, admin bool, since time.Time) error {
 		}
 		d.Active = append(d.Active, running...)
 		q := scope().Select(cols).Where("status IN ?", s.attention)
-		if _, ok := s.model.(*AnalysisJob); ok {
-			q = scope().Select(cols).Where("(status IN ? OR (status = 'done' AND outcome IN ?))", s.attention, analysisAttention)
+		if len(s.attentionOutcomes) > 0 {
+			q = scope().Select(cols).Where("(status IN ? OR (status = 'done' AND outcome IN ?))", s.attention, s.attentionOutcomes)
 		}
 		if err := q.Order("created_at desc").Limit(10).Scan(&attention).Error; err != nil {
 			return err

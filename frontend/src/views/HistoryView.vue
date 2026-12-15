@@ -3,6 +3,7 @@
     <a-tabs v-model:active-key="activeTab" class="task-tabs" @change="handleTabChange">
       <a-tab-pane key="data" title="单次迁移">
         <TaskListToolbar
+          class="data-toolbar"
           v-model:keyword="dataKeywordInput"
           v-model:status="dataStatus"
           v-model:origin="dataOrigin"
@@ -51,9 +52,10 @@
 
             <a-table-column title="状态" :width="165">
               <template #cell="{ record }">
-                <div class="status-cell">
-                  <a-tag :color="dataJobStatusColor(record.status)">{{ dataJobStatusText(record.status) }}</a-tag>
-                  <a-tooltip v-if="record.status === 'failed' && record.summary" :content="record.summary" mini>
+                <div class="status-cell" :class="{ 'status-warning': isMigrationWarning(record) }">
+                  <a-tag v-if="isMigrationWarning(record)" color="orange">{{ migrationWarningLabel }}</a-tag>
+                  <a-tag v-else :color="dataJobStatusColor(record.status)">{{ dataJobStatusText(record.status) }}</a-tag>
+                  <a-tooltip v-if="(record.status === 'failed' || isMigrationWarning(record)) && record.summary" :content="record.summary" mini>
                     <span class="status-summary">{{ record.summary }}</span>
                   </a-tooltip>
                 </div>
@@ -102,7 +104,7 @@ import AnalysisHistoryPanel from './AnalysisHistoryPanel.vue'
 import IncrementalHistoryPanel from './IncrementalHistoryPanel.vue'
 import MigrationRouteCell, { type MigrationRouteEndpoint } from '@/components/MigrationRouteCell.vue'
 import TaskListToolbar, { type TaskStatusOption } from '@/components/TaskListToolbar.vue'
-import { isPGFamilyJob } from '@/utils/migrationReport'
+import { isMigrationWarning, isPGFamilyJob, migrationWarningLabel } from '@/utils/migrationReport'
 import { listDataMigrationJobs, type DataMigrationJob, type DataMigrationListQuery } from '@/api/migration'
 
 type PageSize = 20 | 50 | 100
@@ -134,6 +136,7 @@ let dataInitialized = false
 const dataStatusOptions: TaskStatusOption[] = [
   { value: 'running', label: '运行中' },
   { value: 'done', label: '成功' },
+  { value: 'warning', label: migrationWarningLabel },
   { value: 'failed', label: '失败' },
   { value: 'cancelled', label: '已取消' },
 ]
@@ -393,6 +396,7 @@ onBeforeUnmount(() => {
 }
 .task-tabs :deep(.arco-tabs-nav) { margin-bottom: 14px; }
 .task-tabs :deep(.arco-tabs-content) { padding-top: 0; }
+.data-toolbar :deep(.task-search + .task-filter-select) { width: 168px; }
 .task-table { min-width: 0; }
 .task-table :deep(.arco-table-container) { overflow-x: hidden; }
 .task-table :deep(.arco-table-cell) { padding: 10px 12px; }
@@ -426,6 +430,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   cursor: default;
 }
+.status-warning .status-summary { color: rgb(var(--warning-8)); white-space: normal; text-wrap: balance; }
 .time-cell { gap: 3px; font-size: 12px; white-space: nowrap; }
 .time-secondary { color: var(--fg-muted); font-size: 11px; }
 </style>

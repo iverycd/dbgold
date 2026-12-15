@@ -167,6 +167,7 @@ func preparePGBuiltinCompatibility(ctx context.Context, db *sql.DB, schema, prod
 		return report, fmt.Errorf("准备 %s.%s 失败: %w", schema, spec.signature, err)
 	}
 	if _, err = executeTargetSQL(ctx, tx, item.DDL); err != nil {
+		item.markCreateFailure(ctx, err)
 		return report, fmt.Errorf("创建 %s.%s 失败: %w", schema, spec.signature, err)
 	}
 	if err = commitTargetWrite(tx); err != nil {
