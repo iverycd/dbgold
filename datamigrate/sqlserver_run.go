@@ -353,7 +353,7 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			if ctx.Err() != nil {
 				return
 			}
-			finish := MetricsFromContext(ctx).table(t)
+			copyCtx, finish := startTableCopy(ctx, t)
 			if m.cfg.Content == "data_only" {
 				r.before, r.err = m.writer.CountRows(ctx, m.objName(t))
 				if r.err == nil {
@@ -373,12 +373,12 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 				if s := m.partitionState; s != nil && s.tables[t] != nil && s.tables[t].Plan != nil {
 					// The partition stream is serial within this table and rechecks
 					// both source and target routing before its first write.
-					copyErr = m.migratePartitionData(ctx, t)
+					copyErr = m.migratePartitionData(copyCtx, t)
 				} else {
 					var pk []string
 					pk, r.err = m.reader.GetPrimaryKey(ctx, t)
 					if r.err == nil {
-						copyErr = m.migrateTableDataSerial(ctx, t, pk)
+						copyErr = m.migrateTableDataSerial(copyCtx, t, pk)
 					}
 				}
 				if copyErr != nil {

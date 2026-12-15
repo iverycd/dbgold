@@ -43,14 +43,27 @@ func TestMetricsConcurrentSamplingAndResume(t *testing.T) {
 	var group sync.WaitGroup
 	for i := range workers {
 		group.Go(func() {
-			defer r.table(fmt.Sprintf("t%d", i))()
+			work, done := startTableCopy(ctx, fmt.Sprintf("t%d", i))
+			defer done()
 			for range 10 {
-				r.committed([][]any{{int64(1), "中", nil}})
+				MetricsFromContext(work).committed([][]any{{int64(1), "中", nil}})
 				SampleMetrics()
 			}
 		})
 	}
 	group.Wait()
+	SampleMetrics()
+	latest := make(map[string]TableCopy)
+	for _, snap := range snapshots {
+		for _, c := range snap.Copies {
+			latest[c.Table] = c
+		}
+	}
+	require.Len(t, latest, workers)
+	for _, c := range latest {
+		require.EqualValues(t, 10, c.Rows)
+		require.EqualValues(t, 110, c.Bytes)
+	}
 	r.BeginCDC()
 	r.CDCProgress("catching_up", false, 0, time.Time{})
 	require.Nil(t, r.snapshot().LagSeconds)
@@ -60,8 +73,7 @@ func TestMetricsConcurrentSamplingAndResume(t *testing.T) {
 	require.Equal(t, "running", caughtUp.Stage)
 	require.Zero(t, *caughtUp.LagSeconds)
 	s := r.snapshot()
-	require.Len(t, s.Slow, 10)
-	s.Slow[0].Table = "changed"
+	require.Empty(t, s.Copies)
 	*s.LagSeconds = 42
 	r.CDCCommit("new", 1, 10)
 	group.Go(finish)
@@ -82,8 +94,8 @@ func TestMetricsConcurrentSamplingAndResume(t *testing.T) {
 	require.Zero(t, last.Total)
 	require.EqualValues(t, 321, last.Rows)
 	require.EqualValues(t, 3530, last.Bytes)
+	require.Empty(t, last.Copies)
 	require.EqualValues(t, 13, *last.LagSeconds)
-	require.NotEqual(t, "changed", last.Slow[0].Table)
 	beforeResume := len(finals)
 	_, resumed := TrackMetrics(t.Context(), t.Name(), 27, "incremental")
 	finish() // stale callback cannot retire the resumed execution
@@ -94,11 +106,57 @@ func TestMetricsConcurrentSamplingAndResume(t *testing.T) {
 	require.Nil(t, snapshots[len(snapshots)-1].LagSeconds)
 }
 
+func TestMetricsCopyLifetimes(t *testing.T) {
+	ctx, r := testMetrics(t, "incremental")
+	r.plan("data", 3)
+	a, finishA := startTableCopy(ctx, "same")
+	b, finishB := startTableCopy(ctx, "same")
+	MetricsFromContext(a).committed([][]any{{"hello"}})
+	initial := r.snapshot()
+	require.Len(t, initial.Copies, 2)
+	byID := make(map[string]TableCopy)
+	for _, c := range initial.Copies {
+		require.NotEmpty(t, c.CopyID)
+		byID[c.CopyID] = c
+	}
+	require.Len(t, byID, 2)
+	initial.Copies[0].Table = "changed"
+	MetricsFromContext(b).committed([][]any{{"a"}, {"b"}})
+	finishB()
+	finishB()
+	MetricsFromContext(a).committed([][]any{{"world"}})
+	finishA()
+	_, finishEmpty := startTableCopy(ctx, "empty")
+	finishEmpty()
+	// A whole table and the switch to CDC can occur between sampler ticks.
+	r.BeginCDC()
+	r.CDCCommit("same", 7, 100)
+	last := r.snapshot()
+	require.Len(t, last.Copies, 3)
+	finishedB, finishedA, empty := last.Copies[0], last.Copies[1], last.Copies[2]
+	require.Equal(t, "same", finishedA.Table)
+	require.Equal(t, "same", finishedB.Table)
+	require.Contains(t, byID, finishedB.CopyID)
+	require.EqualValues(t, 0, byID[finishedB.CopyID].Rows)
+	require.EqualValues(t, 5, byID[finishedA.CopyID].Bytes)
+	require.EqualValues(t, 2, finishedB.Rows)
+	require.EqualValues(t, 2, finishedB.Bytes)
+	require.EqualValues(t, 2, finishedA.Rows)
+	require.EqualValues(t, 10, finishedA.Bytes)
+	require.Equal(t, "empty", empty.Table)
+	require.Zero(t, empty.Rows)
+	require.Zero(t, empty.Bytes)
+	require.Positive(t, empty.UpdatedUnix)
+	require.EqualValues(t, 11, last.Rows)
+	require.EqualValues(t, 112, last.Bytes)
+	require.Empty(t, r.snapshot().Copies)
+}
+
 func TestMetricsTableProgress(t *testing.T) {
-	_, r := testMetrics(t, "data")
+	ctx, r := testMetrics(t, "data")
 	r.plan("data", 2)
-	finishA := r.table("A")
-	finishB := r.table("B")
+	_, finishA := startTableCopy(ctx, "A")
+	_, finishB := startTableCopy(ctx, "B")
 	r.knownTableRows(24)
 	require.Zero(t, r.snapshot().TotalRows)
 	require.Equal(t, "A", r.snapshot().CurrentTable)
@@ -113,8 +171,8 @@ func TestMetricsTableProgress(t *testing.T) {
 
 	// Two physical copies from one source may be in flight at the same time.
 	r.plan("data", 2)
-	finishA = r.table("A")
-	finishB = r.table("A")
+	_, finishA = startTableCopy(ctx, "A")
+	_, finishB = startTableCopy(ctx, "A")
 	finishB()
 	finishB()
 	require.Equal(t, 1, r.snapshot().Done)
@@ -122,14 +180,14 @@ func TestMetricsTableProgress(t *testing.T) {
 	finishA()
 	require.Equal(t, 2, r.snapshot().Done)
 
-	var top MetricSnapshot
+	// The sampler cannot truncate to the ten longest copies. Short copies
+	// can still lead the other rankings or replace expired entries.
+	r.plan("data", 30)
 	for i := range 30 {
-		top.addSlow(fmt.Sprint(i), time.Duration((i*7)%30)*time.Second)
+		_, end := startTableCopy(ctx, fmt.Sprint(i))
+		end()
 	}
-	require.Len(t, top.Slow, 10)
-	for i, entry := range top.Slow {
-		require.EqualValues(t, (29-i)*1000, entry.DurationMS)
-	}
+	require.Len(t, r.snapshot().Copies, 30)
 }
 
 func TestMetricsEstimateRowBytes(t *testing.T) {
@@ -138,7 +196,7 @@ func TestMetricsEstimateRowBytes(t *testing.T) {
 }
 
 func TestMetricsFullCopyUsesOnlyAcknowledgedBatches(t *testing.T) {
-	for _, scenario := range []string{"serial", "parallel", "partition", "failed", "schema_only", "cdc_snapshot"} {
+	for _, scenario := range []string{"serial", "parallel", "partition", "failed", "empty", "schema_only", "cdc_snapshot"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, r := testMetrics(t, "data")
 			m, reader, writer := newPartitionFlow(t, "Root")
@@ -152,6 +210,8 @@ func TestMetricsFullCopyUsesOnlyAcknowledgedBatches(t *testing.T) {
 				writer.counts["Root"] = map[string]int64{"Dst.Low": 3, "Dst.High": 7}
 			case "failed":
 				writer.copyErr = errors.New("rejected write")
+			case "empty":
+				reader.rows["Root"] = nil
 			case "schema_only":
 				m.cfg.Content = "schema_only"
 			case "cdc_snapshot":
@@ -162,15 +222,21 @@ func TestMetricsFullCopyUsesOnlyAcknowledgedBatches(t *testing.T) {
 			s := r.snapshot()
 			require.Equal(t, 1, s.Total)
 			require.Equal(t, 1, s.Done)
-			if scenario == "failed" || scenario == "schema_only" {
+			if scenario == "schema_only" {
+				require.Empty(t, s.Copies)
+			} else {
+				require.Len(t, s.Copies, 1)
+				require.Equal(t, "Root", s.Copies[0].Table)
+				require.Equal(t, s.Rows, s.Copies[0].Rows)
+				require.Equal(t, s.Bytes, s.Copies[0].Bytes)
+			}
+			if scenario == "failed" || scenario == "schema_only" || scenario == "empty" {
 				require.Zero(t, s.Rows)
 				require.Zero(t, s.Bytes)
 			} else {
 				require.EqualValues(t, 2, s.Rows)
 				require.EqualValues(t, 16, s.Bytes)
 				require.EqualValues(t, 2, s.TotalRows)
-				require.Len(t, s.Slow, 1)
-				require.Equal(t, "Root", s.Slow[0].Table)
 			}
 		})
 	}
@@ -189,6 +255,9 @@ func TestMetricsSpecializedWriters(t *testing.T) {
 			s := metrics.snapshot()
 			require.EqualValues(t, 6, s.Rows)
 			require.EqualValues(t, 48, s.Bytes)
+			require.Len(t, s.Copies, 1)
+			require.Equal(t, "MixedCase", s.Copies[0].Table)
+			require.Equal(t, s.Bytes, s.Copies[0].Bytes)
 		})
 	}
 	t.Run("PG to Oracle late failure then healthy table", func(t *testing.T) {
@@ -198,6 +267,10 @@ func TestMetricsSpecializedWriters(t *testing.T) {
 		require.True(t, m.Run(ctx).HasFailures())
 		s := metrics.snapshot()
 		require.EqualValues(t, 3, s.Rows)
+		require.Len(t, s.Copies, 2)
+		require.Equal(t, "ABroken", s.Copies[0].Table)
+		require.EqualValues(t, 1, s.Copies[0].Rows)
+		require.EqualValues(t, 2, s.Copies[1].Rows)
 		require.Equal(t, 2, s.Done)
 		require.Equal(t, 2, s.Total)
 		require.Zero(t, s.TotalRows)
@@ -211,6 +284,8 @@ func TestMetricsSpecializedWriters(t *testing.T) {
 		s := metrics.snapshot()
 		require.EqualValues(t, 1, s.Rows)
 		require.EqualValues(t, 11, s.Bytes)
+		require.Len(t, s.Copies, 1)
+		require.Equal(t, s.Bytes, s.Copies[0].Bytes)
 	})
 	t.Run("Dameng native", func(t *testing.T) {
 		ctx, metrics := testMetrics(t, "data")
@@ -220,6 +295,8 @@ func TestMetricsSpecializedWriters(t *testing.T) {
 		require.EqualValues(t, 2, s.Rows)
 		require.EqualValues(t, 2, s.TotalRows)
 		require.EqualValues(t, len("a\x00中")+len("Mixed CASE"), s.Bytes)
+		require.Len(t, s.Copies, 1)
+		require.Equal(t, s.Bytes, s.Copies[0].Bytes)
 	})
 	for _, committed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Dameng native error after commit=%t", committed), func(t *testing.T) {
@@ -293,6 +370,9 @@ func TestMetricsMongoPublishedOnly(t *testing.T) {
 			doc, err := m.plans[0].mapping.encode([]any{1})
 			require.NoError(t, err)
 			require.Equal(t, test.rows*int64(len(doc)), s.Bytes)
+			require.Len(t, s.Copies, 1)
+			require.Equal(t, s.Rows, s.Copies[0].Rows)
+			require.Equal(t, s.Bytes, s.Copies[0].Bytes)
 		})
 	}
 }

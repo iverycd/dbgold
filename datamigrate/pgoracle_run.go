@@ -210,7 +210,7 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 				report.Data.Items = append(report.Data.Items, ObjectResult{Name: ref.Name, Stage: "task", Error: err.Error()})
 				return report
 			}
-			finish := metrics.table(ref.Name)
+			copyCtx, finish := startTableCopy(ctx, ref.Name)
 			baseline, e := m.writer.CountRows(ctx, m.objName(ref.Name))
 			if e == nil {
 				e = m.checkPartitionAppendBaseline(ref.Name, baseline)
@@ -231,9 +231,8 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 			page := 1
 			failedPage := 0
 			numbers := p.fixedNumbers[ref.Name]
-			copyCtx := ctx
 			if len(numbers) > 0 && m.cfg.skipTargetConstraintChecks() {
-				copyCtx = target.WithDeferredConstraintChecks(ctx)
+				copyCtx = target.WithDeferredConstraintChecks(copyCtx)
 			}
 			err := m.eachPGOraclePage(ctx, t, func(cols []string, types []string, rows [][]any) error {
 				name, mapped := m.objName(ref.Name), mapNames(cols, m.objName)
@@ -247,7 +246,7 @@ func (m *Migrator) runPGOracle(ctx context.Context) (report MigrationReport) {
 					failedPage = page
 					return fmt.Errorf("第 %d 页失败，已提交 %d 行: %w", page, copied, e)
 				}
-				metrics.committed(rows)
+				MetricsFromContext(copyCtx).committed(rows)
 				copied += int64(len(rows))
 				page++
 				m.log.Dataf("%s 已提交 %d 行", ref.Name, copied)

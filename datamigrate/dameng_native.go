@@ -587,8 +587,9 @@ func (m *Migrator) runDamengNative(ctx context.Context) MigrationReport {
 				results <- result{table: t, err: ctx.Err()}
 				return
 			}
-			defer metrics.table(nativeSourceTable(t))()
-			n, e := copyDamengNativeTable(ctx, r, w, t, p.Target.Schema, m.cfg.PageSize, nil)
+			copyCtx, finish := startTableCopy(ctx, nativeSourceTable(t))
+			defer finish()
+			n, e := copyDamengNativeTable(copyCtx, r, w, t, p.Target.Schema, m.cfg.PageSize, nil)
 			m.stopMigrationTask(ctx, e)
 			results <- result{table: t, rows: n, err: e}
 		}(t)

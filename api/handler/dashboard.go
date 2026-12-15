@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -23,6 +22,13 @@ type metricSampler struct {
 }
 
 func (s *metricSampler) collect(p datamigrate.MetricSnapshot, final bool) {
+	// Table readings replace the preceding sample for the same copy. Task
+	// samples below continue to accumulate deltas, including after a resume.
+	copies := make([]store.MetricCopy, len(p.Copies))
+	for i, t := range p.Copies {
+		copies[i] = store.MetricCopy{CopyID: t.CopyID, JobID: p.JobID, OwnerID: p.OwnerID, Kind: p.Kind,
+			Table: t.Table, DurationMS: t.DurationMS, Rows: new(t.Rows), Bytes: new(t.Bytes), UpdatedUnix: t.UpdatedUnix}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.previous == nil {
@@ -32,12 +38,7 @@ func (s *metricSampler) collect(p datamigrate.MetricSnapshot, final bool) {
 	total := store.MetricTotal{JobID: p.JobID, OwnerID: p.OwnerID, Kind: p.Kind, Stage: p.Stage, CurrentTable: p.CurrentTable,
 		Done: p.Done, Total: p.Total, TotalRows: p.TotalRows, UpdatedUnix: time.Now().Unix(),
 		RowCount: max(0, p.Rows-old.rows), ByteCount: max(0, p.Bytes-old.bytes)}
-	if len(p.Slow) > 0 {
-		raw, _ := json.Marshal(p.Slow)
-		total.SlowJSON = string(raw)
-		total.LongestMS = p.Slow[0].DurationMS
-	}
-	s.pending = append(s.pending, store.MetricUpdate{MetricTotal: total, LagSeconds: p.LagSeconds})
+	s.pending = append(s.pending, store.MetricUpdate{MetricTotal: total, LagSeconds: p.LagSeconds, Copies: copies})
 	if final {
 		delete(s.previous, p.JobID)
 	} else {
@@ -52,6 +53,11 @@ func (s *metricSampler) flush() {
 	s.mu.Unlock()
 	if err := store.SaveMetricUpdates(pending); err != nil {
 		slog.Warn("could not persist dashboard samples", "error", err)
+		// Previously each pending sample held at most ten tables. Keep the
+		// same overall ceiling on retry storage, independently of task deltas.
+		if dropped := compactCopyRetries(pending, 100000); dropped > 0 {
+			slog.Warn("dashboard table backlog full", "dropped", dropped)
+		}
 		s.mu.Lock()
 		// Bound the backlog during a persistent SQLite outage.
 		if len(pending)+len(s.pending) <= 10000 {
@@ -61,6 +67,29 @@ func (s *metricSampler) flush() {
 		}
 		s.mu.Unlock()
 	}
+}
+
+// An active copy may have many queued absolute readings during an outage.
+// Keep its latest reading, including when it finished within the same second.
+func compactCopyRetries(updates []store.MetricUpdate, limit int) int {
+	seen := make(map[string]bool)
+	dropped := 0
+	for i := len(updates) - 1; i >= 0; i-- {
+		var keep []store.MetricCopy
+		for _, c := range updates[i].Copies {
+			if seen[c.CopyID] {
+				continue
+			}
+			if len(seen) == limit {
+				dropped++
+				continue
+			}
+			seen[c.CopyID] = true
+			keep = append(keep, c)
+		}
+		updates[i].Copies = keep
+	}
+	return dropped
 }
 
 func StartDashboard() func() {

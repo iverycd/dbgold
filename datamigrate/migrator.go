@@ -1257,7 +1257,8 @@ func (m *Migrator) buildCreateTableDDL(ctx context.Context, table string) ([]dia
 
 // migrateTableData retains the failing operation when a pre-copy check fails.
 func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
-	defer MetricsFromContext(ctx).table(table)()
+	ctx, finish := startTableCopy(ctx, table)
+	defer finish()
 	if m.hasPartitionPlan(table) {
 		return m.migratePartitionData(ctx, table)
 	}

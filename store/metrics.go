@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -29,13 +31,89 @@ type MetricTotal struct {
 	Done, Total                    int
 	RowCount, ByteCount, TotalRows int64
 	UpdatedUnix                    int64 `gorm:"index"`
-	SlowJSON                       string
-	LongestMS                      int64
+	// Legacy duration-only snapshots. New samples use MetricCopy.
+	SlowJSON  string
+	LongestMS int64
+}
+
+const copyRetention = 24 * time.Hour
+
+// A copy retains its own last active time even while the rest of the job
+// continues (e.g. CDC after the initial load). Only legacy counters are NULL.
+type MetricCopy struct {
+	CopyID      string `gorm:"primaryKey"`
+	OwnerID     uint   `gorm:"not null;index:copy_owner_duration,priority:1;index:copy_owner_rows,priority:1;index:copy_owner_bytes,priority:1"`
+	JobID       string
+	Kind        string
+	Table       string `gorm:"column:table_name"`
+	DurationMS  int64  `gorm:"index;index:copy_owner_duration,priority:2"`
+	Rows        *int64 `gorm:"column:row_count;index;index:copy_owner_rows,priority:2"`
+	Bytes       *int64 `gorm:"column:byte_count;index;index:copy_owner_bytes,priority:2"`
+	UpdatedUnix int64  `gorm:"index"`
 }
 
 type MetricUpdate struct {
 	MetricTotal
 	LagSeconds *int64
+	Copies     []MetricCopy
+}
+
+func saveCopies(tx *gorm.DB, copies []MetricCopy) error {
+	if len(copies) == 0 {
+		return nil
+	}
+	// Absolute snapshots, including a possible final update in the same second.
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "copy_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"duration_ms", "row_count", "byte_count", "updated_unix"}),
+		Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("excluded.updated_unix >= metric_copies.updated_unix")}},
+	}).CreateInBatches(&copies, 100).Error
+}
+
+func legacyCopies(job MetricTotal) []MetricCopy {
+	var entries []struct {
+		Table      string `json:"table"`
+		DurationMS int64  `json:"duration_ms"`
+	}
+	if json.Unmarshal([]byte(job.SlowJSON), &entries) != nil {
+		return nil
+	}
+	copies := make([]MetricCopy, 0, len(entries))
+	for i, entry := range entries {
+		if entry.Table == "" {
+			continue
+		}
+		copies = append(copies, MetricCopy{
+			CopyID: fmt.Sprintf("legacy:%s:%d", job.JobID, i), JobID: job.JobID, OwnerID: job.OwnerID,
+			Kind: job.Kind, Table: entry.Table, DurationMS: entry.DurationMS, UpdatedUnix: job.UpdatedUnix,
+		})
+	}
+	return copies
+}
+
+// Freeze the only timestamp available for pre-upgrade records before another
+// execution of the same job can refresh it. Drain the legacy fields atomically
+// so a restart cannot bring expired records back into the rankings.
+func migrateSlowTables(now time.Time) error {
+	cutoff := now.Add(-copyRetention).Unix()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var jobs []MetricTotal
+		q := tx.Select("job_id,owner_id,kind,updated_unix,slow_json").Where("slow_json <> ''")
+		return q.FindInBatches(&jobs, 100, func(batch *gorm.DB, _ int) error {
+			ids := make([]string, 0, len(jobs))
+			var copies []MetricCopy
+			for _, job := range jobs {
+				ids = append(ids, job.JobID)
+				if job.UpdatedUnix >= cutoff {
+					copies = append(copies, legacyCopies(job)...)
+				}
+			}
+			if err := saveCopies(batch, copies); err != nil {
+				return err
+			}
+			return batch.Model(&MetricTotal{}).Where("job_id IN ?", ids).Updates(map[string]any{"slow_json": "", "longest_ms": 0}).Error
+		}).Error
+	})
 }
 
 func SaveMetricUpdates(updates []MetricUpdate) error {
@@ -56,10 +134,13 @@ func SaveMetricUpdates(updates []MetricUpdate) error {
 				values[k] = gorm.Expr("excluded." + k)
 			}
 			if u.SlowJSON != "" {
-				values["slow_json"] = u.SlowJSON
-				values["longest_ms"] = u.LongestMS
+				u.Copies = append(u.Copies, legacyCopies(u.MetricTotal)...)
+				u.SlowJSON, u.LongestMS = "", 0
 			}
 			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "job_id"}}, DoUpdates: clause.Assignments(values)}).Create(&u.MetricTotal).Error; err != nil {
+				return err
+			}
+			if err := saveCopies(tx, u.Copies); err != nil {
 				return err
 			}
 		}
@@ -70,9 +151,13 @@ func SaveMetricUpdates(updates []MetricUpdate) error {
 // Compact closed minutes only. Insertion and deletion share a transaction so
 // repeated starts cannot double-count the same samples.
 func CompactMetrics(now time.Time) error {
+	copyCutoff := now.Add(-copyRetention).Unix()
 	cutoff := now.Add(-24*time.Hour).Unix() / 60 * 60
 	end := now.Add(-30 * 24 * time.Hour).Unix()
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("updated_unix < ?", copyCutoff).Delete(&MetricCopy{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Exec("DELETE FROM metric_samples WHERE bucket < ?", end).Error; err != nil {
 			return err
 		}

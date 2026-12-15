@@ -1,7 +1,6 @@
 package store
 
 import (
-	"encoding/json"
 	"math"
 	"slices"
 	"sort"
@@ -41,11 +40,14 @@ type DashboardBatch struct {
 	Status  string `json:"status"`
 	JobID   string `json:"job_id"`
 }
-type DashboardSlow struct {
+type DashboardCopy struct {
+	CopyID     string `json:"copy_id"`
 	JobID      string `json:"job_id"`
 	Kind       string `json:"kind"`
-	Table      string `json:"table"`
+	Table      string `gorm:"column:table_name" json:"table"`
 	DurationMS int64  `json:"duration_ms"`
+	Rows       *int64 `gorm:"column:row_count" json:"rows"`
+	Bytes      *int64 `gorm:"column:byte_count" json:"bytes"`
 }
 type Dashboard struct {
 	Global        bool             `json:"global"`
@@ -56,7 +58,9 @@ type Dashboard struct {
 	Active        []DashboardTask  `json:"active"`
 	Attention     []DashboardTask  `json:"attention"`
 	Batches       []DashboardBatch `json:"batches"`
-	Slow          []DashboardSlow  `json:"slow"`
+	Slow          []DashboardCopy  `json:"slow"`
+	Largest       []DashboardCopy  `json:"largest"`
+	MostRows      []DashboardCopy  `json:"most_rows"`
 	Rows          int64            `json:"rows"`
 	Bytes         int64            `json:"bytes"`
 	HasMetrics    bool             `json:"has_metrics"`
@@ -149,7 +153,7 @@ func (d *Dashboard) batches(owner uint, admin bool) error {
 }
 
 func LoadDashboard(owner uint, admin bool, now time.Time) (Dashboard, error) {
-	d := Dashboard{Global: admin, At: now, TodayStatuses: map[string]int64{}, Targets: map[string]int64{}, Active: []DashboardTask{}, Attention: []DashboardTask{}, Slow: []DashboardSlow{}, Batches: []DashboardBatch{}}
+	d := Dashboard{Global: admin, At: now, TodayStatuses: map[string]int64{}, Targets: map[string]int64{}, Active: []DashboardTask{}, Attention: []DashboardTask{}, Batches: []DashboardBatch{}}
 	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	if err := d.tasks(owner, admin, since); err != nil {
 		return d, err
@@ -171,23 +175,24 @@ func (d *Dashboard) metrics(owner uint, admin bool, now time.Time) error {
 	}
 	d.HasMetrics = global.N > 0
 	d.Rows, d.Bytes = global.RowCount, global.ByteCount
-	var slowest []MetricTotal
-	if err := totals().Select("job_id,kind,slow_json").Where("longest_ms > 0 AND updated_unix >= ?", now.Add(-24*time.Hour).Unix()).Order("longest_ms desc").Limit(10).Find(&slowest).Error; err != nil {
-		return err
-	}
-	for _, j := range slowest {
-		var tables []DashboardSlow
-		if json.Unmarshal([]byte(j.SlowJSON), &tables) != nil {
-			continue
+	// Rank all visible copies independently. Legacy rows with unknown counts
+	// are eligible only for the duration list, while known zeroes rank normally.
+	for _, rank := range []struct {
+		column string
+		result *[]DashboardCopy
+	}{
+		{"duration_ms", &d.Slow},
+		{"byte_count", &d.Largest},
+		{"row_count", &d.MostRows},
+	} {
+		// Filter by age so SQLite walks the ranking index rather than sorting
+		// the entire retention window. Each index already ends in rowid.
+		q := metricScope(DB.Model(&MetricCopy{}), owner, admin).
+			Where("(? - updated_unix) BETWEEN 0 AND ?", now.Unix(), int64(copyRetention/time.Second)).
+			Where(rank.column + " IS NOT NULL").Order(rank.column + " DESC, rowid DESC").Limit(10)
+		if err := q.Find(rank.result).Error; err != nil {
+			return err
 		}
-		for _, t := range tables {
-			t.JobID, t.Kind = j.JobID, j.Kind
-			d.Slow = append(d.Slow, t)
-		}
-	}
-	sort.Slice(d.Slow, func(i, j int) bool { return d.Slow[i].DurationMS > d.Slow[j].DurationMS })
-	if len(d.Slow) > 10 {
-		d.Slow = d.Slow[:10]
 	}
 	if len(d.Active) == 0 {
 		return nil

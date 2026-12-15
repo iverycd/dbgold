@@ -25,6 +25,16 @@ export interface DashboardTask {
   remaining_seconds: number | null
 }
 
+export interface DashboardTableCopy {
+  copy_id: string
+  job_id: string
+  kind: JobKind
+  table: string
+  duration_ms: number
+  rows: number | null
+  bytes: number | null
+}
+
 export interface Dashboard {
   global: boolean
   at: string
@@ -34,7 +44,9 @@ export interface Dashboard {
   active: DashboardTask[]
   attention: DashboardTask[]
   batches: {batch_id: string; job_id: string; total: number; done: number; failed: number; status: string}[]
-  slow: {kind: JobKind; job_id: string; table: string; duration_ms: number}[]
+  slow: DashboardTableCopy[]
+  largest: DashboardTableCopy[]
+  most_rows: DashboardTableCopy[]
   rows: number
   bytes: number
   has_metrics: boolean

@@ -472,7 +472,8 @@ func (m *Migrator) finishNativeMySQL(ctx context.Context, report *MigrationRepor
 }
 
 func (m *Migrator) copyNativeTable(ctx context.Context, t *nativeMySQLTable) error {
-	defer MetricsFromContext(ctx).table(t.SourceTable)()
+	ctx, finish := startTableCopy(ctx, t.SourceTable)
+	defer finish()
 	name := t.SourceTable
 	if m.cfg.Content == "data_only" {
 		n := m.mysqlNative

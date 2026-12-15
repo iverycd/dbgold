@@ -312,7 +312,8 @@ type pgFamilyCopyResult struct {
 }
 
 func (m *Migrator) copyPGFamilyTable(ctx context.Context, p *PGFamilyPreflight, name string) (res pgFamilyCopyResult) {
-	defer MetricsFromContext(ctx).table(name)()
+	ctx, finish := startTableCopy(ctx, name)
+	defer finish()
 	res.table = name
 	to := m.objName(name)
 	if m.cfg.Content == "data_only" {

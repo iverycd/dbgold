@@ -139,6 +139,70 @@ func TestDashboardSampleDeltaAndResume(t *testing.T) {
 	require.EqualValues(t, 25, d.Bytes)
 }
 
+func TestDashboardCopySamplesAndResponse(t *testing.T) {
+	setupAnalysisDB(t)
+	var s metricSampler
+	now := time.Now().Unix()
+	p := datamigrate.MetricSnapshot{JobID: "job", Kind: "incremental", OwnerID: 1, Stage: "data",
+		Rows: 1, Bytes: 12, Copies: []datamigrate.TableCopy{
+			{CopyID: "a", Table: "orders", Rows: 1, Bytes: 12, DurationMS: 500, UpdatedUnix: now - 1},
+		}}
+	s.collect(p, false)
+	s.flush()
+	request := func(user uint) store.Dashboard {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("userID", user)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/migration/dashboard", nil)
+		GetMigrationDashboard(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NotContains(t, rec.Body.String(), "owner_id")
+		var d store.Dashboard
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+		return d
+	}
+	d := request(1)
+	require.Len(t, d.Slow, 1)
+	require.Equal(t, new(int64(1)), d.Slow[0].Rows)
+	p.Rows, p.Bytes = 5, 48
+	p.Copies = []datamigrate.TableCopy{
+		{CopyID: "a", Table: "orders", Rows: 2, Bytes: 42, DurationMS: 700, UpdatedUnix: now},
+		{CopyID: "b", Table: "items", Rows: 3, Bytes: 6, DurationMS: 80, UpdatedUnix: now},
+		{CopyID: "expired", Table: "old", DurationMS: 9000, UpdatedUnix: now - 86401},
+	}
+	s.collect(p, false)
+	p.Stage, p.Rows, p.Bytes, p.Copies = "running", 8, 90, nil
+	s.collect(p, true)
+	s.flush()
+	d = request(1)
+	require.EqualValues(t, 8, d.Rows)
+	require.EqualValues(t, 90, d.Bytes)
+	require.Len(t, d.Slow, 2)
+	require.Len(t, d.Largest, 2)
+	require.Len(t, d.MostRows, 2)
+	require.Equal(t, store.DashboardCopy{CopyID: "a", JobID: "job", Kind: "incremental", Table: "orders",
+		DurationMS: 700, Rows: new(int64(2)), Bytes: new(int64(42))}, d.Slow[0])
+	require.Equal(t, d.Slow[0], d.Largest[0])
+	require.Equal(t, "items", d.MostRows[0].Table)
+	hidden := request(2)
+	require.Empty(t, hidden.Slow)
+	require.Empty(t, hidden.Largest)
+	require.Empty(t, hidden.MostRows)
+}
+
+func TestDashboardRetryKeepsLatestTableReadingAndTaskDeltas(t *testing.T) {
+	updates := []store.MetricUpdate{
+		{MetricTotal: store.MetricTotal{RowCount: 3}, Copies: []store.MetricCopy{{CopyID: "a"}, {CopyID: "b", Rows: new(int64(2))}}},
+		{MetricTotal: store.MetricTotal{RowCount: 5}, Copies: []store.MetricCopy{{CopyID: "b", Rows: new(int64(7))}, {CopyID: "c"}}},
+	}
+	require.Equal(t, 1, compactCopyRetries(updates, 2))
+	require.Empty(t, updates[0].Copies)
+	require.EqualValues(t, 3, updates[0].RowCount)
+	require.Len(t, updates[1].Copies, 2)
+	require.Equal(t, new(int64(7)), updates[1].Copies[0].Rows)
+	require.EqualValues(t, 5, updates[1].RowCount)
+}
+
 func TestDashboardTrendRanges(t *testing.T) {
 	setupAnalysisDB(t)
 	now := time.Now().Unix()

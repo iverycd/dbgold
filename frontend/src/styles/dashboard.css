@@ -99,6 +99,41 @@ a:hover,.heading a { color:#78d6ff }
 .entry:last-child { border-bottom:none }
 .entry-text { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .warn { color:#f8b873 }
+.slow { container-type:inline-size }
+.slow .heading { flex-wrap:wrap; gap:6px; margin-bottom:6px }
+.slow th,.slow td { padding:5px 7px; line-height:1.25 }
+.slow th { padding-block:4px }
+.slow th[aria-sort] { color:#82f1e5 }
+.slow th[aria-sort]::after { content:' ↓' }
+.slow :is(th,td):nth-child(n+3) { text-align:right }
+.slow th:nth-child(2) { width:100%; min-width:72px }
+.slow td:nth-child(2) { max-width:0 }
+.slow .rank { text-align:center; font-weight:600 }
+.slow tbody tr { position:relative }
+.slow tbody tr:hover,.slow tbody tr:focus-within { background:#172b40 }
+.copy-name { display:flex; align-items:center; gap:6px }
+.copy-name::after { content:''; position:absolute; inset:0 }
+@container (max-width:460px) {
+  .slow table,.copy-name small { font-size:11px }
+  .slow th,.slow td { padding:3px }
+}
+@container (min-width:366px) and (max-width:395px) {
+  .copy-name,.copy-name .entry-text { display:block }
+}
+@container (max-width:365px) {
+  .slow table,.slow thead,.slow tbody { display:block }
+  .slow thead { position:sticky; top:0; z-index:1 }
+  .slow tr { display:grid; grid-template-columns:1fr 1.15fr 1fr }
+  .slow th:nth-child(-n+2) { position:absolute; width:1px; min-width:0; padding:0; clip-path:inset(50%) }
+  .slow td:nth-child(-n+2) { grid-row:1; grid-column:1/-1; padding-bottom:0; border:0 }
+  .slow .rank { justify-self:start }
+  .slow td:nth-child(2) { max-width:none; min-width:0; padding-left:27px }
+  .slow :is(th,td):nth-child(3) { text-align:left }
+  .slow td:nth-child(n+3) { padding-bottom:5px; color:#bdd6ed }
+}
+@container (max-width:350px) {
+  .slow .ranges { order:1; width:100%; display:grid; grid-template-columns:repeat(3,1fr) }
+}
 @media(min-width:1100px) {
   .monitor { height:calc(100dvh - 64px); min-height:810px }
   .monitor.expanded,.monitor:fullscreen { min-height:0 }
@@ -126,7 +161,7 @@ a:hover,.heading a { color:#78d6ff }
 }
 @media(max-width:760px) {
   .monitor { padding:12px; margin:-16px }
-  .board-grid { grid-template-columns:minmax(0,1fr); grid-template-areas:"speed" "overview" "products" "running" "cdc" "alerts" "batches" "slow"; grid-template-rows:240px 168px 156px 190px 170px 158px 150px 150px }
+  .board-grid { grid-template-columns:minmax(0,1fr); grid-template-areas:"speed" "overview" "products" "running" "cdc" "alerts" "batches" "slow"; grid-template-rows:240px 168px 156px 190px 170px 158px 150px 210px }
   .board-numbers { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .board-numbers article:last-child { grid-column:1 / -1 }
   .board-actions { flex-wrap:wrap; font-size:12px }

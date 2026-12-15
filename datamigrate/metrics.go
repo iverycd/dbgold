@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"slices"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // MetricSnapshot holds counters for one execution. A resumed CDC job starts a
@@ -19,13 +20,16 @@ type MetricSnapshot struct {
 	CurrentTable           string
 	Done, Total            int
 	Rows, Bytes, TotalRows int64
-	Slow                   []SlowTable
+	Copies                 []TableCopy
 	LagSeconds             *int64
 }
 
-type SlowTable struct {
-	Table      string `json:"table"`
-	DurationMS int64  `json:"duration_ms"`
+// TableCopy is an absolute reading for one physical copy. Each publication
+// includes active tables and those that finished since the previous sample.
+type TableCopy struct {
+	CopyID, Table           string
+	DurationMS, Rows, Bytes int64
+	UpdatedUnix             int64
 }
 
 var metricRuns = struct {
@@ -47,6 +51,13 @@ type metricContextKey struct{}
 // RunMetrics belongs to the task context, independent of stream subscribers,
 // repair attempts and the mutable report. No business rows are retained.
 type RunMetrics struct {
+	*metricState
+	current *metricTable
+}
+
+// The root and its table-scoped contexts share counters and one lock, so
+// each acknowledged batch appears in the task and table in the same sample.
+type metricState struct {
 	publishMu sync.Mutex
 	mu        sync.Mutex
 	value     MetricSnapshot
@@ -58,8 +69,15 @@ type RunMetrics struct {
 // A native migration can copy the same source into multiple physical
 // tables (for example, an extra materialized-view history snapshot).
 type metricTable struct {
-	name  string
+	TableCopy
 	start time.Time
+}
+
+func (t *metricTable) reading(now time.Time) TableCopy {
+	c := t.TableCopy
+	c.DurationMS = now.Sub(t.start).Milliseconds()
+	c.UpdatedUnix = now.Unix()
+	return c
 }
 
 // TrackMetrics returns a child context and an idempotent final sampler. Call
@@ -70,10 +88,10 @@ func TrackMetrics(ctx context.Context, id string, owner uint, kind string) (cont
 	if id == "" || metricRuns.sink == nil || metricRuns.active[id] != nil {
 		return ctx, func() {}
 	}
-	r := &RunMetrics{
+	r := &RunMetrics{metricState: &metricState{
 		value:   MetricSnapshot{JobID: id, OwnerID: owner, Kind: kind, Stage: "initializing"},
 		started: make(map[*metricTable]struct{}),
-	}
+	}}
 	metricRuns.active[id] = r
 	return context.WithValue(ctx, metricContextKey{}, r), func() { r.publish(true) }
 }
@@ -120,37 +138,24 @@ func (r *RunMetrics) snapshot() MetricSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.value
-	s.Slow = slices.Clone(s.Slow)
+	// Hand off the completed readings once. A long-running CDC stream must
+	// never refresh a finished snapshot table's last activity.
+	r.value.Copies = nil
 	if s.LagSeconds != nil {
 		s.LagSeconds = new(*s.LagSeconds)
 	}
 	now := time.Now()
 	var first time.Time
 	for table := range r.started {
-		name, start := table.name, table.start
+		name, start := table.Table, table.start
 		if first.IsZero() || start.Before(first) || (start.Equal(first) && name < s.CurrentTable) {
 			first, s.CurrentTable = start, name
 		}
-		if s.Stage == "data" {
-			s.addSlow(name, now.Sub(start))
+		if table.CopyID != "" {
+			s.Copies = append(s.Copies, table.reading(now))
 		}
 	}
 	return s
-}
-
-func (s *MetricSnapshot) addSlow(name string, elapsed time.Duration) {
-	ms := elapsed.Milliseconds()
-	index := 0
-	for index < len(s.Slow) && (s.Slow[index].DurationMS > ms || s.Slow[index].DurationMS == ms && s.Slow[index].Table < name) {
-		index++
-	}
-	if index < 10 {
-		if len(s.Slow) < 10 {
-			s.Slow = append(s.Slow, SlowTable{})
-		}
-		copy(s.Slow[index+1:], s.Slow[index:])
-		s.Slow[index] = SlowTable{Table: name, DurationMS: ms}
-	}
 }
 
 func (r *RunMetrics) SetStage(stage string) {
@@ -234,12 +239,28 @@ func planCopyMetrics[T any](ctx context.Context, tables []T, ready func(T) bool)
 	r.plan("data", total)
 }
 
+// Schema work contributes to progress but has no data-copy reading.
 func (r *RunMetrics) table(name string) func() {
 	if r == nil {
 		return func() {}
 	}
+	return r.trackTable(&metricTable{TableCopy: TableCopy{Table: name}, start: time.Now()})
+}
+
+// Bind the copy to its workers, not to the task's display name. Tables can
+// run concurrently, and partition writers may use a different target name.
+func startTableCopy(ctx context.Context, name string) (context.Context, func()) {
+	r := MetricsFromContext(ctx)
+	if r == nil {
+		return ctx, func() {}
+	}
+	t := &metricTable{TableCopy: TableCopy{CopyID: uuid.NewString(), Table: name}, start: time.Now()}
+	child := &RunMetrics{metricState: r.metricState, current: t}
+	return context.WithValue(ctx, metricContextKey{}, child), r.trackTable(t)
+}
+
+func (r *RunMetrics) trackTable(table *metricTable) func() {
 	r.mu.Lock()
-	table := &metricTable{name, time.Now()}
 	r.started[table] = struct{}{}
 	r.mu.Unlock()
 	return func() {
@@ -248,8 +269,8 @@ func (r *RunMetrics) table(name string) func() {
 		if _, ok := r.started[table]; ok {
 			delete(r.started, table)
 			r.value.Done++
-			if r.value.Stage == "data" {
-				r.value.addSlow(name, time.Since(table.start))
+			if table.CopyID != "" {
+				r.value.Copies = append(r.value.Copies, table.reading(time.Now()))
 			}
 		}
 	}
@@ -310,6 +331,10 @@ func (r *RunMetrics) add(count, size int64) {
 	r.mu.Lock()
 	r.value.Rows += count
 	r.value.Bytes += size
+	if r.current != nil {
+		r.current.Rows += count
+		r.current.Bytes += size
+	}
 	r.mu.Unlock()
 }
 

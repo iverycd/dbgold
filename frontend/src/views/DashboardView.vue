@@ -108,14 +108,41 @@
           <div v-else class="empty">暂无批量迁移</div>
         </article>
         <article class="surface slow">
-          <div class="heading"><h2>表复制耗时 TOP 10</h2><small>近 24 小时</small></div>
-          <div class="scroll" v-if="data.slow.length">
-            <router-link v-for="(t,i) in data.slow" :key="t.job_id + t.table" :to="taskPath(t)" class="entry">
-              <b class="rank">{{ String(i+1).padStart(2,'0') }}</b><span class="entry-text" :title="t.table">{{ t.table }}</span>
-              <small>#{{ t.job_id.slice(0,6) }}</small><span>{{ duration(t.duration_ms/1000) }}</span>
-            </router-link>
+          <div class="heading">
+            <h2>表复制 TOP 10</h2>
+            <div class="ranges" role="group" aria-label="表复制排行">
+              <button v-for="(label,key) in copyModes" :key="key" type="button"
+                :aria-pressed="copyRank === key" @click="copyRank = key">{{ label }}</button>
+            </div>
+            <small>近 24 小时</small>
           </div>
-          <div v-else class="empty">暂无表复制耗时记录</div>
+          <div v-if="rankedCopies.length" :key="copyRank" class="scroll">
+            <table aria-label="近 24 小时表复制 TOP 10">
+              <thead>
+                <tr>
+                  <th>排名</th><th>表名</th>
+                  <th :aria-sort="copyRank === 'largest' ? 'descending' : undefined"
+                    title="按本次复制已确认提交的业务数据估算，不含磁盘存储开销">表大小（估）</th>
+                  <th :aria-sort="copyRank === 'most_rows' ? 'descending' : undefined">已提交行数</th>
+                  <th :aria-sort="copyRank === 'slow' ? 'descending' : undefined">复制耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(t,i) in rankedCopies" :key="t.copy_id || i">
+                  <td class="rank">{{ String(i+1).padStart(2,'0') }}</td>
+                  <td>
+                    <router-link :to="taskPath(t)" class="copy-name" :title="t.table + ' · #' + t.job_id">
+                      <span class="entry-text">{{ t.table }}</span><small>#{{ t.job_id.slice(0,6) }}</small>
+                    </router-link>
+                  </td>
+                  <td>{{ scaledBytes(t.bytes ?? null) }}</td>
+                  <td>{{ t.rows?.toLocaleString('zh-CN') ?? '—' }}</td>
+                  <td>{{ duration(t.duration_ms/1000) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty">暂无{{ copyModes[copyRank] }}记录</div>
         </article>
       </div>
     </template>
@@ -138,6 +165,9 @@ const error = ref('')
 const expanded = ref(false)
 const loading = ref(false)
 const range = ref<TrendRange>('1h')
+const copyModes = { slow: '复制耗时', largest: '表大小', most_rows: '表行数' }
+const copyRank = ref<keyof typeof copyModes>('slow')
+const rankedCopies = computed(() => data.value?.[copyRank.value] ?? [])
 const route = useRoute()
 const router = useRouter()
 const filterID = computed(() => {

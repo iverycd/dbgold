@@ -72,7 +72,8 @@ func (m *Migrator) copyPGMySQLTables(ctx context.Context, plan *PGMySQLPreflight
 		taskErr := runMySQLTableWorkers(ctx, parallel, len(layer), func(work context.Context, i int) error {
 			t := plan.tables[layer[i]]
 			name := t.Info.TableName
-			defer MetricsFromContext(work).table(name)()
+			work, finish := startTableCopy(work, name)
+			defer finish()
 			result := &results[i]
 			result.stage = "execute"
 			for _, parent := range parents[name] {

@@ -43,8 +43,8 @@ func (m *mongoRun) run(ctx context.Context) MigrationReport {
 					}
 					t.Status = "running"
 					w := len(t.Warnings)
-					finish := metrics.table(t.Table)
-					t.cause = m.copyTable(ctx, t)
+					copyCtx, finish := startTableCopy(ctx, t.Table)
+					t.cause = m.copyTable(copyCtx, t)
 					finish()
 					for _, msg := range t.Warnings[w:] {
 						m.log.Warnf("%s: %s", t.Table, msg)
