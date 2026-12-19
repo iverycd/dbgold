@@ -91,7 +91,7 @@
         <div class="metric-item">
           <span class="metric-label">并行配置</span>
           <strong>{{ job.max_parallel || 0 }} / {{ job.intra_table_parallel || 0 }}</strong>
-          <span class="metric-note">任务 / 表内并行 · {{ job.mysql_read_strategy === 'stream' ? '每批' : '每页' }} {{ job.page_size || 0 }}</span>
+          <span class="metric-note">任务 / 表内并行 · {{ job.oracle_read_strategy === 'stream' ? '每次提交' : job.mysql_read_strategy === 'stream' ? '每批' : '每页' }} {{ job.page_size || 0 }}</span>
         </div>
       </section>
 
@@ -188,6 +188,7 @@
                           </div>
                           <div class="overview-failure-context">
                             <span>{{ item.stageLabel }}</span>
+                            <span v-if="item.copyProgress">{{ item.copyProgress }}</span>
                             <span v-if="item.table && item.table !== item.name">所属表 {{ item.table }}</span>
                           </div>
                           <MigrationOriginalError :error="item.error" :driver-error="item.driver_error" @copy="copy($event, '报错')" />
@@ -229,6 +230,7 @@
                 </template>
                 <template #expand-row="{ record }">
                   <div class="failure-detail">
+                    <div v-if="record.copyProgress" class="overview-failure-context">{{ record.copyProgress }}</div>
                     <MigrationOriginalError :error="record.error" :driver-error="record.driver_error" @copy="copy($event, '报错')" />
                     <div v-if="record.ddl"><strong>失败 DDL</strong><pre>{{ record.ddl }}</pre><a-button size="mini" type="text" @click="copy(record.ddl, '失败 DDL')"><icon-copy /> 复制 DDL</a-button></div>
                     <div v-if="record.source_ddl"><strong>源端定义（只读，仅供适配参考）</strong><pre>{{ record.source_ddl }}</pre><a-button size="mini" type="text" @click="copy(record.source_ddl, '源端定义')"><icon-copy /> 复制源端定义</a-button></div>
@@ -275,9 +277,10 @@
                 <dl class="info-grid">
                   <div v-if="job.src_db_type === 'mysql' && job.dst_db_type === 'dameng' && !job.migrate_objects && (!job.batch_id || job.dameng_write_strategy)"><dt>达梦普通表写入方式</dt><dd>{{ job.dameng_write_strategy === 'batch' ? '批量写入' : '逐行写入' }}</dd></div>
                   <div v-if="job.src_db_type === 'mysql' && (job.dst_db_type === 'gaussdb' && !job.batch_id || job.dst_db_type === 'mysql' && job.migrate_content !== 'schema_only') && !job.migrate_objects"><dt>MySQL 普通表读取方式</dt><dd>{{ job.mysql_read_strategy === 'stream' ? '单次扫描（静态源库）' : '分页读取（OFFSET）' }}</dd></div>
-                  <div><dt>{{ pgFamilyJob || job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
+                  <div v-if="job.src_db_type === 'oracle' && job.dst_db_type === 'gaussdb' && !job.batch_id && !job.migrate_objects && job.migrate_content !== 'schema_only'"><dt>Oracle 普通表读取方式</dt><dd>{{ job.oracle_read_strategy === 'stream' ? '单次扫描（源库已停写）' : '分页读取' }}</dd></div>
+                  <div><dt>{{ job.oracle_read_strategy === 'stream' ? '每次提交行数' : pgFamilyJob || job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
                   <div><dt>最大并行</dt><dd>{{ job.max_parallel || '—' }}</dd></div>
-                  <div><dt>{{ job.mysql_native && job.mysql_read_strategy === 'stream' ? '表内写入并发数' : '表内并行' }}</dt><dd>{{ job.intra_table_parallel || '—' }}</dd></div>
+                  <div><dt>{{ job.oracle_read_strategy === 'stream' || job.mysql_native && job.mysql_read_strategy === 'stream' ? '表内写入并发数' : '表内并行' }}</dt><dd>{{ job.intra_table_parallel || '—' }}</dd></div>
                   <div><dt>数据内容校验</dt><dd>{{ yesNo(job.validate_data) }}</dd></div>
                   <div><dt>触发器迁移</dt><dd>{{ yesNo(job.migrate_triggers) }}</dd></div>
                   <template v-if="pgFamilyJob">
@@ -340,7 +343,7 @@ import {
   type ObjectResult,
 } from '@/api/migration'
 
-interface FailedItem extends ObjectResult { key: string; category: string; categoryLabel: string; stageLabel: string }
+interface FailedItem extends ObjectResult { key: string; category: string; categoryLabel: string; stageLabel: string; copyProgress?: string }
 interface RiskItem { key: string; level: 'warning' | 'danger'; title: string; description: string; tab?: string; action?: string }
 
 const route = useRoute()
@@ -395,7 +398,7 @@ const filteredFailedItems = computed(() => {
   const keyword = failureKeyword.value.trim().toLowerCase()
   return failedItems.value.filter(item => (failureCategory.value === 'all' || item.category === failureCategory.value) && (!keyword || item.name.toLowerCase().includes(keyword)))
 })
-const failedExpandable = { icon: (_: boolean, record: any) => (record.error || record.ddl) ? undefined : null }
+const failedExpandable = { icon: (_: boolean, record: Record<string, unknown>) => (record.error || record.driver_error || record.ddl || record.copyProgress) ? undefined : null }
 
 const dataIssueIndex = computed(() => indexMigrationDataIssues(report.value))
 const rowEntries = computed(() => rowCountEntries(report.value, dataIssueIndex.value))

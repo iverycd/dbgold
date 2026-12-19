@@ -70,12 +70,18 @@ async function renderPage(p, controls = {}) {
 async function renderCopyOptions(nodes, page) {
   const template = nodes.filter(node =>
     node.tag === 'a-alert' && /v-if="(?:isSQLServerMySQL|sqlServerMySQLRows)/.test(node.loc.source) ||
-    node.tag === 'a-form-item' && /v-model="(?:dataMigrate\.(?:pageSize|intraTableParallel)|options\.(?:page_size|intra_table_parallel))"/.test(node.loc.source),
+    node.tag === 'a-form-item' && /v-model="(?:dataMigrate\.(?:pageSize|intraTableParallel|oracleReadStrategy)|options\.(?:page_size|intra_table_parallel))"/.test(node.loc.source),
   ).map(node => node.loc.source).join('')
   const render = new Function('Vue', compile(template, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
   const app = Vue.createSSRApp({ render: () => render(Vue.proxyRefs(page), []) })
   registerShells(app)
-  app.component('a-form-item', { props: ['label'], setup: props => () => Vue.h('label', props.label) })
+  app.component('a-form-item', {
+    props: ['label'],
+    setup: (props, { slots }) => () => Vue.h('div', [Vue.h('label', props.label), slots.default?.(), slots.extra?.()]),
+  })
+  for (const name of ['a-radio-group', 'a-radio']) {
+    app.component(name, { setup: (_, { slots }) => () => Vue.h('span', slots.default?.()) })
+  }
   app.component('a-input-number', { setup: () => () => null })
   return renderToString(app)
 }
@@ -87,7 +93,7 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -173,6 +179,55 @@ test('达梦 data-only manual preview displays numeric hints and empty successfu
       assert.doesNotMatch(await renderPage(p), /运行预检|重新预检|数据迁移结构预检/)
     } finally { scope.stop() }
   }
+})
+
+test('Oracle manual preflight and launch use the same ordinary table scope and scan settings', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const manual = partitionPreflightResponse({ source_type: 'oracle', target_type: 'gaussdb', tables: [
+      { source_table: 'Orders', target_table: 'orders', status: 'ordinary' },
+    ] })
+    const { p, starts, checks } = scope.run(() => page(manual))
+    assert.doesNotMatch(await renderCopyOptions(pageNodes, p), /Oracle 普通表读取方式/)
+    p.connections.value[0].db_type = 'oracle'
+    p.connections.value[1].db_type = 'gaussdb'
+    const defaults = await renderCopyOptions(pageNodes, p)
+    assert.match(defaults, /Oracle 普通表读取方式/)
+    assert.match(defaults, /分页读取（默认）/)
+    assert.match(defaults, /单次扫描（源库已停写）/)
+    assert.match(defaults, /仍按每页行数提交/)
+    assert.match(defaults, /分区表沿用原读取方式/)
+    assert.match(defaults, /表内分页并发数/)
+    p.dataMigrate.content = 'schema_only'
+    assert.doesNotMatch(await renderCopyOptions(pageNodes, p), /Oracle 普通表读取方式/)
+    Object.assign(p.dataMigrate, {
+      content: 'data_only', mode: 'include', filter: 'Orders', oracleReadStrategy: 'stream',
+      intraTableParallel: 4, pageSize: 10000,
+    })
+    await Vue.nextTick()
+    const options = await renderCopyOptions(pageNodes, p)
+    assert.match(options, /每次提交行数/)
+    assert.match(options, /表内写入并发数/)
+    const buttons = []
+    await renderPage(p, { buttons })
+    await buttons.find(button => button.label.trim() === '运行预检').click()
+    const preview = await renderPage(p)
+    assert.match(preview, /Oracle → GaussDB 迁移预检/)
+    assert.match(preview, /预检通过/)
+    assert.match(preview, /开始迁移时会再次自动预检/)
+    assert.match(preview, /Orders/)
+    assert.equal(starts.length, 0)
+    await p.startDataMigration()
+    assert.equal(checks.length, 1)
+    assert.equal(starts.length, 1)
+    for (const request of [checks[0], starts[0]]) {
+      assert.equal(request.oracle_read_strategy, 'stream')
+      assert.equal(request.migrate_content, 'data_only')
+      assert.equal(request.table_filter, 'Orders')
+      assert.equal(request.page_size, 10000)
+      assert.equal(request.intra_table_parallel, 4)
+    }
+  } finally { scope.stop() }
 })
 
 test('SQL Server to MySQL shows streaming controls and manual preview stays separate from launch', async () => {

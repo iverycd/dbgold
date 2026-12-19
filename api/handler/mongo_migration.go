@@ -68,7 +68,7 @@ func (req *startDataMigrationRequest) resolveMongoOptions(src, dst *store.Connec
 		req.ChangeOwner != nil && *req.ChangeOwner || req.MigrateTriggers != nil && *req.MigrateTriggers ||
 		req.StripViewSchemas != "" || len(req.PGMySQLNumericOverrides)+len(req.ExcludedObjects) > 0
 	sqlCopy := req.OverwriteExisting || req.CreateMissingOnly || req.ValidateData || req.IntraTableParallel > 1 ||
-		req.DamengWriteStrategy != "" || req.MySQLReadStrategy != ""
+		req.DamengWriteStrategy != "" || req.MySQLReadStrategy != "" || req.OracleReadStrategy != ""
 	if sqlDDL || sqlCopy || req.MigrateContent != "" && req.MigrateContent != "both" {
 		return errors.New("MongoDB 仅支持表数据全量迁移，请移除 SQL 专属选项并通过 mongo_write_mode 设置写入策略")
 	}

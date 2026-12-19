@@ -114,7 +114,7 @@ func (r *SQLServerMySQLReader) SQLServerMySQLViews(ctx context.Context, names []
  WHERE v.is_ms_shipped=0 AND v.name IN (@scope) ORDER BY v.name,v.schema_id`
 	names = distinctSQLServerNames(names)
 	byName := make(map[string]ViewInfo, len(names))
-	err := querySQLServerMySQLBatches(ctx, r.db, query, names, func(rows *sql.Rows) error {
+	err := querySQLServerBatches(ctx, r.db, query, names, func(rows *sql.Rows) error {
 		var v ViewInfo
 		var def sql.NullString
 		if err := rows.Scan(&v.ViewName, &def); err != nil {

@@ -46,6 +46,7 @@ type DataMigrationJob struct {
 	MongoWriteMode           string     `gorm:"not null;default:''" json:"mongo_write_mode,omitempty"`
 	DamengWriteStrategy      string     `gorm:"column:dameng_write_strategy;not null;default:''" json:"dameng_write_strategy,omitempty"`
 	MySQLReadStrategy        string     `gorm:"column:mysql_read_strategy;not null;default:''" json:"mysql_read_strategy,omitempty"`
+	OracleReadStrategy       string     `gorm:"column:oracle_read_strategy;not null;default:''" json:"oracle_read_strategy,omitempty"`
 	ValidateData             bool       `gorm:"not null;default:false" json:"validate_data"`
 	MigrateTriggers          bool       `json:"migrate_triggers"`
 	MigrateRoutines          bool       `gorm:"not null;default:false" json:"migrate_routines"`

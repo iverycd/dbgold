@@ -220,6 +220,11 @@ type TableCommentReader interface {
 	GetCommentsForTables(ctx context.Context, tables []string) ([]CommentInfo, error)
 }
 
+// TableIndexReader 按源表原名批量读取非主键索引。空列表不查询任何表。
+type TableIndexReader interface {
+	GetIndexesForTables(ctx context.Context, tables []string) ([]IndexInfo, error)
+}
+
 // Reader 是源库抽象接口，新增源库只需实现此接口
 type Reader interface {
 	// DBType 返回数据库类型标识，如 "mysql"

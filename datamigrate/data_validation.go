@@ -104,6 +104,16 @@ func (m *Migrator) freezeDataValidation(ctx context.Context, tables []string) {
 			}
 			copy.validationErr = frozen.err
 		}
+		if state := m.oracleGaussCopies[table]; state != nil && m.cfg.Content == "data_only" {
+			if frozen.err == nil {
+				state.baseline, frozen.err = m.writer.CountRows(ctx, m.objName(table))
+				if frozen.err == nil {
+					m.freezeExistingAppendContent(ctx, &frozen, state.baseline)
+				}
+			}
+			state.baselineErr = frozen.err
+			m.stopMigrationTask(ctx, frozen.err)
+		}
 		if frozen.err == nil && m.isOracleDameng() && m.hasDamengDataNumbers(table) && !m.hasPartitionPlan(table) {
 			m.freezeExistingAppendContent(ctx, &frozen, m.dmPlans[table].numberBaseline)
 		}

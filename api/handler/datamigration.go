@@ -188,6 +188,7 @@ type startDataMigrationRequest struct {
 	MongoWriteMode          string                               `json:"mongo_write_mode"`
 	DamengWriteStrategy     string                               `json:"dameng_write_strategy" binding:"omitempty,oneof=row batch"`
 	MySQLReadStrategy       string                               `json:"mysql_read_strategy" binding:"omitempty,oneof=offset stream"`
+	OracleReadStrategy      string                               `json:"oracle_read_strategy" binding:"omitempty,oneof=offset stream"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
 
@@ -318,6 +319,7 @@ func StartDataMigration(c *gin.Context) {
 		MongoWriteMode:      req.MongoWriteMode,
 		DamengWriteStrategy: req.DamengWriteStrategy,
 		MySQLReadStrategy:   req.MySQLReadStrategy,
+		OracleReadStrategy:  req.OracleReadStrategy,
 
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
@@ -366,6 +368,7 @@ func StartDataMigration(c *gin.Context) {
 	p := migrationParams{
 		DamengWriteStrategy:     req.DamengWriteStrategy,
 		MySQLReadStrategy:       req.MySQLReadStrategy,
+		OracleReadStrategy:      req.OracleReadStrategy,
 		CreateMissingOnly:       req.CreateMissingOnly,
 		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
 
@@ -411,6 +414,7 @@ func StartDataMigration(c *gin.Context) {
 type migrationParams struct {
 	DamengWriteStrategy     string
 	MySQLReadStrategy       string
+	OracleReadStrategy      string
 	CreateMissingOnly       bool
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride
 
@@ -460,6 +464,13 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 	started, proceed := startup.begin("连接源数据库")
 	if !proceed {
 		return
+	}
+	if srcConn.DBType == "oracle" && dstConn.DBType == "gaussdb" && dbJob.BatchID == "" && p.MigrateContent != "schema_only" {
+		if p.OracleReadStrategy == "stream" {
+			startup.log.Infof("Oracle 普通表采用单次扫描（源库已停写），每 %d 行提交一次，表内写入并发上限 %d。分区表沿用原读取方式。", p.PageSize, p.IntraTableParallel)
+		} else {
+			startup.log.Infof("Oracle 普通表采用分页读取，每页 %d 行，表内分页并发上限 %d。", p.PageSize, p.IntraTableParallel)
+		}
 	}
 	srcPool := source.ConnPoolConfig{
 		MaxOpenConns:    p.SrcMaxOpenConns,
@@ -520,6 +531,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 	cfg := datamigrate.Config{
 		DamengWriteStrategy:     p.DamengWriteStrategy,
 		MySQLReadStrategy:       p.MySQLReadStrategy,
+		OracleReadStrategy:      p.OracleReadStrategy,
 		CreateMissingOnly:       p.CreateMissingOnly,
 		PGMySQLNumericOverrides: p.PGMySQLNumericOverrides,
 
@@ -614,6 +626,7 @@ func updateJobStatus(job *store.DataMigrationJob, status, summary string) {
 }
 
 type startObjectMigrationRequest struct {
+	OracleReadStrategy string                  `json:"oracle_read_strategy" binding:"isdefault"`
 	ValidateData       bool                    `json:"validate_data"`
 	ExcludedObjects    []datamigrate.ObjectRef `json:"excluded_objects"`
 	SrcConnID          uint                    `json:"src_conn_id" binding:"required"`
@@ -1198,6 +1211,7 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
+	OracleReadStrategy      string                               `json:"oracle_read_strategy" binding:"isdefault"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
 	ValidateData            bool                                 `json:"validate_data"`

@@ -37,6 +37,7 @@ type PartitionTableResult struct {
 	TriggerDefiners     []string `json:"trigger_definers,omitempty"`
 	sourceDefinition    string
 	committed           int64
+	failedPage          int
 	schemaExecuted      bool
 	dataExecuted        bool
 	baselineCountFailed bool
@@ -258,7 +259,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	scopedList, hasScopedList := r.(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	exactList := hasScopedList && (m.assessment != nil || scopedComments || m.isPGXugu() || m.isSQLServerMySQL())
+	exactList := hasScopedList && (m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL())
 	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
 	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
@@ -909,7 +910,22 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 		readPartitionIndexes = scoped.AssessmentPartitionIndexes
 	} else {
 		pks, pe = m.reader.GetPrimaryKeys(ctx)
-		indexes, ie = m.reader.GetIndexes(ctx)
+		if m.scopedIndexReader() != nil {
+			// Only planned roots need this check. The ordinary index definitions
+			// can be reused by the manifest, unlike the partition-specific flags.
+			roots := make(map[string]bool)
+			for _, t := range s.preflight.Tables {
+				if t.Plan != nil && !s.blocked[t.SourceTable] {
+					roots[t.SourceTable] = true
+				}
+			}
+			indexes, ie = m.sourceIndexesForTables(ctx, roots, roots)
+			if m.stopMigrationTask(ctx, ie) {
+				return ie
+			}
+		} else {
+			indexes, ie = m.reader.GetIndexes(ctx)
+		}
 		if isXugu {
 			for _, e := range []error{pe, ie} {
 				if m.stopMigrationTask(ctx, e) {
@@ -1233,7 +1249,7 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		m.stopMigrationTask(ctx, e)
 		return dataCheckError{verificationError, fmt.Errorf("写入前分区核对失败: %w", e)}
 	}
-	if (m.isNativeMySQL() || m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isMySQLFullLoad()) && m.cfg.Content == "data_only" {
+	if (m.isNativeMySQL() || m.hasDamengDataNumbers(table) || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isMySQLFullLoad() || m.isOracleGaussCopy()) && m.cfg.Content == "data_only" {
 		if err := m.recheckPartitionBaseline(ctx, t); err != nil {
 			return err
 		}
@@ -1293,8 +1309,11 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 		}
 		return err
 	})
-	if m.isMySQLFullLoad() {
+	if m.isOracleGaussCopy() || m.isMySQLFullLoad() {
 		t.committed, t.CommittedRows = committed, committed
+		if e != nil {
+			t.failedPage = page
+		}
 		if state := m.mysqlFullCopies[table]; state != nil {
 			state.committed = committed
 			if e != nil {
@@ -1409,7 +1428,7 @@ func (m *Migrator) readPartitionRowCounts(ctx context.Context, t *PartitionTable
 	if p := m.dmPlans[t.SourceTable]; p != nil && len(p.numbers) != 0 && check.mismatch == "" && p.numberCommitted != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, p.numberCommitted, check.count.Dst)
 	}
-	if (m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isMySQLFullLoad() && !m.isPGMySQL()) && check.mismatch == "" && t.committed != check.count.Src {
+	if (m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.isPGFamilyMigration() || m.isOracleGaussCopy() || m.isMySQLFullLoad() && !m.isPGMySQL()) && check.mismatch == "" && t.committed != check.count.Src {
 		check.mismatch = fmt.Sprintf("行数校验失败：源=%d 已提交=%d 目标新增=%d", check.count.Src, t.committed, check.count.Dst)
 	}
 	check.count.Match = check.mismatch == ""

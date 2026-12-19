@@ -57,6 +57,7 @@ func detectOracleMajorVersionContext(ctx context.Context, db *sql.DB) int {
 func (r *OracleReader) Close() error            { return r.db.Close() }
 func (r *OracleReader) DBType() string          { return "oracle" }
 func (r *OracleReader) MigrationSchema() string { return r.owner }
+func (r *OracleReader) PoolStats() sql.DBStats  { return r.db.Stats() }
 
 func (r *OracleReader) ListDatabases(ctx context.Context) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -234,10 +235,7 @@ func (r *OracleReader) ReadPage(ctx context.Context, table string, pkCols []stri
 	return r.readPage(ctx, table, pkCols, offset, limit, "*")
 }
 
-func (r *OracleReader) readPage(ctx context.Context, table string, pkCols []string, offset, limit int64, projection string) ([]string, []string, [][]interface{}, error) {
-	if offset < 0 || limit <= 0 || offset+limit < offset {
-		return nil, nil, nil, fmt.Errorf("无效分页范围")
-	}
+func (r *OracleReader) orderedSelect(table string, pkCols []string, projection string) string {
 	orderBy := "ROWID"
 	if len(pkCols) > 0 {
 		pkList := make([]string, len(pkCols))
@@ -246,7 +244,38 @@ func (r *OracleReader) readPage(ctx context.Context, table string, pkCols []stri
 		}
 		orderBy = strings.Join(pkList, ", ")
 	}
-	base := "SELECT " + projection + " FROM " + quoteOracleIdentifier(r.owner) + "." + quoteOracleIdentifier(table) + " ORDER BY " + orderBy
+	return "SELECT " + projection + " FROM " + quoteOracleIdentifier(r.owner) + "." + quoteOracleIdentifier(table) + " ORDER BY " + orderBy
+}
+
+// StreamOracleRows reads an ordinary table in ReadPage order using one cursor.
+// The optional byte budget cuts batches after a complete row. The caller owns
+// transaction boundaries and can retain each batch while scanning continues.
+func (r *OracleReader) StreamOracleRows(ctx context.Context, table string, pkCols []string, pageSize, maxBatchBytes int, consume func([]string, []string, [][]any) error) error {
+	if pageSize <= 0 || maxBatchBytes < 0 || consume == nil {
+		return fmt.Errorf("Oracle 单次扫描需要正数页长、非负字节上限和读取回调")
+	}
+	rows, err := r.db.QueryContext(ctx, r.orderedSelect(table, pkCols, "*"))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return streamSQLBatches(ctx, rows, pageSize, nil, streamRowFormat{maxBatchBytes: maxBatchBytes, isolateLargeRows: true}, normalizeOracleRow, func(cols, types []string, batch [][]any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := consume(cols, types, batch); err != nil {
+			return err
+		}
+		// Do not start another driver fetch after cancellation during handoff.
+		return ctx.Err()
+	})
+}
+
+func (r *OracleReader) readPage(ctx context.Context, table string, pkCols []string, offset, limit int64, projection string) ([]string, []string, [][]interface{}, error) {
+	if offset < 0 || limit <= 0 || offset+limit < offset {
+		return nil, nil, nil, fmt.Errorf("无效分页范围")
+	}
+	base := r.orderedSelect(table, pkCols, projection)
 	query := fmt.Sprintf("%s OFFSET %d ROWS FETCH NEXT %d ROWS ONLY", base, offset, limit)
 	if r.version < 12 {
 		names, err := r.pageColumnNames(ctx, table)
@@ -298,28 +327,28 @@ func (r *OracleReader) readPage(ctx context.Context, table string, pkCols []stri
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, nil, nil, err
 		}
-		for i, v := range vals {
-			if v == nil {
-				continue
-			}
-			if i >= len(colTypeName) {
-				continue
-			}
-			dt := colTypeName[i]
-			switch dt {
-			case "CHAR", "VARCHAR", "VARCHAR2", "NCHAR", "NVARCHAR2", "CLOB", "NCLOB", "LONG":
-				if b, ok := v.([]byte); ok {
-					vals[i] = strings.ReplaceAll(string(b), "\x00", "")
-				} else if s, ok := v.(string); ok {
-					vals[i] = strings.ReplaceAll(s, "\x00", "")
-				}
-				// DATE/TIMESTAMP 保持 time.Time(中立值),由目标 ValueConverter 格式化;
-				// BLOB, RAW, LONG RAW: 保持 []byte
-			}
-		}
+		normalizeOracleRow(vals, colTypeName)
 		result = append(result, vals)
 	}
 	return cols, colTypeName, result, rows.Err()
+}
+
+// Keep dates as time.Time and binary columns as []byte for the target converter.
+func normalizeOracleRow(values []any, types []string) {
+	for i, v := range values {
+		if v == nil || i >= len(types) {
+			continue
+		}
+		switch types[i] {
+		case "CHAR", "VARCHAR", "VARCHAR2", "NCHAR", "NVARCHAR2", "CLOB", "NCLOB", "LONG":
+			switch text := v.(type) {
+			case []byte:
+				values[i] = strings.ReplaceAll(string(text), "\x00", "")
+			case string:
+				values[i] = strings.ReplaceAll(text, "\x00", "")
+			}
+		}
+	}
 }
 
 func (r *OracleReader) GetSequences(ctx context.Context) ([]SequenceInfo, error) {

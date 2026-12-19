@@ -14,19 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type copyStrategyRequestCase struct {
+	name, source, target, option, strategy, content string
+	objects, valid                                  bool
+	want                                            string
+}
+
 func TestMySQLCopyStrategiesOnDataRequests(t *testing.T) {
-	migrationHandlerTestDB(t)
-	connections := make(map[string]uint)
-	for _, product := range []string{"mysql", "gaussdb", "postgres", "dameng"} {
-		conn := &store.Connection{OwnerID: 7, Name: product, DBType: product, Host: "127.0.0.1", Port: 1, Database: "test"}
-		require.NoError(t, store.CreateConnection(conn))
-		connections[product] = conn.ID
-	}
-	for _, tc := range []struct {
-		name, source, target, option, strategy, content string
-		objects, valid                                  bool
-		want                                            string
-	}{
+	testCopyStrategiesOnDataRequests(t, []copyStrategyRequestCase{
 		{"default", "mysql", "gaussdb", "mysql_read_strategy", "", "both", false, true, ""},
 		{"explicit offset", "mysql", "gaussdb", "mysql_read_strategy", "offset", "both", false, true, "offset"},
 		{"stream both", "mysql", "gaussdb", "mysql_read_strategy", "stream", "both", false, true, "stream"},
@@ -48,7 +43,19 @@ func TestMySQLCopyStrategiesOnDataRequests(t *testing.T) {
 		{"DM unknown write", "mysql", "dameng", "dameng_write_strategy", "bulk", "both", false, false, ""},
 		{"DM batch schema only", "mysql", "dameng", "dameng_write_strategy", "batch", "schema_only", false, false, ""},
 		{"DM batch objects", "mysql", "dameng", "dameng_write_strategy", "batch", "", true, false, ""},
-	} {
+	})
+}
+
+func testCopyStrategiesOnDataRequests(t *testing.T, cases []copyStrategyRequestCase) {
+	t.Helper()
+	migrationHandlerTestDB(t)
+	connections := make(map[string]uint)
+	for _, product := range []string{"mysql", "gaussdb", "postgres", "dameng", "oracle", "mongodb"} {
+		conn := &store.Connection{OwnerID: 7, Name: product, DBType: product, Host: "127.0.0.1", Port: 1, Database: "test"}
+		require.NoError(t, store.CreateConnection(conn))
+		connections[product] = conn.ID
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := map[string]any{"src_conn_id": connections[tc.source], "dst_conn_id": connections[tc.target], "migrate_mode": "all", "migrate_content": tc.content}
 			if tc.strategy != "" {
@@ -72,7 +79,7 @@ func TestMySQLCopyStrategiesOnDataRequests(t *testing.T) {
 			preflight := call(PreflightDataMigration)
 			if !tc.valid {
 				require.Equal(t, http.StatusBadRequest, preflight.Code, preflight.Body.String())
-				if !tc.objects {
+				if !tc.objects || tc.option == "oracle_read_strategy" {
 					start := call(StartDataMigration)
 					require.Equal(t, http.StatusBadRequest, start.Code, start.Body.String())
 				}
@@ -90,9 +97,14 @@ func TestMySQLCopyStrategiesOnDataRequests(t *testing.T) {
 			require.Eventually(t, func() bool { return datamigrate.Registry.Get(response.JobID) == nil }, 3*time.Second, 5*time.Millisecond)
 			job, err := store.GetDataMigrationJobWithConn(response.JobID)
 			require.NoError(t, err)
-			if tc.option == "dameng_write_strategy" {
+			switch tc.option {
+			case "dameng_write_strategy":
 				require.Equal(t, tc.want, job.DamengWriteStrategy)
-			} else {
+			case "oracle_read_strategy":
+				require.Equal(t, tc.want, job.OracleReadStrategy)
+				require.Empty(t, job.MySQLReadStrategy)
+				require.Empty(t, job.DamengWriteStrategy)
+			default:
 				require.Equal(t, tc.want, job.MySQLReadStrategy)
 			}
 			require.Equal(t, "failed", job.Status)

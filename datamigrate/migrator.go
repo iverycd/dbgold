@@ -40,7 +40,8 @@ type Config struct {
 	PageSize           int
 	MaxParallel        int
 	IntraTableParallel int    // 单表内部分页并发数，<=1 表示串行
-	MySQLReadStrategy  string `json:"MySQLReadStrategy,omitempty"` // ordinary full loads: offset (default), stream, range
+	OracleReadStrategy string `json:"OracleReadStrategy,omitempty"` // Oracle → GaussDB 普通表，空值沿用分页
+	MySQLReadStrategy  string `json:"MySQLReadStrategy,omitempty"`  // ordinary full loads: offset (default), stream, range
 	Mode               string
 	Filter             string
 	Content            string // "both" | "schema_only" | "data_only"，默认 "both"
@@ -91,6 +92,7 @@ type Migrator struct {
 	assessment             *assessmentBuilder // non-nil only during an independent assessment
 	mysqlNative            *nativeMySQLRun
 	mysqlFullCopies        map[string]*mysqlFullCopy
+	oracleGaussCopies      map[string]*oracleGaussCopy
 	pgFamilyPlan           *PGFamilyPreflight
 	sqlServerMySQLKeyLimit int
 	sqlServerMySQLCopies   map[string]*sqlServerMySQLCopy
@@ -173,6 +175,14 @@ func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Confi
 			cfg.MaxParallel = 10
 		}
 		cfg.Distributed, cfg.ChangeOwner = false, false
+	}
+	if reader.DBType() == "oracle" && writer.DBType() == "gaussdb" && cfg.MigrationPurpose != "cdc" {
+		if cfg.PageSize <= 0 {
+			cfg.PageSize = 20000
+		}
+		if cfg.MaxParallel <= 0 {
+			cfg.MaxParallel = 10
+		}
 	}
 	if reader.DBType() == "sqlserver" && writer.DBType() == "mysql" {
 		if r, ok := reader.(*source.SQLServerReader); ok {
@@ -403,6 +413,7 @@ func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	defer func() { m.xuguRebuild, m.xuguPageSize = nil, 0 }()
 	defer m.clearSourceTableDDLCache()
 	m.oscarAppendCounts = nil
+	m.oracleGaussCopies = nil
 	m.gaussKeysRead, m.gaussKeys, m.gaussKeysErr = false, nil, nil
 	m.gaussTableKeys = nil
 	m.mainMigrationFinished = false
@@ -783,6 +794,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 		}
 	}
 	ctx = m.prepareMySQLFullCopies(ctx, tables, tablesFailed)
+	m.prepareOracleGaussCopies(tables, tablesFailed)
 	m.freezeDataValidation(ctx, tables)
 
 	// 仅对象迁移模式:跳过建表、数据迁移、行数对比,只执行 Post-DDL
@@ -1015,6 +1027,12 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					firstErr := err.Error()
 					report.Data.Failed++
 					item := objectResultForError(tbl, "", err)
+					if state := m.oracleGaussCopies[tbl]; state != nil {
+						item.CommittedRows, item.FailedPage = state.committed, state.failedPage
+					} else if m.hasPartitionPlan(tbl) && m.isOracleGaussCopy() {
+						part := m.partitionState.tables[tbl]
+						item.CommittedRows, item.FailedPage = part.CommittedRows, part.failedPage
+					}
 					if copy := m.mysqlFullCopies[tbl]; copy != nil {
 						item.CommittedRows, item.FailedPage = copy.committed, copy.failedBatch
 					}
@@ -1143,6 +1161,13 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 						rc.Dst -= m.xuguAppendCounts[tbl]
 					}
 					rc.Match = rc.Src == rc.Dst
+					if state := m.oracleGaussCopies[tbl]; state != nil {
+						rc.Dst -= state.baseline
+						rc.Match = rc.Src == rc.Dst && rc.Src == state.committed
+						if !rc.Match {
+							detail = fmt.Sprintf("源=%d 已提交=%d 目标新增=%d 追加前=%d", rc.Src, state.committed, rc.Dst, state.baseline)
+						}
+					}
 					if copy := m.mysqlFullCopies[tbl]; copy != nil {
 						detail = copy.check(&rc)
 					}
@@ -1262,6 +1287,9 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	if m.hasPartitionPlan(table) {
 		return m.migratePartitionData(ctx, table)
 	}
+	if m.isOracleGaussCopy() {
+		return m.copyOracleGaussTable(ctx, table)
+	}
 	if m.isSQLServerMySQL() {
 		return m.copySQLServerMySQLTable(ctx, table)
 	}
@@ -1307,6 +1335,10 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	if m.reader.DBType() == "mysql" && m.cfg.MigrationPurpose != "cdc" && m.cfg.MySQLReadStrategy != "" && m.cfg.MySQLReadStrategy != "offset" {
 		return m.migrateMySQLScan(ctx, table)
 	}
+	return m.migratePagedTable(ctx, table)
+}
+
+func (m *Migrator) migratePagedTable(ctx context.Context, table string) error {
 	pks, err := m.reader.GetPrimaryKey(ctx, table)
 	if err != nil {
 		m.stopOracleDamengTask(ctx, err)
@@ -1316,7 +1348,11 @@ func (m *Migrator) migrateTableData(ctx context.Context, table string) error {
 	if m.cfg.IntraTableParallel <= 1 {
 		return m.migrateTableDataSerial(ctx, table, pks)
 	}
+	start := time.Now()
 	totalRows, err := m.reader.CountRows(ctx, table)
+	if state := oracleCopyFromContext(ctx); state != nil {
+		state.countTime = time.Since(start)
+	}
 	if err != nil {
 		m.stopOracleDamengTask(ctx, err)
 		m.log.Errorf("获取行数失败 [%s]: %v", table, err)
@@ -1365,11 +1401,14 @@ func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks
 		if ctx.Err() != nil {
 			return errors.New("任务已取消")
 		}
-		cols, colTypes, rows, err := m.reader.ReadPage(ctx, table, pks, offset, pageSize)
+		cols, colTypes, rows, err := m.readCopyPage(ctx, table, pks, offset, pageSize)
 		if err != nil {
+			if state := oracleCopyFromContext(ctx); state != nil {
+				state.failedPage = int(pageNum)
+			}
 			m.stopOracleDamengTask(ctx, err)
 			m.log.Errorf("读取数据失败 [%s] 第 %d 页: %v", table, pageNum, err)
-			if m.isOracle() || m.isSQLServer() || m.isOracleDameng() {
+			if oracleCopyFromContext(ctx) != nil || m.isOracle() || m.isSQLServer() || m.isOracleDameng() {
 				return fmt.Errorf("表 %s 第 %d 页读取失败: %w", table, pageNum, err)
 			}
 			return err
@@ -1385,7 +1424,10 @@ func (m *Migrator) migrateTableDataSerial(ctx context.Context, table string, pks
 		for i, c := range cols {
 			dstCols[i] = m.targetColumn(table, c)
 		}
-		if err := m.copyTableBatch(ctx, dstTable, dstCols, colTypes, rows); err != nil {
+		if err := m.writeCopyPage(ctx, dstTable, dstCols, colTypes, rows); err != nil {
+			if state := oracleCopyFromContext(ctx); state != nil {
+				state.failedPage = int(pageNum)
+			}
 			m.stopOracleDamengTask(ctx, err)
 			message := fmt.Sprintf("表 %s 第 %d 页写入失败: %s", table, pageNum, formatDataWriteError(err))
 			m.log.Errorf("%s", message)
@@ -1412,11 +1454,14 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 	dstTable := m.objName(table)
 
 	// 先读第一页以获取列名
-	cols, colTypes, firstRows, err := m.reader.ReadPage(ctx, table, pks, 0, pageSize)
+	cols, colTypes, firstRows, err := m.readCopyPage(ctx, table, pks, 0, pageSize)
 	if err != nil {
+		if state := oracleCopyFromContext(ctx); state != nil {
+			state.failedPage = 1
+		}
 		m.stopOracleDamengTask(ctx, err)
 		m.log.Errorf("读取数据失败 [%s] 第 1 页: %v", table, err)
-		if m.isOracle() {
+		if oracleCopyFromContext(ctx) != nil || m.isOracle() {
 			return fmt.Errorf("表 %s 第 1 页读取失败: %w", table, err)
 		}
 		return err
@@ -1426,19 +1471,34 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 		dstCols[i] = m.targetColumn(table, c)
 	}
 
-	var mu sync.Mutex
+	state := oracleCopyFromContext(ctx)
+	var cancelTable context.CancelFunc
+	if state != nil {
+		ctx, cancelTable = context.WithCancel(ctx)
+		defer cancelTable()
+	}
+	var first sync.Once
 	var firstErr error
+	recordError := func(page int, err error) {
+		first.Do(func() {
+			firstErr = err
+			if state != nil {
+				// 先保存原始错误及页码，再取消同表的其他分页。
+				state.failedPage = page
+				cancelTable()
+				m.stopMigrationTask(ctx, err)
+			}
+		})
+		if state == nil {
+			m.stopMigrationTask(ctx, err)
+		}
+	}
 
 	writePage := func(pageNum int, rows [][]interface{}) {
-		if err := m.copyTableBatch(ctx, dstTable, dstCols, colTypes, rows); err != nil {
-			m.stopOracleDamengTask(ctx, err)
+		if err := m.writeCopyPage(ctx, dstTable, dstCols, colTypes, rows); err != nil {
 			message := fmt.Sprintf("表 %s 第 %d 页写入失败: %s", table, pageNum, formatDataWriteError(err))
+			recordError(pageNum, dataDiagnosticError{message: message, cause: err})
 			m.log.Errorf("%s", message)
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = dataDiagnosticError{message: message, cause: err}
-			}
-			mu.Unlock()
 		} else {
 			m.log.Dataf("迁移 %s: 第 %d 页 (%d 行) ... OK", table, pageNum, len(rows))
 		}
@@ -1477,18 +1537,13 @@ pageLoop:
 		go func(off int64, pn int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, _, rows, err := m.reader.ReadPage(ctx, table, pks, off, pageSize)
+			_, _, rows, err := m.readCopyPage(ctx, table, pks, off, pageSize)
 			if err != nil {
-				m.stopOracleDamengTask(ctx, err)
-				m.log.Errorf("读取数据失败 [%s] 第 %d 页: %v", table, pn, err)
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					if m.isOracle() {
-						firstErr = fmt.Errorf("表 %s 第 %d 页读取失败: %w", table, pn, err)
-					}
+				if state != nil || m.isOracle() {
+					err = fmt.Errorf("表 %s 第 %d 页读取失败: %w", table, pn, err)
 				}
-				mu.Unlock()
+				recordError(pn, err)
+				m.log.Errorf("读取数据失败 [%s] 第 %d 页: %v", table, pn, err)
 				return
 			}
 			if len(rows) == 0 {
@@ -1716,7 +1771,8 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	}
 
 	if want("indexes") {
-		indexes, err := m.sourceIndexes(ctx)
+		// Include known dependencies of blocked tables, but never query them again.
+		indexes, err := m.sourceIndexesForTables(ctx, selectedSet, tableSet)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
 				return

@@ -133,6 +133,17 @@ func resolveDamengWriteStrategy(requested, src, dst, content string) string {
 // JSON binding checks the enum. Preflight and start share the same resolution;
 // a mixed Excel batch instead ignores its common option on ineligible rows.
 func (req *startDataMigrationRequest) resolveCopyStrategies(src, dst, content string) error {
+	if req.OracleReadStrategy != "" {
+		if src != "oracle" || dst != "gaussdb" {
+			return fmt.Errorf("Oracle 普通表读取方式仅支持 Oracle → GaussDB 迁移")
+		}
+		if (content != "" && content != "both" && content != "data_only") || len(req.MigrateObjects)+len(req.ViewNames)+len(req.TableNames) != 0 {
+			return fmt.Errorf("Oracle 普通表读取方式仅适用于包含表数据的迁移，请使用表筛选条件选择迁移范围")
+		}
+		if req.MySQLReadStrategy != "" {
+			return fmt.Errorf("不能同时指定 Oracle 和 MySQL 读取方式")
+		}
+	}
 	if err := validatePGXuguContent(src, dst, req.MigrateContent); err != nil {
 		return err
 	}

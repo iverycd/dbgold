@@ -137,6 +137,23 @@ test('both failure links open original report errors when repair attention is ze
   } finally { scope.stop() }
 })
 
+test('copy failures show confirmed commits in the overview and original failures without editing copied errors', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const h = scope.run(harness)
+    const error = '表 Orders 第 3 页写入失败: numeric field overflow'
+    h.p.report.value = report({ name: 'Orders', error, failed_page: 3, committed_rows: 1742 }, 'data')
+    const overview = await renderToString(h.app)
+    assert.match(overview, /已确认提交 1742 行[^]*原始报错[^]*第 3 页写入失败/)
+    assert.doesNotMatch(overview, /首个失败页/)
+    await h.clicks.find(button => button.label === '复制报错').handler()
+    assert.deepEqual(h.copied, [error])
+    h.p.showOriginalFailures()
+    const dialog = (await renderToString(h.app)).match(/<section role="dialog"[^]*?<\/section>/)[0]
+    assert.match(dialog, /已确认提交 1742 行[^]*第 3 页写入失败/)
+  } finally { scope.stop() }
+})
+
 test('overview preserves migration context and copies multiline driver diagnostics verbatim', async () => {
   const scope = Vue.effectScope()
   try {
@@ -186,6 +203,7 @@ test('history overview expands recorded errors and preserves missing historical 
   const render = vm.runInNewContext(`(function() { ${compile(overviewTemplate, { mode: 'function', prefixIdentifiers: true }).code} })()`, { Vue })
   const error = 'ERROR 1264 (22003): out of range\nDETAIL: <referenceweight>'
   const r = report({ name: 'mt_task_design', ddl: 'CREATE TABLE mt_task_design', stage: 'execute', error })
+  r.data = report({ name: 'Orders', failed_page: 2, error: 'Oracle read failed' }, 'data').data
   r.tables.failed = 2
   r.preflight = { issues: [{ object: { kind: 'metadata', name: '读取目录' }, severity: 'error', reason: 'permission denied' }] }
   const categories = migrationReportUtils.reportCategories(r)
@@ -209,6 +227,7 @@ test('history overview expands recorded errors and preserves missing historical 
   assert.match(html, /mt_task_design[^]*DDL 执行失败[^]*原始报错[^]*ERROR 1264 \(22003\): out of range\nDETAIL: &lt;referenceweight&gt;/)
   assert.match(html, /1 项未保存错误明细/)
   assert.match(html, /读取目录[^]*permission denied/)
+  assert.match(html, /首个失败页 2 · 已确认提交 0 行[^]*Oracle read failed/)
 })
 
 function memoryRenderer() {

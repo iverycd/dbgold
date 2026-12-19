@@ -123,6 +123,7 @@
                   </template>
                   <div v-if="item.table" class="failure-context">所属表：{{ item.table }}</div>
                   <div class="failure-context">失败阶段：{{ item.stageLabel }}</div>
+                  <div v-if="item.copyProgress" class="failure-context">{{ item.copyProgress }}</div>
                   <MigrationOriginalError :error="item.error" :driver-error="item.driver_error" @copy="copyReportText($event, '报错')" />
                   <div v-if="item.showTargetDDL" class="failure-ddl">
                     <template v-if="item.ddl?.trim()">
@@ -216,6 +217,7 @@
             <div class="failure-name">{{ detail.category }} · {{ detail.name }}</div>
             <div v-if="detail.item.table" class="failure-context">所属表：{{ detail.item.table }}</div>
             <div class="failure-context">失败阶段：{{ detail.stageLabel }}</div>
+            <div v-if="'copyProgress' in detail.item && detail.item.copyProgress" class="failure-context">{{ detail.item.copyProgress }}</div>
             <MigrationOriginalError :error="detail.item.error" :driver-error="detail.item.driver_error" @copy="copyReportText($event, '报错')" />
             <details v-for="[label, ddl] in recordedFailureDDL(detail.item)" :key="label" class="source-table-details">
               <summary>{{ label }}</summary>

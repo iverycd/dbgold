@@ -57,7 +57,7 @@ func (s *sqlServerMySQLScope) loadColumns(ctx context.Context, db *sql.DB) error
 	for _, id := range s.ids {
 		infos[id] = &TableDDLInfo{TableName: s.byID[id].name}
 	}
-	err := querySQLServerMySQLBatches(ctx, db, sqlServerMySQLColumns, s.ids, func(rows *sql.Rows) error {
+	err := querySQLServerBatches(ctx, db, sqlServerMySQLColumns, s.ids, func(rows *sql.Rows) error {
 		var id int64
 		var c ColumnInfo
 		var def, seed, step, last sql.NullString
@@ -192,7 +192,7 @@ func (r *SQLServerMySQLReader) readIndexes(ctx context.Context, table string, pr
 	defer s.mu.Unlock()
 	if s.indexes == nil {
 		indexes := []IndexInfo{}
-		err := querySQLServerMySQLBatches(ctx, r.db, sqlServerMySQLIndexes, s.ids, func(rows *sql.Rows) error {
+		err := querySQLServerBatches(ctx, r.db, sqlServerMySQLIndexes, s.ids, func(rows *sql.Rows) error {
 			var id int64
 			var name, locality string
 			var primary, unique, filter, disabled, hypothetical, ignoreDuplicate bool
@@ -306,7 +306,7 @@ func (r *SQLServerMySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, er
 	if s.fks == nil {
 		fks := []FKInfo{}
 		positions := map[int64]int{}
-		err := querySQLServerMySQLBatches(ctx, r.db, sqlServerMySQLForeignKeys, s.ids, func(rows *sql.Rows) error {
+		err := querySQLServerBatches(ctx, r.db, sqlServerMySQLForeignKeys, s.ids, func(rows *sql.Rows) error {
 			var id int64
 			var fk FKInfo
 			var col, refCol string
@@ -368,7 +368,7 @@ func (r *SQLServerMySQLReader) GetComments(ctx context.Context) ([]CommentInfo, 
  WHERE ep.major_id IN (@scope) AND ep.class=1 AND ep.name='MS_Description' AND (ep.minor_id=0 OR c.column_id IS NOT NULL)
  ORDER BY ep.major_id,ep.minor_id`
 		comments := []CommentInfo{}
-		err := querySQLServerMySQLBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
+		err := querySQLServerBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
 			var id int64
 			var col string
 			var text sql.NullString
@@ -405,7 +405,7 @@ func (r *SQLServerMySQLReader) SQLServerMySQLChecks(ctx context.Context) ([]Chec
  FROM sys.check_constraints cc WHERE cc.parent_object_id IN (@scope)
  ORDER BY cc.parent_object_id,cc.name`
 		checks := []CheckConstraintInfo{}
-		err := querySQLServerMySQLBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
+		err := querySQLServerBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
 			var id int64
 			var check CheckConstraintInfo
 			var def sql.NullString
@@ -444,7 +444,7 @@ func (r *SQLServerMySQLReader) GetTriggerCount(ctx context.Context) (int, error)
 	}
 	const query = `SELECT COUNT(*) FROM sys.triggers WHERE is_ms_shipped=0 AND parent_class=1 AND parent_id IN (@scope)`
 	var n int
-	err = querySQLServerMySQLBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
+	err = querySQLServerBatches(ctx, r.db, query, s.ids, func(rows *sql.Rows) error {
 		var count int
 		if err := rows.Scan(&count); err != nil {
 			return err

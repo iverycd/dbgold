@@ -22,7 +22,8 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
-      isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
+      canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -185,6 +186,66 @@ test('MySQL single scan is opt-in for ordinary GaussDB data copies and submitted
   }
 })
 
+test('Oracle to GaussDB starts once with the selected read strategy and keeps the transaction size', async () => {
+  for (const [mode, content, strategy] of [['all', 'both', 'offset'], ['include', 'data_only', 'stream'], ['exclude', 'both', 'stream']]) {
+    const scope = Vue.effectScope()
+    try {
+      const { p, starts, checks } = scope.run(() => page())
+      p.connections.value[0].db_type = 'oracle'
+      p.connections.value[1].db_type = 'gaussdb'
+      assert.equal(p.canSelectOracleReadStrategy.value, true)
+      assert.equal(p.dataMigrate.oracleReadStrategy, 'offset')
+      assert.equal('oracle_read_strategy' in p.dataMigrationRequest(), false)
+      Object.assign(p.dataMigrate, {
+        content, mode, filter: mode === 'all' ? '' : 'Orders', pageSize: 5000,
+        intraTableParallel: 4, oracleReadStrategy: strategy,
+      })
+      p.requestDataMigration()
+      const { html } = await renderConfirmation(p)
+      assert.equal(html.includes('单次扫描（源库已停写）'), strategy === 'stream')
+      assert.equal(html.includes('保持 Oracle 源库停写'), strategy === 'stream')
+      await p.confirmDataMigration()
+      assert.equal(checks.length, 0)
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0].migrate_mode, mode)
+      assert.equal(starts[0].migrate_content, content)
+      assert.equal(starts[0].oracle_read_strategy, strategy === 'stream' ? 'stream' : undefined)
+      assert.equal(starts[0].page_size, 5000)
+      assert.equal(starts[0].intra_table_parallel, 4)
+      assert.equal('mysql_read_strategy' in starts[0], false)
+      assert.equal('dameng_write_strategy' in starts[0], false)
+    } finally { scope.stop() }
+  }
+})
+
+test('Oracle single scan resets when the selected database, schema or eligibility changes', () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p } = scope.run(() => page())
+    p.connections.value[0].db_type = 'oracle'
+    p.connections.value[1].db_type = 'gaussdb'
+    for (const [object, field, value] of [
+      [p.dataMigrate, 'content', 'schema_only'],
+      [p.connections.value[0], 'db_type', 'mysql'],
+      [p.connections.value[1], 'db_type', 'postgres'],
+      [p.dataMigrate, 'srcConnId', undefined],
+      [p.dataMigrate, 'dstConnId', undefined],
+      [p.dataMigrate, 'srcDatabase', 'other'],
+      [p.connections.value[1], 'database', 'other'],
+      [p.dataMigrate, 'dstSchema', 'other'],
+    ]) {
+      const original = object[field]
+      p.dataMigrate.oracleReadStrategy = 'stream'
+      assert.equal(p.dataMigrationRequest().oracle_read_strategy, 'stream')
+      object[field] = value
+      assert.equal(p.dataMigrate.oracleReadStrategy, 'offset')
+      assert.equal('oracle_read_strategy' in p.dataMigrationRequest(), false)
+      object[field] = original
+      assert.equal(p.canSelectOracleReadStrategy.value, true)
+    }
+  } finally { scope.stop() }
+})
+
 test('MySQL to DM data requests default to batch, send explicit row, and reset on scope changes', async () => {
   for (const policy of ['row', 'batch']) {
     const scope = Vue.effectScope()
@@ -244,7 +305,7 @@ test('changing to schema only, another connection or another source database cle
   } finally { scope.stop() }
 })
 
-test('task detail renders saved MySQL stream settings and legacy OFFSET configuration', async () => {
+test('task detail renders saved stream settings and legacy pagination', async () => {
   const detail = parse(readFileSync(new URL('../src/views/DataMigrationJobDetailView.vue', import.meta.url), 'utf8'))
   const params = detail.descriptor.template.content.split('<h2>执行参数</h2>')[1].match(/<dl[\s\S]*?<\/dl>/)[0]
   const render = new Function('Vue', compile(params, { mode: 'function' }).code)(Vue)
@@ -264,6 +325,14 @@ test('task detail renders saved MySQL stream settings and legacy OFFSET configur
   const legacy = await html({ dst_db_type: 'mysql' })
   assert.match(legacy, /分页读取（OFFSET）/)
   assert.doesNotMatch(legacy, /覆盖同名表/)
+  const oracle = await html({ src_db_type: 'oracle', oracle_read_strategy: 'stream' })
+  assert.match(oracle, /Oracle 普通表读取方式[\s\S]*单次扫描（源库已停写）/)
+  assert.match(oracle, /每次提交行数/)
+  assert.match(oracle, /表内写入并发数/)
+  assert.match(await html({ src_db_type: 'oracle' }), /Oracle 普通表读取方式[\s\S]*分页读取/)
+  for (const fields of [{ dst_db_type: 'postgres' }, { batch_id: 'batch' }, { migrate_objects: 'indexes' }, { migrate_content: 'schema_only' }]) {
+    assert.doesNotMatch(await html({ src_db_type: 'oracle', ...fields }), /Oracle 普通表读取方式/)
+  }
   assert.match(await html({ dst_db_type: 'dameng', dameng_write_strategy: 'batch' }), /批量写入/)
   assert.match(await html({ dst_db_type: 'dameng' }), /逐行写入/)
   assert.doesNotMatch(await html({ dst_db_type: 'dameng', src_db_type: 'dameng' }), /达梦普通表写入方式/)

@@ -1,18 +1,19 @@
 <template>
-  <section class="partition-preflight" :aria-label="mysqlPreview ? title : pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
+  <section class="partition-preflight" :aria-label="mysqlPreview || oracleGaussPreview ? title : pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
     <div class="partition-heading">
       <div>
         <h3>{{ title }}</h3>
         <p v-if="nativeViews">仅处理所选视图。目标同名对象会保留，依赖对象需已存在于目标库或包含在所选视图中。</p>
         <p v-else-if="nativeMySQL">按所选范围列出迁移条件、阻止原因和触发器账号。<template v-if="readonly">含数据的任务还会显示已确认提交的行数。</template></p>
         <p v-else-if="mysqlPreview">按所选普通表和分区表列出结构、类型及数据兼容性检查结果。<template v-if="readonly">分区表还会显示分区映射及核验结果。</template></p>
+        <p v-else-if="oracleGaussPreview">按所选表列出预检结果和分区计划。</p>
         <p v-else>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
       </div>
       <a-space wrap>
-        <a-button v-if="result" @click="download">{{ mysqlPreview || pgXugu || structurePreview ? '导出预检记录' : '导出分区记录' }}</a-button>
+        <a-button v-if="result" @click="download">{{ mysqlPreview || pgXugu || structurePreview || oracleGaussPreview ? '导出预检记录' : '导出分区记录' }}</a-button>
       </a-space>
     </div>
-    <a-alert v-if="!readonly && mysqlPreview" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
+    <a-alert v-if="!readonly && (mysqlPreview || oracleGaussPreview)" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
     <a-alert v-else-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
     <a-alert v-if="result?.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
     <a-alert v-else-if="nativeViews && !result?.ready" :type="result?.can_start ? 'warning' : 'error'">
@@ -28,7 +29,7 @@
       </a-alert>
       <a-alert v-for="issue in mysqlGeneralWarnings" :key="issue.reason" type="warning">{{ issue.reason }}</a-alert>
       <div class="partition-summary" aria-live="polite">
-        <span v-if="(mysqlPreview || pgXugu) && result.ready && result.can_start">预检通过</span>
+        <span v-if="(mysqlPreview || pgXugu || oracleGaussPreview) && result.ready && result.can_start">预检通过</span>
         <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
         <span>{{ result.source_type }} → {{ result.target_type }}</span>
         <span v-if="nativeViews">阻止视图 {{ viewErrors.length }}</span>
@@ -99,7 +100,9 @@ const nativeMySQL = computed(() => props.result?.source_type === 'mysql' && prop
 const nativeViews = computed(() => nativeMySQL.value && !props.result?.tables?.length && !props.result?.fatal_error)
 const viewErrors = computed(() => nativeViews.value ? props.result?.issues?.filter(issue => issue.severity === 'error' && issue.object.kind === 'view') ?? [] : [])
 const mysqlPreview = computed(() => nativeMySQL.value || props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
+const oracleGaussPreview = computed(() => !props.readonly && props.result?.source_type === 'oracle' && props.result.target_type === 'gaussdb')
 const title = computed(() => {
+  if (oracleGaussPreview.value) return 'Oracle → GaussDB 迁移预检'
   if (nativeMySQL.value) return props.readonly ? 'MySQL → MySQL 迁移预检与核验记录' : 'MySQL → MySQL 迁移预检'
   if (mysqlPreview.value) return props.readonly ? 'SQL Server → MySQL 迁移预检与核验记录' : 'SQL Server → MySQL 迁移预检'
   if (pgXugu.value) return props.readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检'
@@ -159,7 +162,7 @@ function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
+  link.download = nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oracleGaussPreview.value ? 'oracle-gaussdb-preflight.json' : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
   link.click()
   URL.revokeObjectURL(url)
 }

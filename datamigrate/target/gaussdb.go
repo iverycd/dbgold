@@ -65,27 +65,18 @@ func (w *GaussDBWriter) CopyData(ctx context.Context, table string, cols []strin
 	if len(rows) == 0 {
 		return nil
 	}
-	tx, err := w.db.BeginTx(ctx, nil)
+	tx, stmt, finish, err := w.beginCopy(ctx, table, cols)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer finish()
 
-	// ogpq.CopyIn 直接拼表名进 SQL，必须用带引号的 qualified 形式保证大小写正确
-	quotedCols := make([]string, len(cols))
-	for i, c := range cols {
-		quotedCols[i] = dialect.NewPostgres("gaussdb").QuoteIdent(c)
-	}
-	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, w.qualifiedTable(table), strings.Join(quotedCols, ", "))
-	stmt, err := prepareTargetWrite(ctx, tx, copySQL)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
+	conv := make([]any, len(cols))
 	for _, row := range rows {
-		conv, err := w.convertRow(row, colTypes, cols...)
-		if err != nil {
+		if len(conv) != len(row) {
+			conv = make([]any, len(row))
+		}
+		if err := w.convertRowInto(conv, row, colTypes, cols); err != nil {
 			return fmt.Errorf("表 %s 数据转换失败: %w", table, err)
 		}
 		if _, err := executeTargetWrite(ctx, stmt, conv...); err != nil {
@@ -95,15 +86,59 @@ func (w *GaussDBWriter) CopyData(ctx context.Context, table string, cols []strin
 	if _, err := executeTargetWrite(ctx, stmt); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return commitTargetWrite(tx)
 }
 
-// convertRow 对一行的每个值按列类型经 ValueConverter 落地。
-func (w *GaussDBWriter) convertRow(row []interface{}, colTypes []string, cols ...string) ([]interface{}, error) {
-	if w.valueConv == nil {
-		return row, nil
+func (w *GaussDBWriter) beginCopy(ctx context.Context, table string, cols []string) (*sql.Tx, *sql.Stmt, func(), error) {
+	// 等待连接时响应取消。开始 COPY 后必须先关闭语句，才能发 ROLLBACK。
+	// 若让 database/sql 自动回滚，驱动会持有连接锁等待 COPY 结束，
+	// 而关闭 COPY 语句也需要同一把锁。
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
-	out := make([]interface{}, len(row))
+	txCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	tx, err := w.db.BeginTx(txCtx, nil)
+	stop()
+	if err != nil {
+		cancel()
+		return nil, nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = tx.Rollback()
+		cancel()
+		return nil, nil, nil, err
+	}
+
+	// ogpq.CopyIn 直接拼表名进 SQL，必须用带引号的 qualified 形式保证大小写正确
+	quotedCols := make([]string, len(cols))
+	for i, c := range cols {
+		quotedCols[i] = dialect.NewPostgres("gaussdb").QuoteIdent(c)
+	}
+	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, w.qualifiedTable(table), strings.Join(quotedCols, ", "))
+	stmt, err := prepareTargetWrite(ctx, tx, copySQL)
+	if err != nil {
+		_ = tx.Rollback()
+		cancel()
+		return nil, nil, nil, err
+	}
+	finish := func() {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		cancel()
+	}
+	return tx, stmt, finish, nil
+}
+
+// convertRowInto 只写入本次 COPY 的临时空间，保留原始行用于提交后的统计。
+func (w *GaussDBWriter) convertRowInto(out, row []any, colTypes, cols []string) error {
+	if w.valueConv == nil {
+		copy(out, row)
+		return nil
+	}
 	for i, v := range row {
 		dt := ""
 		if i < len(colTypes) {
@@ -116,10 +151,10 @@ func (w *GaussDBWriter) convertRow(row []interface{}, colTypes []string, cols ..
 			if i < len(cols) {
 				label += " " + cols[i]
 			}
-			return nil, fmt.Errorf("%s (%s): %w", label, dt, err)
+			return fmt.Errorf("%s (%s): %w", label, dt, err)
 		}
 	}
-	return out, nil
+	return nil
 }
 
 func (w *GaussDBWriter) execStatements(ctx context.Context, stmts []dialect.Statement) error {

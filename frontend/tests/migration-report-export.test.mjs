@@ -217,6 +217,30 @@ test('history keeps real failures, supplements missing preparation errors, and r
 })
 
 for (const view of views) {
+  test(`${view} shows the first failed page and acknowledged rows in saved data failures and exports`, async () => {
+    const h = harness(view)
+    try {
+      const items = [
+        { name: 'Orders', failed_page: 4, committed_rows: 987, error: 'COPY failed', driver_error: { message: 'numeric field overflow' } },
+        { name: 'Empty', failed_page: 1, error: '表 Empty 第 1 页读取失败' },
+        { name: 'Legacy', error: 'legacy copy failed' },
+        { name: 'Partial', committed_rows: 12, error: 'cancelled' },
+      ]
+      h.page.report.value.data = { total: items.length, success: 0, failed: items.length, items }
+      const expected = ['首个失败页 4 · 已确认提交 987 行', '已确认提交 0 行', '', '已确认提交 12 行']
+      const row = h.page.overviewRows.value.find(row => row.key === 'data')
+      assert.deepEqual(Array.from(row.items, item => item.copyProgress), expected)
+      if (h.page.failedItems) assert.deepEqual(Array.from(h.page.failedItems.value, item => item.copyProgress), expected)
+      for (const text of [await exportedText(h), await exportedHtml(h)]) {
+        for (const progress of expected.filter(Boolean)) assert.ok(text.includes(progress), progress)
+        assert.equal(text.match(/已确认提交 0 行/g)?.length, 1)
+        assert.doesNotMatch(text, /首个失败页 1/)
+        for (const item of items) assert.ok(text.includes(item.error), item.error)
+        assert.match(text, /numeric field overflow/)
+      }
+    } finally { h.stop() }
+  })
+
   test(`${view} retains SQL Server batch progress, original MySQL error and skipped definitions`, async () => {
     const h = harness(view)
     try {
@@ -230,6 +254,7 @@ for (const view of views) {
       const item = h.page.overviewRows.value.find(row => row.key === 'data').items[0]
       assert.equal(item.failed_page, 3)
       assert.equal(item.committed_rows, 4000)
+      assert.equal(item.copyProgress, '')
       const app = Vue.createSSRApp(MigrationOriginalError, { error: item.error, driverError: item.driver_error })
       app.component('a-button', { setup: () => () => null })
       const html = await renderToString(app)

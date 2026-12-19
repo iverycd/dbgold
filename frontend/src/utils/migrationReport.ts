@@ -89,6 +89,25 @@ function dataFailureLabel(item: ObjectResult, dataIssues?: MigrationDataIssueInd
   return issueLabels[reason || (item.failed_page ? 'copy_error' : 'unknown')]
 }
 
+function copyFailureProgress(item: ObjectResult) {
+  const page = item.failed_page
+  const hasPage = page != null && Number.isSafeInteger(page) && page > 0
+  // A recorded failed page comes with a confirmed count. Go omits zero
+  // counts in JSON. Reports without either field predate this accounting.
+  const rows = item.committed_rows ?? (hasPage ? 0 : undefined)
+  if (rows == null) return ''
+  const original = [item.error, item.driver_error?.message].filter(Boolean).join('\n')
+  const parts: string[] = []
+  if (hasPage && !new RegExp(`第\\s*${page}\\s*[页批]`).test(original)) {
+    parts.push(`首个失败页 ${page}`)
+  }
+  const recorded = original.match(/已(?:确认)?提交\s*(\d+)\s*行/)
+  if (Number.isSafeInteger(rows) && rows >= 0 && (!recorded || item.committed_rows != null && Number(recorded[1]) !== rows)) {
+    parts.push(`已确认提交 ${rows} 行`)
+  }
+  return parts.join(' · ')
+}
+
 export function describeFailure(item: ObjectResult, category?: string, dataIssues?: MigrationDataIssueIndex) {
   const stage = failureStage(item)
   const stageLabel = stage === 'metadata' ? '元数据读取失败'
@@ -265,6 +284,7 @@ export function reportCategories(report: MigrationReport) {
       failed: isTrigger ? 0 : category.failed,
       items: isTrigger ? [] : failureItems.map((item, index) => ({
         ...item, ...describeFailure(item, key, dataIssues),
+        copyProgress: key === 'data' ? copyFailureProgress(item) : '',
         driver_error: key === 'data' ? driverErrorForDataResult(dataIssues, item) : item.driver_error,
         suggestedDDLLabel: key === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（手动创建）',
         repairKind: key.startsWith('native:') ? key.slice(7) : report.pg_family_preflight && item.object_kind ? item.object_kind : key,
@@ -321,7 +341,7 @@ export function overviewRowHasDetails(row: Record<string, unknown>) {
 }
 
 type OriginalFailureEntry = { key: string; category: string } & (
-  { name: string; item: ObjectResult; stageLabel: string } | { missing: number }
+  { name: string; item: ObjectResult & { copyProgress?: string }; stageLabel: string } | { missing: number }
 )
 
 export function pgMySQLPreparationFailures(report: MigrationReport | null | undefined, categories: ReturnType<typeof reportCategories>) {
@@ -572,6 +592,7 @@ export function reportFailureFields(category: string, item: ReturnType<typeof re
   }
   if (item.table) fields.push({ label: '所属表：', value: item.table })
   fields.push({ label: '失败阶段：', value: item.stageLabel })
+  if (item.copyProgress) fields.push({ label: '复制进度：', value: item.copyProgress })
   if (item.error && item.error !== item.driver_error?.message) fields.push({ label: '失败原因：', value: item.error, kind: 'error' })
   const driver = formatDriverError(item.driver_error)
   if (driver) fields.push({ label: '数据库驱动异常：', value: driver, kind: 'driver' })

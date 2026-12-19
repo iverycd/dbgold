@@ -291,9 +291,18 @@
                     </a-radio-group>
                     <template #extra>单次扫描适用于已停写的源库或静态副本。复制数据时，每张普通表只扫描一次，分批写入目标库。请保持源数据不变，直到迁移和校验结束。<template v-if="isMySQLNative">分区表和无主键表始终使用单次扫描。</template></template>
                   </a-form-item>
+                  <a-form-item v-if="canSelectOracleReadStrategy" label="Oracle 普通表读取方式">
+                    <a-radio-group v-model="dataMigrate.oracleReadStrategy" :disabled="dataMigrate.running">
+                      <a-radio value="offset">分页读取（默认）</a-radio>
+                      <a-radio value="stream">单次扫描（源库已停写）</a-radio>
+                    </a-radio-group>
+                    <template #extra>
+                      单次扫描适用于已停写的源库或静态副本。大字段可分批传输，仍按每页行数提交。分区表沿用原读取方式。
+                    </template>
+                  </a-form-item>
                   <a-row :gutter="16">
                     <a-col :span="8">
-                      <a-form-item :label="streamsTableRows || isOscarDameng || isPGXugu || isPGFamilyData ? '每批行数' : '每页行数'">
+                      <a-form-item :label="useOracleStream ? '每次提交行数' : streamsTableRows || isOscarDameng || isPGXugu || isPGFamilyData ? '每批行数' : '每页行数'">
                         <a-input-number v-model="dataMigrate.pageSize" :min="1000" :max="500000" :step="1000" style="width: 100%" />
                       </a-form-item>
                     </a-col>
@@ -475,7 +484,7 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
@@ -1098,6 +1107,7 @@
         <div v-else-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
         <div><dt>迁移范围</dt><dd>{{ dataMigrationScopeLabel }}</dd></div>
+        <div v-if="useOracleStream"><dt>普通表读取方式</dt><dd>单次扫描（源库已停写）</dd></div>
         <template v-if="(isPGFamilyData || isMySQLNative) && dataMigrate.content !== 'data_only'">
           <div><dt>目标同名表</dt><dd>{{ dataMigrate.overwriteExisting ? '删除后重建' : '保留并跳过冲突表' }}</dd></div>
           <div v-if="isPGFamilyData"><dt>函数和存储过程</dt><dd>{{ dataMigrate.migrateRoutines ? '迁移' : '不迁移' }}</dd></div>
@@ -1138,6 +1148,7 @@
           本次迁移范围内的目标同名表将<strong>被删除重建</strong>，<strong>现有数据会丢失</strong>，请确认已完成备份。
         </template>
         <div v-if="isPGMySQLData">请在迁移和校验期间停止源库写入及结构变更。</div>
+        <div v-if="useOracleStream">请保持 Oracle 源库停写，直到迁移和校验结束。</div>
         <div v-if="isSQLServerMySQL && dataMigrate.content !== 'schema_only'">请暂停源库和目标库的业务写入，直到迁移和校验结束。</div>
         <div v-if="isMySQLXugu">
           虚谷可能移除 CHAR / VARCHAR {{ dataMigrate.content === 'data_only' ? '字符值' : dataMigrate.content === 'schema_only' ? '列默认值' : '字符值及列默认值' }}末尾的半角空格。
@@ -1225,6 +1236,7 @@ const dataMigrate = reactive({
   maxParallel: 10,
   intraTableParallel: 8,
   mysqlReadStrategy: 'offset' as 'offset' | 'stream',
+  oracleReadStrategy: 'offset' as 'offset' | 'stream',
   damengWriteStrategy: 'batch' as 'row' | 'batch',
   lowerCaseNames: true,
   charInLength: false,
@@ -1369,13 +1381,22 @@ function omitsOwnerAndDistribution(source?: Connection, destination?: Connection
 }
 const dataOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
 const canSelectMySQLReadStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && (selectedDst.value?.db_type === 'gaussdb' || isMySQLNative.value) && dataMigrate.content !== 'schema_only')
+const isOracleGaussDB = computed(() => selectedSrc.value?.db_type === 'oracle' && selectedDst.value?.db_type === 'gaussdb')
+const canSelectOracleReadStrategy = computed(() => isOracleGaussDB.value && dataMigrate.content !== 'schema_only')
+const useOracleStream = computed(() => canSelectOracleReadStrategy.value && dataMigrate.oracleReadStrategy === 'stream')
+watch([
+  canSelectOracleReadStrategy, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase,
+  () => dataMigrate.dstConnId, () => selectedDst.value?.database, () => dataMigrate.dstSchema,
+], () => {
+  dataMigrate.oracleReadStrategy = 'offset'
+}, { flush: 'sync' })
 const canSelectDamengWriteStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && selectedDst.value?.db_type === 'dameng' && dataMigrate.content !== 'schema_only')
 watch([canSelectDamengWriteStrategy, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId], () => {
   dataMigrate.damengWriteStrategy = 'batch'
 }, { flush: 'sync' })
 const useMySQLStream = computed(() => canSelectMySQLReadStrategy.value && dataMigrate.mysqlReadStrategy === 'stream')
 const isSQLServerMySQL = computed(() => selectedSrc.value?.db_type === 'sqlserver' && selectedDst.value?.db_type === 'mysql')
-const streamsTableRows = computed(() => useMySQLStream.value || isSQLServerMySQL.value)
+const streamsTableRows = computed(() => useMySQLStream.value || useOracleStream.value || isSQLServerMySQL.value)
 watch([canSelectMySQLReadStrategy, isMySQLNative, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId], () => {
   dataMigrate.mysqlReadStrategy = isMySQLNative.value && canSelectMySQLReadStrategy.value ? 'stream' : 'offset'
 }, { flush: 'sync' })
@@ -2486,6 +2507,7 @@ return {
       max_parallel: dataMigrate.maxParallel,
       intra_table_parallel: isOscarDameng.value || isPGXugu.value || isPGFamilyData.value ? 1 : dataMigrate.intraTableParallel,
       ...(canSelectMySQLReadStrategy.value && (isMySQLNative.value || useMySQLStream.value) ? { mysql_read_strategy: dataMigrate.mysqlReadStrategy } : {}),
+      ...(useOracleStream.value ? { oracle_read_strategy: dataMigrate.oracleReadStrategy } : {}),
       ...(canSelectDamengWriteStrategy.value ? { dameng_write_strategy: dataMigrate.damengWriteStrategy } : {}),
       lower_case_names: !isDamengNative.value && dataMigrate.lowerCaseNames,
       char_in_length: isOscarDameng.value || !isMySQLNative.value && !isPGFamilyData.value && !isDamengNative.value && dataMigrate.charInLength,
@@ -2509,7 +2531,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()
@@ -2578,7 +2600,7 @@ async function runPGCheck(kind: PGCheckKind) {
   }
   if (kind === 'views' && isMySQLNativeViews.value && !vmCanMigrate.value) return
   if (kind === 'objects' && isMySQLNativeObjects.value && !omCanMigrate.value) return
-  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
+  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)

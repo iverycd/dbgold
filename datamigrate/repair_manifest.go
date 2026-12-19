@@ -171,12 +171,12 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		m.repairs.sinkErr = fmt.Errorf("准备迁移修复清单失败（读取源表列表）: %w", err)
 		return
 	}
-	scopedComments := m.scopedCommentReader() != nil
+	scopedMetadata := m.scopedCommentReader() != nil || m.collectsScopedIndexes()
 	if m.cfg.objectMode() && len(m.cfg.TableNames) > 0 {
 		// The migration table list has already removed physical partitions
 		// and roots that failed preflight. Never reintroduce them by name.
 		var available map[string]bool
-		if scopedComments {
+		if scopedMetadata {
 			available = make(map[string]bool, len(tables))
 			for _, t := range tables {
 				available[t] = true
@@ -185,7 +185,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		tables = nil
 		seen := map[string]bool{}
 		for _, t := range m.cfg.TableNames {
-			if scopedComments && !available[t] {
+			if scopedMetadata && !available[t] {
 				continue
 			}
 			if !seen[t] && (!(m.isOscarDameng() || m.isSQLServerMySQL()) || m.partitionState == nil || !m.partitionState.blocked[t]) {
@@ -251,7 +251,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		}
 	}
 	selected := map[string]bool{}
-	commentReady := map[string]bool{}
+	metadataReady := map[string]bool{}
 	add := func(o repair.Object, ss []dialect.Statement) {
 		o.ID = repairID(o.Kind, o.Table, o.TargetName)
 		o.Schema = m.cfg.TargetSchema
@@ -403,8 +403,8 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				}
 				m.dmBlocked[t] = true
 			}
-		} else if scopedComments && !m.migrationTableBlocked(t) && !m.dmBlocked[t] {
-			commentReady[t] = true
+		} else if scopedMetadata && !m.migrationTableBlocked(t) && !m.dmBlocked[t] {
+			metadataReady[t] = true
 		}
 		add(o, ss)
 	}
@@ -472,7 +472,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	}
 	if want("indexes") {
 		finishStage = startRepairPreparationStage(m.log, "收集索引")
-		if values, e := m.sourceIndexes(ctx); e == nil {
+		if values, e := m.sourceIndexesForTables(ctx, selected, metadataReady); e == nil {
 			for _, v := range values {
 				addIndex(v)
 			}
@@ -657,7 +657,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	}
 	if want("comments") {
 		finishStage = startRepairPreparationStage(m.log, "收集注释")
-		if values, e := m.sourceComments(ctx, participating, commentReady); e == nil {
+		if values, e := m.sourceComments(ctx, participating, metadataReady); e == nil {
 			for _, v := range values {
 				if !selected[v.TableName] || m.isSQLServerMySQL() && sqlServerMySQLCommentIssue(v) != "" {
 					continue

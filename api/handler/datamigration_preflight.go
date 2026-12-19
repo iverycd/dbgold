@@ -154,6 +154,7 @@ func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Conne
 	cfg := datamigrate.Config{
 		DamengWriteStrategy:     req.DamengWriteStrategy,
 		MySQLReadStrategy:       req.MySQLReadStrategy,
+		OracleReadStrategy:      req.OracleReadStrategy,
 		MigrateTriggers:         resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
 		MigrateRoutines:         resolveRoutineMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateRoutines),
 		RoutineNames:            req.RoutineNames,

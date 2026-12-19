@@ -2,7 +2,10 @@ package datamigrate
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
+	"time"
 
 	"dbgold/datamigrate/source"
 )
@@ -13,6 +16,7 @@ type sourceTableDDLCache struct {
 	mu       sync.Mutex
 	tables   map[string]*source.TableDDLInfo
 	comments map[string][]source.CommentInfo
+	indexes  map[string][]source.IndexInfo
 }
 
 func (m *Migrator) resetSourceTableDDLCache() {
@@ -20,6 +24,7 @@ func (m *Migrator) resetSourceTableDDLCache() {
 	defer m.sourceDDLCache.mu.Unlock()
 	m.sourceDDLCache.tables = make(map[string]*source.TableDDLInfo)
 	m.sourceDDLCache.comments = make(map[string][]source.CommentInfo)
+	m.sourceDDLCache.indexes = make(map[string][]source.IndexInfo)
 }
 
 func (m *Migrator) clearSourceTableDDLCache() {
@@ -27,6 +32,7 @@ func (m *Migrator) clearSourceTableDDLCache() {
 	defer m.sourceDDLCache.mu.Unlock()
 	m.sourceDDLCache.tables = nil
 	m.sourceDDLCache.comments = nil
+	m.sourceDDLCache.indexes = nil
 }
 
 // Dedicated planners (notably PG -> MySQL/Xugu) own their metadata snapshots.
@@ -43,8 +49,6 @@ func (m *Migrator) scopedCommentReader() source.TableCommentReader {
 	return nil
 }
 
-// Only read eligible tables. A previously read table that later failed CREATE
-// keeps its cached comments for dependency reporting, without another query.
 func (m *Migrator) sourceComments(ctx context.Context, tables []string, eligible map[string]bool) ([]source.CommentInfo, error) {
 	reader := m.scopedCommentReader()
 	if reader == nil {
@@ -52,13 +56,73 @@ func (m *Migrator) sourceComments(ctx context.Context, tables []string, eligible
 	}
 	m.sourceDDLCache.mu.Lock()
 	defer m.sourceDDLCache.mu.Unlock()
+	return cachedTableMetadata(ctx, m.sourceDDLCache.comments, tables, eligible,
+		reader.GetCommentsForTables, func(c *source.CommentInfo) string { return c.TableName })
+}
+
+func (m *Migrator) scopedIndexReader() source.TableIndexReader {
+	r, ok := m.reader.(source.TableIndexReader)
+	if !ok || m.writer.DBType() != "gaussdb" {
+		return nil
+	}
+	switch m.reader.DBType() {
+	case "oracle", "sqlserver":
+		return r
+	}
+	return nil
+}
+
+func (m *Migrator) collectsScopedIndexes() bool {
+	return len(m.cfg.ViewNames) == 0 && m.cfg.Content != "data_only" &&
+		(!m.cfg.objectMode() || slices.Contains(m.cfg.Objects, "indexes")) && m.scopedIndexReader() != nil
+}
+
+func (m *Migrator) sourceIndexesForTables(ctx context.Context, selected, eligible map[string]bool) ([]source.IndexInfo, error) {
+	reader := m.scopedIndexReader()
+	if reader == nil {
+		return m.sourceIndexes(ctx)
+	}
+	product := "Oracle"
+	if m.reader.DBType() == "sqlserver" {
+		product = "SQL Server"
+	}
+	read := func(ctx context.Context, missing []string) ([]source.IndexInfo, error) {
+		started := time.Now()
+		indexes, err := reader.GetIndexesForTables(ctx, missing)
+		if err == nil && ctx.Err() == nil && m.log != nil {
+			m.log.Infof("读取 %s 索引元数据：%d 张表，%d 个索引，耗时 %s", product, len(missing), len(indexes), time.Since(started).Round(time.Millisecond))
+		}
+		return indexes, err
+	}
+	// SQL Server lists tables using the same collation as its index query.
+	// Keep that order across batches and when merging preflight cache hits.
+	var names []string
+	if s := m.partitionState; m.reader.DBType() == "sqlserver" && s != nil && len(s.all) > 0 {
+		names = make([]string, 0, len(selected))
+		for _, name := range s.all {
+			if selected[name] {
+				names = append(names, name)
+			}
+		}
+	} else {
+		names = slices.Sorted(maps.Keys(selected))
+	}
+	m.sourceDDLCache.mu.Lock()
+	defer m.sourceDDLCache.mu.Unlock()
+	return cachedTableMetadata(ctx, m.sourceDDLCache.indexes, names, eligible, read,
+		func(i *source.IndexInfo) string { return i.TableName })
+}
+
+// Only fetch missing, eligible tables. If CREATE later fails, the previously
+// read objects still participate in dependency reporting without another query.
+func cachedTableMetadata[T any](ctx context.Context, cache map[string][]T, tables []string, eligible map[string]bool,
+	read func(context.Context, []string) ([]T, error), tableOf func(*T) string) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cache := m.sourceDDLCache.comments
 	if cache == nil {
 		// Standalone preflight must not retain metadata for a future task.
-		cache = make(map[string][]source.CommentInfo)
+		cache = make(map[string][]T)
 	}
 	var scope, missing []string
 	fetch := make(map[string]bool, len(tables))
@@ -74,7 +138,7 @@ func (m *Migrator) sourceComments(ctx context.Context, tables []string, eligible
 		}
 	}
 	if len(missing) > 0 {
-		rows, err := reader.GetCommentsForTables(ctx, missing)
+		rows, err := read(ctx, missing)
 		if err != nil {
 			return nil, err
 		}
@@ -85,17 +149,24 @@ func (m *Migrator) sourceComments(ctx context.Context, tables []string, eligible
 		for _, t := range missing {
 			cache[t] = nil
 		}
-		for _, cm := range rows {
-			if fetch[cm.TableName] {
-				cache[cm.TableName] = append(cache[cm.TableName], cm)
+		for i := range rows {
+			if table := tableOf(&rows[i]); fetch[table] {
+				cache[table] = append(cache[table], rows[i])
 			}
 		}
 	}
-	var comments []source.CommentInfo
+	var count int
 	for _, t := range scope {
-		comments = append(comments, cache[t]...)
+		count += len(cache[t])
 	}
-	return comments, nil
+	if count == 0 {
+		return nil, nil
+	}
+	result := make([]T, 0, count)
+	for _, t := range scope {
+		result = append(result, cache[t]...)
+	}
+	return result, nil
 }
 
 // sourceTableDDLInfo shares successful source reads between repair preparation
