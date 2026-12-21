@@ -7,7 +7,7 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
-import { connectionDatabaseUtils, loadConnectionDatabaseEditors } from './helpers/connection-database.mjs'
+import { connectionDatabaseUtils, loadConnectionDatabaseEditors, migrationOptionsUtils } from './helpers/connection-database.mjs'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
@@ -49,7 +49,7 @@ function page(overrides = {}) {
         case '@/utils/connectionDatabase': return connectionDatabaseUtils
         case '@/composables/connectionDatabaseEditors': return editors
         case '@/utils/migrationReport': return migrationReportUtils
-        case '@/utils/migrationOptions': return { applyTargetMigrationDefaults() {} }
+        case '@/utils/migrationOptions': return migrationOptionsUtils
         case '@/api/connections': return connectionAPI
         case '@/api/analysis': return overrides.analysis
         case '@/api/schema': return { downloadRoutines: async (...args) => calls.exports.push(args) }
@@ -709,6 +709,31 @@ for (const kind of ['data', 'objects']) {
     } finally { scope.stop() }
   })
 }
+
+test('Oracle assessments restore character scaling for launch and reset missing historical options', async () => {
+  const result = {
+    kind: 'assessment', status: 'done', source_type: 'oracle', target_type: 'postgres',
+    config: {
+      src_conn_id: 1, dst_conn_id: 2, src_database: 'AppSchema', target_schema: 'public',
+      source_catalog: 'SourceDb', target_catalog: 'TargetDb', migrate_content: 'both',
+      migrate_mode: 'all', table_filter: '', char_length_multiplier: 1.5, scale_fixed_char: true,
+    },
+    report: { ready: true },
+  }
+  const { p, calls } = page({ analysis: { getAnalysisJob: async () => ({ data: result }) } })
+  p.connections.value[0].db_type = 'oracle'
+  p.supportedPairs.value = [{ source: 'oracle', target: 'postgres' }]
+  await p.applyAssessment('preview')
+  assert.deepEqual(calls.errors, [])
+  assert.deepEqual(calls.starts, [])
+  assert.equal(p.dataMigrate.charLengthMultiplier, '1.5')
+  assert.equal(p.dataMigrate.scaleFixedChar, true)
+  delete result.config.char_length_multiplier
+  delete result.config.scale_fixed_char
+  await p.applyAssessment('legacy')
+  assert.equal(p.dataMigrate.charLengthMultiplier, '1')
+  assert.equal(p.dataMigrate.scaleFixedChar, false)
+})
 
 test('assessment restores only reviewed table and view inputs without starting the migration', async () => {
   const result = {

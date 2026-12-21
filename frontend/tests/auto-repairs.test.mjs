@@ -9,6 +9,7 @@ import { compile } from '@vue/compiler-dom'
 import { renderToString } from '@vue/server-renderer'
 import Arco from '@arco-design/web-vue'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
+import { connectionDatabaseUtils } from './helpers/connection-database.mjs'
 import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 
 const repairs = [
@@ -46,6 +47,7 @@ function execute(path, exported, props = {}) {
       if (id === 'vue') return { ...Vue, onMounted() {}, onUnmounted() {} }
       if (id === 'vue-router') return { useRoute: () => ({ params: { jobId: 'job-repairs' } }), useRouter: () => ({}) }
       if (id === '@/utils/autoRepairs') return autoRepairUtils
+      if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
       if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)

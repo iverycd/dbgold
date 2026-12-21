@@ -229,7 +229,7 @@
         <template #footer><a-button @click="originalFailuresVisible = false">关闭</a-button></template>
       </a-modal>
       <DamengNativePreflightPanel v-if="report.native_schema" :result="report.native_schema.preflight" :inventory="report.native_schema.inventory" :verification="report.native_schema.verification" readonly />
-      <PartitionPreflightPanel v-if="report.partition_migration" :result="report.partition_migration" readonly />
+      <PartitionPreflightPanel v-if="report.partition_migration" :result="report.partition_migration" readonly :compact="compactPartitionRecords" />
       <div v-if="savedPGPreflight" ref="preflightSection" style="margin-top: 16px" tabindex="-1" aria-label="迁移前预检记录">
         <a-collapse v-model:active-key="preflightActiveKeys">
           <a-collapse-item key="preflight" :header="`迁移前预检记录（${preflightStatusLabel(savedPGPreflight)}）`">
@@ -273,7 +273,7 @@ import {
 } from '@/api/migration'
 import { copyText } from '@/utils/clipboard'
 
-const props = defineProps<{ jobID: string }>()
+const props = defineProps<{ jobID: string; compactPartitionRecords?: boolean }>()
 const emit = defineEmits<{ loaded: [jobID: string, report: MigrationReport] }>()
 
 const repairPanel = ref<InstanceType<typeof MigrationRepairPanel> | null>(null)

@@ -1,3 +1,5 @@
+import type { CharLengthOptions } from '@/api/migration'
+
 const PG_OWNER_DEFAULT_TYPES = new Set([
   'postgres', 'gaussdb', 'seabox', 'highgo', 'vastbase', 'gbase', 'kingbase',
 ])
@@ -19,4 +21,13 @@ export function applyTargetMigrationDefaults(
 
 export function defaultBatchOwnerOptions() {
   return { change_owner: true, oscar_change_owner: false }
+}
+
+// Keep the text as entered so e.g. 1.25 is rejected, not rounded by the input.
+export function charLengthOptions(multiplier: string, scaleFixedChar: boolean, disabled: boolean): CharLengthOptions | null {
+  if (disabled) return {}
+  const raw = multiplier.trim()
+  const value = Number(raw)
+  if (!/^\d+(?:\.\d)?$/.test(raw) || value < 1 || value > 10) return null
+  return { char_length_multiplier: value, scale_fixed_char: value > 1 && scaleFixedChar }
 }

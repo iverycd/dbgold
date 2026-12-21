@@ -1017,7 +1017,9 @@ func RecoverySequences(ctx context.Context, r source.Reader, w target.Writer, cf
 	if w.DBType() == "sqlserver" && isOraclePGSQLServerSource(r.DBType()) {
 		return sqlServerRecoverySequences(ctx, r, w, cfg, p)
 	}
-	values, err := r.GetSequences(ctx)
+	m := Migrator{reader: r, writer: w, cfg: cfg}
+	table := map[string]bool{p.SourceTable: true}
+	values, err := m.migrationSequences(ctx, table, table)
 	if err != nil {
 		return nil, err
 	}

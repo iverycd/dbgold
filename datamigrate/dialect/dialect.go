@@ -22,6 +22,9 @@ type TypeOpt struct {
 	GaussDBDistribution []string
 	CharInLength        bool
 	UseNvarchar2        bool
+	// Oracle → PG 普通字符列按源长度放大，定长列须单独启用。
+	CharLengthMultiplier float64
+	ScaleFixedChar       bool
 	// SpatialSchema is the verified schema of the target geometry type/functions.
 	SpatialSchema string
 	// TargetColumnTypes carries validated repair declarations keyed by column name.

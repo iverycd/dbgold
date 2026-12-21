@@ -4,8 +4,9 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
-import { parse } from '@vue/compiler-sfc'
+import { compileScript, parse } from '@vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
+import Arco from '@arco-design/web-vue'
 
 function load(source, context = {}) {
   const js = ts.transpileModule(source, { compilerOptions: {
@@ -71,7 +72,7 @@ const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
 function assessmentForm() {
   const submissions = []
   const form = load(descriptor.scriptSetup.content +
-    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues };',
+    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues, charInLength, useNvarchar2, charLengthMultiplier, scaleFixedChar };',
   {
     defineEmits: () => (_, cfg) => submissions.push(cfg), defineProps: () => ({}),
     require(id) {
@@ -100,6 +101,54 @@ function assessmentForm() {
   return { form, submissions }
 }
 const flush = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
+
+test('shared character length controls show rounded examples and disable both fields on conflicts', async () => {
+  const { descriptor } = parse(readSource('components/CharLengthScale.vue'))
+  const script = compileScript(descriptor, { id: 'scale-test', inlineTemplate: true })
+  const component = load(script.content, { require: id => id === 'vue' ? Vue : {} }).default
+  function render(props) {
+    const app = Vue.createSSRApp(component, { multiplier: '4', scaleFixedChar: false, conflict: false, invalid: false, ...props })
+    app.use(Arco.default ?? Arco)
+    return renderToString(app)
+  }
+  assert.match(await render(), /varchar\(5\) → varchar\(20\)/)
+  const decimal = await render({ multiplier: '1.5', scaleFixedChar: true })
+  assert.match(decimal, /varchar\(5\) → varchar\(8\)/)
+  assert.match(decimal, /char\(2\) → char\(3\)/)
+  const disabled = await render({ conflict: true })
+  assert.match(disabled, /长度放大已停用/)
+  assert.equal(disabled.match(/<input[^>]*\bdisabled\b/g)?.length, 2)
+  assert.match(await render({ invalid: true, multiplier: '1.25' }), /请输入 1～10 的倍数，最多一位小数/)
+})
+
+test('Oracle assessments validate character scaling and describe the selected column types', async () => {
+  const { form, submissions } = assessmentForm()
+  form.connections.value.push({ id: 5, db_type: 'oracle', database: 'src' })
+  form.pairs.value.push({ source: 'oracle', target: 'postgres' })
+  form.ids.src = 5
+  await flush()
+  form.ids.dst = 2
+  await flush()
+  form.charLengthMultiplier.value = '1.25'
+  form.submit()
+  assert.equal(submissions.length, 0)
+  form.charLengthMultiplier.value = '1.5'
+  form.scaleFixedChar.value = true
+  form.submit()
+  assert.equal(submissions[0].char_length_multiplier, 1.5)
+  assert.equal(submissions[0].scale_fixed_char, true)
+  assert.match(helpers.assessmentOptions(submissions[0]), /VARCHAR 和 CHAR 长度放大 1.5 倍/)
+  for (const flag of [form.charInLength, form.useNvarchar2]) {
+    flag.value = true
+    form.submit()
+    assert.equal('char_length_multiplier' in submissions.at(-1), false)
+    assert.equal('scale_fixed_char' in submissions.at(-1), false)
+    flag.value = false
+  }
+  form.content.value = 'data_only'
+  form.submit()
+  assert.equal('char_length_multiplier' in submissions.at(-1), false)
+})
 
 test('special-value scans are opt-in and excluded from schema-only assessments', async () => {
   const { form, submissions } = assessmentForm()

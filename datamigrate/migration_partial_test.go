@@ -112,6 +112,14 @@ func (w *partialMigrationWriter) CreateSequence(_ context.Context, seq source.Se
 	return nil
 }
 
+func (w *partialMigrationWriter) PrepareOracleGaussSequence(_ context.Context, seq source.SequenceInfo, owner string) ([]dialect.Statement, int64, error) {
+	return w.Dialect().SequenceStatements("", seq, owner), seq.StartValue, nil
+}
+
+func (w *partialMigrationWriter) ExecuteOracleGaussSequence(ctx context.Context, seq source.SequenceInfo, _ []dialect.Statement) error {
+	return w.CreateSequence(ctx, seq, "")
+}
+
 func partialMigrationFixture(sourceType, targetType, failure string, first bool) (*partialMigrationReader, *partialMigrationWriter, *Migrator) {
 	r := &partialMigrationReader{oscarFixtureReader: &oscarFixtureReader{srcType: sourceType}}
 	r.tables = []string{"A", "Broken", "Z"}

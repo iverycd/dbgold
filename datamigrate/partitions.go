@@ -120,7 +120,7 @@ func (m *Migrator) PreflightPartitions(ctx context.Context) *PartitionPreflight 
 func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
-	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() {
+	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.scalesOracleCharColumns() {
 		m.resetViewMigrationState()
 		m.xuguRebuild = nil
 	}
@@ -168,6 +168,11 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 			m.log.Info("正在检查目标分区兼容性…")
 		}
 	})
+	if m.scalesOracleCharColumns() && result.FatalError == "" {
+		blocked := len(m.partitionState.blocked)
+		m.log.Infof("字符列长度自动预检：放大 %g 倍，包含定长 CHAR=%t，共 %d 张表，可执行 %d 张，阻止 %d 张",
+			m.cfg.CharLengthMultiplier, m.cfg.ScaleFixedChar, len(result.Tables), len(result.Tables)-blocked, blocked)
+	}
 	if m.isSQLServerMySQL() && result.FatalError == "" {
 		blocked := 0
 		for _, t := range result.Tables {
@@ -178,7 +183,7 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 		m.log.Infof("SQL Server → MySQL 自动预检：共 %d 张表，可执行 %d 张，阻止 %d 张", len(result.Tables), len(result.Tables)-blocked, blocked)
 	}
 	for _, issue := range result.Issues {
-		if m.isSQLServerMySQL() || m.isNativeMySQL() {
+		if m.isSQLServerMySQL() || m.isNativeMySQL() || m.scalesOracleCharColumns() {
 			m.log.Warnf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
 			continue
 		}
@@ -226,7 +231,8 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		p.Ready, p.FatalError = false, "PG 源库缺少分区目录读取能力"
 		return p
 	}
-	if !enabled {
+	scaleChars := m.scalesOracleCharColumns()
+	if !enabled && !scaleChars {
 		p.CanStart = true
 		return p
 	} // Legacy/custom readers do not acquire new Writer method requirements.
@@ -239,6 +245,11 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		p.CanStart = false
 		p.FatalError = err.Error()
 		return p
+	}
+	if scaleChars {
+		if err := ValidateCharLengthOptions(m.cfg.CharLengthMultiplier, m.cfg.ScaleFixedChar, m.cfg.CharInLength, m.cfg.UseNvarchar2); err != nil {
+			return fatal(err)
+		}
 	}
 	if m.isOraclePGSQLServer() {
 		plan := m.prepareSQLServerSource(ctx)
@@ -256,10 +267,10 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	var err error
 	scopedComments := len(m.cfg.ViewNames) == 0 && m.cfg.Content != "data_only" &&
 		(!m.cfg.objectMode() || slices.Contains(m.cfg.Objects, "comments")) && m.scopedCommentReader() != nil
-	scopedList, hasScopedList := r.(interface {
+	scopedList, hasScopedList := partitionSourceReader(m.reader).(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	exactList := hasScopedList && (m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL())
+	exactList := hasScopedList && (scaleChars || m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL())
 	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
 	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
@@ -284,7 +295,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			names = slices.Clone(m.cfg.TableNames)
 		}
 		s.roots, err = scoped.PartitionRootsForTables(ctx, append(names, requested...))
-	} else {
+	} else if enabled {
 		s.roots, err = r.PartitionRoots(ctx)
 	}
 	if err != nil {
@@ -317,7 +328,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			m.blockPartitionTable(entry, fmt.Errorf("%s 是物理分区，请选择逻辑根表 %s", name, root))
 		}
 	}
-	if len(selected) == 0 && len(p.Tables) == 0 && m.cfg.requiresMatchingTables() {
+	if len(selected) == 0 && len(p.Tables) == 0 && (m.cfg.requiresMatchingTables() || scaleChars) {
 		if progress != nil {
 			progress(PartitionCheckProgress{Stage: "source"})
 		}
@@ -336,7 +347,10 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 			}
 		}
 	}
-	if m.isOscarMySQL() || m.isXuguMigration() || m.isSQLServerMySQL() {
+	// Check collisions before filtering rejected tables. Otherwise another
+	// source may still drop the destination belonging to a blocked table.
+	checkNames := scaleChars || m.isOscarMySQL() || m.isXuguMigration() || m.isSQLServerMySQL()
+	if checkNames {
 		m.preflightMigrationNames(selected)
 	}
 	batchReader, canBatch := r.(interface {
@@ -386,13 +400,13 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		entry := &PartitionTableResult{SourceTable: table, TargetTable: m.objName(table), Status: "ordinary"}
 		s.tables[table] = entry
 		p.Tables = append(p.Tables, entry)
-		if m.isOscarMySQL() || m.isXuguMigration() || m.isSQLServerMySQL() {
+		if checkNames {
 			if e := m.migrationTableError(table); e != nil {
 				m.blockPartitionTable(entry, e)
 				continue
 			}
 		}
-		if ordinary[table] {
+		if !enabled || ordinary[table] {
 			continue
 		}
 		spec, e := r.PartitionMetadata(ctx, table)
@@ -451,6 +465,11 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 		m.sourceDDLCache.tables[table] = cloneSourceTableDDLInfo(info)
 		m.sourceDDLCache.mu.Unlock()
+	}
+	if scaleChars {
+		if err := m.preflightOracleCharLengths(ctx, p); err != nil {
+			return fatal(err)
+		}
 	}
 	if m.isSQLServerMySQL() {
 		m.restrictSQLServerMySQLTables(p)
@@ -673,7 +692,7 @@ func (m *Migrator) compilePartitionTable(ctx context.Context, t *PartitionTableR
 	} else if m.isPGMySQL() {
 		base, err = m.pgPartitionBaseStatements(ctx, t.SourceTable)
 	} else {
-		base, err = m.baseCreateTableStatements(ctx, t.SourceTable, baseInfo, dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2})
+		base, err = m.baseCreateTableStatements(ctx, t.SourceTable, baseInfo, m.cfg.columnTypeOptions())
 	}
 	if err != nil {
 		return err
@@ -1074,7 +1093,7 @@ func (m *Migrator) migrationTables(ctx context.Context) ([]string, error) {
 		if s.preflight.FatalError != "" {
 			return nil, fmt.Errorf("%s", s.preflight.FatalError)
 		}
-		if _, ok := partitionSourceReader(m.reader).(source.PartitionReader); ok {
+		if _, ok := partitionSourceReader(m.reader).(source.PartitionReader); ok || m.scalesOracleCharColumns() {
 			return slices.DeleteFunc(slices.Clone(s.all), func(t string) bool {
 				if s.blocked[t] {
 					return true
@@ -1451,7 +1470,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 			}
 		}
 	}
-	if !m.isNativeMySQL() && !m.isPGXugu() && !m.isSQLServerMySQL() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
+	if !m.isNativeMySQL() && !m.isPGXugu() && !m.isSQLServerMySQL() && !m.scalesOracleCharColumns() && !s.hasPartitions && len(s.blocked) == 0 && s.preflight.FatalError == "" {
 		return
 	}
 	report.PartitionMigration = s.preflight
@@ -1459,7 +1478,7 @@ func (m *Migrator) finishPartitions(ctx context.Context, report *MigrationReport
 		report.Tables.Total++
 		report.Tables.Failed++
 		name := "分区预检"
-		if m.isNativeMySQL() || m.isSQLServerMySQL() {
+		if m.isNativeMySQL() || m.isSQLServerMySQL() || m.scalesOracleCharColumns() {
 			name = "迁移预检"
 		}
 		report.Tables.Items = append(report.Tables.Items, ObjectResult{Name: name, Stage: "preflight", Error: s.preflight.FatalError})

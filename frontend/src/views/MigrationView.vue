@@ -206,6 +206,16 @@
             </a-radio-group>
           </a-form-item>
 
+          <a-form-item v-if="canSelectOracleReadStrategy" label="Oracle 普通表读取方式">
+            <a-radio-group v-model="dataMigrate.oracleReadStrategy" :disabled="dataMigrate.running">
+              <a-radio value="offset">分页读取（默认）</a-radio>
+              <a-radio value="stream">单次扫描（源库已停写）</a-radio>
+            </a-radio-group>
+            <template #extra>
+              单次扫描时请保持 Oracle 源库停写，直到迁移和校验结束。大字段可分批传输，仍按每页行数提交。分区表沿用原读取方式。
+            </template>
+          </a-form-item>
+
           <a-alert v-if="isDamengNative" type="info" style="margin-bottom:16px">整个 Schema 的全部对象和数据一并迁移，包含触发器、函数、存储过程和包。对象定义保持达梦原生语法。</a-alert>
           <a-alert v-if="isSQLServerMySQL && dataMigrate.content !== 'schema_only'" type="info" style="margin-bottom:16px">
             复制数据时，每张普通表只扫描一次，MySQL 分批写入并独立提交。请暂停源库和目标库的业务写入，直到迁移和校验结束。
@@ -272,6 +282,8 @@
             <a-collapse-item key="advanced">
               <template #header>
                 高级设置<span v-if="dataSupportsTriggers && dataMigrate.migrateTriggers && dataMigrate.content !== 'data_only'" class="adv-section-note">· 已启用触发器迁移</span>
+                <span v-if="charScaleOptions === null" class="adv-section-note" style="color: rgb(var(--danger-6))">· 字段长度放大倍数无效</span>
+                <span v-else-if="(charScaleOptions.char_length_multiplier ?? 1) > 1" class="adv-section-note">· {{ charScaleOptions.scale_fixed_char ? 'VARCHAR 和 CHAR' : 'VARCHAR' }} × {{ charScaleOptions.char_length_multiplier }}</span>
               </template>
               <a-row :gutter="24" class="migration-advanced-grid">
                 <!-- 左列：迁移参数与选项 -->
@@ -290,15 +302,6 @@
                       <a-radio value="stream">单次扫描（静态源库）</a-radio>
                     </a-radio-group>
                     <template #extra>单次扫描适用于已停写的源库或静态副本。复制数据时，每张普通表只扫描一次，分批写入目标库。请保持源数据不变，直到迁移和校验结束。<template v-if="isMySQLNative">分区表和无主键表始终使用单次扫描。</template></template>
-                  </a-form-item>
-                  <a-form-item v-if="canSelectOracleReadStrategy" label="Oracle 普通表读取方式">
-                    <a-radio-group v-model="dataMigrate.oracleReadStrategy" :disabled="dataMigrate.running">
-                      <a-radio value="offset">分页读取（默认）</a-radio>
-                      <a-radio value="stream">单次扫描（源库已停写）</a-radio>
-                    </a-radio-group>
-                    <template #extra>
-                      单次扫描适用于已停写的源库或静态副本。大字段可分批传输，仍按每页行数提交。分区表沿用原读取方式。
-                    </template>
                   </a-form-item>
                   <a-row :gutter="16">
                     <a-col :span="8">
@@ -334,6 +337,15 @@
                     </a-col>
                     <a-col v-if="!isPGFamilyData && !isMySQLNative && !isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
                       <a-checkbox :disabled="selectedDst?.db_type === 'sqlserver'" v-model="dataMigrate.useNvarchar2" class="adv-check">{{ selectedSrc?.db_type === 'oracle' && selectedDst?.db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 nvarchar2' }}</a-checkbox>
+                    </a-col>
+                    <a-col v-if="canScaleCharLength" :span="24">
+                      <CharLengthScale
+                        v-model:multiplier="dataMigrate.charLengthMultiplier"
+                        v-model:scale-fixed-char="dataMigrate.scaleFixedChar"
+                        :conflict="dataMigrate.charInLength || dataMigrate.useNvarchar2"
+                        :invalid="charScaleOptions === null"
+                        :busy="dataMigrate.running"
+                      />
                     </a-col>
                     <a-col v-if="!isDamengNative && !dataOmitsOwnerAndDistribution && !isPGFamilyData" :span="12">
                       <a-checkbox v-model="dataMigrate.distributed" :disabled="selectedDst?.db_type === 'oscar' || selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">分布式模式（GaussDB 建表时设置 HASH 分布键，唯一键按需使用 GSI）</a-checkbox>
@@ -476,7 +488,7 @@
                       </span>
                     </div>
                   </div>
-                  <MigrationReportPanel ref="dataReportPanel" :key="dataMigrate.currentJobId" :jobID="dataMigrate.currentJobId" @loaded="(jobID, report) => onPGReportLoaded('data', jobID, report)" />
+                  <MigrationReportPanel ref="dataReportPanel" :key="dataMigrate.currentJobId" :jobID="dataMigrate.currentJobId" compact-partition-records @loaded="(jobID, report) => onPGReportLoaded('data', jobID, report)" />
                 </div>
               </a-tab-pane>
             </a-tabs>
@@ -484,7 +496,7 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB || canScaleCharLength"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
@@ -1107,6 +1119,10 @@
         <div v-else-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
         <div><dt>迁移范围</dt><dd>{{ dataMigrationScopeLabel }}</dd></div>
+        <div v-if="charScaleOptions && (charScaleOptions.char_length_multiplier ?? 1) > 1">
+          <dt>字段长度放大</dt>
+          <dd>{{ charScaleOptions.scale_fixed_char ? 'VARCHAR 和 CHAR' : 'VARCHAR' }} × {{ charScaleOptions.char_length_multiplier }}</dd>
+        </div>
         <div v-if="useOracleStream"><dt>普通表读取方式</dt><dd>单次扫描（源库已停写）</dd></div>
         <template v-if="(isPGFamilyData || isMySQLNative) && dataMigrate.content !== 'data_only'">
           <div><dt>目标同名表</dt><dd>{{ dataMigrate.overwriteExisting ? '删除后重建' : '保留并跳过冲突表' }}</dd></div>
@@ -1163,7 +1179,8 @@ import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted, provi
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
-import { applyTargetMigrationDefaults } from '@/utils/migrationOptions'
+import { applyTargetMigrationDefaults, charLengthOptions } from '@/utils/migrationOptions'
+import CharLengthScale from '@/components/CharLengthScale.vue'
 import { copyText } from '@/utils/clipboard'
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import MigrationReportPanel from './MigrationReportPanel.vue'
@@ -1177,7 +1194,7 @@ import IncrementalMigrationPanel from './IncrementalMigrationPanel.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
 import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { createConnectionDatabaseEditors, CONNECTION_DATABASE_EDITORS_KEY } from '@/composables/connectionDatabaseEditors'
-import { isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
+import { isOracleToPostgresFamily, isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
 import type { AssessmentConfig, AssessmentReport } from '@/api/assessment'
 import { listConnections, listConnectionDatabases, listConnectionSchemas, listConnectionViews, type Connection } from '@/api/connections'
 import { downloadRoutines } from '@/api/schema'
@@ -1241,6 +1258,8 @@ const dataMigrate = reactive({
   lowerCaseNames: true,
   charInLength: false,
   useNvarchar2: false,
+  charLengthMultiplier: '1',
+  scaleFixedChar: false,
   distributed: false,
   changeOwner: false,
   stripViewSchemas: '',
@@ -1382,6 +1401,15 @@ function omitsOwnerAndDistribution(source?: Connection, destination?: Connection
 const dataOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
 const canSelectMySQLReadStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && (selectedDst.value?.db_type === 'gaussdb' || isMySQLNative.value) && dataMigrate.content !== 'schema_only')
 const isOracleGaussDB = computed(() => selectedSrc.value?.db_type === 'oracle' && selectedDst.value?.db_type === 'gaussdb')
+const canScaleCharLength = computed(() => dataMigrate.content !== 'data_only' &&
+  isOracleToPostgresFamily(selectedSrc.value?.db_type, selectedDst.value?.db_type))
+const charScaleOptions = computed(() => canScaleCharLength.value
+  ? charLengthOptions(dataMigrate.charLengthMultiplier, dataMigrate.scaleFixedChar, dataMigrate.charInLength || dataMigrate.useNvarchar2)
+  : {})
+watch([canScaleCharLength, () => dataMigrate.srcConnId, () => dataMigrate.dstConnId], () => {
+  dataMigrate.charLengthMultiplier = '1'
+  dataMigrate.scaleFixedChar = false
+}, { flush: 'sync' })
 const canSelectOracleReadStrategy = computed(() => isOracleGaussDB.value && dataMigrate.content !== 'schema_only')
 const useOracleStream = computed(() => canSelectOracleReadStrategy.value && dataMigrate.oracleReadStrategy === 'stream')
 watch([
@@ -1464,6 +1492,7 @@ watch([() => dataMigrate.dstConnId, isPGFamilyData, isMySQLNative], ([newId, fam
 const assessmentLoading = ref(false)
 const canStartMigration = computed(() =>
   !assessmentLoading.value &&
+  charScaleOptions.value !== null &&
   dataMigrate.srcConnId !== undefined &&
   dataMigrate.dstConnId !== undefined &&
   dataMigrate.srcDatabase !== '' &&
@@ -1508,6 +1537,7 @@ function getLogClass(line: string): string {
 }
 
 function validDataMigrationSettings(): boolean {
+  if (charScaleOptions.value === null) return false
   if (!validateTableFilter()) return false
   if (isMongoTarget.value) {
     if (!selectedDst.value?.database?.trim()) {
@@ -1703,6 +1733,7 @@ async function applyAssessment(id: string) {
     await nextTick()
     Object.assign(dataMigrate, {
       lowerCaseNames: cfg.lower_case_names, useNvarchar2: cfg.use_nvarchar2, charInLength: cfg.char_in_length,
+      charLengthMultiplier: String(cfg.char_length_multiplier || 1), scaleFixedChar: !!cfg.scale_fixed_char,
       distributed: cfg.distributed, changeOwner: !!cfg.change_owner,
       migrateTriggers: !!cfg.migrate_triggers, migrateRoutines: !!cfg.migrate_routines,
       overwriteExisting: cfg.overwrite_existing, mongoWriteMode: cfg.mongo_write_mode || 'protect',
@@ -2512,6 +2543,7 @@ return {
       lower_case_names: !isDamengNative.value && dataMigrate.lowerCaseNames,
       char_in_length: isOscarDameng.value || !isMySQLNative.value && !isPGFamilyData.value && !isDamengNative.value && dataMigrate.charInLength,
       use_nvarchar2: !isMySQLNative.value && !isPGFamilyData.value && !isDamengNative.value && !isOscarDameng.value && dataMigrate.useNvarchar2,
+      ...charScaleOptions.value,
       distributed: !isPGFamilyData.value && !isDamengNative.value && !dataOmitsOwnerAndDistribution.value && dataMigrate.distributed,
       change_owner: (!isPGFamilyData.value || dataMigrate.content !== 'data_only') && !isDamengNative.value && !dataOmitsOwnerAndDistribution.value && dataMigrate.changeOwner,
       src_database: dataMigrate.srcDatabase,
@@ -2531,7 +2563,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()
@@ -2600,7 +2632,7 @@ async function runPGCheck(kind: PGCheckKind) {
   }
   if (kind === 'views' && isMySQLNativeViews.value && !vmCanMigrate.value) return
   if (kind === 'objects' && isMySQLNativeObjects.value && !omCanMigrate.value) return
-  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
+  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)

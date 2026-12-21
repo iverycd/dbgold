@@ -189,6 +189,8 @@ type startDataMigrationRequest struct {
 	DamengWriteStrategy     string                               `json:"dameng_write_strategy" binding:"omitempty,oneof=row batch"`
 	MySQLReadStrategy       string                               `json:"mysql_read_strategy" binding:"omitempty,oneof=offset stream"`
 	OracleReadStrategy      string                               `json:"oracle_read_strategy" binding:"omitempty,oneof=offset stream"`
+	CharLengthMultiplier    *float64                             `json:"char_length_multiplier,omitempty"`
+	ScaleFixedChar          bool                                 `json:"scale_fixed_char,omitempty"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
 
@@ -315,11 +317,13 @@ func StartDataMigration(c *gin.Context) {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
-		MySQLNative:         isMySQLNativePair(srcConn.DBType, dstConn.DBType),
-		MongoWriteMode:      req.MongoWriteMode,
-		DamengWriteStrategy: req.DamengWriteStrategy,
-		MySQLReadStrategy:   req.MySQLReadStrategy,
-		OracleReadStrategy:  req.OracleReadStrategy,
+		MySQLNative:          isMySQLNativePair(srcConn.DBType, dstConn.DBType),
+		MongoWriteMode:       req.MongoWriteMode,
+		DamengWriteStrategy:  req.DamengWriteStrategy,
+		MySQLReadStrategy:    req.MySQLReadStrategy,
+		OracleReadStrategy:   req.OracleReadStrategy,
+		CharLengthMultiplier: effectiveCharLengthMultiplier(req.CharLengthMultiplier),
+		ScaleFixedChar:       req.ScaleFixedChar,
 
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
@@ -371,6 +375,8 @@ func StartDataMigration(c *gin.Context) {
 		OracleReadStrategy:      req.OracleReadStrategy,
 		CreateMissingOnly:       req.CreateMissingOnly,
 		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
+		CharLengthMultiplier:    dbJob.CharLengthMultiplier,
+		ScaleFixedChar:          dbJob.ScaleFixedChar,
 
 		OverwriteExisting:  req.OverwriteExisting,
 		ValidateData:       req.ValidateData,
@@ -412,6 +418,8 @@ func StartDataMigration(c *gin.Context) {
 
 // migrationParams 承载一次数据迁移所需的全部参数，由单任务请求或批量行构造。
 type migrationParams struct {
+	CharLengthMultiplier    float64
+	ScaleFixedChar          bool
 	DamengWriteStrategy     string
 	MySQLReadStrategy       string
 	OracleReadStrategy      string
@@ -549,6 +557,8 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		LowerCaseNames:       p.LowerCaseNames,
 		CharInLength:         p.CharInLength,
 		UseNvarchar2:         p.UseNvarchar2,
+		CharLengthMultiplier: p.CharLengthMultiplier,
+		ScaleFixedChar:       p.ScaleFixedChar,
 		Distributed:          p.Distributed,
 		TargetSchema:         p.TargetSchema,
 		ChangeOwner:          p.ChangeOwner,
@@ -626,6 +636,9 @@ func updateJobStatus(job *store.DataMigrationJob, status, summary string) {
 }
 
 type startObjectMigrationRequest struct {
+	CharLengthMultiplier *float64 `json:"char_length_multiplier" binding:"isdefault"`
+	ScaleFixedChar       bool     `json:"scale_fixed_char" binding:"isdefault"`
+
 	OracleReadStrategy string                  `json:"oracle_read_strategy" binding:"isdefault"`
 	ValidateData       bool                    `json:"validate_data"`
 	ExcludedObjects    []datamigrate.ObjectRef `json:"excluded_objects"`
@@ -1211,6 +1224,8 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
+	CharLengthMultiplier    *float64                             `json:"char_length_multiplier" binding:"isdefault"`
+	ScaleFixedChar          bool                                 `json:"scale_fixed_char" binding:"isdefault"`
 	OracleReadStrategy      string                               `json:"oracle_read_strategy" binding:"isdefault"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`

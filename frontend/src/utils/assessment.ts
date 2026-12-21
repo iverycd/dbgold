@@ -25,6 +25,7 @@ export function assessmentOptions(c: AssessmentConfig) {
   return [
     assessmentContents[c.migrate_content], c.lower_case_names && '对象名转小写',
     c.overwrite_existing && '覆盖重建', c.char_in_length && '字符长度', c.use_nvarchar2 && 'NVARCHAR2',
+    (c.char_length_multiplier ?? 1) > 1 && `${c.scale_fixed_char ? 'VARCHAR 和 CHAR' : 'VARCHAR'} 长度放大 ${c.char_length_multiplier} 倍`,
     c.distributed && '分布式', c.change_owner && '更改所有者', c.migrate_triggers && '触发器',
     c.migrate_routines && '例程', c.scan_special_values && '特殊值扫描',
   ].filter(Boolean).join(' · ')

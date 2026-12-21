@@ -107,3 +107,17 @@ func TestQueryIncrementalJobsWithConnStatusGroupsAndSearch(t *testing.T) {
 	require.Len(t, completed.Items, 1)
 	assert.Equal(t, "stopped", completed.Items[0].Status)
 }
+
+func TestCharLengthUpgradePreservesLegacyOptions(t *testing.T) {
+	setupTestDB(t)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN char_length_multiplier").Error)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN scale_fixed_char").Error)
+	require.NoError(t, DB.Exec(`INSERT INTO data_migration_jobs (job_id, src_db_type, dst_db_type, char_in_length, use_nvarchar2) VALUES ('old-size', 'oracle', 'gaussdb', 1, 1)`).Error)
+	require.NoError(t, DB.AutoMigrate(&DataMigrationJob{}))
+	job, err := GetDataMigrationJobWithConn("old-size")
+	require.NoError(t, err)
+	require.Equal(t, 1.0, job.CharLengthMultiplier)
+	require.False(t, job.ScaleFixedChar)
+	require.True(t, job.CharInLength)
+	require.True(t, job.UseNvarchar2)
+}

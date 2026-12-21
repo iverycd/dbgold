@@ -29,7 +29,10 @@ DBGold 是一款集迁移执行、过程查看与结果核对于一体的数据�
 - **系列范围：** PostgreSQL 内核系列包括 PostgreSQL、GaussDB、SeaBox、HighGo（瀚高）、Vastbase（海量数据库）、GBase（PG 兼容）、Kingbase（人大金仓）。
 - [PG 内核数据库互迁](pg-family.md)支持单次和 Excel 批量迁移。可在同一数据库内跨 Schema 迁移。默认保留对象名大小写，遇到同名表时保留目标表并报告冲突。
 - [MySQL → MySQL](mysql-mysql.md) 支持 5.7、8.0 和 8.4，默认保留目标同名表。数据复制要求两端使用 InnoDB，迁移与校验期间请暂停两端写入。
-- [Oracle → GaussDB](oracle-gaussdb-copy-benchmark.md) 单次迁移默认分页读取。源库已停写时，可在高级设置中选择普通表单次扫描，大字段分批传输，每次提交行数保持不变。
+- [Oracle → GaussDB](oracle-gaussdb-copy-benchmark.md) 单次迁移默认分页读取。源库已停写时，可在「迁移内容」下方的「Oracle 普通表读取方式」中选择单次扫描，大字段分批传输，每次提交行数保持不变。
+  - 普通「表结构 + 数据行」迁移会识别启用的 Oracle 插入前行级触发器中的 `SELECT seq.NEXTVAL INTO :NEW.ID FROM DUAL`，在 GaussDB 为该列设置 `DEFAULT nextval(...)`。新增记录时省略 ID 即可取号。显式传入 `NULL` 不会触发这个默认值。
+  - 复制完成后，步长为 1 的序列按目标整表最大 ID 加 1、Oracle 的 `LAST_NUMBER`、已有目标序列下一值和 1 中的最大值续号。读不到源进度时，任务日志和报告会告警。此时仍能避开表中已有的 ID，但可能重用已删除的旧号。
+  - 分布式 GaussDB 请勾选「分布式模式」。迁移前关闭可能缓存旧序列值的业务连接，等校验通过并确认报告中「序列」无失败后再启动业务。重试会重新核对目标数据和序列进度。
 - [SQL Server → MySQL](sqlserver-mysql.md) 支持按表预检、流式复制和增量行数核对。仅迁移数据行时，开启内容校验也会核对原有数据。
 - **迁移到虚谷**时选择实际源库产品、源 Schema 和目标 Schema。单次迁移可选择表结构与数据、仅结构或仅数据追加，批量迁移沿用相同的迁移能力。手动预检会列出各表的兼容性问题。开始后自动复检，并将结果保存到任务报告。
 - **适用范围：** 具体可迁移对象以页面选项为准。使用增量迁移前，进入 **迁移生成 → 增量迁移**，点击 **运行预检**，按提示完成设置和权限准备，预检通过后再启动任务。
@@ -221,9 +224,31 @@ cd dbgold
 
 初次登录后，管理员可在 **用户管理 → 重置密码** 中更换密码。更改配置文件里的 `ADMIN_PASS` 不会重置已有账号的登录密码。
 
+### Oracle 迁移到 PostgreSQL 内核系列时提示字符列超长，怎么办？
+
+先核对报错列的定义、目标库的长度单位和出错的值。例如，`中国A` 在 GBK 中占 5 字节，转换成 UTF-8 后占 7 字节，仍然是 3 个字符。目标列若只允许 5 字节，写入就会失败。
+
+自动建表时，选择「表结构 + 数据行」或「仅创建表结构」，展开 **高级设置 → 对象选项**，设置「字段长度放大倍数」。默认 1 倍，可输入 1～10，最多一位小数。结果向上取整，`varchar(5)` 在 1.5 倍时变为 `varchar(8)`，在 4 倍时变为 `varchar(20)`。放大会同时放宽英文等内容的长度限制。
+
+- 默认只放大映射为 `varchar` 的列。勾选「同时放大定长 CHAR」会增加定长列的宽度，也可能增加填充空格。
+- 启用「char 长度单位（CHAR）」或「使用 nvarchar2」时，放大选项停用。若希望限制字符数，可先确认目标库是否支持按字符计长。
+- Excel 批量迁移在页面统一设置。仅符合条件的 Oracle 建表任务使用该设置，原模板无需修改。
+- 开始迁移后会在删除旧表前检查放大后的类型。目标库拒绝该类型时，报告列出表名、列名、长度和原始错误，其他通过预检的表继续。类型检查不验证每条数据或索引是否超限。
+- 已建表仅重试写入或选择「仅迁移数据行」时，原列宽保持不变。请先核实报错列并按需调整目标表，避免为扩列而覆盖旧表。
+
 ## 8. 延伸阅读
 
 macOS 升级前，请确认迁移任务结束并停止 DBGold，将同架构新版解压到另一个目录，再使用新版主程序升级原目录，具体见 [单目录包升级](../README.md#单目录包升级)。其他安装、升级和部署说明请参阅项目 [README](../README.md)。
+
+### Oracle 字段长度放大的验证范围
+
+七种目标库均已覆盖类型映射测试。使用模拟 Oracle 列定义和 GBK 样本，在 PostgreSQL 16.6 与 GaussDB Kernel 505.2.1.SPC0800（A 模式）的 UTF-8 实例上验证了预检、建表和写入。两端均可从 `varchar(8)` 和 `varchar(20)` 完整读回 `中国A`。尚未连接真实 Oracle 源库，SeaBox、HighGo、Vastbase、GBase、Kingbase 待实库验证。
+
+在专用测试实例复验时，设置 `DBGOLD_CHAR_LENGTH_TEST_TARGET`（例如 `gaussdb`）、`DBGOLD_CHAR_LENGTH_TEST_DSN` 和 `DBGOLD_CHAR_LENGTH_TEST_ALLOW_DDL=1`。测试会创建唯一命名的 Schema，并在结束时清理测试表和 Schema。
+
+```sh
+go test -tags=integration ./datamigrate -run '^TestOraclePGCharTargetIntegration$' -count=1 -v
+```
 
 ### PostgreSQL 内核系列到虚谷的实库验收
 

@@ -95,7 +95,7 @@ func PreviewRepairTableTypes(ctx context.Context, r source.Reader, w target.Writ
 			return obj, nil, fmt.Errorf("源分区定义与原任务不同: %w", err)
 		}
 	}
-	opt := dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2}
+	opt := m.cfg.columnTypeOptions()
 	if m.isSQLServerMySQL() {
 		if err = m.readSQLServerMySQLProfile(ctx); err != nil {
 			return obj, nil, err

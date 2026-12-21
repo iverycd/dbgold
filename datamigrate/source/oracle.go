@@ -235,6 +235,16 @@ func (r *OracleReader) ReadPage(ctx context.Context, table string, pkCols []stri
 	return r.readPage(ctx, table, pkCols, offset, limit, "*")
 }
 
+// ReadLOBPage keeps the same page range and key order. For deep pages the
+// optimizer can use the primary key instead of sorting the entire LOB
+// projection in TEMP for each concurrent reader.
+func (r *OracleReader) ReadLOBPage(ctx context.Context, table string, pkCols []string, offset, limit int64) ([]string, []string, [][]any, error) {
+	if r.version < 12 || len(pkCols) == 0 || offset == 0 {
+		return r.ReadPage(ctx, table, pkCols, offset, limit)
+	}
+	return r.readPage(ctx, table, pkCols, offset, limit, fmt.Sprintf("/*+ FIRST_ROWS(%d) */ *", limit))
+}
+
 func (r *OracleReader) orderedSelect(table string, pkCols []string, projection string) string {
 	orderBy := "ROWID"
 	if len(pkCols) > 0 {

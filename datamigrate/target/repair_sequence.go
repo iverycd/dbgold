@@ -82,7 +82,15 @@ func CalibrateRecovery(ctx context.Context, w Writer, table string, sequences []
 		seen[s.ColumnName] = true
 		switch a.family {
 		case "postgres":
-			e = calibratePG(ctx, w, a, schema, s)
+			if gauss, ok := w.(*GaussDBWriter); ok && s.OracleGauss != nil {
+				var advance []dialect.Statement
+				_, advance, e = gauss.oracleGaussBoundAdvance(ctx, s)
+				if e == nil && len(advance) > 0 {
+					e = gauss.ExecuteOracleGaussSequence(ctx, s, advance)
+				}
+			} else {
+				e = calibratePG(ctx, w, a, schema, s)
+			}
 		case "mysql":
 			mysql, _ := w.(*MySQLWriter)
 			if mysql != nil && mysql.srcType == "sqlserver" {

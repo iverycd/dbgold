@@ -17,18 +17,24 @@ func init() {
 	Register("oracle", "kingbase", OracleToPG)
 }
 
+// OraclePGBaseType 统一 Oracle → PG 类型映射和长度计算使用的字符类型别名。
+func OraclePGBaseType(raw string) string {
+	base, _, _ := strings.Cut(raw, "(")
+	base = strings.ToUpper(strings.TrimSpace(base))
+	switch base {
+	case "NCHAR", "CHARACTER":
+		return "CHAR"
+	case "VARCHAR2", "NVARCHAR2":
+		return "VARCHAR"
+	default:
+		return base
+	}
+}
+
 // OracleToPG 将 Oracle 列的数据类型转换为 PostgreSQL 类型字符串。
 // charInLength=true 时 char/varchar 长度单位使用 CHAR，useNvarchar2=true 时转为 nvarchar2（优先级更高）。
 func OracleToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
-	dt := strings.ToUpper(strings.TrimSpace(col.DataType))
-
-	// 处理带括号的复合类型，如 "TIMESTAMP(6)"、"INTERVAL YEAR(2) TO MONTH"
-	base := dt
-	if idx := strings.Index(dt, "("); idx != -1 {
-		base = strings.TrimSpace(dt[:idx])
-	}
-
-	switch base {
+	switch OraclePGBaseType(col.DataType) {
 	case "NUMBER", "NUMERIC", "DECIMAL":
 		if col.Precision > 0 && col.Scale == 0 {
 			switch {
@@ -59,7 +65,7 @@ func OracleToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 	case "SMALLINT", "INTEGER", "INT":
 		return "int"
 
-	case "CHAR", "NCHAR", "CHARACTER":
+	case "CHAR":
 		if useNvarchar2 {
 			return fmt.Sprintf("nvarchar2(%d)", col.Length)
 		}
@@ -68,7 +74,7 @@ func OracleToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 		}
 		return fmt.Sprintf("char(%d)", col.Length)
 
-	case "VARCHAR2", "NVARCHAR2", "VARCHAR":
+	case "VARCHAR":
 		if useNvarchar2 {
 			return fmt.Sprintf("nvarchar2(%d)", col.Length)
 		}
@@ -106,6 +112,6 @@ func OracleToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 		return "text"
 
 	default:
-		return strings.ToLower(dt)
+		return strings.ToLower(strings.TrimSpace(col.DataType))
 	}
 }

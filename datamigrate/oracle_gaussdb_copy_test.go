@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,7 @@ type oracleCopyWriter struct {
 	*mockWriter
 	mu                  sync.Mutex
 	active, peak, calls int
+	colType             string
 	pages               [][]int
 	beforeRead          func(context.Context) error
 	commit              func(context.Context, int) error
@@ -55,7 +57,7 @@ func (*oracleCopyWriter) DBType() string { return "gaussdb" }
 
 func (w *oracleCopyWriter) CopyOraclePage(ctx context.Context, table string, cols, types []string, next func() ([][]any, error)) (target.OracleCopyTiming, error) {
 	timing := target.OracleCopyTiming{Send: time.Millisecond}
-	if table != "t" || !slices.Equal(cols, []string{"id"}) || !slices.Equal(types, []string{"INT"}) {
+	if table != "t" || !slices.Equal(cols, []string{"id"}) || !slices.Equal(types, []string{w.colType}) {
 		return timing, fmt.Errorf("unexpected page metadata %s %v %v", table, cols, types)
 	}
 	w.mu.Lock()
@@ -104,12 +106,55 @@ func oracleCopyFixture(n int) (*Migrator, *oracleCopyReader, *oracleCopyWriter) 
 	r := &oracleCopyReader{fullScanTestReader: &fullScanTestReader{mockReader: &mockReader{
 		tables: []string{"T"}, pk: map[string][]string{"T": {"Id"}}, rows: map[string][][]any{"T": rows},
 	}}, batch: 7001}
-	w := &oracleCopyWriter{mockWriter: &mockWriter{}}
+	w := &oracleCopyWriter{mockWriter: &mockWriter{}, colType: "INT"}
 	m, _ := newTestMigrator(r, w)
 	m.cfg.PageSize, m.cfg.IntraTableParallel = 20000, 1
 	m.cfg.LowerCaseNames, m.cfg.OracleReadStrategy = true, "stream"
 	m.prepareOracleGaussCopies(r.tables, nil)
 	return m, r, w
+}
+
+type oracleTestLOBReader struct {
+	*oracleCopyReader
+	colType  string
+	lobPages int
+}
+
+func (r *oracleTestLOBReader) ReadPage(ctx context.Context, table string, keys []string, offset, limit int64) ([]string, []string, [][]any, error) {
+	cols, _, rows, err := r.oracleCopyReader.ReadPage(ctx, table, keys, offset, limit)
+	return cols, []string{r.colType}, rows, err
+}
+
+func (r *oracleTestLOBReader) ReadLOBPage(ctx context.Context, table string, keys []string, offset, limit int64) ([]string, []string, [][]any, error) {
+	r.mu.Lock()
+	r.lobPages++
+	r.mu.Unlock()
+	return r.ReadPage(ctx, table, keys, offset, limit)
+}
+
+func TestOracleGaussDBCopyLOBPagesRequireKeysAndMultipleParallelBatches(t *testing.T) {
+	for _, tc := range []struct {
+		typ            string
+		key            bool
+		parallel, want int
+	}{
+		{"LONGVARCHAR", true, 2, 2}, {"LONGRAW", true, 2, 2}, {"CLOB", true, 2, 2},
+		{"OCICLOBLOCATOR", true, 2, 2}, {"OCIBLOBLOCATOR", true, 2, 2},
+		{"BLOB", false, 2, 0}, {"VARCHAR2", true, 2, 0}, {"NCLOB", true, 3, 0},
+		{"LONGVARCHAR", true, 8, 0}, {"CLOB", true, 1, 0},
+	} {
+		m, r, w := oracleCopyFixture(5)
+		reader := &oracleTestLOBReader{oracleCopyReader: r, colType: tc.typ}
+		m.reader, w.colType = reader, tc.typ
+		m.cfg.PageSize, m.cfg.IntraTableParallel, m.cfg.OracleReadStrategy = 2, tc.parallel, "offset"
+		if !tc.key {
+			delete(r.pk, "T")
+		}
+		require.NoError(t, m.migrateTableData(t.Context(), "T"))
+		require.Equal(t, tc.want, reader.lobPages, "%s, parallel=%d", tc.typ, tc.parallel)
+		require.Equal(t, 3, r.pages)
+		require.EqualValues(t, 5, m.oracleGaussCopies["T"].committed)
+	}
 }
 
 func TestOracleGaussDBCopyTransactionBoundaries(t *testing.T) {
@@ -135,6 +180,11 @@ func TestOracleGaussDBCopyTransactionBoundaries(t *testing.T) {
 			require.Equal(t, n, pos)
 			s := m.oracleGaussCopies["T"]
 			require.Equal(t, time.Duration(w.calls)*time.Millisecond, s.timing.Send)
+			require.Equal(t, min(n, 1), s.peakWrites)
+			require.Zero(t, s.activeWrites)
+			if n > 0 {
+				require.Positive(t, s.inputWait)
+			}
 			require.EqualValues(t, n, s.committed)
 			snap := metrics.snapshot()
 			require.EqualValues(t, n, snap.Rows)
@@ -142,6 +192,35 @@ func TestOracleGaussDBCopyTransactionBoundaries(t *testing.T) {
 			require.Len(t, snap.Copies, 1)
 			require.Equal(t, snap.Rows, snap.Copies[0].Rows)
 			require.Equal(t, snap.Bytes, snap.Copies[0].Bytes)
+		})
+	}
+}
+
+func TestOracleGaussDBCopyLogUsesAcknowledgedRows(t *testing.T) {
+	for _, strategy := range []string{"offset", "stream"} {
+		t.Run(strategy, func(t *testing.T) {
+			m, _, w := oracleCopyFixture(3)
+			m.cfg.PageSize, m.cfg.OracleReadStrategy = 2, strategy
+			ch := make(chan string, 12)
+			m.log = NewLogger(ch)
+			w.commit = func(_ context.Context, id int) error {
+				if id == 3 {
+					return errors.New("commit acknowledgement lost")
+				}
+				return nil
+			}
+			require.Error(t, m.migrateTableData(t.Context(), "T"))
+			close(ch)
+			var summaries []string
+			for line := range ch {
+				if strings.Contains(line, "复制速度") {
+					summaries = append(summaries, line)
+				}
+			}
+			require.Len(t, summaries, 1)
+			require.Contains(t, summaries[0], strategy+" 已提交 2 行")
+			require.Contains(t, summaries[0], "并发 COPY 峰值=1")
+			require.Contains(t, summaries[0], "写端等待数据=")
 		})
 	}
 }
@@ -276,6 +355,11 @@ func TestOracleGaussDBCopyConcurrentFailure(t *testing.T) {
 				require.Len(t, w.pages, 1)
 				s := m.oracleGaussCopies["T"]
 				require.Equal(t, 2, s.failedPage)
+				require.Equal(t, 2, s.peakWrites)
+				require.Zero(t, s.activeWrites)
+				if strategy == "offset" {
+					require.Zero(t, s.inputWait)
+				}
 				require.EqualValues(t, 20000, s.committed)
 				require.Equal(t, s.committed, metrics.snapshot().Rows)
 			})

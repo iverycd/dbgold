@@ -36,14 +36,23 @@ type oracleScanConfig struct {
 
 func oracleScanSettings(t *testing.T) oracleScanConfig {
 	t.Helper()
+	c := oracleWriteSettings(t)
+	c.srcDSN = os.Getenv("DBGOLD_ORACLE_SCAN_SOURCE_DSN")
+	if c.srcDSN == "" {
+		t.Skip("requires DBGOLD_ORACLE_SCAN_SOURCE_DSN on a disposable database")
+	}
+	return c
+}
+
+func oracleWriteSettings(t *testing.T) oracleScanConfig {
+	t.Helper()
 	c := oracleScanConfig{
-		srcDSN: os.Getenv("DBGOLD_ORACLE_SCAN_SOURCE_DSN"),
 		dstDSN: os.Getenv("DBGOLD_ORACLE_SCAN_GAUSS_DSN"),
 		schema: os.Getenv("DBGOLD_ORACLE_SCAN_GAUSS_SCHEMA"),
 		prefix: "DGO" + strings.ToUpper(strconv.FormatInt(time.Now().UnixNano(), 36)),
 	}
-	if c.srcDSN == "" || c.dstDSN == "" || os.Getenv("DBGOLD_ORACLE_SCAN_ALLOW_DDL") != "1" {
-		t.Skip("requires DBGOLD_ORACLE_SCAN_SOURCE_DSN, DBGOLD_ORACLE_SCAN_GAUSS_DSN and DBGOLD_ORACLE_SCAN_ALLOW_DDL=1 on disposable databases")
+	if c.dstDSN == "" || os.Getenv("DBGOLD_ORACLE_SCAN_ALLOW_DDL") != "1" {
+		t.Skip("requires DBGOLD_ORACLE_SCAN_GAUSS_DSN and DBGOLD_ORACLE_SCAN_ALLOW_DDL=1 on disposable databases")
 	}
 	if c.schema == "" {
 		c.schema = "public"
@@ -181,15 +190,27 @@ func (c oracleScanConfig) migrator(t *testing.T, owner, strategy string, tables 
 
 type oracleScanTableResult struct {
 	Rows, Bytes                                  int64
+	PeakWrites                                   int
+	InputWaitMS                                  float64
 	WallMS, CountMS, ReadMS, HandoffWaitMS       float64
 	BeginMS, ConvertMS, SendMS, SyncMS, CommitMS float64
+}
+
+func (state *oracleGaussCopy) scanTableResult(wallMS float64) oracleScanTableResult {
+	return oracleScanTableResult{
+		Rows: state.committed, Bytes: state.bytes, WallMS: wallMS,
+		PeakWrites: state.peakWrites, InputWaitMS: scanMS(state.inputWait),
+		CountMS: scanMS(state.countTime), ReadMS: scanMS(state.readTime), HandoffWaitMS: scanMS(state.waitTime),
+		BeginMS: scanMS(state.timing.Begin), ConvertMS: scanMS(state.timing.Convert), SendMS: scanMS(state.timing.Send),
+		SyncMS: scanMS(state.timing.Sync), CommitMS: scanMS(state.timing.Commit),
+	}
 }
 
 type oracleScanResult struct {
 	Round, PageSize, Parallel int
 	TableParallel, PeakTables int
 	Strategy                  string
-	CopyMS, PeakRSSMiB        float64
+	CopyMS, PeakRSSMiB, CPUMS float64
 	SourcePool, TargetPool    scanTrialPool
 	Tables                    map[string]oracleScanTableResult
 }
@@ -241,12 +262,9 @@ func (c oracleScanConfig) trial(t *testing.T, owner, strategy string) oracleScan
 		require.NotNil(t, state)
 		require.EqualValues(t, table.rows, state.committed)
 		require.Zero(t, state.failedPage)
-		result.Tables[table.kind] = oracleScanTableResult{
-			Rows: copies[name].Rows, Bytes: copies[name].Bytes, WallMS: elapsed[i],
-			CountMS: scanMS(state.countTime), ReadMS: scanMS(state.readTime), HandoffWaitMS: scanMS(state.waitTime),
-			BeginMS: scanMS(state.timing.Begin), ConvertMS: scanMS(state.timing.Convert), SendMS: scanMS(state.timing.Send),
-			SyncMS: scanMS(state.timing.Sync), CommitMS: scanMS(state.timing.Commit),
-		}
+		require.EqualValues(t, copies[name].Bytes, state.bytes)
+		require.Zero(t, state.activeWrites)
+		result.Tables[table.kind] = state.scanTableResult(elapsed[i])
 	}
 	srcEnd, dstEnd := r.PoolStats(), w.PoolStats()
 	require.Zero(t, srcEnd.InUse)
@@ -293,6 +311,7 @@ func TestOracleGaussDBScanComparison(t *testing.T) {
 			var result oracleScanResult
 			require.NoError(t, json.Unmarshal(data, &result))
 			result.Round = round + 1
+			result.CPUMS = scanMS(cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime())
 			result.PeakRSSMiB = float64(cmd.ProcessState.SysUsage().(*syscall.Rusage).Maxrss) / 1024
 			if runtime.GOOS == "darwin" {
 				result.PeakRSSMiB /= 1024
@@ -482,16 +501,50 @@ func TestOracleGaussDBAppendIntegration(t *testing.T) {
 
 func TestOracleGaussDBLargeRowIntegration(t *testing.T) {
 	c := oracleScanSettings(t)
-	c.pageSize, c.parallel = 20000, 1
+	c.parallel = 1
 	// The middle CLOB alone exceeds the normal 8 MiB handoff budget.
 	table := oracleScanTable{"BIGROW", 3, "ID NUMBER(10) PRIMARY KEY, PAYLOAD CLOB", "id bigint PRIMARY KEY, payload text",
 		"n, RPAD(TO_CLOB('x'), CASE WHEN n=2 THEN 9437184 ELSE 15 END,'x') || TO_CHAR(n,'FM0')",
 		"payload = repeat('x', CASE WHEN id=2 THEN 9437184 ELSE 15 END) || id::text"}
 	tables := []oracleScanTable{table}
 	dst, owner := c.seed(t, tables)
-	m, _, _ := c.migrator(t, owner, "stream", tables)
+	for _, strategy := range []string{"offset", "stream"} {
+		t.Run(strategy, func(t *testing.T) {
+			execOracleScanSQL(t, dst, "TRUNCATE TABLE "+c.targetTable(table))
+			c.pageSize, c.parallel = 20000, 1
+			if strategy == "offset" {
+				c.pageSize, c.parallel = 1, 2 // read the 9 MiB value through the second-page query
+			}
+			m, _, _ := c.migrator(t, owner, strategy, tables)
+			name := c.prefix + "_" + table.kind
+			require.NoError(t, m.migrateTableData(t.Context(), name))
+			require.EqualValues(t, table.rows, m.oracleGaussCopies[name].committed)
+			c.verify(t, dst, table)
+		})
+	}
+}
+
+func TestOracleGaussDBLOBPageIntegration(t *testing.T) {
+	c := oracleScanSettings(t)
+	// Physical insertion order differs from composite key order. The tail page
+	// and the full pages include NULLs and embedded binary zero bytes.
+	table := oracleScanTable{"KEYS", 17,
+		`ID NUMBER(10), "Group" NUMBER(10), TXT CLOB, BIN BLOB, PRIMARY KEY ("Group", ID)`,
+		`id bigint, "group" bigint, txt text, bin bytea`,
+		`n, MOD(n,3), CASE WHEN MOD(n,2)=0 THEN TO_CLOB('测试-'||n) END, TO_BLOB(HEXTORAW('0001FF'))`, "TRUE"}
+	tables := []oracleScanTable{table}
+	_, owner := c.seed(t, tables)
+	_, r, _ := c.migrator(t, owner, "offset", tables)
 	name := c.prefix + "_" + table.kind
-	require.NoError(t, m.migrateTableData(t.Context(), name))
-	require.EqualValues(t, table.rows, m.oracleGaussCopies[name].committed)
-	c.verify(t, dst, table)
+	keys := []string{"Group", "ID"}
+	wantCols, wantTypes, wantRows, err := r.ReadPage(t.Context(), name, keys, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, wantRows, table.rows)
+	for offset := 0; offset < 20; offset += 4 {
+		cols, types, rows, err := r.ReadLOBPage(t.Context(), name, keys, int64(offset), 4)
+		require.NoError(t, err)
+		require.Equal(t, wantCols, cols)
+		require.Equal(t, wantTypes, types)
+		require.Equal(t, wantRows[offset:min(offset+4, table.rows)], rows)
+	}
 }

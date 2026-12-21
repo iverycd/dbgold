@@ -1,6 +1,6 @@
 import { migrationReportUtils } from './helpers/migration-report.mjs'
 import { partitionPreflightResponse } from './helpers/partition-preflight.mjs'
-import { connectionDatabaseUtils, connectionDatabaseEditors } from './helpers/connection-database.mjs'
+import { connectionDatabaseUtils, connectionDatabaseEditors, migrationOptionsUtils } from './helpers/connection-database.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -23,7 +23,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
-      canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -37,7 +37,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
         case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
       case '@/utils/migrationReport': return migrationReportUtils
-        case '@/utils/migrationOptions': return { applyTargetMigrationDefaults() {} }
+        case '@/utils/migrationOptions': return migrationOptionsUtils
         case '@/api/migration': return {
           startDataMigration: async request => { starts.push(request); return start ? start(request) : { data: { job_id: 'new-job' } } },
           startObjectMigration: async request => objectStart ? objectStart(request) : { data: { job_id: 'object-job' } },
@@ -186,8 +186,61 @@ test('MySQL single scan is opt-in for ordinary GaussDB data copies and submitted
   }
 })
 
+test('Oracle character scaling only applies when creating PG-family tables and accepts one decimal without rounding', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, starts, checks } = scope.run(() => page())
+    assert.equal(p.canScaleCharLength.value, false)
+    p.connections.value[0].db_type = 'oracle'
+    await Vue.nextTick()
+    const config = p.dataMigrate
+    for (const db of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']) {
+      p.connections.value[1].db_type = db
+      assert.equal(p.canScaleCharLength.value, true, db)
+      assert.equal(p.dataMigrationRequest().char_length_multiplier, 1)
+      assert.equal(p.dataMigrationRequest().scale_fixed_char, false)
+    }
+    for (const invalid of ['', '0', '0.9', '1.25', '10.1', '10.00', '1e1', 'abc']) {
+      config.charLengthMultiplier = invalid
+      assert.equal(p.canStartMigration.value, false, invalid)
+      p.requestDataMigration()
+      assert.equal(p.dataMigrationConfirmVisible.value, false)
+    }
+    config.charLengthMultiplier = '10.0'
+    assert.equal(p.dataMigrationRequest().char_length_multiplier, 10)
+    assert.equal(p.dataMigrationRequest().scale_fixed_char, false)
+    config.scaleFixedChar = true
+    for (const key of ['charInLength', 'useNvarchar2']) {
+      config[key] = true
+      assert.equal('char_length_multiplier' in p.dataMigrationRequest(), false)
+      assert.equal('scale_fixed_char' in p.dataMigrationRequest(), false)
+      config[key] = false
+    }
+    config.content = 'data_only'
+    assert.equal(p.canScaleCharLength.value, false)
+    assert.equal('char_length_multiplier' in p.dataMigrationRequest(), false)
+    config.content = 'both'
+    assert.equal(p.dataMigrationRequest().char_length_multiplier, 1)
+    assert.equal(p.dataMigrationRequest().scale_fixed_char, false)
+    p.connections.value[1].db_type = 'dameng'
+    assert.equal('char_length_multiplier' in p.dataMigrationRequest(), false)
+    p.connections.value[1].db_type = 'gaussdb'
+    Object.assign(config, { content: 'schema_only', charLengthMultiplier: '1.5', scaleFixedChar: true })
+    p.requestDataMigration()
+    assert.match((await renderConfirmation(p)).html, /VARCHAR 和 CHAR × 1.5/)
+    await p.confirmDataMigration()
+    assert.equal(checks.length, 0)
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].char_length_multiplier, 1.5)
+    assert.equal(starts[0].scale_fixed_char, true)
+  } finally { scope.stop() }
+})
+
 test('Oracle to GaussDB starts once with the selected read strategy and keeps the transaction size', async () => {
-  for (const [mode, content, strategy] of [['all', 'both', 'offset'], ['include', 'data_only', 'stream'], ['exclude', 'both', 'stream']]) {
+  for (const [mode, content, strategy] of [
+    ['all', 'both', 'offset'], ['all', 'both', 'stream'],
+    ['include', 'data_only', 'stream'], ['exclude', 'both', 'stream'],
+  ]) {
     const scope = Vue.effectScope()
     try {
       const { p, starts, checks } = scope.run(() => page())
@@ -203,7 +256,7 @@ test('Oracle to GaussDB starts once with the selected read strategy and keeps th
       p.requestDataMigration()
       const { html } = await renderConfirmation(p)
       assert.equal(html.includes('单次扫描（源库已停写）'), strategy === 'stream')
-      assert.equal(html.includes('保持 Oracle 源库停写'), strategy === 'stream')
+      assert.equal(html.includes('保持 Oracle 源库停写，直到迁移和校验结束'), strategy === 'stream')
       await p.confirmDataMigration()
       assert.equal(checks.length, 0)
       assert.equal(starts.length, 1)
@@ -311,7 +364,7 @@ test('task detail renders saved stream settings and legacy pagination', async ()
   const render = new Function('Vue', compile(params, { mode: 'function' }).code)(Vue)
   const job = { src_db_type: 'mysql', dst_db_type: 'gaussdb' }
   async function html(fields) {
-    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, pgFamilyJob: migrationReportUtils.isPGFamilyJob({ ...job, ...fields }), yesNo: () => '否' }, []) }))
+    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, pgFamilyJob: migrationReportUtils.isPGFamilyJob({ ...job, ...fields }), isOracleToPostgresFamily: connectionDatabaseUtils.isOracleToPostgresFamily, yesNo: value => value ? '是' : '否' }, []) }))
   }
   const pgDetails = await html({ src_db_type: 'kingbase', dst_db_type: 'highgo', migrate_objects: 'functions', routine_names: ['Calc(integer, text)', 'Calc(text)'] })
   assert.match(pgDetails, /Calc\(integer, text\)、Calc\(text\)/)
@@ -326,6 +379,13 @@ test('task detail renders saved stream settings and legacy pagination', async ()
   assert.match(legacy, /分页读取（OFFSET）/)
   assert.doesNotMatch(legacy, /覆盖同名表/)
   const oracle = await html({ src_db_type: 'oracle', oracle_read_strategy: 'stream' })
+  assert.match(oracle, /字段长度放大倍数<\/dt><dd>1 倍/)
+  const scaled = await html({ src_db_type: 'oracle', batch_id: 'batch', char_length_multiplier: 4, scale_fixed_char: true })
+  assert.match(scaled, /字段长度放大倍数<\/dt><dd>4 倍/)
+  assert.match(scaled, /同时放大定长 CHAR<\/dt><dd>是/)
+  for (const fields of [{ migrate_objects: 'indexes' }, { migrate_content: 'data_only' }, { dst_db_type: 'dameng' }]) {
+    assert.doesNotMatch(await html({ src_db_type: 'oracle', ...fields }), /字段长度放大/)
+  }
   assert.match(oracle, /Oracle 普通表读取方式[\s\S]*单次扫描（源库已停写）/)
   assert.match(oracle, /每次提交行数/)
   assert.match(oracle, /表内写入并发数/)

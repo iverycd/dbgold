@@ -17,6 +17,10 @@ type oracleRowStream interface {
 	StreamOracleRows(context.Context, string, []string, int, int, func([]string, []string, [][]any) error) error
 }
 
+type oracleLOBPager interface {
+	ReadLOBPage(context.Context, string, []string, int64, int64) ([]string, []string, [][]any, error)
+}
+
 type oraclePageWriter interface {
 	CopyOraclePage(context.Context, string, []string, []string, func() ([][]any, error)) (target.OracleCopyTiming, error)
 }
@@ -27,8 +31,11 @@ type oracleGaussCopy struct {
 	baseline                      int64
 	baselineErr                   error
 	countTime, readTime, waitTime time.Duration
+	lobPager                      oracleLOBPager
 	mu                            sync.Mutex
 	timing                        target.OracleCopyTiming
+	inputWait                     time.Duration
+	activeWrites, peakWrites      int
 	committed, bytes              int64
 	failedPage                    int
 }
@@ -74,9 +81,13 @@ func (m *Migrator) copyOracleGaussTable(ctx context.Context, table string) error
 	defer func() {
 		// Overlapping worker times are diagnostic, not elapsed time.
 		t := state.timing
-		m.log.Dataf("Oracle → GaussDB [%s] %s 已提交 %d 行，估算 %.2f MiB，总耗时 %s，累计耗时(ms) 计数=%d 读取=%d 等待写入=%d 准备=%d 转换=%d 发送=%d 同步=%d 提交=%d",
-			table, strategy, state.committed, float64(state.bytes)/(1<<20), time.Since(start).Round(time.Millisecond),
-			state.countTime.Milliseconds(), state.readTime.Milliseconds(), state.waitTime.Milliseconds(), t.Begin.Milliseconds(), t.Convert.Milliseconds(), t.Send.Milliseconds(), t.Sync.Milliseconds(), t.Commit.Milliseconds())
+		elapsed := max(time.Nanosecond, time.Since(start))
+		mib := float64(state.bytes) / (1 << 20)
+		m.log.Dataf("Oracle → GaussDB [%s] %s 已提交 %d 行，估算 %.2f MiB，总耗时 %s，复制速度 %.1f 行/s (%.2f MiB/s)，并发 COPY 峰值=%d，累计耗时(ms) 计数=%d 读取=%d 等待写入=%d 写端等待数据=%d 准备=%d 转换=%d 发送=%d 同步=%d 提交=%d",
+			table, strategy, state.committed, mib, elapsed.Round(time.Millisecond),
+			float64(state.committed)/elapsed.Seconds(), mib/elapsed.Seconds(), state.peakWrites,
+			state.countTime.Milliseconds(), state.readTime.Milliseconds(), state.waitTime.Milliseconds(), state.inputWait.Milliseconds(),
+			t.Begin.Milliseconds(), t.Convert.Milliseconds(), t.Send.Milliseconds(), t.Sync.Milliseconds(), t.Commit.Milliseconds())
 	}()
 	if m.cfg.Content == "data_only" {
 		if state.baselineErr != nil {
@@ -102,6 +113,17 @@ func (m *Migrator) copyOracleGaussTable(ctx context.Context, table string) error
 	}
 }
 
+func oraclePageHasLOB(types []string) bool {
+	for _, typ := range types {
+		// OracleReader uppercases go-ora's inline and locator type names.
+		switch typ {
+		case "LONGVARCHAR", "LONGRAW", "OCICLOBLOCATOR", "OCIBLOBLOCATOR", "CLOB", "NCLOB", "BLOB":
+			return true
+		}
+	}
+	return false
+}
+
 // Instrument the ordinary paged path without timing other database pairs.
 func (m *Migrator) readCopyPage(ctx context.Context, table string, keys []string, offset, size int64) ([]string, []string, [][]any, error) {
 	state := oracleCopyFromContext(ctx)
@@ -109,7 +131,11 @@ func (m *Migrator) readCopyPage(ctx context.Context, table string, keys []string
 		return m.reader.ReadPage(ctx, table, keys, offset, size)
 	}
 	start := time.Now()
-	cols, types, rows, err := m.reader.ReadPage(ctx, table, keys, offset, size)
+	read := m.reader.ReadPage
+	if offset > 0 && state.lobPager != nil {
+		read = state.lobPager.ReadLOBPage
+	}
+	cols, types, rows, err := read(ctx, table, keys, offset, size)
 	state.mu.Lock()
 	state.readTime += time.Since(start)
 	state.mu.Unlock()
@@ -125,7 +151,7 @@ func (m *Migrator) writeCopyPage(ctx context.Context, table string, cols, types 
 	var err error
 	if writer, ok := m.writer.(oraclePageWriter); ok {
 		pending := rows
-		timing, err = writer.CopyOraclePage(ctx, table, cols, types, func() ([][]any, error) {
+		timing, err = state.copyPage(ctx, writer, table, cols, types, func() ([][]any, error) {
 			chunk := pending
 			pending = nil
 			return chunk, nil
@@ -139,13 +165,36 @@ func (m *Migrator) writeCopyPage(ctx context.Context, table string, cols, types 
 			size += EstimateRowBytes(row)
 		}
 	}
-	state.record(ctx, len(rows), size, timing, err)
+	state.record(ctx, len(rows), size, timing, 0, err)
 	return err
 }
 
-func (s *oracleGaussCopy) record(ctx context.Context, rows int, size int64, t target.OracleCopyTiming, err error) {
+// Count from the first request for a batch (after COPY preparation) until
+// the writer returns. Workers waiting for a connection are not active copies.
+func (s *oracleGaussCopy) copyPage(ctx context.Context, writer oraclePageWriter, table string, cols, types []string, next func() ([][]any, error)) (target.OracleCopyTiming, error) {
+	started := false
+	timing, err := writer.CopyOraclePage(ctx, table, cols, types, func() ([][]any, error) {
+		if !started {
+			started = true
+			s.mu.Lock()
+			s.activeWrites++
+			s.peakWrites = max(s.peakWrites, s.activeWrites)
+			s.mu.Unlock()
+		}
+		return next()
+	})
+	if started {
+		s.mu.Lock()
+		s.activeWrites--
+		s.mu.Unlock()
+	}
+	return timing, err
+}
+
+func (s *oracleGaussCopy) record(ctx context.Context, rows int, size int64, t target.OracleCopyTiming, inputWait time.Duration, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.inputWait += inputWait
 	s.timing.Begin += t.Begin
 	s.timing.Convert += t.Convert
 	s.timing.Send += t.Send
@@ -200,11 +249,15 @@ func (m *Migrator) streamOracleGauss(parent context.Context, table string, state
 			defer func() { <-slots }()
 			var size int64
 			var rows int
+			var inputWait time.Duration
 			next := func() (chunk, error) {
+				start := time.Now()
 				select {
 				case <-ctx.Done():
+					inputWait += time.Since(start)
 					return nil, context.Cause(ctx)
 				case part, ok := <-parts:
+					inputWait += time.Since(start)
 					if ctx.Err() != nil {
 						return nil, context.Cause(ctx)
 					}
@@ -218,14 +271,14 @@ func (m *Migrator) streamOracleGauss(parent context.Context, table string, state
 					return part, nil
 				}
 			}
-			timing, err := writer.CopyOraclePage(ctx, dst, columns, types, next)
+			timing, err := state.copyPage(ctx, writer, dst, columns, types, next)
 			if err != nil {
 				message := fmt.Sprintf("表 %s 第 %d 页写入失败: %s", table, num, formatDataWriteError(err))
 				fail(num, dataDiagnosticError{message: message, cause: err})
 			} else {
 				m.log.Dataf("迁移 %s: 第 %d 页 (%d 行) ... OK", table, num, rows)
 			}
-			state.record(ctx, rows, size, timing, err)
+			state.record(ctx, rows, size, timing, inputWait, err)
 		})
 	}
 	consume := func(cols, types []string, rows chunk) error {

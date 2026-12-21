@@ -2,6 +2,7 @@ package dialect
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -49,8 +50,37 @@ func (d *PostgresDialect) QualifyTable(schema, table string) string {
 	return d.QuoteIdent(schema) + "." + d.QuoteIdent(table)
 }
 
+// ShouldScaleOracleChar 只选择普通 varchar 和显式启用的 char，手工类型优先。
+func ShouldScaleOracleChar(col source.ColumnInfo, opt TypeOpt) bool {
+	if opt.CharLengthMultiplier <= 1 || opt.CharInLength || opt.UseNvarchar2 ||
+		opt.TargetColumnTypes[col.Name] != "" || col.RepairTargetType != "" {
+		return false
+	}
+	base := typemap.OraclePGBaseType(col.DataType)
+	return base == "VARCHAR" || base == "CHAR" && opt.ScaleFixedChar
+}
+
+// ScaledOracleCharLength 返回 Oracle → PG 的目标长度及是否放大。
+func ScaledOracleCharLength(col source.ColumnInfo, opt TypeOpt) (int64, bool) {
+	if col.Length <= 0 || !ShouldScaleOracleChar(col, opt) {
+		return col.Length, false
+	}
+	// 倍数最多一位小数。用整数向上取整，避免 100 × 1.1 误算成 111。
+	tenths := int64(math.Round(opt.CharLengthMultiplier * 10))
+	return (col.Length*tenths + 9) / 10, true
+}
+
 func (d *PostgresDialect) MapType(col source.ColumnInfo, srcType string, opt TypeOpt) string {
 	if m, ok := typemap.Get(srcType, d.name); ok {
+		if srcType == "oracle" && source.IsPGFamily(d.name) {
+			if typ := opt.TargetColumnTypes[col.Name]; typ != "" {
+				return typ
+			}
+			if col.RepairTargetType != "" {
+				return col.RepairTargetType
+			}
+			col.Length, _ = ScaledOracleCharLength(col, opt)
+		}
 		mapped := m(col, opt.CharInLength, opt.UseNvarchar2)
 		if _, spatial := source.MySQLSpatialSubtype(col.DataType); srcType == "mysql" && spatial && opt.SpatialSchema != "" {
 			return d.QuoteIdent(opt.SpatialSchema) + "." + d.QuoteIdent("geometry") + strings.TrimPrefix(mapped, "geometry")

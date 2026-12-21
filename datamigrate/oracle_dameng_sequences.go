@@ -44,6 +44,14 @@ func (m *Migrator) sequenceFailure(original, adapted source.SequenceInfo, ddl st
 		result.Table, result.TargetTable = original.TableName, adapted.TableName
 		result.TargetName, result.TargetSchema = name, m.cfg.TargetSchema
 	}
+	if adapted.OracleGauss != nil {
+		result.Table, result.TargetTable = original.TableName, adapted.TableName
+		result.SourceName, result.TargetName, result.TargetSchema = adapted.OracleGauss.Name, name, m.cfg.TargetSchema
+		if adapted.Unsupported == "" {
+			result.Stage = "execute"
+		}
+		return result
+	}
 	if adapted.OracleMySQL != nil {
 		result.Table, result.TargetTable, result.TargetName, result.TargetSchema = original.TableName, adapted.TableName, name, m.cfg.TargetSchema
 		result.Stage = "execute"

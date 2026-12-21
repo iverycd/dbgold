@@ -253,6 +253,16 @@ func ExecuteRepair(ctx context.Context, w Writer, obj repair.Object, units []rep
 	if expectedSchema == "" || expectedSchema != schema {
 		return out, fmt.Errorf("目标 schema 与原修复对象不一致")
 	}
+	if obj.Sequence != nil && obj.Sequence.OracleGauss != nil {
+		if err := ValidateOracleGaussSequenceRepair(obj, out, w.DBType()); err != nil {
+			return out, err
+		}
+		gauss, ok := w.(*GaussDBWriter)
+		if !ok {
+			return out, fmt.Errorf("自增序列修复需要原 GaussDB 目标")
+		}
+		return gauss.executeOracleGaussSequenceRepair(ctx, obj, out, onStep)
+	}
 	if dm, ok := w.(*DaMengWriter); ok && dm.srcType == "oscar" && !repairDefinitionEdited(obj) {
 		if obj.ForeignKey != nil {
 			if err := dialect.ValidateOscarDamengForeignKey(*obj.ForeignKey); err != nil {

@@ -569,6 +569,7 @@ func ExecuteMigrationRecovery(c *gin.Context) {
 					}
 				}
 				item.Units = units
+				refreshOracleGaussRepairDDL(&item)
 				executedUnits = append(executedUnits, units...)
 				if executeErr != nil {
 					recordAttemptDriverError(a, failure.DriverDiagnostic(executeErr))

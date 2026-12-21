@@ -6,6 +6,10 @@ export function isPostgresDatabase(dbType: string): boolean {
   return POSTGRES_DATABASE_TYPES.has(dbType)
 }
 
+export function isOracleToPostgresFamily(source?: string, target?: string): boolean {
+  return source === 'oracle' && isPostgresDatabase(target ?? '')
+}
+
 export function supportsDatabaseEditing(dbType: string): boolean {
   return dbType === 'mysql' || dbType === 'sqlserver' || dbType === 'oscar' || dbType === 'mongodb' || isPostgresDatabase(dbType)
 }

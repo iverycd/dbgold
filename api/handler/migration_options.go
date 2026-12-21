@@ -5,8 +5,35 @@ import (
 	"slices"
 	"strings"
 
+	"dbgold/datamigrate"
 	"dbgold/datamigrate/source"
 )
+
+// Missing inputs, including old assessments, retain the original column size.
+// A caller-supplied zero must reach validation instead of becoming the default.
+func effectiveCharLengthMultiplier(value *float64) float64 {
+	if value == nil {
+		return 1
+	}
+	return *value
+}
+
+func supportsCharLengthScaling(src, dst, content string) bool {
+	return src == "oracle" && source.IsPGFamily(dst) &&
+		(content == "" || content == "both" || content == "schema_only")
+}
+
+func (req *startDataMigrationRequest) validateCharLengthOptions(src, dst string) error {
+	factor := effectiveCharLengthMultiplier(req.CharLengthMultiplier)
+	if factor == 1 && !req.ScaleFixedChar {
+		return nil
+	}
+	if !supportsCharLengthScaling(src, dst, req.MigrateContent) ||
+		len(req.MigrateObjects)+len(req.ViewNames)+len(req.TableNames)+len(req.RoutineNames) > 0 {
+		return fmt.Errorf("字符长度放大仅适用于 Oracle → PG 系目标的建表任务")
+	}
+	return datamigrate.ValidateCharLengthOptions(factor, req.ScaleFixedChar, req.CharInLength, req.UseNvarchar2)
+}
 
 func validateObjectMigrationOptions(src, dst string, objects []string) error {
 	if dst == "mongodb" {

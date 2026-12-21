@@ -167,6 +167,8 @@ func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Conne
 		LowerCaseNames:          req.LowerCaseNames,
 		CharInLength:            req.CharInLength,
 		UseNvarchar2:            req.UseNvarchar2,
+		CharLengthMultiplier:    effectiveCharLengthMultiplier(req.CharLengthMultiplier),
+		ScaleFixedChar:          req.ScaleFixedChar,
 		ChangeOwner:             migrationChangeOwner(src.DBType, dst.DBType, req.ChangeOwner),
 		Distributed:             req.Distributed,
 		PageSize:                req.PageSize,

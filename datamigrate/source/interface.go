@@ -84,6 +84,7 @@ type TableDDLInfo struct {
 type SequenceInfo struct {
 	SQLServerCalibrationOnly bool                      `json:",omitempty"`
 	OracleMySQL              *OracleMySQLAutoIncrement `json:",omitempty"`
+	OracleGauss              *OracleGaussSequence      `json:",omitempty"`
 	Native                   *NativeSequenceInfo       `json:"Native,omitempty"`
 	Unsupported              string                    // Metadata that cannot be represented by the selected target.
 	FailureStage             string                    `json:"FailureStage,omitempty"` // Optional provenance for object-level failures.
@@ -94,6 +95,15 @@ type SequenceInfo struct {
 	// StartValueText preserves MySQL unsigned AUTO_INCREMENT values beyond int64.
 	// Existing targets continue using StartValue; Oracle uses the exact text.
 	StartValueText string
+}
+
+// OracleGaussSequence distinguishes a missing Oracle sequence position from
+// a real LAST_NUMBER of 1. Distributed describes the target deployment.
+type OracleGaussSequence struct {
+	Name        string
+	ReadError   string `json:",omitempty"`
+	Distributed bool   `json:",omitempty"`
+	ChangeOwner bool   `json:",omitempty"`
 }
 
 // NativeSequenceInfo retains a named Oracle sequence and its table-scoped uses.

@@ -421,6 +421,18 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		repairError(c, e)
 		return
 	}
+	if cfg := req.Config; cfg != nil {
+		// Filling in a legacy binding cannot introduce a new length policy.
+		if (cfg.CharLengthMultiplier != 0 && cfg.CharLengthMultiplier != j.CharLengthMultiplier) || (cfg.ScaleFixedChar && !j.ScaleFixedChar) {
+			repairError(c, fmt.Errorf("不能变更原任务的字符长度放大设置"))
+			return
+		}
+		cfg.CharLengthMultiplier, cfg.ScaleFixedChar = j.CharLengthMultiplier, j.ScaleFixedChar
+		if err := datamigrate.ValidateCharLengthOptions(cfg.CharLengthMultiplier, cfg.ScaleFixedChar, cfg.CharInLength, cfg.UseNvarchar2); err != nil {
+			repairError(c, err)
+			return
+		}
+	}
 	fillRepairSourceSchema(j, b)
 	dst, e := store.GetConnectionOwned(req.DstConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if e != nil {
@@ -690,6 +702,14 @@ func validateRepairUnitSelection(units []repair.Unit) error {
 }
 
 func validateRepairObjectUnits(o repair.Object, dbType string) error {
+	if dbType == "gaussdb" && o.Sequence != nil && o.Sequence.OracleGauss != nil && !o.ManualSQL {
+		// Only the object-specific validator may authorize a generated setval.
+		// The writer recomputes its argument before executing the repair.
+		if err := validateRepairUnitSelection(o.Units); err != nil {
+			return err
+		}
+		return target.ValidateOracleGaussSequenceRepair(o, o.Units, dbType)
+	}
 	if isDamengCommentRepair(o, dbType) {
 		// Its complete statement is parsed by the DM grammar in the scope check.
 		return validateRepairUnitSelection(o.Units)
@@ -974,7 +994,7 @@ func SaveMigrationRepairDraft(c *gin.Context) {
 			return
 		}
 	}
-	if !manual && o.Index != nil && o.Index.PGUniqueConstraint {
+	if !manual && (o.Index != nil && o.Index.PGUniqueConstraint || o.Sequence != nil && o.Sequence.OracleGauss != nil) {
 		if err := validateRepairObjectScope(o, out, j.DstDBType); err != nil {
 			repairError(c, err)
 			return
@@ -1165,6 +1185,23 @@ func startRepairWorker(a *store.MigrationRepairAttempt, fn func(context.Context)
 		fn(ctx)
 	}()
 }
+
+// A sequence retry may switch from CREATE to advancing an existing sequence.
+// Keep the displayed SQL in sync with the durable steps of this attempt.
+func refreshOracleGaussRepairDDL(o *repair.Object) {
+	if o.ManualSQL || o.Sequence == nil || o.Sequence.OracleGauss == nil {
+		return
+	}
+	sql := make([]string, 0, len(o.Units))
+	for _, unit := range o.Units {
+		if unit.SQL != target.OracleGaussSequenceRetrySQL {
+			sql = append(sql, unit.SQL)
+		}
+	}
+	o.DDL = strings.Join(sql, ";\n")
+	o.Error = ""
+}
+
 func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 	if err != nil {
 		a.Error = err.Error()
@@ -1195,6 +1232,10 @@ func finishRepair(a *store.MigrationRepairAttempt, o repair.Object, err error) {
 		a.VerificationJSON = ""
 		o.Units = nil
 		_ = json.Unmarshal([]byte(a.UnitsJSON), &o.Units)
+		if !o.ManualSQL && o.Sequence != nil && o.Sequence.OracleGauss != nil {
+			refreshOracleGaussRepairDDL(&o)
+			o.Error = a.Error
+		}
 	}
 	if a.Kind == repair.TableAlterAttemptKind && o.TableAlterPlan != nil {
 		plan := o.TableAlterPlan
@@ -1548,6 +1589,7 @@ func persistRepairProgress(a *store.MigrationRepairAttempt, obj repair.Object, u
 	} else {
 		obj.Units = units
 		obj.Status = "running"
+		refreshOracleGaussRepairDDL(&obj)
 	}
 	a.UnitsJSON = repairJSON(append(append([]repair.Unit{}, previous...), units...))
 	return store.DB.Transaction(func(tx *gorm.DB) error {

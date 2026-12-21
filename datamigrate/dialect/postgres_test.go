@@ -5,12 +5,71 @@ import (
 	"testing"
 
 	"dbgold/datamigrate/source"
+	"github.com/stretchr/testify/require"
 )
 
 // identity 模拟 migrator.objName 在 LowerCaseNames=false 时的行为(原样返回)。
 func identity(s string) string { return s }
 
 func strptr(s string) *string { return &s }
+
+func TestOraclePGCharLengthMultiplier(t *testing.T) {
+	scale := TypeOpt{CharLengthMultiplier: 1.5}
+	both := TypeOpt{CharLengthMultiplier: 1.5, ScaleFixedChar: true}
+	for _, tc := range []struct {
+		typ    string
+		length int64
+		opt    TypeOpt
+		want   string
+		scaled int64
+	}{
+		{"VARCHAR2", 5, scale, "varchar(8)", 8},
+		{" nvarchar2 (5) ", 5, scale, "varchar(8)", 8},
+		{"VARCHAR", 100, TypeOpt{CharLengthMultiplier: 1.1}, "varchar(110)", 110},
+		{"VARCHAR2(32767 BYTE)", 32767, TypeOpt{CharLengthMultiplier: 10}, "varchar(327670)", 327670},
+		{"CHAR", 5, scale, "char(5)", 0},
+		{"NCHAR", 5, both, "char(8)", 8},
+		{"CHARACTER", 4, both, "char(6)", 6},
+		{"char(5)", 5, both, "char(8)", 8},
+		{"VARCHAR2", 5, TypeOpt{}, "varchar(5)", 0},
+		{"CHAR", 5, TypeOpt{CharLengthMultiplier: 1, ScaleFixedChar: true}, "char(5)", 0},
+		{"VARCHAR2", 5, TypeOpt{CharLengthMultiplier: 1.5, CharInLength: true}, "varchar(5 char)", 0},
+		{"CHAR", 5, TypeOpt{CharLengthMultiplier: 1.5, ScaleFixedChar: true, CharInLength: true, UseNvarchar2: true}, "nvarchar2(5)", 0},
+		{"VARCHAR2", 5, TypeOpt{CharLengthMultiplier: 1.5, UseNvarchar2: true}, "nvarchar2(5)", 0},
+		{"CLOB", 5, both, "text", 0},
+		{"RAW", 5, both, "bytea", 0},
+		{"NUMBER", 5, both, "decimal", 0},
+		{"MY_VARCHAR2(5)", 5, both, "my_varchar2(5)", 0},
+	} {
+		col := source.ColumnInfo{Name: "C", DataType: tc.typ, Length: tc.length, DataLength: tc.length * 2}
+		length, scaled := ScaledOracleCharLength(col, tc.opt)
+		require.Equal(t, tc.scaled > 0, scaled, tc.typ)
+		require.Equal(t, max(tc.length, tc.scaled), length, tc.typ)
+		for _, target := range source.PGFamilyProducts() {
+			require.Equal(t, tc.want, NewPostgres(target).MapType(col, "oracle", tc.opt), "%s -> %s", tc.typ, target)
+		}
+	}
+}
+
+func TestOraclePGCharLengthManualTypesAndScope(t *testing.T) {
+	d := NewPostgres("gaussdb")
+	col := source.ColumnInfo{Name: "C", DataType: "VARCHAR2", Length: 5}
+	opt := TypeOpt{CharLengthMultiplier: 2, ScaleFixedChar: true}
+	require.Equal(t, NewMySQL().MapType(col, "oracle", TypeOpt{}), NewMySQL().MapType(col, "oracle", opt))
+	for _, src := range []string{"mysql", "dameng", "sqlserver"} {
+		other := source.ColumnInfo{Name: "C", DataType: "varchar", Length: 5}
+		require.Equal(t, d.MapType(other, src, TypeOpt{}), d.MapType(other, src, opt), src)
+	}
+	col.RepairTargetType = "VARCHAR(9)"
+	_, scaled := ScaledOracleCharLength(col, opt)
+	require.False(t, scaled)
+	require.Equal(t, "VARCHAR(9)", d.MapType(col, "oracle", opt))
+	col.RepairTargetType = ""
+	opt.TargetColumnTypes = map[string]string{"C": "VARCHAR(7)"}
+	_, scaled = ScaledOracleCharLength(col, opt)
+	require.False(t, scaled)
+	require.Equal(t, "VARCHAR(7)", d.MapType(col, "oracle", opt))
+}
 
 // TestPostgresCreateTable_Golden 锁定 PostgresDialect 建表 DDL 的逐字符输出,
 // 与重构前 migrator.buildCreateTableDDL 的 PG 行为对齐。

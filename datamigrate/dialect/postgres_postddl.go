@@ -20,11 +20,16 @@ func (d *PostgresDialect) qualified(schema, table string) string {
 func (d *PostgresDialect) SequenceStatements(schema string, seq source.SequenceInfo, owner string) []Statement {
 	seqBase := fmt.Sprintf("seq_%s_%s", seq.TableName, seq.ColumnName)
 	quotedSeq := d.qualified(schema, seqBase)
+	quotedCol, sequenceLiteral := `"`+seq.ColumnName+`"`, quotedSeq
+	if seq.OracleGauss != nil {
+		quotedCol = d.QuoteIdent(seq.ColumnName)
+		sequenceLiteral = strings.ReplaceAll(quotedSeq, "'", "''")
+	}
 	createSQL := fmt.Sprintf("CREATE SEQUENCE %s INCREMENT BY 1 START %d", quotedSeq, seq.StartValue)
-	alterSQL := fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN "%s" SET DEFAULT nextval('%s')`,
-		d.qualified(schema, seq.TableName), seq.ColumnName, quotedSeq)
-	ownedBySQL := fmt.Sprintf(`ALTER SEQUENCE %s OWNED BY %s."%s"`,
-		quotedSeq, d.qualified(schema, seq.TableName), seq.ColumnName)
+	alterSQL := fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN %s SET DEFAULT nextval('%s')`,
+		d.qualified(schema, seq.TableName), quotedCol, sequenceLiteral)
+	ownedBySQL := fmt.Sprintf(`ALTER SEQUENCE %s OWNED BY %s.%s`,
+		quotedSeq, d.qualified(schema, seq.TableName), quotedCol)
 	stmts := []Statement{{SQL: createSQL}, {SQL: alterSQL}}
 	if owner != "" {
 		stmts = append(stmts, Statement{SQL: fmt.Sprintf("ALTER SEQUENCE %s OWNER TO %s", quotedSeq, d.QuoteIdent(owner))})

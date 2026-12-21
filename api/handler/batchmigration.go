@@ -287,6 +287,9 @@ func ValidateBatch(c *gin.Context) {
 // batchOptions 是整批共用的迁移选项，对齐单任务前端默认值（MigrationView.vue）。
 // 这些选项应用到批次内所有迁移对。
 type batchOptions struct {
+	CharLengthMultiplier *float64
+	ScaleFixedChar       bool
+	charLengthErr        error
 	MySQLReadStrategy    string
 	MySQLNativeOverwrite bool
 	MySQLNativeLowerCase bool
@@ -360,7 +363,27 @@ func parseBatchOptions(c *gin.Context) batchOptions {
 	if pgLowerCase == nil {
 		pgLowerCase = optionalBool("lower_case_names")
 	}
+	// Defer form errors to forPair so only an eligible, included row can
+	// reject these settings in a mixed workbook.
+	var multiplier *float64
+	var fixed bool
+	var charLengthErr error
+	if raw, present := c.GetPostForm("char_length_multiplier"); present {
+		multiplier = new(float64)
+		if err := json.Unmarshal([]byte(raw), multiplier); err != nil {
+			charLengthErr = fmt.Errorf("字符长度放大倍数必须为数字")
+		}
+	}
+	if raw, present := c.GetPostForm("scale_fixed_char"); present {
+		var err error
+		if fixed, err = strconv.ParseBool(raw); err != nil {
+			charLengthErr = fmt.Errorf("scale_fixed_char 必须为布尔值")
+		}
+	}
 	return batchOptions{
+		CharLengthMultiplier: multiplier,
+		ScaleFixedChar:       fixed,
+		charLengthErr:        charLengthErr,
 		MySQLReadStrategy:    c.PostForm("mysql_read_strategy"),
 		MySQLNativeOverwrite: boolOr("mysql_native_overwrite_existing", false),
 		MySQLNativeLowerCase: boolOr("mysql_native_lower_case_names", false),
@@ -421,6 +444,13 @@ func (o batchOptions) forPGFamily(src, dst string) (batchOptions, error) {
 // The shared overwrite switch belongs to native DM jobs. In a mixed upload
 // neither that switch nor the generic lower-case default may affect MySQL.
 func (o batchOptions) forPair(src, dst string) (batchOptions, error) {
+	if !supportsCharLengthScaling(src, dst, o.MigrateContent) {
+		o.CharLengthMultiplier, o.ScaleFixedChar, o.charLengthErr = nil, false, nil
+	} else if o.charLengthErr != nil {
+		return o, o.charLengthErr
+	} else if err := datamigrate.ValidateCharLengthOptions(effectiveCharLengthMultiplier(o.CharLengthMultiplier), o.ScaleFixedChar, o.CharInLength, o.UseNvarchar2); err != nil {
+		return o, err
+	}
 	if !isMySQLNativePair(src, dst) {
 		o.MySQLReadStrategy = ""
 		return o.forPGFamily(src, dst)
@@ -586,9 +616,11 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 		migrateRoutines := resolveRoutineMigration(r.SrcDBType, r.DstDBType, rowOpts.MigrateContent, rowOpts.MigrateRoutines)
 		changeOwner, distributed := resolveOwnerAndDistribution(r.SrcDBType, r.DstDBType, rowOpts.changeOwnerFor(r.DstDBType), rowOpts.Distributed)
 		dbJob := &store.DataMigrationJob{
-			MySQLNative:         isMySQLNativePair(r.SrcDBType, r.DstDBType),
-			MySQLReadStrategy:   rowOpts.MySQLReadStrategy,
-			DamengWriteStrategy: rowOpts.DamengWriteStrategy,
+			CharLengthMultiplier: effectiveCharLengthMultiplier(rowOpts.CharLengthMultiplier),
+			ScaleFixedChar:       rowOpts.ScaleFixedChar,
+			MySQLNative:          isMySQLNativePair(r.SrcDBType, r.DstDBType),
+			MySQLReadStrategy:    rowOpts.MySQLReadStrategy,
+			DamengWriteStrategy:  rowOpts.DamengWriteStrategy,
 
 			ValidateData:       rowOpts.ValidateData,
 			MigrateTriggers:    migrateTriggers,
@@ -636,8 +668,10 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			sourceSchema = r.SrcSchema
 		}
 		p := migrationParams{
-			MySQLReadStrategy:   rowOpts.MySQLReadStrategy,
-			DamengWriteStrategy: rowOpts.DamengWriteStrategy,
+			CharLengthMultiplier: dbJob.CharLengthMultiplier,
+			ScaleFixedChar:       dbJob.ScaleFixedChar,
+			MySQLReadStrategy:    rowOpts.MySQLReadStrategy,
+			DamengWriteStrategy:  rowOpts.DamengWriteStrategy,
 
 			OverwriteExisting:  rowOpts.OverwriteExisting,
 			ValidateData:       rowOpts.ValidateData,

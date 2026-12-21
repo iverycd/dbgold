@@ -186,6 +186,22 @@ func InspectRepair(ctx context.Context, w Writer, obj repair.Object) (repair.Ver
 		return verification("succeeded", "PG 序列对象身份及冻结定义一致；未消耗 NEXTVAL")
 	}
 	kind := repairKind(obj.Kind)
+	if gauss, ok := w.(*GaussDBWriter); ok && kind == "sequence" && obj.Sequence != nil && obj.Sequence.OracleGauss != nil {
+		if obj.ManualSQL || repairDefinitionEdited(obj) {
+			return verification("unknown", "序列 SQL 已编辑，无法按自动校准方案核验")
+		}
+		if err := validateOracleGaussRepairScope(obj); err != nil {
+			return verification("failed", err.Error())
+		}
+		bound, advance, err := gauss.oracleGaussBoundAdvance(ctx, *obj.Sequence)
+		if err != nil {
+			return repair.Verification{Status: "failed", Message: err.Error()}, err
+		}
+		if !bound || len(advance) > 0 {
+			return verification("failed", "目标自增序列尚未完整绑定或仍需向前校准")
+		}
+		return verification("succeeded", "目标自增列绑定正确，序列下一值已覆盖目标数据和可用的源序列进度")
+	}
 	if mysql, ok := w.(*MySQLWriter); ok && kind == "sequence" && obj.Sequence != nil && (obj.Sequence.OracleMySQL != nil || mysql.srcType == "sqlserver") {
 		if repairDefinitionEdited(obj) {
 			return verification("unknown", "自增校准 SQL 已编辑，需恢复自动校准方案")

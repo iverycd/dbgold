@@ -2,6 +2,7 @@ package datamigrate
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"dbgold/datamigrate/dialect"
@@ -35,6 +36,58 @@ func (r *tableTypeRepairPGReader) GetPrimaryKey(context.Context, string) ([]stri
 type tableTypeRepairMySQLWriter struct{ pgPlanWriter }
 
 func (w *tableTypeRepairMySQLWriter) Dialect() dialect.Dialect { return dialect.NewMySQL() }
+
+func TestRepairOraclePGCharLengthAppliedOnce(t *testing.T) {
+	info := &source.TableDDLInfo{TableName: "T", Columns: []source.ColumnInfo{
+		{Name: "NAME", DataType: "VARCHAR2", Length: 5},
+		{Name: "CODE", DataType: "NCHAR", Length: 3},
+		{Name: "NOTE", DataType: "NVARCHAR2", Length: 8},
+	}}
+	r := &damengNamedReader{kind: "oracle", mockReader: &mockReader{
+		tables: []string{"T"}, ddl: map[string]*source.TableDDLInfo{"T": info},
+	}}
+	w := &metadataGaussWriter{}
+	m, _ := newTestMigrator(r, w)
+	m.cfg.TargetSchema, m.cfg.TargetDBType, m.cfg.Content = "dst", "gaussdb", "schema_only"
+	m.cfg.LowerCaseNames, m.cfg.CaptureRepair = true, true
+	m.cfg.CharLengthMultiplier, m.cfg.ScaleFixedChar = 1.5, true
+	m.beginRepair(t.Context())
+	require.NoError(t, m.repairs.sinkErr)
+	saved, err := json.Marshal(m.manifestLocked())
+	require.NoError(t, err)
+	var manifest RepairManifest
+	require.NoError(t, json.Unmarshal(saved, &manifest))
+	require.Len(t, manifest.Objects, 1)
+	obj := manifest.Objects[0]
+	require.Equal(t, info.Columns, obj.SourceColumns)
+	require.Equal(t, int64(5), obj.SourceColumns[0].Length)
+	require.Equal(t, int64(8), obj.Columns[0].Length)
+	require.Equal(t, "varchar(8)", obj.Columns[0].DataType)
+	require.Equal(t, "char(5)", obj.Columns[1].DataType)
+	require.Contains(t, obj.DDL, `"name" varchar(8)`)
+	require.Contains(t, obj.DDL, `"code" char(5)`)
+	require.Contains(t, obj.DDL, `"note" varchar(12)`)
+	require.False(t, obj.Units[0].Selected)
+
+	// 手动修改一列，其他列仍须从原始源定义计算目标长度。
+	plan, cols, err := PreviewRepairTableTypes(t.Context(), r, w, manifest.Config, obj,
+		map[string]string{"NOTE": "remark"}, map[string]string{"NOTE": "varchar(17)"})
+	require.NoError(t, err)
+	require.Equal(t, "varchar(8)", cols[0].TargetType)
+	require.Equal(t, "char(5)", cols[1].TargetType)
+	require.Equal(t, "VARCHAR(17)", cols[2].TargetType)
+	require.Len(t, plan.Units, 1)
+	require.Contains(t, plan.Units[0].SQL, `"name" varchar(8)`)
+	require.Contains(t, plan.Units[0].SQL, `"code" char(5)`)
+	require.Contains(t, plan.Units[0].SQL, `"remark" VARCHAR(17)`)
+	require.NotContains(t, plan.Units[0].SQL, "DROP")
+
+	retry, _, err := PreviewRepairTableTypes(t.Context(), r, w, manifest.Config, plan, plan.ColumnMapping, plan.TableTypePlan.ColumnTypes)
+	require.NoError(t, err)
+	require.Equal(t, plan.Units, retry.Units)
+	require.Equal(t, info.Columns, retry.SourceColumns)
+	require.Empty(t, w.created)
+}
 
 func TestRepairTableTypesPGNumericAndFingerprint(t *testing.T) {
 	object := repair.Object{Kind: "table", Schema: "target", SourceTable: "mixed", TargetName: "mixed", OriginalError: "原始报错"}

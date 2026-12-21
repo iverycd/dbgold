@@ -40,6 +40,10 @@ func nativeRecoveryPhaseUnits(object repair.Object, phase string) []repair.Unit 
 
 func nativeRecoveryMergeSelections(original repair.Object, units []repair.Unit) []repair.Unit {
 	merged := slices.Clone(units)
+	if !original.ManualSQL && original.Sequence != nil && original.Sequence.OracleGauss != nil {
+		// The recalculated plan can have different steps and positions.
+		return merged
+	}
 	for i := range merged {
 		if merged[i].Status == "succeeded" {
 			merged[i].Selected = false

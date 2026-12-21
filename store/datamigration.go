@@ -80,6 +80,8 @@ type DataMigrationJob struct {
 	LowerCaseNames           bool       `json:"lower_case_names"`
 	CharInLength             bool       `json:"char_in_length"`
 	UseNvarchar2             bool       `json:"use_nvarchar2"`
+	CharLengthMultiplier     float64    `gorm:"not null;default:1" json:"char_length_multiplier"`
+	ScaleFixedChar           bool       `gorm:"not null;default:false" json:"scale_fixed_char"`
 	ChangeOwner              bool       `json:"change_owner"`
 	DstSchema                string     `json:"dst_schema"` // 目标 schema，为空时使用连接默认 search_path
 	// 连接快照（迁移启动时写入，不随连接修改而变化）

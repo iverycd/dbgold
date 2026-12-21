@@ -15,6 +15,7 @@ docs
 !/docs/mysql-scan-benchmark.md
 !/docs/oracle-gaussdb-copy-benchmark.md
 !/docs/oracle-gaussdb-copy-results.csv
+!/docs/oracle-gaussdb-write-results.csv
 !/docs/mysql-full-load.md
 !/docs/mysql-dameng-cdc.md
 !/docs/mysql-pg-spatial.md

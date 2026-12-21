@@ -51,6 +51,13 @@ func assessmentExcel(job *store.AnalysisJob) (*excelize.File, error) {
 	if cfg.UseNvarchar2 {
 		options = append(options, "NVARCHAR")
 	}
+	if factor := effectiveCharLengthMultiplier(cfg.CharLengthMultiplier); factor > 1 {
+		types := "VARCHAR"
+		if cfg.ScaleFixedChar {
+			types += " 和 CHAR"
+		}
+		options = append(options, fmt.Sprintf("%s 长度放大至 %g 倍", types, factor))
+	}
 	if cfg.ChangeOwner != nil && *cfg.ChangeOwner {
 		options = append(options, "移交所有权")
 	}

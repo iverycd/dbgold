@@ -14,6 +14,9 @@ func isMySQLNativePair(src, dst string) bool { return src == "mysql" && dst == "
 // Preview accepts object and view selections. Starting an ordinary task with
 // either would otherwise silently broaden a narrow request to the whole DB.
 func (req *startDataMigrationRequest) resolveMigrationOptions(src, dst string, preview bool) error {
+	if err := req.validateCharLengthOptions(src, dst); err != nil {
+		return err
+	}
 	if !isMySQLNativePair(src, dst) {
 		return req.resolvePGFamilyOptions(src, dst, preview)
 	}

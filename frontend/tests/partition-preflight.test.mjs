@@ -1,4 +1,4 @@
-import { connectionDatabaseUtils, connectionDatabaseEditors } from './helpers/connection-database.mjs'
+import { connectionDatabaseUtils, connectionDatabaseEditors, migrationOptionsUtils, dbTypeUtils } from './helpers/connection-database.mjs'
 import { migrationReportUtils } from './helpers/migration-report.mjs'
 import { partitionPreflightResponse } from './helpers/partition-preflight.mjs'
 import assert from 'node:assert/strict'
@@ -28,7 +28,14 @@ const batchNodes = descendants(baseParse(batchDescriptor.template.content))
 const resultsNode = pageNodes.find(node => node.tag === 'section' && node.props.some(prop => prop.name === 'ref' && prop.value?.content === 'dataResultsSection'))
 const actionNode = pageNodes.find(node => node.tag === 'MigrationActionBar')
 const renderResults = new Function('Vue', compile(resultsNode.loc.source + actionNode.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
-const partitionPanel = load(compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content, id => id === 'vue' ? Vue : id === '@/utils/connectionDatabase' ? connectionDatabaseUtils : {}).default
+function panelImport(id) {
+  if (id === 'vue') return Vue
+  if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
+  if (id === '@/utils/dbType') return dbTypeUtils
+  if (id === '@/utils/partitionReport') return load(readFileSync(new URL('../src/utils/partitionReport.ts', import.meta.url), 'utf8'))
+  throw new Error(`Unexpected partition panel import ${id}`)
+}
+const partitionPanel = load(compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content, panelImport).default
 
 function registerShells(app, controls = {}) {
   for (const name of ['a-space', 'a-alert', 'a-tag', 'a-tabs', 'a-tab-pane', 'a-empty', 'icon-arrow-right', 'MigrationReportPanel']) {
@@ -93,14 +100,14 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canScaleCharLength, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
       case '@arco-design/web-vue': return { Message: { error: assert.fail }, Modal: {} }
       case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
-      case '@/utils/migrationOptions': return { applyTargetMigrationDefaults() {} }
+      case '@/utils/migrationOptions': return migrationOptionsUtils
       case '@/utils/migrationReport': return migrationReportUtils
       case '@/api/migration': return {
         preflightDataMigration: async request => { checks.push(request); return preflightResponse },
@@ -181,6 +188,18 @@ test('达梦 data-only manual preview displays numeric hints and empty successfu
   }
 })
 
+test('Oracle read strategy appears once, immediately after migration content outside advanced settings', () => {
+  const settings = pageNodes.find(node => node.tag === 'section' && node.props.some(prop => prop.value?.content === 'migration-surface migration-settings'))
+  const fields = settings.children.filter(node => node.tag)
+  const content = fields.findIndex(node => node.props.some(prop => prop.name === 'label' && prop.value?.content === '迁移内容'))
+  const choices = pageNodes.filter(node => node.tag === 'a-form-item' && node.loc.source.includes('v-model="dataMigrate.oracleReadStrategy"'))
+  assert.notEqual(content, -1)
+  assert.equal(choices.length, 1)
+  assert.equal(fields[content + 1], choices[0])
+  assert.match(choices[0].loc.source, /:disabled="dataMigrate.running"/)
+  assert.match(choices[0].loc.source, /保持 Oracle 源库停写，直到迁移和校验结束/)
+})
+
 test('Oracle manual preflight and launch use the same ordinary table scope and scan settings', async () => {
   const scope = Vue.effectScope()
   try {
@@ -230,6 +249,30 @@ test('Oracle manual preflight and launch use the same ordinary table scope and s
   } finally { scope.stop() }
 })
 
+test('Oracle to PostgreSQL manual preflight and launch share the same character scaling settings', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, starts, checks } = scope.run(() => page(partitionPreflightResponse({
+      source_type: 'oracle', target_type: 'postgres',
+      tables: [{ source_table: 'Orders', target_table: 'orders', status: 'ordinary' }],
+    })))
+    p.connections.value[0].db_type = 'oracle'
+    p.dataMigrate.charLengthMultiplier = '4'
+    await Vue.nextTick()
+    const buttons = []
+    await renderPage(p, { buttons })
+    await buttons.find(button => button.label.trim() === '运行预检').click()
+    assert.match(await renderPage(p), /Oracle → PostgreSQL 迁移预检/)
+    await p.startDataMigration()
+    assert.equal(checks.length, 1)
+    assert.equal(starts.length, 1)
+    for (const request of [checks[0], starts[0]]) {
+      assert.equal(request.char_length_multiplier, 4)
+      assert.equal(request.scale_fixed_char, false)
+    }
+  } finally { scope.stop() }
+})
+
 test('SQL Server to MySQL shows streaming controls and manual preview stays separate from launch', async () => {
   const scope = Vue.effectScope()
   try {
@@ -268,6 +311,122 @@ test('SQL Server to MySQL shows streaming controls and manual preview stays sepa
   } finally { scope.stop() }
 })
 
+async function renderSavedReport(view, report, compactPartitionRecords = false) {
+  const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8'))
+  const nodes = descendants(baseParse(descriptor.template.content))
+  const panel = nodes.find(node => node.tag === 'PartitionPreflightPanel')
+  const warnings = nodes.find(node => node.tag === 'a-tab-pane' && node.loc.source.includes('<MigrationWarningsTable'))
+  const render = new Function('Vue', compile(panel.loc.source + warnings.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
+  const app = Vue.createSSRApp({ render: () => render({ report, compactPartitionRecords }, []) })
+  const tables = []
+  registerShells(app, { tables })
+  app.component('PartitionPreflightPanel', partitionPanel)
+  app.component('MigrationWarningsTable', { props: ['warnings'], setup: props => () => Vue.h('div', '迁移告警 ' + props.warnings.length) })
+  return { html: await renderToString(app), tables }
+}
+
+function renderTableReport(overrides) {
+  const { partition_preflight } = partitionPreflightResponse(overrides).data
+  return renderSavedReport('MigrationReportPanel', { partition_migration: partition_preflight }, true)
+}
+
+test('only the table migration footer hides a clean ordinary-only report', async () => {
+  const compactReports = [...pageNodes, ...batchNodes].filter(node => node.tag === 'MigrationReportPanel' &&
+    node.props.some(prop => prop.name === 'compact-partition-records'))
+  assert.deepEqual(compactReports.map(node => node.props.find(prop => prop.name === 'ref')?.value.content), ['dataReportPanel'])
+
+  const report = { partition_migration: partitionPreflightResponse({
+    source_type: 'oracle', target_type: 'gaussdb',
+    tables: Array.from({ length: 2482 }, (_, i) => ({ source_table: `T${i}`, target_table: `t${i}`, status: 'ordinary' })),
+  }).data.partition_preflight }
+  const footer = await renderSavedReport('MigrationReportPanel', report, true)
+  assert.equal(footer.tables.length, 0)
+  assert.doesNotMatch(footer.html, /<section|<button|导出|核验记录/)
+  const detail = await renderSavedReport('DataMigrationJobDetailView', report)
+  assert.equal(detail.tables[0].data.length, 2482)
+  assert.match(detail.html, /导出预检记录/)
+  assert.match(detail.html, /T2481/)
+})
+
+test('normal partitions and warnings without partitions show a collapsed count without mounting details', async () => {
+  const ordinary = { source_table: 'Products', target_table: 'products', status: 'ordinary' }
+  const partition = { source_table: 'Orders', target_table: 'orders', status: 'succeeded', source: { method: 'RANGE' } }
+  const issues = [
+    { object: { kind: 'table', name: 'Products' }, severity: 'warning', reason: '列类型已调整' },
+    { object: { kind: 'constraint', name: 'CHECK' }, severity: 'warning', reason: '无法读取源端约束' },
+  ]
+  for (const [result, count] of [
+    [{ tables: [ordinary, partition] }, /分区表\s*1/],
+    [{ tables: [{ ...partition, source: undefined, target_rows: { P1: 0 } }] }, /分区表\s*1/],
+    [{ tables: [ordinary], issues }, /告警\s*2/],
+  ]) {
+    const { html, tables } = await renderTableReport(result)
+    assert.match(html, /aria-expanded="false"/)
+    assert.match(html, count)
+    assert.equal(tables.length, 0)
+  }
+})
+
+test('late table failures open on the first page without reordering the saved report', async () => {
+  const ordinary = Array.from({ length: 12 }, (_, i) => ({ source_table: `T${i}`, target_table: `t${i}`, status: 'ordinary' }))
+  for (const problem of [
+    { status: 'blocked' },
+    { status: 'failed', source: { method: 'RANGE' }, error: 'row count mismatch' },
+    { status: 'incomplete', source: { method: 'LIST' } },
+    { status: 'ordinary', error: 'cannot read partition catalog' },
+  ]) {
+    const rows = [...ordinary, { source_table: 'Orders', target_table: 'orders', ...problem }]
+    const original = structuredClone(rows)
+    const { html, tables } = await renderTableReport({ tables: rows })
+    assert.match(html, /aria-expanded="true"/)
+    assert.equal(tables[0].data[0].source_table, 'Orders')
+    if (problem.error) assert.ok(html.includes(problem.error))
+    assert.deepEqual(rows, original)
+  }
+})
+
+test('preflight failures without a partition or table plan still expose the reason', async () => {
+  for (const [result, reason] of [
+    [{ fatal_error: 'partition metadata unavailable' }, /partition metadata unavailable/],
+    [{ ready: false, can_start: false }, /阻止|预检未通过/],
+    [{ target_type: 'mysql', tables: null, issues: [
+      { object: { kind: 'view', name: 'Sales' }, severity: 'error', reason: '目标缺少依赖对象 Orders' },
+    ] }, /目标缺少依赖对象 Orders/],
+  ]) {
+    const { html } = await renderTableReport(result)
+    assert.match(html, /aria-expanded="true"/)
+    assert.match(html, reason)
+  }
+})
+
+test('incomplete partition metadata never falls back to an ordinary table explanation', async () => {
+  const { html } = await renderTableReport({
+    tables: [
+      { source_table: 'Invoices', status: 'incomplete', target_rows: { p1: 0 } },
+      { source_table: 'Orders', status: 'ready', source: { unsupported: '源库缺少分区边界目录' } },
+    ],
+  })
+  assert.match(html, /aria-expanded="true"/)
+  assert.match(html, /分区表\s*2/)
+  assert.match(html, /分区方式未记录/)
+  assert.match(html, /源库缺少分区边界目录/)
+  assert.doesNotMatch(html, /普通表/)
+})
+
+test('a table issue with no status change takes priority over ordinary rows and warnings', async () => {
+  const { html, tables } = await renderTableReport({
+    tables: ['Customers', 'Products', 'Orders'].map(name => ({ source_table: name, target_table: name, status: 'ordinary' })),
+    issues: [
+      { object: { kind: 'table', name: 'Products' }, severity: 'warning', reason: '列类型已调整' },
+      { object: { kind: 'table', name: 'Orders' }, severity: 'error', reason: 'pq: length rejected' },
+    ],
+  })
+  assert.match(html, /aria-expanded="true"/)
+  assert.match(html, /pq: length rejected/)
+  assert.match(html, /列类型已调整/)
+  assert.deepEqual(Array.from(tables[0].data, row => row.source_table), ['Orders', 'Products', 'Customers'])
+})
+
 test('ordinary-only SQL Server to MySQL preflight and warnings remain visible in both saved reports', async () => {
   const saved = partitionPreflightResponse({
     source_type: 'sqlserver', target_type: 'mysql',
@@ -279,16 +438,7 @@ test('ordinary-only SQL Server to MySQL preflight and warnings remain visible in
   }).data.partition_preflight
   const report = { partition_migration: saved, warnings: [{ table: 'Orders', column: 'ck_price', reason: '已跳过 CHECK 约束 ck_price', count: 1 }] }
   for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
-    const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8'))
-    const nodes = descendants(baseParse(descriptor.template.content))
-    const panel = nodes.find(node => node.tag === 'PartitionPreflightPanel')
-    const warnings = nodes.find(node => node.tag === 'a-tab-pane' && node.loc.source.includes('<MigrationWarningsTable'))
-    const render = new Function('Vue', compile(panel.loc.source + warnings.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
-    const app = Vue.createSSRApp({ render: () => render({ report }, []) })
-    registerShells(app)
-    app.component('PartitionPreflightPanel', partitionPanel)
-    app.component('MigrationWarningsTable', { props: ['warnings'], setup: props => () => Vue.h('div', '迁移告警 ' + props.warnings.length) })
-    const html = await renderToString(app)
+    const { html } = await renderSavedReport(view, report)
     for (const text of ['SQL Server → MySQL 迁移预检与核验记录', '普通表和分区表', '导出预检记录', 'Orders', '已跳过 CHECK 约束 ck_price', '查看源端定义', 'CHECK ([price] &gt; 0)', '无法读取源端 CHECK 约束', '迁移告警 1']) {
       assert.ok(html.includes(text), view + ' ' + text)
     }
@@ -462,8 +612,7 @@ test('standalone partition preview requires a complete result', async () => {
 })
 
 test('partition details show exact mapping counts, append baselines and native SQL Server ordinals', () => {
-  const source = panelDescriptor.scriptSetup.content.replace(/const props = defineProps[^\n]+/, 'const props = require("test-props")').replace(/defineEmits[^\n]+/, '')
-  const panel = load(source + '\nexport { mappingRows, statusLabel, plannedSQL };', id => id === 'vue' ? Vue : {})
+  const panel = load(panelDescriptor.scriptSetup.content + '\nexport { mappingRows, statusLabel, plannedSQL };', panelImport, { defineProps: () => ({}) })
   const table = {
     plan: { mapping: [{ source_schema: 'Source', source_name: 'P', target_name: '2', target_ordinal: 2 }], statements: [{ SQL: 'CREATE PARTITION FUNCTION ...' }] },
     source_rows: { 'Source.P': 4 }, target_rows: { '2': 9 }, baseline: { '2': 5 },
@@ -503,7 +652,7 @@ test('readonly history keeps partition definitions, mapping, verification, expor
   assert.equal(tables[0].expandable.icon(null, result.tables[1]), undefined)
 
   let blob, clicked = false, revoked = false
-  const panel = load(panelDescriptor.scriptSetup.content + '\nexport { download };', id => id === 'vue' ? Vue : {}, {
+  const panel = load(panelDescriptor.scriptSetup.content + '\nexport { download };', panelImport, {
     defineProps: () => ({ result, readonly: true }),
     URL: { createObjectURL: value => { blob = value; return 'blob:partition-record' }, revokeObjectURL: () => { revoked = true } },
     document: { createElement: () => ({ click: () => { clicked = true } }) },
@@ -603,4 +752,19 @@ test('native MySQL view failures show the reason even when there is no table pla
   assert.match(html, /视图 V · 目标缺少依赖对象 Orders/)
   assert.match(html, /select id from Orders/)
   assert.doesNotMatch(html, /逻辑表 0/)
+})
+
+test('Oracle character length failures are visible in the saved preflight for ordinary tables', async () => {
+  const result = partitionPreflightResponse({
+    source_type: 'oracle', target_type: 'gaussdb', ready: false, can_start: false,
+    tables: [{
+      source_table: 'orders', target_table: 'orders', status: 'blocked',
+      error: '表 orders 列 label 原长度 5，放大 4 倍后目标类型 varchar(20) 检查失败: pq: length rejected',
+    }],
+  }).data.partition_preflight
+  const { html } = await renderPanel(result, true)
+  assert.match(html, /Oracle → GaussDB 迁移预检与核验记录/)
+  assert.match(html, /导出预检记录/)
+  assert.match(html, /varchar\(20\).*pq: length rejected/)
+  assert.doesNotMatch(html, /再次自动预检/)
 })

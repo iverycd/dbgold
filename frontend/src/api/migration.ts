@@ -46,7 +46,12 @@ export interface MongoPreflight {
   tables: MongoTableResult[]
 }
 
-export interface StartDataMigrationRequest {
+export interface CharLengthOptions {
+  char_length_multiplier?: number
+  scale_fixed_char?: boolean
+}
+
+export interface StartDataMigrationRequest extends CharLengthOptions {
   mongo_write_mode?: MongoWriteMode
   mongo_expected_target?: {
     host: string
@@ -99,7 +104,7 @@ export interface ConnSnapshot {
   username: string
 }
 
-export interface DataMigrationJob {
+export interface DataMigrationJob extends CharLengthOptions {
   mysql_native?: boolean
   routine_names?: string[]
   overwrite_existing?: boolean
@@ -721,7 +726,7 @@ export const validateBatch = (file: File) => {
 }
 
 // 批量迁移整批共用的迁移选项（对齐单任务默认值）
-export interface BatchOptions {
+export interface BatchOptions extends CharLengthOptions {
   mysql_native_overwrite_existing?: boolean
   mysql_native_lower_case_names?: boolean
   mysql_read_strategy?: 'stream' | 'offset'
@@ -773,6 +778,10 @@ export const startBatch = (file: File, excludeRows: number[], opts: BatchOptions
   fd.append('lower_case_names', String(opts.lower_case_names))
   fd.append('char_in_length', String(opts.char_in_length))
   fd.append('use_nvarchar2', String(opts.use_nvarchar2))
+  if (opts.char_length_multiplier !== undefined) {
+    fd.append('char_length_multiplier', String(opts.char_length_multiplier))
+    fd.append('scale_fixed_char', String(!!opts.scale_fixed_char))
+  }
   fd.append('distributed', String(opts.distributed))
   fd.append('change_owner', String(opts.change_owner))
   if (opts.oscar_change_owner !== undefined) {

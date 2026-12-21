@@ -1,6 +1,6 @@
-import type { MongoWriteMode } from './migration'
+import type { CharLengthOptions, MongoWriteMode } from './migration'
 
-export interface AssessmentConfig {
+export interface AssessmentConfig extends CharLengthOptions {
   src_conn_id: number
   dst_conn_id: number
   src_database: string

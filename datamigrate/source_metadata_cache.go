@@ -13,10 +13,11 @@ import (
 // sourceTableDDLCache belongs to one Run and contains only original source
 // metadata. Target mappings and dedicated reader snapshots remain independent.
 type sourceTableDDLCache struct {
-	mu       sync.Mutex
-	tables   map[string]*source.TableDDLInfo
-	comments map[string][]source.CommentInfo
-	indexes  map[string][]source.IndexInfo
+	mu        sync.Mutex
+	tables    map[string]*source.TableDDLInfo
+	comments  map[string][]source.CommentInfo
+	indexes   map[string][]source.IndexInfo
+	sequences map[string][]source.SequenceInfo
 }
 
 func (m *Migrator) resetSourceTableDDLCache() {
@@ -25,6 +26,7 @@ func (m *Migrator) resetSourceTableDDLCache() {
 	m.sourceDDLCache.tables = make(map[string]*source.TableDDLInfo)
 	m.sourceDDLCache.comments = make(map[string][]source.CommentInfo)
 	m.sourceDDLCache.indexes = make(map[string][]source.IndexInfo)
+	m.sourceDDLCache.sequences = make(map[string][]source.SequenceInfo)
 }
 
 func (m *Migrator) clearSourceTableDDLCache() {
@@ -33,6 +35,7 @@ func (m *Migrator) clearSourceTableDDLCache() {
 	m.sourceDDLCache.tables = nil
 	m.sourceDDLCache.comments = nil
 	m.sourceDDLCache.indexes = nil
+	m.sourceDDLCache.sequences = nil
 }
 
 // Dedicated planners (notably PG -> MySQL/Xugu) own their metadata snapshots.

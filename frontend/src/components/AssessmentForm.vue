@@ -68,11 +68,19 @@
         <a-checkbox v-if="withSchema && (pgPair || nativeDM || nativeMySQL)" v-model="overwrite">覆盖重建</a-checkbox>
         <a-checkbox v-if="allowOwner" v-model="mapping.changeOwner">更改对象所有者</a-checkbox>
         <a-checkbox v-if="pair.target === 'gaussdb' && !pgPair && withSchema" v-model="distributed">分布式模式</a-checkbox>
-        <template v-if="!nativeDM && pair.target === 'dameng' && pair.source !== 'oscar' && withSchema">
+        <template v-if="canScaleCharLength || (!nativeDM && pair.target === 'dameng' && pair.source !== 'oscar' && withSchema)">
           <a-checkbox v-model="charInLength">按字符计算长度</a-checkbox>
           <a-checkbox v-model="useNvarchar2">使用 NVARCHAR2</a-checkbox>
         </template>
       </div>
+      <CharLengthScale
+        v-if="canScaleCharLength"
+        v-model:multiplier="charLengthMultiplier"
+        v-model:scale-fixed-char="scaleFixedChar"
+        :conflict="charInLength || useNvarchar2"
+        :invalid="charScaleOptions === null"
+        :busy="busy"
+      />
       <a-checkbox v-if="canScan" v-model="scanSpecialValues">
         额外扫描{{ pair?.source === 'mysql' ? '零日期' : '无穷日期、NaN 和无穷数值' }}（可能全表扫描）
       </a-checkbox>
@@ -99,8 +107,9 @@ import { getSupportedPairs, type SupportedPair, type MongoWriteMode } from '@/ap
 import type { AssessmentConfig } from '@/api/assessment'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
 import { assessmentModes, assessmentContents, mongoModes } from '@/utils/assessment'
-import { applyTargetMigrationDefaults } from '@/utils/migrationOptions'
-import { isPostgresDatabase } from '@/utils/connectionDatabase'
+import { applyTargetMigrationDefaults, charLengthOptions } from '@/utils/migrationOptions'
+import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
+import CharLengthScale from '@/components/CharLengthScale.vue'
 
 defineProps<{ busy: boolean }>()
 const emit = defineEmits<{ start: [config: AssessmentConfig] }>()
@@ -145,6 +154,16 @@ const viewsBusy = ref(false)
 const viewNames = ref<string[]>([])
 let viewRequest = 0
 const withSchema = computed(() => content.value !== 'data_only')
+const charLengthMultiplier = ref('1')
+const scaleFixedChar = ref(false)
+const canScaleCharLength = computed(() => withSchema.value && isOracleToPostgresFamily(pair.value?.source, pair.value?.target))
+const charScaleOptions = computed(() => canScaleCharLength.value
+  ? charLengthOptions(charLengthMultiplier.value, scaleFixedChar.value, charInLength.value || useNvarchar2.value)
+  : {})
+watch([canScaleCharLength, () => ids.src, () => ids.dst], () => {
+  charLengthMultiplier.value = '1'
+  scaleFixedChar.value = false
+}, { flush: 'sync' })
 const scanSpecialValues = ref(false)
 const canScan = computed(() => content.value !== 'schema_only' && !mongo.value && !nativeMySQL.value &&
   (pair.value?.source === 'mysql' || isPostgresDatabase(pair.value?.source ?? '')))
@@ -152,7 +171,7 @@ const allowOwner = computed(() => withSchema.value && !nativeMySQL.value && !nat
   !['xugu', 'oracle', 'sqlserver', 'mongodb'].includes(pair.value.target) &&
   !(pair.value.source === 'oscar' && ['mysql', 'dameng'].includes(pair.value.target)))
 const canStart = computed(() => !!pair.value && !!scope.src && !!scope.dst && !reading.src && !reading.dst &&
-  !viewsBusy.value && (mode.value === 'all' || filter.value.split(',').every(s => s.trim())))
+  !viewsBusy.value && charScaleOptions.value !== null && (mode.value === 'all' || filter.value.split(',').every(s => s.trim())))
 
 async function loadConnections() {
   loading.value = true
@@ -261,6 +280,7 @@ function submit() {
     migrate_content: content.value, overwrite_existing: overwrite.value,
     lower_case_names: mapping.lowerCaseNames, change_owner: allowOwner.value && mapping.changeOwner,
     char_in_length: charInLength.value, use_nvarchar2: withSchema.value && useNvarchar2.value,
+    ...charScaleOptions.value,
     distributed: withSchema.value && distributed.value,
     migrate_triggers: triggers.value, migrate_routines: routines.value,
     mongo_write_mode: mongo.value ? writeMode.value : undefined,

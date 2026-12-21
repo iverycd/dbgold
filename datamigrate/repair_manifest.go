@@ -215,9 +215,9 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	m.log.Infof("正在读取表结构，共 %d 张表…", len(participating))
 	progress := newRepairMetadataProgress(m.log, time.Now)
 	var prewarmed map[string]sourceTableDDLResult
-	// Oracle -> MySQL has already frozen all candidate metadata and target DDL
-	// before computing the executable FK scope. Never replace that snapshot here.
-	if m.oracleMySQL == nil && !m.isXuguMigration() {
+	// Preserve the source definitions used to check the foreign key scope or
+	// scaled character declarations before any destructive target operations.
+	if m.oracleMySQL == nil && !m.isXuguMigration() && !m.scalesOracleCharColumns() {
 		prewarmed, err = m.prewarmSourceTableDDL(ctx, participating, progress)
 	}
 	if err != nil {
@@ -270,6 +270,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 	var objectSpatialCaps *target.PGSpatialCapabilities
 	var objectSpatialErr error
 	objectSpatialRead := false
+	scaleOracleChars := m.scalesOracleCharColumns()
 	for i, t := range participating {
 		if cancelled() {
 			return
@@ -315,7 +316,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				}
 			}
 			o.Columns = slices.Clone(info.Columns)
-			spatialOpt := dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2}
+			spatialOpt := m.cfg.columnTypeOptions()
 			if m.cfg.objectMode() && m.isMySQLPGSpatial() && hasMySQLSpatialColumns(info) {
 				if !objectSpatialRead {
 					objectSpatialRead = true
@@ -369,6 +370,12 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				o.Columns[i].Name = n
 				if !m.oracleMySQLSchemaMode() && !sqlServerMySQLSchema {
 					o.Columns[i].DataType = m.writer.Dialect().MapType(c, m.reader.DBType(), spatialOpt)
+					if scaleOracleChars {
+						if length, scaled := dialect.ScaledOracleCharLength(c, spatialOpt); scaled {
+							o.Columns[i].Length = length
+							o.Columns[i].FormattedType = o.Columns[i].DataType
+						}
+					}
 					if _, spatial := source.MySQLSpatialSubtype(c.DataType); spatial && m.isMySQLPGSpatial() {
 						o.Columns[i].FormattedType = o.Columns[i].DataType
 						o.Columns[i].DataType = "geometry"
@@ -403,7 +410,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				}
 				m.dmBlocked[t] = true
 			}
-		} else if scopedMetadata && !m.migrationTableBlocked(t) && !m.dmBlocked[t] {
+		} else if (scopedMetadata || m.calibrateOracleGaussSequences()) && !m.migrationTableBlocked(t) && !m.dmBlocked[t] {
 			metadataReady[t] = true
 		}
 		add(o, ss)
@@ -541,7 +548,7 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 		}
 	} else if want("sequences") && !m.isXuguMigration() && !m.isPGMySQL() {
 		finishStage = startRepairPreparationStage(m.log, "收集序列")
-		if values, e := m.reader.GetSequences(ctx); e == nil {
+		if values, e := m.migrationSequences(ctx, selected, metadataReady); e == nil {
 			scoped := m.selectedSequences(values, selected)
 			if m.isOracleDameng() {
 				// The inventory retains blocked bindings for later recovery. Only
@@ -981,6 +988,17 @@ func (m *Migrator) captureRepairCall(ctx context.Context, o repair.Object, ss []
 	var indexPreflight dialect.SQLServerIndexPreflightError
 	var sqlServerPreflight sqlServerDDLNotExecuted
 	knownPreflight := errors.As(err, &indexPreflight) || errors.As(err, &sqlServerPreflight) || target.IsOracleDamengSequencePreflight(err) || target.IsMySQLPGTriggerPreflight(err) || target.IsMySQLDamengTriggerPreflight(err) || target.IsGaussDBIndexPreflight(err)
+	if err != nil && item.Sequence != nil && item.Sequence.OracleGauss != nil && item.Sequence.Unsupported == "" {
+		// A rejected calibration plan has issued no writes. A failed binding
+		// check after all SQL succeeded still needs a retryable verification.
+		knownPreflight = true
+		if len(item.Units) > 0 && item.AllUnitsSucceeded() {
+			item.Units = append(item.Units, repair.Unit{
+				ID: "verify", SQL: target.OracleGaussSequenceRetrySQL, OriginalSQL: target.OracleGaussSequenceRetrySQL,
+				Status: "failed", Error: err.Error(), DriverError: item.OriginalDriverError,
+			})
+		}
+	}
 	for i := range item.Units {
 		u := &item.Units[i]
 		if u.Status == "running" {

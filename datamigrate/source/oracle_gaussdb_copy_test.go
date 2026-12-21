@@ -11,6 +11,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOracleGaussDBCopyLOBPageKeepsOrderAndRange(t *testing.T) {
+	r, mock := oraclePageTestReader(t, 19)
+	for _, tc := range []struct {
+		keys   []string
+		offset int64
+		query  string
+	}{
+		{[]string{"ID"}, 0, `SELECT * FROM "Mi""xed"."T" ORDER BY "ID" OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY`},
+		{nil, 40, `SELECT * FROM "Mi""xed"."T" ORDER BY ROWID OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`},
+		{[]string{`I"D`, "Part"}, 40, `SELECT /*+ FIRST_ROWS(20) */ * FROM "Mi""xed"."T" ORDER BY "I""D", "Part" OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`},
+	} {
+		mock.ExpectQuery(tc.query).WillReturnRows(sqlmock.NewRows([]string{"ID"}).AddRow(1)).RowsWillBeClosed()
+		_, _, rows, err := r.ReadLOBPage(t.Context(), "T", tc.keys, tc.offset, 20)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+	}
+	r.version = 11
+	r.pageColumns.Store("T", []string{"ID"})
+	mock.ExpectQuery(`SELECT DBG_PAGE."ID" FROM (SELECT DBG_INNER.*, ROWNUM "DBGOLD_PAGE_ROWNUM" FROM (SELECT * FROM "Mi""xed"."T" ORDER BY "ID") DBG_INNER WHERE ROWNUM <= 60) DBG_PAGE WHERE DBG_PAGE."DBGOLD_PAGE_ROWNUM" > 40`).WillReturnRows(sqlmock.NewRows([]string{"ID"}))
+	_, _, _, err := r.ReadLOBPage(t.Context(), "T", []string{"ID"}, 40, 20)
+	require.NoError(t, err)
+}
+
 func TestOracleGaussDBCopyOrderedCursorMatchesReadPage(t *testing.T) {
 	r, mock := oraclePageTestReader(t, 19)
 	const table = `Ta"ble`

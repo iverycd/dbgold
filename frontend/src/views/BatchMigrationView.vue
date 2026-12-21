@@ -108,7 +108,7 @@
           </a-table>
 
           <a-collapse :default-active-key="['opts']" style="margin-top:4px">
-            <a-collapse-item key="opts" header="迁移选项（应用到本批全部任务）">
+            <a-collapse-item key="opts" :header="charScaleOptions === null ? '迁移选项（字段长度放大倍数无效）' : '迁移选项（应用到本批全部任务）'">
               <a-form :model="options" layout="vertical">
                 <a-row :gutter="16">
                   <a-col :span="8">
@@ -161,10 +161,20 @@
                   <a-checkbox v-if="!onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.lower_case_names">对象名转小写（Oscar、Oracle 始终转大写，PG 互迁和 MySQL 互迁单独设置）</a-checkbox>
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.change_owner">更改对象 owner 为 Schema 同名角色（不含 Oscar、Oracle、虚谷和 PG 互迁）</a-checkbox>
                   <a-checkbox v-if="validateResult.rows.some(row => row.supported && row.dst_db_type === 'oscar')" v-model="options.oscar_change_owner">Oscar：更改对象 owner 为 Schema 同名角色</a-checkbox>
-                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.char_in_length">char 长度单位（CHAR，Oracle 固定启用）</a-checkbox>
+                  <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.char_in_length">char 长度单位（CHAR，目标为 Oracle 时固定启用）</a-checkbox>
                   <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.distributed">分布式模式（Oracle、虚谷和 PG 互迁不适用）</a-checkbox>
                 </a-space>
+                <a-form-item v-if="canScaleCharLength" label="Oracle → PostgreSQL 系列建表选项" style="margin-top: 16px">
+                  <CharLengthScale
+                    v-model:multiplier="charLengthMultiplier"
+                    v-model:scale-fixed-char="scaleFixedChar"
+                    :conflict="options.char_in_length || options.use_nvarchar2"
+                    :invalid="charScaleOptions === null"
+                    :busy="starting"
+                  />
+                  <template #extra>本批符合条件的任务统一使用此设置，其他迁移方向保持原样。</template>
+                </a-form-item>
                 <a-form-item v-if="mysqlNativeRows.length" label="MySQL 互迁专用选项" style="margin-top: 16px">
                   <a-space wrap>
                     <a-checkbox v-model="options.mysql_native_lower_case_names">对象名转小写</a-checkbox>
@@ -230,7 +240,7 @@
             type="primary"
             status="success"
             :loading="starting"
-            :disabled="validateResult.supported_count === 0"
+            :disabled="validateResult.supported_count === 0 || charScaleOptions === null"
             @click="handleStart"
           >
             <template #icon><icon-play-arrow /></template>
@@ -335,8 +345,9 @@ import { ref, reactive, computed, onUnmounted, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import type { FileItem } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
-import { isPostgresDatabase } from '@/utils/connectionDatabase'
-import { defaultBatchOwnerOptions } from '@/utils/migrationOptions'
+import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
+import { charLengthOptions, defaultBatchOwnerOptions } from '@/utils/migrationOptions'
+import CharLengthScale from '@/components/CharLengthScale.vue'
 import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
 import {
   validateBatch,
@@ -395,6 +406,17 @@ const exclusionKinds = [
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const charLengthMultiplier = ref('1')
+const scaleFixedChar = ref(false)
+const canScaleCharLength = computed(() => options.migrate_content !== 'data_only' &&
+  supportedRows.value.some(row => isOracleToPostgresFamily(row.src_db_type, row.dst_db_type)))
+const charScaleOptions = computed(() => canScaleCharLength.value
+  ? charLengthOptions(charLengthMultiplier.value, scaleFixedChar.value, options.char_in_length || options.use_nvarchar2)
+  : {})
+watch([selectedFile, canScaleCharLength], () => {
+  charLengthMultiplier.value = '1'
+  scaleFixedChar.value = false
+}, { flush: 'sync' })
 const mysqlNativeRows = computed(() => supportedRows.value.filter(row => row.src_db_type === 'mysql' && row.dst_db_type === 'mysql'))
 const onlyMySQLNativeRows = computed(() => mysqlNativeRows.value.length > 0 && mysqlNativeRows.value.length === supportedRows.value.length)
 watch([() => mysqlNativeRows.value.length > 0, () => options.migrate_content === 'schema_only'], ([hasNative, schemaOnly]) => {
@@ -511,12 +533,12 @@ async function handleValidate() {
 }
 
 async function handleStart() {
-  if (!selectedFile.value || !validateResult.value || starting.value) return
+  if (!selectedFile.value || !validateResult.value || starting.value || charScaleOptions.value === null) return
   starting.value = true
   try {
     // 不支持的行后端会自动排除，这里无需传 exclude_rows
     const resolved = onlyPGXuguRows.value || onlyPGFamilyRows.value ? { ...options, intra_table_parallel: 1, strip_view_schemas: '' } : options
-    const { data } = await startBatch(selectedFile.value, [], resolved)
+    const { data } = await startBatch(selectedFile.value, [], { ...resolved, ...charScaleOptions.value })
     batchId.value = data.batch_id
     batchStatus.value = 'running'
     phase.value = 'progress'

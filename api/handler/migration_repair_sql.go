@@ -165,6 +165,9 @@ func validateRepairObjectScope(obj repair.Object, units []repair.Unit, dbType st
 	if obj.PGOracleSequence != nil {
 		return target.ValidatePGOracleSequenceRepair(obj, units, dbType)
 	}
+	if obj.Sequence != nil && obj.Sequence.OracleGauss != nil {
+		return target.ValidateOracleGaussSequenceRepair(obj, units, dbType)
+	}
 	if target.IsSQLServerSequenceRepair(obj, dbType) {
 		return target.ValidateSQLServerSequenceRepair(obj, units, dbType)
 	}

@@ -291,6 +291,10 @@
                   <div><dt>名称转小写</dt><dd>{{ yesNo(job.lower_case_names) }}</dd></div>
                   <div v-if="!pgFamilyJob && !job.mysql_native"><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
                   <div v-if="!pgFamilyJob && !job.mysql_native"><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
+                  <template v-if="isOracleToPostgresFamily(job.src_db_type, job.dst_db_type) && !job.migrate_objects && job.migrate_content !== 'data_only'">
+                    <div><dt>字段长度放大倍数</dt><dd>{{ job.char_in_length || job.use_nvarchar2 ? '已停用' : (job.char_length_multiplier || 1) + ' 倍' }}</dd></div>
+                    <div v-if="(job.char_length_multiplier ?? 1) > 1"><dt>同时放大定长 CHAR</dt><dd>{{ yesNo(job.scale_fixed_char) }}</dd></div>
+                  </template>
                   <div v-if="!job.mysql_native"><dt>修改对象 Owner</dt><dd>{{ yesNo(job.change_owner) }}</dd></div>
                 </dl>
               </section>
@@ -335,6 +339,7 @@ import { Message } from '@arco-design/web-vue'
 import MigrationConnectionRoute from '@/components/MigrationConnectionRoute.vue'
 import MigrationTimingSummary from '@/components/MigrationTimingSummary.vue'
 import { copyText } from '@/utils/clipboard'
+import { isOracleToPostgresFamily } from '@/utils/connectionDatabase'
 import {
   getDataMigrationJob,
   getDataMigrationReport,

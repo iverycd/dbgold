@@ -53,6 +53,9 @@ type Config struct {
 	ChangeOwner        bool     // 迁移后将表/视图/序列的 owner 改为 TargetSchema
 	TargetDBType       string   // 目标库类型；Oscar 命名策略由此字段启用
 	StripViewSchemas   []string // 需从视图定义中剥离的模式名前缀(忽略大小写)
+	// Oracle → PostgreSQL 系列建表，旧任务的零值按 1 倍处理。
+	CharLengthMultiplier float64 `json:"CharLengthMultiplier,omitempty"`
+	ScaleFixedChar       bool    `json:"ScaleFixedChar,omitempty"`
 	// Objects 为"仅对象迁移"模式的对象类型白名单,取值:
 	// "primary_keys" | "indexes" | "sequences" | "foreign_keys" | "comments" | "triggers"。
 	// 为空时保持完整迁移流程(建表+数据+全部 Post-DDL);非空时只执行所列对象类型的 Post-DDL,
@@ -1258,7 +1261,7 @@ func (m *Migrator) buildCreateTableDDL(ctx context.Context, table string) ([]dia
 	if info == nil || len(info.Columns) == 0 {
 		return nil, "", fmt.Errorf("表 %s 缺少列元数据", table)
 	}
-	opt := dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2}
+	opt := m.cfg.columnTypeOptions()
 	stmts, err := m.baseCreateTableStatements(ctx, table, info, opt)
 	if err != nil {
 		return nil, "", err
@@ -1474,6 +1477,11 @@ func (m *Migrator) migrateTableDataParallel(ctx context.Context, table string, p
 	state := oracleCopyFromContext(ctx)
 	var cancelTable context.CancelFunc
 	if state != nil {
+		// 只优化需要分多轮并发读取的大字段表。首批可覆盖全表时沿用
+		// 原分页计划。复用第一页的列类型，启动读线程前完成判断。
+		if totalPages > int64(m.cfg.IntraTableParallel) && len(pks) > 0 && oraclePageHasLOB(colTypes) {
+			state.lobPager, _ = m.reader.(oracleLOBPager)
+		}
 		ctx, cancelTable = context.WithCancel(ctx)
 		defer cancelTable()
 	}
@@ -1686,7 +1694,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 	}
 
 	if want("sequences") && !m.isXuguMigration() {
-		seqs, err := m.reader.GetSequences(ctx)
+		seqs, err := m.migrationSequences(ctx, selectedSet, tableSet)
 		if err != nil {
 			if m.stopOracleDamengTask(ctx, err) {
 				return
@@ -1732,11 +1740,13 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					sequenceOwner = m.cfg.TargetSchema
 				}
 				var ddl string
-				if seqCopy.Unsupported == "" && !m.isOscarDameng() {
+				if seqCopy.Unsupported == "" && !m.isOscarDameng() && seqCopy.OracleGauss == nil {
 					ddl = dialect.JoinSQL(m.writer.Dialect().SequenceStatements(m.cfg.TargetSchema, seqCopy, sequenceOwner))
 				}
 				var sequenceErr error
-				if m.isSQLServerMySQL() {
+				if seqCopy.OracleGauss != nil && seqCopy.Unsupported == "" {
+					ddl, sequenceErr = m.installOracleGaussSequence(ctx, report, seqCopy, sequenceOwner)
+				} else if m.isSQLServerMySQL() {
 					var skipped bool
 					ddl, skipped, sequenceErr = m.calibrateSQLServerMySQL(ctx, seqCopy)
 					if skipped {
@@ -1755,7 +1765,9 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 					report.Sequences.Failed++
 					report.Sequences.Items = append(report.Sequences.Items, m.sequenceFailure(seq, seqCopy, ddl, err))
 				} else {
-					m.log.Indexf("创建序列 %s ... OK", seqObj)
+					if seqCopy.OracleGauss == nil {
+						m.log.Indexf("创建序列 %s ... OK", seqObj)
+					}
 					report.Sequences.Success++
 					if m.isOscarMySQL() {
 						m.warnOscarMySQLSequenceRestart(report, seqCopy)

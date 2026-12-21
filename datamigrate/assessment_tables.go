@@ -105,7 +105,7 @@ func (m *Migrator) assessTable(ctx context.Context, b *assessmentBuilder, name s
 		}
 		return nil, nil
 	}
-	opt := dialect.TypeOpt{CharInLength: m.cfg.CharInLength, UseNvarchar2: m.cfg.UseNvarchar2}
+	opt := m.cfg.columnTypeOptions()
 	var info *source.TableDDLInfo
 	var err error
 	if m.writer.DBType() == "dameng" {
@@ -151,15 +151,27 @@ func (m *Migrator) assessTable(ctx context.Context, b *assessmentBuilder, name s
 		}
 		reason = "已通过目标建表计划检查，未执行 DDL"
 	}
-	b.put(AssessmentFinding{Kind: "table", Name: name, Target: to, Status: "passed", Reason: reason})
 	if m.cfg.Content != "data_only" {
+		// Keep a single table finding even for schemas with many character columns.
+		scale := m.scalesOracleCharColumns()
+		changed, example := 0, ""
 		for _, c := range info.Columns {
 			typ := m.writer.Dialect().MapType(c, m.reader.DBType(), opt)
 			if typ == "" {
 				b.put(AssessmentFinding{Kind: "column", Name: c.Name, Column: c.Name, Table: name, Status: "unchecked", Reason: "未提供独立的类型映射结果"})
 			}
+			if scale && dialect.ShouldScaleOracleChar(c, opt) {
+				changed++
+				if changed == 1 {
+					example = fmt.Sprintf("%s 原长度 %d，目标类型 %s", c.Name, c.Length, typ)
+				}
+			}
+		}
+		if changed > 0 {
+			reason += fmt.Sprintf("。%d 个字符列按 %g 倍放大，%s", changed, opt.CharLengthMultiplier, example)
 		}
 	}
+	b.put(AssessmentFinding{Kind: "table", Name: name, Target: to, Status: "passed", Reason: reason})
 	return info, nil
 }
 

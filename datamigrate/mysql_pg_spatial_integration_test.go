@@ -77,7 +77,7 @@ func TestMySQLPGSpatialIntegration(t *testing.T) {
 			t.Logf("cleanup target %s: %v", schema, err)
 		}
 	}()
-	w, err := newMySQLPGSpatialFixtureWriter(product, targetDSN, schema)
+	w, err := newPGFamilyFixtureWriter(product, targetDSN, schema)
 	require.NoError(t, err)
 	defer w.Close()
 	r, err := source.NewMySQL(sourceDSN, srcConfig.DBName, source.ConnPoolConfig{})
@@ -295,7 +295,7 @@ func TestMySQLPGSpatialIntegration(t *testing.T) {
 	require.Equal(t, 1, goodCount)
 }
 
-func newMySQLPGSpatialFixtureWriter(product, dsn, schema string) (target.Writer, error) {
+func newPGFamilyFixtureWriter(product, dsn, schema string) (target.Writer, error) {
 	pool := target.ConnPoolConfig{}
 	switch product {
 	case "gaussdb":

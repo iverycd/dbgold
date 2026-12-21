@@ -1,35 +1,47 @@
 <template>
-  <section class="partition-preflight" :aria-label="mysqlPreview || oracleGaussPreview ? title : pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
+  <section v-if="!summary || summary.visible" class="partition-preflight" :class="{ 'partition-compact': summary }"
+    :aria-label="summary || mysqlPreview || oraclePGPreview ? title : pgXugu ? '虚谷迁移预检与核验' : structurePreview ? '数据迁移结构预检' : '分区迁移预检与核验'">
     <div class="partition-heading">
-      <div>
+      <button v-if="summary" type="button" class="partition-toggle" :aria-expanded="expanded" @click="expanded = !expanded">
+        <strong>{{ title }}</strong>
+        <span v-if="summary.partitionCount">分区表 {{ summary.partitionCount }}</span>
+        <span v-if="summary.errorCount" class="partition-error">异常表 {{ summary.errorCount }}</span>
+        <span v-else-if="summary.hasErrors" class="partition-error">预检异常</span>
+        <span v-if="summary.warningCount" class="partition-warning">告警 {{ summary.warningCount }}</span>
+        <span class="partition-action">{{ expanded ? '收起明细' : '展开明细' }}</span>
+      </button>
+      <div v-else>
         <h3>{{ title }}</h3>
         <p v-if="nativeViews">仅处理所选视图。目标同名对象会保留，依赖对象需已存在于目标库或包含在所选视图中。</p>
         <p v-else-if="nativeMySQL">按所选范围列出迁移条件、阻止原因和触发器账号。<template v-if="readonly">含数据的任务还会显示已确认提交的行数。</template></p>
         <p v-else-if="mysqlPreview">按所选普通表和分区表列出结构、类型及数据兼容性检查结果。<template v-if="readonly">分区表还会显示分区映射及核验结果。</template></p>
-        <p v-else-if="oracleGaussPreview">按所选表列出预检结果和分区计划。</p>
+        <p v-else-if="oraclePGPreview">按所选表列出预检结果和分区计划。</p>
         <p v-else>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
       </div>
-      <a-space wrap>
-        <a-button v-if="result" @click="download">{{ mysqlPreview || pgXugu || structurePreview || oracleGaussPreview ? '导出预检记录' : '导出分区记录' }}</a-button>
+      <a-space v-if="expanded" wrap>
+        <a-button v-if="result" @click="download">{{ mysqlPreview || pgXugu || structurePreview || oraclePGPreview ? '导出预检记录' : '导出分区记录' }}</a-button>
       </a-space>
     </div>
-    <a-alert v-if="!readonly && (mysqlPreview || oracleGaussPreview)" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
+    <a-alert v-if="!readonly && (mysqlPreview || oraclePGPreview)" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
     <a-alert v-else-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
-    <a-alert v-if="result?.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
-    <a-alert v-else-if="nativeViews && !result?.ready" :type="result?.can_start ? 'warning' : 'error'">
-      {{ result?.can_start ? '部分视图未通过预检，其余视图可继续迁移。' : '没有可迁移的视图，请先处理以下问题。' }}
-    </a-alert>
-    <a-alert v-else-if="result && !result.ready" :type="result.can_start ? 'warning' : 'error'">
-      {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
-    </a-alert>
-    <template v-if="result">
-      <a-alert v-for="issue in viewErrors" :key="issue.object.name" type="error">
-        视图 {{ issue.object.name }} · {{ issue.reason }}
+    <template v-if="result && expanded">
+      <a-alert v-if="result.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
+      <a-alert v-else-if="summary?.preflightFailed" :type="result.can_start ? 'warning' : 'error'">
+        {{ result.can_start ? '部分对象未通过预检，其余对象可继续迁移。' : '预检未通过，请查看任务日志和错误明细。' }}
+      </a-alert>
+      <a-alert v-else-if="!summary && nativeViews && !result.ready" :type="result.can_start ? 'warning' : 'error'">
+        {{ result.can_start ? '部分视图未通过预检，其余视图可继续迁移。' : '没有可迁移的视图，请先处理以下问题。' }}
+      </a-alert>
+      <a-alert v-else-if="!summary && !result.ready" :type="result.can_start ? 'warning' : 'error'">
+        {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
+      </a-alert>
+      <a-alert v-for="(issue, index) in summary?.alerts ?? viewErrors" :key="index" :type="issue.severity">
+        {{ issueLabel(issue) }}
         <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
       </a-alert>
       <a-alert v-for="issue in mysqlGeneralWarnings" :key="issue.reason" type="warning">{{ issue.reason }}</a-alert>
-      <div class="partition-summary" aria-live="polite">
-        <span v-if="(mysqlPreview || pgXugu || oracleGaussPreview) && result.ready && result.can_start">预检通过</span>
+      <div v-if="!summary" class="partition-summary" aria-live="polite">
+        <span v-if="(mysqlPreview || pgXugu || oraclePGPreview) && result.ready && result.can_start">预检通过</span>
         <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
         <span>{{ result.source_type }} → {{ result.target_type }}</span>
         <span v-if="nativeViews">阻止视图 {{ viewErrors.length }}</span>
@@ -38,28 +50,30 @@
           <span>阻止 {{ blockedCount }}</span><span>核验失败 {{ failedCount }}</span>
         </template>
       </div>
-      <a-table v-if="!nativeViews" :data="result.tables" row-key="source_table" :pagination="{ pageSize: 10, showTotal: true }" :scroll="{ x: 850 }" size="small"
+      <a-table v-if="summary ? summary.tables.length : !nativeViews" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, showTotal: true }" :scroll="{ x: 850 }" size="small"
+        :row-class="record => summary && !record.source && !record.plan ? 'partition-no-details' : ''"
         :expandable="{ icon: (_, record) => record.source || record.plan || record.error ? undefined : null }">
         <template #columns>
           <a-table-column title="源逻辑表" data-index="source_table" />
           <a-table-column title="目标表" data-index="target_table" />
-          <a-table-column title="源分区方式" :width="160"><template #cell="{ record }">{{ record.source?.method || '普通表' }}<span v-if="record.source?.automatic"> · 自动扩展</span></template></a-table-column>
+          <a-table-column title="源分区方式" :width="160"><template #cell="{ record }">{{ partitionMethod(record) }}<span v-if="record.source?.automatic"> · 自动扩展</span></template></a-table-column>
           <a-table-column title="状态" :width="130"><template #cell="{ record }"><a-tag :color="statusColor(record.status)">{{ statusLabel(record.status) }}</a-tag></template></a-table-column>
           <a-table-column title="说明">
             <template #cell="{ record }">
-              <div v-if="record.error">{{ record.error }}</div>
+              <div v-if="record.error" :class="{ 'partition-error': summary }">{{ record.error }}</div>
+              <div v-else-if="summary && record.source?.unsupported" class="partition-error">{{ record.source.unsupported }}</div>
               <template v-if="nativeMySQL">
                 <div v-if="record.read_strategy">读取方式 {{ record.read_strategy === 'stream' ? '单次扫描' : record.read_strategy === 'offset' ? '分页读取（OFFSET）' : record.read_strategy }}</div>
                 <div v-if="record.append_baseline != null">追加前 {{ record.append_baseline }} 行</div>
                 <div v-if="readonly && (record.read_strategy || record.committed_rows != null)">已确认提交 {{ record.committed_rows ?? 0 }} 行</div>
                 <div v-for="definer in record.trigger_definers" :key="definer">触发器 DEFINER {{ definer }}</div>
               </template>
-              <div v-for="(issue, index) in warningsByTable.get(record.source_table)" :key="index" class="partition-warning">
-                <div>{{ issue.reason }}</div>
+              <div v-for="(issue, index) in issuesByTable.get(record.source_table)" :key="index" :class="issue.severity === 'error' ? 'partition-error' : 'partition-warning'">
+                <div v-if="!summary || issue.reason !== record.error">{{ issue.reason }}</div>
                 <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
                 <details v-if="mysqlPreview && issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
               </div>
-              <template v-if="!record.error && !warningsByTable.has(record.source_table)">{{ record.plan ? '已生成原生分区计划' : '按普通表流程执行' }}</template>
+              <template v-if="!record.error && !issuesByTable.has(record.source_table)">{{ tableNote(record) }}</template>
             </template>
           </a-table-column>
         </template>
@@ -90,31 +104,38 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { isPostgresDatabase } from '@/utils/connectionDatabase'
+import { computed, ref, watch } from 'vue'
+import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
+import { getDbTypeLabel } from '@/utils/dbType'
+import { hasPartitions, isPartitionFailure, summarizePartitionReport } from '@/utils/partitionReport'
 import type { CompatibilityIssue, PartitionPreflight, PartitionTableResult } from '@/api/migration'
 
-const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean }>()
+const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean; compact?: boolean }>()
+const summary = computed(() => props.compact && props.readonly && props.result ? summarizePartitionReport(props.result) : null)
+const expanded = ref(true)
+watch(summary, value => { expanded.value = value?.hasErrors ?? true }, { immediate: true })
 const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
 const nativeMySQL = computed(() => props.result?.source_type === 'mysql' && props.result.target_type === 'mysql')
 const nativeViews = computed(() => nativeMySQL.value && !props.result?.tables?.length && !props.result?.fatal_error)
 const viewErrors = computed(() => nativeViews.value ? props.result?.issues?.filter(issue => issue.severity === 'error' && issue.object.kind === 'view') ?? [] : [])
 const mysqlPreview = computed(() => nativeMySQL.value || props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
-const oracleGaussPreview = computed(() => !props.readonly && props.result?.source_type === 'oracle' && props.result.target_type === 'gaussdb')
+const oraclePGPreview = computed(() => isOracleToPostgresFamily(props.result?.source_type, props.result?.target_type))
 const title = computed(() => {
-  if (oracleGaussPreview.value) return 'Oracle → GaussDB 迁移预检'
+  if (summary.value) return summary.value.partitionCount ? '分区迁移记录' : '迁移预检与核验记录'
+  if (oraclePGPreview.value && props.result) return `Oracle → ${getDbTypeLabel(props.result.target_type)} 迁移预检${props.readonly ? '与核验记录' : ''}`
   if (nativeMySQL.value) return props.readonly ? 'MySQL → MySQL 迁移预检与核验记录' : 'MySQL → MySQL 迁移预检'
   if (mysqlPreview.value) return props.readonly ? 'SQL Server → MySQL 迁移预检与核验记录' : 'SQL Server → MySQL 迁移预检'
   if (pgXugu.value) return props.readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检'
   return props.readonly ? '分区迁移记录' : props.structurePreview ? '数据迁移结构预检' : '分区兼容性检查结果'
 })
-const mysqlGeneralWarnings = computed(() => mysqlPreview.value
+const mysqlGeneralWarnings = computed(() => !summary.value && mysqlPreview.value
   ? props.result?.issues?.filter(issue => issue.severity === 'warning' && issue.object.kind !== 'table')
   : [])
 const partitionCount = computed(() => props.result?.tables?.filter(table => table.source).length ?? 0)
 const blockedCount = computed(() => props.result?.tables?.filter(table => table.status === 'blocked').length ?? 0)
 const failedCount = computed(() => props.result?.tables?.filter(table => table.status === 'failed' || table.status === 'incomplete').length ?? 0)
-const warningsByTable = computed(() => {
+const issuesByTable = computed(() => {
+  if (summary.value) return summary.value.tableIssues
   const warnings = new Map<string, CompatibilityIssue[]>()
   for (const issue of props.result?.issues ?? []) {
     if (issue.severity !== 'warning' || issue.object.kind !== 'table') continue
@@ -125,6 +146,22 @@ const warningsByTable = computed(() => {
   }
   return warnings
 })
+function issueLabel({ object, reason }: CompatibilityIssue) {
+  if (!object?.name) return reason
+  return `${object.kind === 'view' ? '视图 ' : ''}${object.name} · ${reason}`
+}
+function partitionMethod(row: PartitionTableResult) {
+  if (summary.value && hasPartitions(row)) return row.source?.method || row.plan?.source?.method || '分区方式未记录'
+  return row.source?.method || '普通表'
+}
+function tableNote(row: PartitionTableResult) {
+  if (summary.value) {
+    if (row.source?.unsupported) return ''
+    if (isPartitionFailure(row.status)) return '未记录具体原因，请查看任务日志'
+    if (!row.plan && hasPartitions(row)) return '未记录分区计划'
+  }
+  return row.plan ? '已生成原生分区计划' : '按普通表流程执行'
+}
 function statusLabel(status: string) {
   return ({ ordinary: '普通表', ready: '可迁移', blocked: '已阻止', succeeded: '核验通过', failed: '核验失败', incomplete: '未完成' } as Record<string, string>)[status] ?? status
 }
@@ -162,7 +199,7 @@ function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oracleGaussPreview.value ? 'oracle-gaussdb-preflight.json' : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
+  link.download = nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oraclePGPreview.value ? `oracle-${props.result?.target_type}-preflight.json` : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
   link.click()
   URL.revokeObjectURL(url)
 }
@@ -171,6 +208,16 @@ function download() {
 <style scoped>
 .partition-preflight { margin: 20px 0; padding: 20px; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-1); min-width: 0; }
 .partition-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+.partition-compact { padding: 0 16px; }
+.partition-compact .partition-heading { margin: 0; }
+.partition-toggle { display: flex; align-items: center; flex: 1; flex-wrap: wrap; gap: 6px 16px; padding: 14px 0; border: none; background: none; font: inherit; color: var(--color-text-2); cursor: pointer; }
+.partition-toggle strong { color: var(--color-text-1); }
+.partition-action { margin-left: auto; color: rgb(var(--primary-6)); }
+.partition-toggle:hover .partition-action { text-decoration: underline; }
+.partition-compact .partition-warning { color: #b45309; }
+.partition-error { color: var(--destructive); }
+.partition-compact :deep(.partition-no-details .arco-table-expand-btn) { display: none; }
+.partition-compact :deep(.arco-table) { margin-bottom: 12px; }
 .partition-heading h3 { margin: 0 0 6px; font-size: 16px; }.partition-heading p { margin: 0; color: var(--color-text-3); font-size: 13px; }
 .partition-preflight :deep(.arco-alert) { margin-bottom: 12px; }.partition-summary { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 12px 0; color: var(--color-text-2); font-size: 13px; }
 .partition-detail { padding: 12px; min-width: 0; }.partition-detail p { color: var(--color-text-2); font-size: 13px; }.partition-detail details { margin-top: 14px; }summary { cursor: pointer; color: var(--color-text-2); }

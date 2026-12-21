@@ -13,6 +13,8 @@ function load(file, require) {
 }
 
 export const connectionDatabaseUtils = load('utils/connectionDatabase', () => { throw new Error('Unexpected import') })
+export const migrationOptionsUtils = load('utils/migrationOptions')
+export const dbTypeUtils = load('utils/dbType')
 
 export function loadConnectionDatabaseEditors(api = {}, vue = {}) {
   return load('composables/connectionDatabaseEditors', id => {

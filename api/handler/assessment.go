@@ -37,6 +37,9 @@ type assessmentConfig struct {
 	MongoWriteMode    string   `json:"mongo_write_mode,omitempty"`
 	ViewNames         []string `json:"view_names,omitempty"`
 	ScanSpecialValues bool     `json:"scan_special_values,omitempty"`
+
+	CharLengthMultiplier *float64 `json:"char_length_multiplier,omitempty"`
+	ScaleFixedChar       bool     `json:"scale_fixed_char,omitempty"`
 }
 
 func (cfg *assessmentConfig) migrationPreview(src, dst *store.Connection) (startDataMigrationRequest, error) {
@@ -95,6 +98,7 @@ func (cfg *assessmentConfig) migrationPreview(src, dst *store.Connection) (start
 		SrcDatabase: cfg.SrcDatabase, TargetSchema: cfg.TargetSchema,
 		MigrateMode: cfg.MigrateMode, TableFilter: cfg.TableFilter, MigrateContent: cfg.MigrateContent,
 		LowerCaseNames: cfg.LowerCaseNames, ChangeOwner: cfg.ChangeOwner, CharInLength: cfg.CharInLength, UseNvarchar2: cfg.UseNvarchar2,
+		CharLengthMultiplier: cfg.CharLengthMultiplier, ScaleFixedChar: cfg.ScaleFixedChar,
 		Distributed: cfg.Distributed, OverwriteExisting: cfg.OverwriteExisting, MigrateTriggers: cfg.MigrateTriggers, MigrateRoutines: cfg.MigrateRoutines,
 		MongoWriteMode: cfg.MongoWriteMode,
 	}
