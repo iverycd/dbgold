@@ -195,6 +195,7 @@ type startDataMigrationRequest struct {
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
 
 	OverwriteExisting  bool                    `json:"overwrite_existing"`
+	RestrictTableDrop  bool                    `json:"restrict_table_drop"`
 	ValidateData       bool                    `json:"validate_data"`
 	MigrateTriggers    *bool                   `json:"migrate_triggers"`
 	ExcludedObjects    []datamigrate.ObjectRef `json:"excluded_objects"`
@@ -329,6 +330,7 @@ func StartDataMigration(c *gin.Context) {
 		MigrateTriggers:    migrateTriggers,
 		MigrateRoutines:    migrateRoutines,
 		OverwriteExisting:  req.OverwriteExisting,
+		RestrictTableDrop:  req.RestrictTableDrop,
 		ExcludedObjects:    encodeExcludedObjects(req.ExcludedObjects),
 		OwnerID:            middleware.GetCurrentUserID(c),
 		JobID:              jobID,
@@ -379,6 +381,7 @@ func StartDataMigration(c *gin.Context) {
 		ScaleFixedChar:          dbJob.ScaleFixedChar,
 
 		OverwriteExisting:  req.OverwriteExisting,
+		RestrictTableDrop:  dbJob.RestrictTableDrop,
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
 		MigrateRoutines:    migrateRoutines,
@@ -427,6 +430,7 @@ type migrationParams struct {
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride
 
 	OverwriteExisting bool
+	RestrictTableDrop bool
 	ValidateData      bool
 	MigrateTriggers   bool
 	MigrateRoutines   bool
@@ -544,6 +548,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		PGMySQLNumericOverrides: p.PGMySQLNumericOverrides,
 
 		OverwriteExisting:    p.OverwriteExisting,
+		RestrictTableDrop:    p.RestrictTableDrop,
 		ValidateData:         p.ValidateData,
 		MigrateTriggers:      p.MigrateTriggers,
 		MigrateRoutines:      p.MigrateRoutines,
@@ -636,6 +641,7 @@ func updateJobStatus(job *store.DataMigrationJob, status, summary string) {
 }
 
 type startObjectMigrationRequest struct {
+	RestrictTableDrop    bool     `json:"restrict_table_drop" binding:"isdefault"`
 	CharLengthMultiplier *float64 `json:"char_length_multiplier" binding:"isdefault"`
 	ScaleFixedChar       bool     `json:"scale_fixed_char" binding:"isdefault"`
 
@@ -1224,6 +1230,7 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
+	RestrictTableDrop       bool                                 `json:"restrict_table_drop" binding:"isdefault"`
 	CharLengthMultiplier    *float64                             `json:"char_length_multiplier" binding:"isdefault"`
 	ScaleFixedChar          bool                                 `json:"scale_fixed_char" binding:"isdefault"`
 	OracleReadStrategy      string                               `json:"oracle_read_strategy" binding:"isdefault"`

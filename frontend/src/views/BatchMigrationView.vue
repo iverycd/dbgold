@@ -165,6 +165,12 @@
                   <a-checkbox v-if="!onlyXuguRows && !onlyPGFamilyRows && !onlyMySQLNativeRows" v-model="options.use_nvarchar2">使用 nvarchar2</a-checkbox>
                   <a-checkbox v-if="!omitBatchOwnerAndDistribution && !onlyPGFamilyRows" v-model="options.distributed">分布式模式（Oracle、虚谷和 PG 互迁不适用）</a-checkbox>
                 </a-space>
+                <a-form-item v-if="canRestrictTableDrop" label="MySQL → PostgreSQL 系列建表选项" style="margin-top: 16px">
+                  <a-checkbox v-model="options.restrict_table_drop" :disabled="starting">删除目标表时不使用 CASCADE</a-checkbox>
+                  <template #extra>
+                    仅对本批 MySQL 迁移到 PostgreSQL 系列的任务生效。勾选后仍会删除并重建同名表，已有数据会丢失。若依赖阻止删除，将保留原表并记录错误。
+                  </template>
+                </a-form-item>
                 <a-form-item v-if="canScaleCharLength" label="Oracle → PostgreSQL 系列建表选项" style="margin-top: 16px">
                   <CharLengthScale
                     v-model:multiplier="charLengthMultiplier"
@@ -345,7 +351,7 @@ import { ref, reactive, computed, onUnmounted, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import type { FileItem } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
-import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
+import { isMySQLToPostgresFamily, isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
 import { charLengthOptions, defaultBatchOwnerOptions } from '@/utils/migrationOptions'
 import CharLengthScale from '@/components/CharLengthScale.vue'
 import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
@@ -406,6 +412,11 @@ const exclusionKinds = [
 ]
 const nativeDamengRows = computed(() => (validateResult.value?.rows ?? []).filter(row => row.supported && row.src_db_type === 'dameng' && row.dst_db_type === 'dameng'))
 const supportedRows = computed(() => validateResult.value?.rows.filter(row => row.supported) ?? [])
+const canRestrictTableDrop = computed(() => options.migrate_content !== 'data_only' &&
+  supportedRows.value.some(row => isMySQLToPostgresFamily(row.src_db_type, row.dst_db_type)))
+watch([selectedFile, canRestrictTableDrop], ([, enabled]) => {
+  options.restrict_table_drop = enabled ? false : undefined
+}, { flush: 'sync' })
 const charLengthMultiplier = ref('1')
 const scaleFixedChar = ref(false)
 const canScaleCharLength = computed(() => options.migrate_content !== 'data_only' &&

@@ -23,7 +23,7 @@ function batchPage() {
   const scope = Vue.effectScope()
   const page = scope.run(() => execute(`${descriptor.scriptSetup.content}
     export { validateResult, selectedFile, options, canSelectDamengWriteStrategy, handleFileChange, handleStart,
-      charLengthMultiplier, scaleFixedChar, canScaleCharLength };`, id => {
+      charLengthMultiplier, scaleFixedChar, canScaleCharLength, canRestrictTableDrop };`, id => {
     if (id === 'vue') return { ...Vue, onUnmounted() {} }
     if (id === '@/api/migration') return { startBatch: api.startBatch, listBatchJobs: async () => ({ data: [] }) }
     if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
@@ -35,6 +35,35 @@ function batchPage() {
   const input = rows => { page.validateResult.value = { rows, supported_count: rows.filter(r => r.supported).length } }
   return { page, scope, forms, row, input }
 }
+
+test('only supported MySQL to PG rebuilds enable the batch drop option, including mixed batches', async t => {
+  const { page, scope, forms, row, input } = batchPage()
+  t.after(() => scope.stop())
+  async function expectDrop(value) {
+    assert.equal(page.canRestrictTableDrop.value, value !== null)
+    const before = forms.length
+    await page.handleStart()
+    assert.equal(forms.length, before + 1)
+    assert.equal(forms.at(-1).get('restrict_table_drop'), value)
+  }
+  page.selectedFile.value = new Blob(['excel'])
+  input([row('mysql', 'dameng'), row('oracle', 'postgres'), row('mysql', 'gaussdb', false)])
+  await expectDrop(null)
+  input([row('mysql', 'kingbase'), row('mysql', 'postgres'), row('mysql', 'dameng')])
+  await expectDrop('false')
+  page.options.restrict_table_drop = true
+  await expectDrop('true')
+  page.options.migrate_content = 'schema_only'
+  await expectDrop('true')
+  page.options.migrate_content = 'data_only'
+  await expectDrop(null)
+  page.options.migrate_content = 'both'
+  await expectDrop('false')
+  page.options.restrict_table_drop = true
+  page.handleFileChange([], { file: new Blob(['new excel']) })
+  input([row('mysql', 'gaussdb')])
+  await expectDrop('false')
+})
 
 test('Excel submits one multiplier for all eligible Oracle to PG rows, excluding unrelated migrations', async () => {
   const { page, scope, forms, row, input } = batchPage()

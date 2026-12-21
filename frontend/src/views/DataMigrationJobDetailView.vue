@@ -288,6 +288,9 @@
                     <div v-if="job.routine_names?.length"><dt>例程签名</dt><dd>{{ job.routine_names.join('、') }}</dd></div>
                   </template>
                   <div v-if="(pgFamilyJob || job.mysql_native) && !job.migrate_objects && job.migrate_content !== 'data_only'"><dt>覆盖同名表</dt><dd>{{ yesNo(job.overwrite_existing) }}</dd></div>
+                  <div v-if="isMySQLToPostgresFamily(job.src_db_type, job.dst_db_type) && !job.migrate_objects && job.migrate_content && job.migrate_content !== 'data_only'">
+                    <dt>目标表删除方式</dt><dd>{{ job.migrate_mode === 'include' || job.restrict_table_drop ? '非级联删除（不使用 CASCADE）' : '级联删除（使用 CASCADE）' }}</dd>
+                  </div>
                   <div><dt>名称转小写</dt><dd>{{ yesNo(job.lower_case_names) }}</dd></div>
                   <div v-if="!pgFamilyJob && !job.mysql_native"><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
                   <div v-if="!pgFamilyJob && !job.mysql_native"><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
@@ -339,7 +342,7 @@ import { Message } from '@arco-design/web-vue'
 import MigrationConnectionRoute from '@/components/MigrationConnectionRoute.vue'
 import MigrationTimingSummary from '@/components/MigrationTimingSummary.vue'
 import { copyText } from '@/utils/clipboard'
-import { isOracleToPostgresFamily } from '@/utils/connectionDatabase'
+import { isMySQLToPostgresFamily, isOracleToPostgresFamily } from '@/utils/connectionDatabase'
 import {
   getDataMigrationJob,
   getDataMigrationReport,

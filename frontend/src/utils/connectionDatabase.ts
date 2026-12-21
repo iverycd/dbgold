@@ -10,6 +10,10 @@ export function isOracleToPostgresFamily(source?: string, target?: string): bool
   return source === 'oracle' && isPostgresDatabase(target ?? '')
 }
 
+export function isMySQLToPostgresFamily(source?: string, target?: string): boolean {
+  return source === 'mysql' && isPostgresDatabase(target ?? '')
+}
+
 export function supportsDatabaseEditing(dbType: string): boolean {
   return dbType === 'mysql' || dbType === 'sqlserver' || dbType === 'oscar' || dbType === 'mongodb' || isPostgresDatabase(dbType)
 }

@@ -349,7 +349,7 @@ func (m *Migrator) planOracleMySQLTableWithTypes(ctx context.Context, table stri
 // All ordinary/partition base DDL uses this entry point. The source cache is
 // never overwritten by the target plan's mapped types or normalized defaults.
 func (m *Migrator) baseCreateTableStatements(ctx context.Context, table string, info *source.TableDDLInfo, opt dialect.TypeOpt) ([]dialect.Statement, error) {
-	opt.RestrictTableDrop = m.cfg.skipTargetConstraintChecks()
+	opt.RestrictTableDrop = m.restrictTableDrop()
 	var err error
 	info, err = m.sqlServerTable(ctx, info)
 	if err != nil {

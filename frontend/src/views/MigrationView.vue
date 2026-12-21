@@ -216,6 +216,13 @@
             </template>
           </a-form-item>
 
+          <a-form-item v-if="canRestrictTableDrop" label="目标同名表">
+            <a-checkbox v-model="dataMigrate.restrictTableDrop" :disabled="dataMigrate.running">删除目标表时不使用 CASCADE</a-checkbox>
+            <template #extra>
+              目标库回收站不支持级联删除时可勾选。仍会删除并重建同名表，若外键或视图阻止删除，将保留原表并记录错误。
+            </template>
+          </a-form-item>
+
           <a-alert v-if="isDamengNative" type="info" style="margin-bottom:16px">整个 Schema 的全部对象和数据一并迁移，包含触发器、函数、存储过程和包。对象定义保持达梦原生语法。</a-alert>
           <a-alert v-if="isSQLServerMySQL && dataMigrate.content !== 'schema_only'" type="info" style="margin-bottom:16px">
             复制数据时，每张普通表只扫描一次，MySQL 分批写入并独立提交。请暂停源库和目标库的业务写入，直到迁移和校验结束。
@@ -496,7 +503,7 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB || canScaleCharLength"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB || canScaleCharLength || canRestrictTableDrop"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
@@ -1119,6 +1126,7 @@
         <div v-else-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
         <div><dt>迁移范围</dt><dd>{{ dataMigrationScopeLabel }}</dd></div>
+        <div v-if="canRestrictTableDrop"><dt>目标表删除方式</dt><dd>{{ dataMigrate.restrictTableDrop ? '非级联删除（不使用 CASCADE）' : '级联删除（使用 CASCADE）' }}</dd></div>
         <div v-if="charScaleOptions && (charScaleOptions.char_length_multiplier ?? 1) > 1">
           <dt>字段长度放大</dt>
           <dd>{{ charScaleOptions.scale_fixed_char ? 'VARCHAR 和 CHAR' : 'VARCHAR' }} × {{ charScaleOptions.char_length_multiplier }}</dd>
@@ -1194,7 +1202,7 @@ import IncrementalMigrationPanel from './IncrementalMigrationPanel.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
 import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { createConnectionDatabaseEditors, CONNECTION_DATABASE_EDITORS_KEY } from '@/composables/connectionDatabaseEditors'
-import { isOracleToPostgresFamily, isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
+import { isMySQLToPostgresFamily, isOracleToPostgresFamily, isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
 import type { AssessmentConfig, AssessmentReport } from '@/api/assessment'
 import { listConnections, listConnectionDatabases, listConnectionSchemas, listConnectionViews, type Connection } from '@/api/connections'
 import { downloadRoutines } from '@/api/schema'
@@ -1245,6 +1253,7 @@ const dataMigrate = reactive({
   migrateTriggers: false,
   migrateRoutines: false,
   overwriteExisting: false,
+  restrictTableDrop: false,
   mongoWriteMode: 'protect' as MongoWriteMode,
   mongoPageSize: 1000,
   mongoMaxParallel: 4,
@@ -1401,6 +1410,11 @@ function omitsOwnerAndDistribution(source?: Connection, destination?: Connection
 const dataOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
 const canSelectMySQLReadStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && (selectedDst.value?.db_type === 'gaussdb' || isMySQLNative.value) && dataMigrate.content !== 'schema_only')
 const isOracleGaussDB = computed(() => selectedSrc.value?.db_type === 'oracle' && selectedDst.value?.db_type === 'gaussdb')
+const canRestrictTableDrop = computed(() => dataMigrate.mode !== 'include' && dataMigrate.content !== 'data_only' &&
+  isMySQLToPostgresFamily(selectedSrc.value?.db_type, selectedDst.value?.db_type))
+watch([canRestrictTableDrop, () => dataMigrate.srcConnId, () => dataMigrate.dstConnId], () => {
+  dataMigrate.restrictTableDrop = false
+}, { flush: 'sync' })
 const canScaleCharLength = computed(() => dataMigrate.content !== 'data_only' &&
   isOracleToPostgresFamily(selectedSrc.value?.db_type, selectedDst.value?.db_type))
 const charScaleOptions = computed(() => canScaleCharLength.value
@@ -2529,6 +2543,7 @@ return {
       dst_conn_id: dataMigrate.dstConnId!,
       migrate_mode: isDamengNative.value ? 'all' : dataMigrate.mode,
       overwrite_existing: (isDamengNative.value || (isPGFamilyData.value || isMySQLNative.value) && dataMigrate.content !== 'data_only') && dataMigrate.overwriteExisting,
+      ...(canRestrictTableDrop.value ? { restrict_table_drop: dataMigrate.restrictTableDrop } : {}),
       ...(isPGFamilyData.value ? { migrate_routines: dataMigrate.content !== 'data_only' && dataMigrate.migrateRoutines } : {}),
       table_filter: isDamengNative.value ? '' : dataMigrate.filter,
       migrate_content: isDamengNative.value ? 'both' : dataMigrate.content,
@@ -2563,7 +2578,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()
@@ -2632,7 +2647,7 @@ async function runPGCheck(kind: PGCheckKind) {
   }
   if (kind === 'views' && isMySQLNativeViews.value && !vmCanMigrate.value) return
   if (kind === 'objects' && isMySQLNativeObjects.value && !omCanMigrate.value) return
-  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
+  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)

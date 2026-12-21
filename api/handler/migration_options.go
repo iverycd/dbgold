@@ -23,6 +23,24 @@ func supportsCharLengthScaling(src, dst, content string) bool {
 		(content == "" || content == "both" || content == "schema_only")
 }
 
+func (req *startDataMigrationRequest) resolveRestrictTableDrop(src, dst string) error {
+	if !req.RestrictTableDrop {
+		return nil
+	}
+	if len(req.MigrateObjects)+len(req.ViewNames)+len(req.TableNames)+len(req.RoutineNames) > 0 {
+		return fmt.Errorf("非级联删表选项仅适用于普通表迁移")
+	}
+	// Include already uses restrictive DROP. Data-only jobs never drop tables.
+	if req.MigrateMode == "include" || req.MigrateContent == "data_only" {
+		req.RestrictTableDrop = false
+		return nil
+	}
+	if !datamigrate.SupportsRestrictTableDrop(src, dst, req.MigrateMode, req.MigrateContent) {
+		return fmt.Errorf("非级联删表选项仅适用于 MySQL → PG 系目标的全库或排除指定表建表任务")
+	}
+	return nil
+}
+
 func (req *startDataMigrationRequest) validateCharLengthOptions(src, dst string) error {
 	factor := effectiveCharLengthMultiplier(req.CharLengthMultiplier)
 	if factor == 1 && !req.ScaleFixedChar {

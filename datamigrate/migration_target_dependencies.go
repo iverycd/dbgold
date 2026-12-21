@@ -13,6 +13,25 @@ type migrationDependencyInspector interface {
 	InspectMigrationDependencies(context.Context) (target.MigrationDependencies, error)
 }
 
+// SupportsRestrictTableDrop reports where non-cascading replacement is optional.
+// Selected-table migrations already require it regardless of this option.
+func SupportsRestrictTableDrop(srcType, dstType, mode, content string) bool {
+	return srcType == "mysql" && source.IsPGFamily(dstType) &&
+		(mode == "" || mode == "all" || mode == "exclude") &&
+		(content == "" || content == "both" || content == "schema_only")
+}
+
+// The opt-in changes DROP and its ordering only. Full and exclusion jobs
+// still check target constraints and protect retained tables.
+func (m *Migrator) restrictTableDrop() bool {
+	if m.cfg.skipTargetConstraintChecks() {
+		return true
+	}
+	return m.cfg.RestrictTableDrop && m.cfg.MigrationPurpose != "cdc" &&
+		!m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 &&
+		SupportsRestrictTableDrop(m.reader.DBType(), m.writer.DBType(), m.cfg.Mode, m.cfg.Content)
+}
+
 func (m *Migrator) targetConstraintContext(ctx context.Context) context.Context {
 	if m.cfg.skipTargetConstraintChecks() {
 		return target.WithDeferredConstraintChecks(ctx)

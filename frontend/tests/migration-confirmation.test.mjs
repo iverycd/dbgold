@@ -23,7 +23,7 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
-      canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      canRestrictTableDrop, canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -108,6 +108,37 @@ test('confirmation shows the selected destination, content, range and mode-speci
     assert.ok(html.includes('another_database'))
     assert.ok(!html.includes('目标 Schema'))
   } finally { scope.stop() }
+})
+
+test('MySQL to PostgreSQL family confirms the drop strategy only for full or filtered rebuilds', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p } = scope.run(() => page())
+  const config = p.dataMigrate
+  for (const db of ['postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']) {
+    p.connections.value[1].db_type = db
+    assert.equal(p.canRestrictTableDrop.value, true, db)
+    assert.equal(p.dataMigrationRequest().restrict_table_drop, false)
+  }
+  assert.match((await renderConfirmation(p)).html, /级联删除（使用 CASCADE）/)
+  Object.assign(config, { mode: 'exclude', filter: 'archive_*', content: 'schema_only', restrictTableDrop: true })
+  assert.equal(p.dataMigrationRequest().restrict_table_drop, true)
+  const { html } = await renderConfirmation(p)
+  assert.match(html, /非级联删除（不使用 CASCADE）/)
+  assert.match(html, /现有数据会丢失/)
+  for (const [obj, key, value] of [
+    [config, 'mode', 'include'], [config, 'content', 'data_only'],
+    [p.connections.value[0], 'db_type', 'oracle'], [p.connections.value[1], 'db_type', 'dameng'],
+  ]) {
+    const before = obj[key]
+    config.restrictTableDrop = true
+    obj[key] = value
+    assert.equal(p.canRestrictTableDrop.value, false)
+    assert.equal('restrict_table_drop' in p.dataMigrationRequest(), false)
+    assert.doesNotMatch((await renderConfirmation(p)).html, /目标表删除方式/)
+    obj[key] = before
+    assert.equal(p.dataMigrationRequest().restrict_table_drop, false)
+  }
 })
 
 test('invalid configuration is rejected before showing confirmation', () => {
@@ -364,7 +395,13 @@ test('task detail renders saved stream settings and legacy pagination', async ()
   const render = new Function('Vue', compile(params, { mode: 'function' }).code)(Vue)
   const job = { src_db_type: 'mysql', dst_db_type: 'gaussdb' }
   async function html(fields) {
-    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, pgFamilyJob: migrationReportUtils.isPGFamilyJob({ ...job, ...fields }), isOracleToPostgresFamily: connectionDatabaseUtils.isOracleToPostgresFamily, yesNo: value => value ? '是' : '否' }, []) }))
+    return renderToString(Vue.createSSRApp({ render: () => render({ job: { ...job, ...fields }, pgFamilyJob: migrationReportUtils.isPGFamilyJob({ ...job, ...fields }), ...connectionDatabaseUtils, yesNo: value => value ? '是' : '否' }, []) }))
+  }
+  assert.match(await html({ migrate_content: 'both' }), /级联删除（使用 CASCADE）/)
+  assert.match(await html({ migrate_content: 'schema_only', restrict_table_drop: true, batch_id: 'batch' }), /非级联删除（不使用 CASCADE）/)
+  assert.match(await html({ migrate_content: 'both', migrate_mode: 'include' }), /非级联删除（不使用 CASCADE）/)
+  for (const fields of [{ migrate_objects: 'views' }, { migrate_content: 'data_only' }, { dst_db_type: 'dameng' }]) {
+    assert.doesNotMatch(await html({ migrate_content: 'both', ...fields }), /目标表删除方式/)
   }
   const pgDetails = await html({ src_db_type: 'kingbase', dst_db_type: 'highgo', migrate_objects: 'functions', routine_names: ['Calc(integer, text)', 'Calc(text)'] })
   assert.match(pgDetails, /Calc\(integer, text\)、Calc\(text\)/)

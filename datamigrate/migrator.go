@@ -23,6 +23,7 @@ type Config struct {
 	// MigrationPurpose isolates CDC bootstrap from full partition migration.
 	MigrationPurpose        string                   `json:"MigrationPurpose,omitempty"`
 	OverwriteExisting       bool                     `json:"OverwriteExisting,omitempty"`
+	RestrictTableDrop       bool                     `json:"RestrictTableDrop,omitempty"`
 	CreateMissingOnly       bool                     `json:"create_missing_only,omitempty"`
 	PGMySQLNumericOverrides []PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides,omitempty"`
 	// ValidateData opts ordinary data jobs into full content validation.
@@ -869,7 +870,7 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 			}
 			preparedDDL[table], preparedText[table] = stmts, ddl
 		}
-		if m.cfg.skipTargetConstraintChecks() && len(tables) > 1 {
+		if m.restrictTableDrop() && len(tables) > 1 {
 			fks, err := m.readSourceForeignKeys(ctx)
 			if m.stopMigrationTask(ctx, err) {
 				return report

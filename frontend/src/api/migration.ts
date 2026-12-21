@@ -64,6 +64,7 @@ export interface StartDataMigrationRequest extends CharLengthOptions {
   create_missing_only?: boolean
   pg_mysql_numeric_overrides?: PGMySQLNumericOverride[]
   overwrite_existing?: boolean
+  restrict_table_drop?: boolean
   validate_data?: boolean
   migrate_triggers?: boolean
   migrate_routines?: boolean
@@ -108,6 +109,7 @@ export interface DataMigrationJob extends CharLengthOptions {
   mysql_native?: boolean
   routine_names?: string[]
   overwrite_existing?: boolean
+  restrict_table_drop?: boolean
   mongo_write_mode?: MongoWriteMode
   validate_data?: boolean
   migrate_triggers?: boolean
@@ -727,6 +729,7 @@ export const validateBatch = (file: File) => {
 
 // 批量迁移整批共用的迁移选项（对齐单任务默认值）
 export interface BatchOptions extends CharLengthOptions {
+  restrict_table_drop?: boolean
   mysql_native_overwrite_existing?: boolean
   mysql_native_lower_case_names?: boolean
   mysql_read_strategy?: 'stream' | 'offset'
@@ -760,6 +763,7 @@ export const startBatch = (file: File, excludeRows: number[], opts: BatchOptions
   if (excludeRows.length) fd.append('exclude_rows', excludeRows.join(','))
   if (opts.excluded_objects_by_row) fd.append('excluded_objects_by_row', JSON.stringify(opts.excluded_objects_by_row))
   fd.append('migrate_content', opts.migrate_content)
+  if (opts.restrict_table_drop !== undefined && opts.migrate_content !== 'data_only') fd.append('restrict_table_drop', String(opts.restrict_table_drop))
   fd.append('overwrite_existing', String(!!opts.overwrite_existing))
   fd.append('validate_data', String(!!opts.validate_data))
   for (const key of ['pg_family_overwrite_existing', 'pg_family_lower_case_names', 'pg_family_change_owner', 'pg_family_migrate_triggers', 'migrate_routines'] as const) {

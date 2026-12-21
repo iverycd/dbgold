@@ -77,7 +77,7 @@ async function renderPage(p, controls = {}) {
 async function renderCopyOptions(nodes, page) {
   const template = nodes.filter(node =>
     node.tag === 'a-alert' && /v-if="(?:isSQLServerMySQL|sqlServerMySQLRows)/.test(node.loc.source) ||
-    node.tag === 'a-form-item' && /v-model="(?:dataMigrate\.(?:pageSize|intraTableParallel|oracleReadStrategy)|options\.(?:page_size|intra_table_parallel))"/.test(node.loc.source),
+    node.tag === 'a-form-item' && /v-model="(?:dataMigrate\.(?:pageSize|intraTableParallel|oracleReadStrategy|restrictTableDrop)|options\.(?:page_size|intra_table_parallel))"/.test(node.loc.source),
   ).map(node => node.loc.source).join('')
   const render = new Function('Vue', compile(template, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
   const app = Vue.createSSRApp({ render: () => render(Vue.proxyRefs(page), []) })
@@ -86,7 +86,7 @@ async function renderCopyOptions(nodes, page) {
     props: ['label'],
     setup: (props, { slots }) => () => Vue.h('div', [Vue.h('label', props.label), slots.default?.(), slots.extra?.()]),
   })
-  for (const name of ['a-radio-group', 'a-radio']) {
+  for (const name of ['a-radio-group', 'a-radio', 'a-checkbox']) {
     app.component(name, { setup: (_, { slots }) => () => Vue.h('span', slots.default?.()) })
   }
   app.component('a-input-number', { setup: () => () => null })
@@ -100,7 +100,7 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canScaleCharLength, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canRestrictTableDrop, canScaleCharLength, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -145,6 +145,30 @@ test('the migration page sends one launch request and reports partition checks i
     assert.equal(p.dataMigrate.finished, true)
     assert.equal(checks.length, 0)
   } finally { scope.stop() }
+})
+
+test('MySQL to PG applies the same non-cascading DROP option to manual preview and launch', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p, starts, checks } = scope.run(() => page(partitionPreflightResponse({
+    tables: [{ source_table: 'Orders', target_table: 'orders', status: 'ready',
+      plan: { statements: [{ SQL: 'DROP TABLE IF EXISTS orders' }, { SQL: 'CREATE TABLE orders(k INT)' }] } }],
+  })))
+  assert.match(await renderCopyOptions(pageNodes, p), /删除目标表时不使用 CASCADE/)
+  p.dataMigrate.mode = 'include'
+  assert.doesNotMatch(await renderCopyOptions(pageNodes, p), /删除目标表时不使用 CASCADE/)
+  Object.assign(p.dataMigrate, { mode: 'exclude', filter: 'logs', restrictTableDrop: true })
+  await Vue.nextTick()
+  const buttons = []
+  await renderPage(p, { buttons })
+  await buttons.find(button => button.label.trim() === '运行预检').click()
+  assert.match(await renderPage(p), /DROP TABLE IF EXISTS orders;/)
+  assert.equal(starts.length, 0)
+  await p.startDataMigration()
+  assert.equal(starts.length, 1)
+  assert.equal(checks.length, 1)
+  assert.equal(starts[0].restrict_table_drop, true)
+  assert.equal(checks[0].restrict_table_drop, true)
 })
 
 test('达梦 data-only manual preview displays numeric hints and empty successful results', async () => {

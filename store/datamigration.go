@@ -52,6 +52,7 @@ type DataMigrationJob struct {
 	MigrateRoutines          bool       `gorm:"not null;default:false" json:"migrate_routines"`
 	RoutineNames             []string   `gorm:"type:text;serializer:json" json:"routine_names,omitempty"`
 	OverwriteExisting        bool       `gorm:"not null;default:false" json:"overwrite_existing"`
+	RestrictTableDrop        bool       `gorm:"not null;default:false" json:"restrict_table_drop"`
 	SourceDatabase           string     `json:"source_database"`
 	SourceConnectionDatabase string     `json:"source_connection_database"`
 	SourceSchema             string     `json:"source_schema"`

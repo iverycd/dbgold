@@ -422,6 +422,12 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		return
 	}
 	if cfg := req.Config; cfg != nil {
+		// A binding update cannot change the DROP policy of the frozen DDL.
+		if cfg.RestrictTableDrop && !j.RestrictTableDrop {
+			repairError(c, fmt.Errorf("不能变更原任务的删表策略"))
+			return
+		}
+		cfg.RestrictTableDrop = j.RestrictTableDrop
 		// Filling in a legacy binding cannot introduce a new length policy.
 		if (cfg.CharLengthMultiplier != 0 && cfg.CharLengthMultiplier != j.CharLengthMultiplier) || (cfg.ScaleFixedChar && !j.ScaleFixedChar) {
 			repairError(c, fmt.Errorf("不能变更原任务的字符长度放大设置"))

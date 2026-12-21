@@ -159,6 +159,7 @@ func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Conne
 		MigrateRoutines:         resolveRoutineMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateRoutines),
 		RoutineNames:            req.RoutineNames,
 		OverwriteExisting:       req.OverwriteExisting,
+		RestrictTableDrop:       req.RestrictTableDrop,
 		Mode:                    req.MigrateMode,
 		Filter:                  req.TableFilter,
 		Content:                 req.MigrateContent,

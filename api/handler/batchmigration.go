@@ -287,6 +287,8 @@ func ValidateBatch(c *gin.Context) {
 // batchOptions 是整批共用的迁移选项，对齐单任务前端默认值（MigrationView.vue）。
 // 这些选项应用到批次内所有迁移对。
 type batchOptions struct {
+	RestrictTableDrop    bool
+	restrictTableDropErr error
 	CharLengthMultiplier *float64
 	ScaleFixedChar       bool
 	charLengthErr        error
@@ -365,6 +367,12 @@ func parseBatchOptions(c *gin.Context) batchOptions {
 	}
 	// Defer form errors to forPair so only an eligible, included row can
 	// reject these settings in a mixed workbook.
+	var restrictTableDrop bool
+	var restrictTableDropErr error
+	if raw, present := c.GetPostForm("restrict_table_drop"); present {
+		// A malformed safety option must not silently enable CASCADE.
+		restrictTableDrop, restrictTableDropErr = strconv.ParseBool(raw)
+	}
 	var multiplier *float64
 	var fixed bool
 	var charLengthErr error
@@ -381,6 +389,8 @@ func parseBatchOptions(c *gin.Context) batchOptions {
 		}
 	}
 	return batchOptions{
+		RestrictTableDrop:    restrictTableDrop,
+		restrictTableDropErr: restrictTableDropErr,
 		CharLengthMultiplier: multiplier,
 		ScaleFixedChar:       fixed,
 		charLengthErr:        charLengthErr,
@@ -444,6 +454,11 @@ func (o batchOptions) forPGFamily(src, dst string) (batchOptions, error) {
 // The shared overwrite switch belongs to native DM jobs. In a mixed upload
 // neither that switch nor the generic lower-case default may affect MySQL.
 func (o batchOptions) forPair(src, dst string) (batchOptions, error) {
+	if !datamigrate.SupportsRestrictTableDrop(src, dst, "all", o.MigrateContent) {
+		o.RestrictTableDrop, o.restrictTableDropErr = false, nil
+	} else if o.restrictTableDropErr != nil {
+		return o, fmt.Errorf("restrict_table_drop 必须为布尔值")
+	}
 	if !supportsCharLengthScaling(src, dst, o.MigrateContent) {
 		o.CharLengthMultiplier, o.ScaleFixedChar, o.charLengthErr = nil, false, nil
 	} else if o.charLengthErr != nil {
@@ -626,6 +641,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			MigrateTriggers:    migrateTriggers,
 			MigrateRoutines:    migrateRoutines,
 			OverwriteExisting:  rowOpts.OverwriteExisting,
+			RestrictTableDrop:  rowOpts.RestrictTableDrop,
 			ExcludedObjects:    encodeExcludedObjects(rowOpts.ExcludedObjects[r.RowNum]),
 			OwnerID:            ownerID,
 			JobID:              jobID,
@@ -674,6 +690,7 @@ func runBatch(batchID string, ownerID uint, rows []batchRow, opts batchOptions) 
 			DamengWriteStrategy:  rowOpts.DamengWriteStrategy,
 
 			OverwriteExisting:  rowOpts.OverwriteExisting,
+			RestrictTableDrop:  dbJob.RestrictTableDrop,
 			ValidateData:       rowOpts.ValidateData,
 			MigrateTriggers:    migrateTriggers,
 			MigrateRoutines:    migrateRoutines,
