@@ -101,6 +101,17 @@ func MetricsFromContext(ctx context.Context) *RunMetrics {
 	return r
 }
 
+// EstimatedTransferBytes reads the committed total without consuming the
+// completed table copies waiting for the dashboard sampler. Nil means untracked.
+func (r *RunMetrics) EstimatedTransferBytes() *int64 {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return new(r.value.Bytes)
+}
+
 // SampleMetrics never reads a job log or contacts a source or target database.
 func SampleMetrics() {
 	metricRuns.Lock()

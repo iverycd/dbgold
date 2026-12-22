@@ -139,6 +139,7 @@ export interface DataMigrationJob extends CharLengthOptions {
   change_owner?: boolean
   status: 'running' | 'done' | 'failed' | 'cancelled'
   outcome?: 'warning'
+  estimated_transfer_bytes?: number | null
   summary: string
   created_at: string
   finished_at?: string

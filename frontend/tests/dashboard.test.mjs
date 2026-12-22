@@ -7,7 +7,7 @@ import { parse } from '@vue/compiler-sfc'
 import * as vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ts from 'typescript'
-import { migrationReportUtils } from './helpers/migration-report.mjs'
+import { migrationReportUtils, transferSizeUtils } from './helpers/migration-report.mjs'
 
 const source = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 function load(code, deps, globals = {}) {
@@ -18,7 +18,11 @@ function load(code, deps, globals = {}) {
   vm.runInNewContext(outputText, context)
   return context.exports
 }
-const utils = load(source('utils/dashboard.ts'), { '@/utils/dbType': { getDbTypeLabel: name => name }, '@/utils/migrationReport': migrationReportUtils })
+const utils = load(source('utils/dashboard.ts'), {
+  '@/utils/dbType': { getDbTypeLabel: name => name },
+  '@/utils/migrationReport': migrationReportUtils,
+  './transferSize': transferSizeUtils,
+})
 
 test('dashboard formats committed counts, unknown progress and job routes', () => {
   assert.equal(utils.scaledBytes(null), '—')

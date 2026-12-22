@@ -17,7 +17,9 @@ function loadUtility(name, require, globals = {}) {
 }
 export const failureGroupUtils = loadUtility('migrationFailureGroups')
 export const migrationDataIssueUtils = loadUtility('migrationDataIssues')
+export const transferSizeUtils = loadUtility('transferSize')
 export const migrationReportUtils = loadUtility('migrationReport', id => {
+  if (id === './transferSize') return transferSizeUtils
   if (id === './connectionDatabase') return connectionDatabaseUtils
   if (id === './migrationDataIssues') return migrationDataIssueUtils
   throw new Error(`Unexpected report import ${id}`)

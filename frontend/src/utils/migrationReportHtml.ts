@@ -4,7 +4,7 @@ import type { ReportSnapshot } from './migrationReportExport'
 import { autoRepairSourceType, autoRepairStatus, autoRepairType, groupAutoRepairs } from './autoRepairs'
 import { indexMigrationDataIssues, reportDataIssueDetails, rowCountEntries, summarizeRowCounts } from './migrationDataIssues'
 import {
-  dataValidationLabel, dataValidationNeedsAttention, dataValidationStatus, formatValidationSamples,
+  dataValidationLabel, dataValidationNeedsAttention, dataValidationStatus, formatEstimatedTransfer, formatValidationSamples,
   migrationOverviewRows, migrationTimingSummary, mongoMigrationSummary, pgMySQLPreparationFailures,
   reportCategories, reportFailureFields, xuguTrailingSpaceNotice,
 } from './migrationReport'
@@ -182,7 +182,12 @@ export function renderMigrationReportHtml(snapshot: ReportSnapshot, repairs?: Ht
 <header>
 <div class="headline"><h1><svg class="logo" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg><b>DBGold</b>迁移报告</h1><small>导出时间　${escape(exportedAt)}</small></div>
 <div class="metadata"><div>任务 ID<span>${escape(jobID)}</span></div>
-<dl class="timing"><div><dt>开始时间</dt><dd>${escape(startedAt)}</dd></div><div><dt>结束时间</dt><dd>${escape(finishedAt)}</dd></div><div><dt>总耗时</dt><dd>${escape(duration)}</dd></div></dl></div>
+<dl class="timing">
+<div><dt>开始时间</dt><dd>${escape(startedAt)}</dd></div>
+<div><dt>结束时间</dt><dd>${escape(finishedAt)}</dd></div>
+<div><dt>总耗时</dt><dd>${escape(duration)}</dd></div>
+${job?.status === 'running' ? '' : `<div><dt>预估传输量</dt><dd>${escape(formatEstimatedTransfer(job))}</dd></div>`}
+</dl></div>
 <nav class="metrics" aria-label="核心指标与章节导航">${metrics.map(item => metric(item, sections)).join('')}</nav>
 </header>
 ${sections.map(chapter).join('\n')}

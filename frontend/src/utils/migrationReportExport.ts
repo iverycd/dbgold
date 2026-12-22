@@ -2,7 +2,7 @@ import type { DataMigrationJob, MigrationReport } from '@/api/migration'
 import type { HtmlRepairHistory } from './migrationRepair'
 import { formatAutoRepairs } from './autoRepairs'
 import {
-  formatDataValidation, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
+  formatDataValidation, formatEstimatedTransfer, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
   formatReportRowCounts, formatReportWarnings, migrationPGPreflight, xuguTrailingSpaceNotice,
 } from './migrationReport'
 import { renderMigrationReportHtml } from './migrationReportHtml'
@@ -41,7 +41,9 @@ function partitionTitle(plan: MigrationReport['partition_migration']) {
 
 function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin'], history: string[]) {
   const { jobID, job, report, timingUnavailable, exportedAt, mongo, partitionTitle } = snapshot
-  const lines = ['单次迁移报告', `Job ID: ${jobID}`, ...formatMigrationTiming(job, timingUnavailable), `导出时间: ${exportedAt}`, '']
+  const lines = ['单次迁移报告', `Job ID: ${jobID}`, ...formatMigrationTiming(job, timingUnavailable)]
+  if (job?.status !== 'running') lines.push(`预估传输量：${formatEstimatedTransfer(job)}`)
+  lines.push(`导出时间: ${exportedAt}`, '')
   // A single section may exceed the JavaScript argument count limit.
   function append(section: string[]) {
     for (const line of section) lines.push(line)

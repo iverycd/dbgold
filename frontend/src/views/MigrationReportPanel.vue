@@ -4,10 +4,12 @@
       <a-spin />
     </div>
 
-    <a-alert v-else-if="fetchError" type="error">{{ fetchError }} <a-button type="text" size="small" @click="loadReport">重试</a-button></a-alert>
-    <template v-else-if="noReport">
-      <a-alert v-if="timingJob?.status === 'failed' && timingJob.summary" type="error" class="job-error">{{ timingJob.summary }}</a-alert>
-      <a-empty description="暂无报告数据，请查看执行日志" />
+    <template v-else-if="fetchError || noReport">
+      <a-alert v-if="fetchError" type="error">{{ fetchError }} <a-button type="text" size="small" @click="loadReport">重试</a-button></a-alert>
+      <a-alert v-else-if="timingJob?.summary && (timingJob.status === 'failed' || timingJob.status === 'cancelled')"
+        :type="timingJob.status === 'failed' ? 'error' : 'warning'" class="job-error">{{ timingJob.summary }}</a-alert>
+      <p v-if="timingJob && timingJob.status !== 'running'">预估传输量 <strong>{{ formatEstimatedTransfer(timingJob) }}</strong></p>
+      <a-empty v-if="noReport" description="暂无报告数据，请查看执行日志" />
     </template>
 
     <template v-else-if="report">
@@ -24,6 +26,9 @@
       <template v-else>
       <div class="report-stats">
         <div><span>迁移表数</span><strong>{{ tableRows[0]?.totalLabel }}</strong></div>
+        <div v-if="timingJob?.status !== 'running'" title="按目标库已确认提交的业务数据估算">
+          <span>预估传输量</span><strong>{{ formatEstimatedTransfer(timingJob) }}</strong>
+        </div>
         <div>
           <span>原始失败</span>
           <div class="report-failure-stat">
@@ -179,7 +184,7 @@ import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrement
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { groupAutoRepairs } from '@/utils/autoRepairs'
-import { reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, preflightStatusLabel, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice, isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
+import { formatEstimatedTransfer, reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, preflightStatusLabel, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice, isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -374,7 +379,7 @@ onUnmounted(() => { reportRequest++ })
 .report-muted { color: var(--color-text-4); }
 .report-stats {
   display: grid;
-  grid-template-columns: 1fr 1.4fr repeat(3, 1fr);
+  grid-template-columns: 1fr 1.25fr 1.4fr repeat(3, 1fr);
   gap: 12px 0;
   padding: 14px 0;
   border: 1px solid var(--color-border-2);
@@ -403,10 +408,9 @@ onUnmounted(() => { reportRequest++ })
   .report-heading :deep(.migration-timing) { flex-basis: 100%; order: 1; }
   .report-stats > div { padding: 0 10px; }
 }
-@container report (max-width: 670px) {
+@container report (max-width: 800px) {
   .report-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .report-stats > div:nth-child(odd) { border-left: 0; }
-  .report-stats > div:nth-child(5) { grid-column: span 2; display: flex; align-items: baseline; gap: 10px; }
 }
 @container report (max-width: 400px) {
   .report-job { flex-direction: column; align-items: flex-start; }

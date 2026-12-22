@@ -25,6 +25,22 @@ func testMetrics(t *testing.T, kind string) (context.Context, *RunMetrics) {
 	return ctx, r
 }
 
+func TestEstimatedTransferBytesDoesNotConsumeTableCopies(t *testing.T) {
+	require.Nil(t, MetricsFromContext(t.Context()).EstimatedTransferBytes())
+	ctx, metrics := testMetrics(t, "data")
+	before := metrics.EstimatedTransferBytes()
+	work, finish := startTableCopy(ctx, "orders")
+	MetricsFromContext(work).committed([][]any{{int64(7), "中"}})
+	finish()
+
+	require.Equal(t, new(int64(0)), before)
+	require.Equal(t, new(int64(11)), metrics.EstimatedTransferBytes())
+	sample := metrics.snapshot()
+	require.Len(t, sample.Copies, 1)
+	require.Equal(t, int64(11), sample.Copies[0].Bytes)
+	require.Equal(t, new(sample.Bytes), metrics.EstimatedTransferBytes())
+}
+
 func TestMetricsConcurrentSamplingAndResume(t *testing.T) {
 	var snapshots []MetricSnapshot
 	var finals []bool

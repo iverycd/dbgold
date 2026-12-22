@@ -36,7 +36,7 @@ func (s *migrationStartup) finish(stage string, started time.Time, err error) bo
 	if err != nil {
 		message := stage + "失败: " + err.Error()
 		s.log.Error(message)
-		updateJobStatus(s.job, "failed", message)
+		updateJobStatus(s.ctx, s.job, "failed", message)
 		return false
 	}
 	s.log.Infof("%s完成，耗时 %s", stage, time.Since(started).Round(time.Millisecond))
@@ -48,6 +48,6 @@ func (s *migrationStartup) cancelled() bool {
 		return false
 	}
 	s.log.Warn("任务已取消")
-	updateJobStatus(s.job, "cancelled", "任务已取消")
+	updateJobStatus(s.ctx, s.job, "cancelled", "任务已取消")
 	return true
 }

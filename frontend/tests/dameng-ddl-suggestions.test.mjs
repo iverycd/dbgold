@@ -155,12 +155,26 @@ test('the report header uses job status and preserves a blocking reason even wit
     const h = scope.run(harness)
     h.p.timingJob.value = { status: 'failed', summary: '未找到匹配的表' }
     h.p.noReport.value = true
-    assert.match(await renderToString(h.app), /未找到匹配的表/)
+    assert.match(await renderToString(h.app), /未找到匹配的表[^]*预估传输量\s*<strong>—<\/strong>/)
     h.p.noReport.value = false
     h.p.report.value = paginatedReport(0)
     assert.match(await renderToString(h.app), /迁移失败[^]*未找到匹配的表/)
     h.p.timingJob.value = { status: 'done', outcome: 'warning' }
     assert.match(await renderToString(h.app), /已完成（有警告）/)
+  } finally { scope.stop() }
+})
+
+test('the report shows committed bytes next to the table count only after the task finishes', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const { p, app } = scope.run(harness)
+    p.report.value = paginatedReport(0)
+    p.timingJob.value = { status: 'running' }
+    assert.doesNotMatch(await renderToString(app), /预估传输量/)
+    p.timingJob.value = { status: 'failed', estimated_transfer_bytes: 12_680_000_000 }
+    assert.match(await renderToString(app), /迁移表数[^]*预估传输量<\/span>\s*<strong>12\.68 GB<\/strong>[^]*原始失败/)
+    p.timingJob.value = { status: 'cancelled', estimated_transfer_bytes: 0 }
+    assert.match(await renderToString(app), /预估传输量<\/span>\s*<strong>0 B<\/strong>/)
   } finally { scope.stop() }
 })
 

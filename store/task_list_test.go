@@ -67,6 +67,16 @@ func TestDataMigrationOutcomeUpgradePreservesHistoricalStatus(t *testing.T) {
 	}
 }
 
+func TestEstimatedTransferUpgradeKeepsHistoricalTotalsUnknown(t *testing.T) {
+	setupTestDB(t)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN estimated_transfer_bytes").Error)
+	require.NoError(t, DB.Exec(`INSERT INTO data_migration_jobs (job_id, status) VALUES ('old-transfer', 'done')`).Error)
+	require.NoError(t, DB.AutoMigrate(&DataMigrationJob{}))
+	job, err := GetDataMigrationJobWithConn("old-transfer")
+	require.NoError(t, err)
+	require.Nil(t, job.EstimatedTransferBytes)
+}
+
 func TestOracleReadStrategyUpgradePreservesLegacyPagination(t *testing.T) {
 	setupTestDB(t)
 	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN oracle_read_strategy").Error)

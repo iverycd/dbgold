@@ -1,6 +1,11 @@
 import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult, DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
 import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
 import { isPostgresDatabase } from './connectionDatabase'
+import { scaledBytes } from './transferSize'
+
+export function formatEstimatedTransfer(job?: Pick<DataMigrationJob, 'estimated_transfer_bytes'> | null): string {
+  return scaledBytes(job?.estimated_transfer_bytes ?? null)
+}
 
 export function isPGFamilyJob(job?: Pick<DataMigrationJob, 'src_db_type' | 'dst_db_type'> | null) {
   return !!job && isPostgresDatabase(job.src_db_type) && isPostgresDatabase(job.dst_db_type)

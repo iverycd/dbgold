@@ -59,9 +59,10 @@
       <template v-if="isMongo">
         <a-alert v-if="reportError" type="warning">{{ reportError }}</a-alert>
         <MongoMigrationPanel v-if="report" :result="report.mongo_preflight" :report="report" :job="job" />
+        <p v-else-if="job.status !== 'running'">预估传输量 <strong>{{ formatEstimatedTransfer(job) }}</strong></p>
       </template>
       <template v-else>
-      <section class="metrics-grid" aria-label="报告指标">
+      <section class="metrics-grid" :class="{ 'with-transfer': job.status !== 'running' }" aria-label="报告指标">
         <div class="metric-item metric-highlight">
           <span class="metric-label">报告状态</span>
           <strong>{{ reportHealthText }}</strong>
@@ -71,6 +72,11 @@
           <span class="metric-label">表结构</span>
           <strong>{{ report?.tables.success || 0 }} / {{ report?.tables.total || 0 }}</strong>
           <span class="metric-note">成功 / 总数</span>
+        </div>
+        <div v-if="job.status !== 'running'" class="metric-item">
+          <span class="metric-label">预估传输量</span>
+          <strong>{{ formatEstimatedTransfer(job) }}</strong>
+          <span class="metric-note">按已确认提交的业务数据估算</span>
         </div>
         <div class="metric-item">
           <span class="metric-label">报告项</span>
@@ -332,7 +338,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { isPGFamilyJob, isMigrationWarning, migrationWarningLabel, routineWarningSummary, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { formatEstimatedTransfer, isPGFamilyJob, isMigrationWarning, migrationWarningLabel, routineWarningSummary, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { groupAutoRepairs } from '@/utils/autoRepairs'
@@ -573,10 +579,10 @@ onUnmounted(() => {
 .overview-failure-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .overview-failure-name { overflow-wrap: anywhere; color: var(--color-text-1); }
 .overview-failure-context { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--color-text-2); font-size: 12px; }
-.detail-page { width: min(100%, 1440px); margin: 0 auto; padding-bottom: 40px; }
+.detail-page { container: job-detail / inline-size; width: min(100%, 1440px); margin: 0 auto; padding-bottom: 40px; }
 .page-loading { display: flex; justify-content: center; padding: 120px 0; }
 .task-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; padding: 16px 20px; margin: 0 0 18px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-sm); }
-.task-heading { min-width: 0; }
+.task-heading { min-width: 0; max-width: 100%; }
 .back-button { padding-left: 0; margin-bottom: 4px; color: var(--fg-muted); }
 .title-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .title-line h1 { margin: 0; color: var(--fg-primary); font-size: 23px; line-height: 1.35; }
@@ -585,10 +591,11 @@ onUnmounted(() => {
 .job-identity code { overflow: hidden; color: var(--fg-secondary); font-family: var(--font-mono); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .task-summary { max-width: 780px; margin: 6px 0 0; color: var(--fg-muted); line-height: 1.55; overflow-wrap: anywhere; }
 .task-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 28px; }
-.metrics-grid { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); margin-top: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-sm); }
-.metric-item { display: flex; flex-direction: column; min-width: 0; padding: 17px 18px; border-right: 1px solid var(--border); }
-.metric-item:last-child { border-right: 0; }
-.metric-highlight { background: linear-gradient(135deg,rgba(34,197,94,.08),transparent); }
+.metrics-grid { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 1px; overflow: hidden; margin-top: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--border); box-shadow: var(--shadow-sm); }
+.metrics-grid.with-transfer { grid-template-columns: repeat(7,minmax(0,1fr)); }
+.metric-item { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; padding: 17px 18px; background: var(--bg-surface); }
+.metric-item :deep(.arco-btn) { max-width: 100%; height: auto; padding: 0; white-space: normal; text-align: left; }
+.metric-highlight { background-image: linear-gradient(135deg,rgba(34,197,94,.08),transparent); }
 .metric-label { color: var(--fg-muted); font-size: 11px; font-weight: 600; }
 .metric-item strong { margin: 7px 0 4px; color: var(--fg-primary); font-family: var(--font-mono); font-size: 18px; overflow-wrap: anywhere; }
 .metric-note { color: var(--fg-muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
@@ -631,10 +638,17 @@ onUnmounted(() => {
 .mono-value { font-family: var(--font-mono); }
 .timeline-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
 
-@media (max-width: 1200px) {
+@container job-detail (max-width: 1200px) {
   .metrics-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .metric-item:nth-child(3) { border-right: 0; }
-  .metric-item:nth-child(-n+3) { border-bottom: 1px solid var(--border); }
+  .metrics-grid.with-transfer { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .with-transfer .metric-item:last-child { grid-column: span 2; }
+}
+@container job-detail (max-width: 680px) {
+  .metrics-grid, .metrics-grid.with-transfer { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@container job-detail (max-width: 340px) {
+  .metric-item { padding: 14px 10px; }
+  .metric-item strong { font-size: 16px; }
 }
 @media (max-width: 900px) {
   .task-header { flex-direction: column; }
@@ -647,10 +661,6 @@ onUnmounted(() => {
 @media (max-width: 680px) {
   .detail-page { padding-bottom: 24px; }
   .task-header,.risk-section,.detail-tabs-surface { padding: 16px; }
-  .metrics-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .metric-item { border-bottom: 1px solid var(--border); }
-  .metric-item:nth-child(2n) { border-right: 0; }
-  .metric-item:nth-last-child(-n+2) { border-bottom: 0; }
   .risk-item { flex-wrap: wrap; }
   .risk-item .arco-btn { margin-left: 30px; }
   .filters { flex-direction: column; }

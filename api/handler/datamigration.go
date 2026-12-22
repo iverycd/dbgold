@@ -603,11 +603,11 @@ func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, rep
 	dbJob.Outcome = ""
 	if reportJSON, err := json.Marshal(report); err == nil {
 		if saveErr := store.CreateDataMigrationReport(&store.DataMigrationReport{JobID: dbJob.JobID, ReportJSON: string(reportJSON)}); saveErr != nil {
-			updateJobStatus(dbJob, "failed", "保存报告失败: "+saveErr.Error())
+			updateJobStatus(ctx, dbJob, "failed", "保存报告失败: "+saveErr.Error())
 			return
 		}
 	} else {
-		updateJobStatus(dbJob, "failed", "序列化报告失败: "+err.Error())
+		updateJobStatus(ctx, dbJob, "failed", "序列化报告失败: "+err.Error())
 		return
 	}
 
@@ -629,14 +629,16 @@ func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, rep
 			summary = fmt.Sprintf("MongoDB 迁移结束，成功 %d 张表，失败或受阻 %d 张表", report.Tables.Success, report.Tables.Failed)
 		}
 	}
-	updateJobStatus(dbJob, status, summary)
+	updateJobStatus(ctx, dbJob, status, summary)
 }
 
-func updateJobStatus(job *store.DataMigrationJob, status, summary string) {
+func updateJobStatus(ctx context.Context, job *store.DataMigrationJob, status, summary string) {
 	now := time.Now()
 	job.Status = status
 	job.Summary = summary
 	job.FinishedAt = &now
+	// The dashboard's last sample may still be queued when the report opens.
+	job.EstimatedTransferBytes = datamigrate.MetricsFromContext(ctx).EstimatedTransferBytes()
 	_ = store.UpdateDataMigrationJob(job)
 }
 
@@ -873,25 +875,7 @@ func StartObjectMigration(c *gin.Context) {
 			}
 		}
 		m := datamigrate.NewMigrator(reader, writer, job, cfg)
-		report := m.Run(ctx)
-
-		if reportJSON, err := json.Marshal(report); err == nil {
-			if saveErr := store.CreateDataMigrationReport(&store.DataMigrationReport{JobID: jobID, ReportJSON: string(reportJSON)}); saveErr != nil {
-				updateJobStatus(dbJob, "failed", "保存报告失败: "+saveErr.Error())
-				return
-			}
-		} else {
-			updateJobStatus(dbJob, "failed", "序列化报告失败: "+err.Error())
-			return
-		}
-
-		status := "done"
-		if ctx.Err() != nil {
-			status = "cancelled"
-		} else if report.HasFailures() {
-			status = "failed"
-		}
-		updateJobStatus(dbJob, status, "")
+		finishDataMigration(ctx, dbJob, m.Run(ctx))
 	}()
 
 	c.JSON(http.StatusOK, gin.H{"job_id": jobID})
@@ -1385,7 +1369,7 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 	defer finishMetrics()
 	release, err := prepareMigrationRepair(ctx, dbJob, srcConn, dstConn, sourceSchema, &cfg, writer)
 	if err != nil {
-		updateJobStatus(dbJob, "failed", err.Error())
+		updateJobStatus(ctx, dbJob, "failed", err.Error())
 		repairError(c, err)
 		return
 	}
@@ -1403,11 +1387,14 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 			if err := tx.Create(&store.DataMigrationReport{JobID: dbJob.JobID, ReportJSON: string(payload)}).Error; err != nil {
 				return err
 			}
-			return tx.Model(dbJob).Updates(map[string]any{"status": status, "finished_at": time.Now()}).Error
+			return tx.Model(dbJob).Updates(map[string]any{
+				"status": status, "finished_at": time.Now(),
+				"estimated_transfer_bytes": datamigrate.MetricsFromContext(ctx).EstimatedTransferBytes(),
+			}).Error
 		})
 	}
 	if err != nil {
-		updateJobStatus(dbJob, "failed", err.Error())
+		updateJobStatus(ctx, dbJob, "failed", err.Error())
 		repairError(c, err)
 		return
 	}
@@ -1458,8 +1445,9 @@ func ListDataMigrationJobs(c *gin.Context) {
 // GetDataMigrationJobDetail returns one owned task with its frozen connection snapshots.
 func GetDataMigrationJobDetail(c *gin.Context) {
 	jobID := c.Param("jobID")
+	owner, admin := middleware.GetCurrentUserID(c), middleware.IsAdmin(c)
 	job, err := store.GetDataMigrationJob(jobID)
-	if err != nil || job == nil || (!middleware.IsAdmin(c) && job.OwnerID != middleware.GetCurrentUserID(c)) {
+	if err != nil || job == nil || (!admin && job.OwnerID != owner) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
 		return
 	}
@@ -1467,6 +1455,13 @@ func GetDataMigrationJobDetail(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	// Older jobs may only have a dashboard total. Missing metrics must not
+	// prevent viewing the job or turn an unknown total into zero.
+	if detail.EstimatedTransferBytes == nil && detail.Status != "running" {
+		if total, err := store.LoadTaskTransfer(owner, admin, jobID); err == nil && total != nil {
+			detail.EstimatedTransferBytes = &total.Bytes
+		}
 	}
 	c.JSON(http.StatusOK, detail)
 }

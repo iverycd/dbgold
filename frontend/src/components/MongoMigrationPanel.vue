@@ -3,10 +3,11 @@
     <header>
       <h3>{{ report ? '集合迁移与数量核对' : 'MongoDB 迁移预检' }}</h3>
       <a-tag v-if="result" :color="result.ready ? 'green' : result.error ? 'red' : 'orange'">{{ summary.preflight }}</a-tag>
+      <span v-if="report && job?.status !== 'running'" class="transfer">预估传输量 <strong>{{ formatEstimatedTransfer(job) }}</strong></span>
     </header>
     <p class="settings">{{ summary.settings.join(' · ') }}</p>
     <p>{{ summary.summary }}</p>
-    <p v-if="report && result?.write_mode === 'overwrite'" class="settings">已提交数包含临时集合的写入。请以新增文档数和迁移状态核对正式集合。</p>
+    <p v-if="report && result?.write_mode === 'overwrite'" class="settings">已提交数包含临时集合的写入。预估传输量只统计已发布到正式集合的数据。请以新增文档数和迁移状态核对正式集合。</p>
     <a-alert v-if="report && !result" type="warning">本次任务未记录集合明细，请查看任务日志。</a-alert>
     <a-alert v-if="summary.warnings.length" type="warning" :title="`迁移告警（${summary.warnings.length}）`">
       <ul><li v-for="warning in summary.warnings" :key="warning">{{ warning }}</li></ul>
@@ -53,7 +54,7 @@
 import { computed } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import type { DataMigrationJob, MigrationReport, MongoPreflight, MongoTableResult } from '@/api/migration'
-import { mongoMigrationSummary } from '@/utils/migrationReport'
+import { formatEstimatedTransfer, mongoMigrationSummary } from '@/utils/migrationReport'
 import { copyText } from '@/utils/clipboard'
 import MigrationOriginalError from './MigrationOriginalError.vue'
 
@@ -74,7 +75,9 @@ async function copyError(value: string) {
 
 <style scoped>
 .mongo-panel { min-width: 0; padding: 18px; margin-top: 16px; background: var(--color-bg-2); border: 1px solid var(--color-border-2); border-radius: 10px; overflow-wrap: anywhere; }
-header { display: flex; align-items: center; gap: 12px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.transfer { margin-left: auto; color: var(--color-text-2); }
+.transfer strong { margin-left: 6px; color: var(--color-text-1); font-variant-numeric: tabular-nums; }
 h3 { margin: 0; }
 p { margin: 8px 0 12px; line-height: 1.6; }
 .settings, .temporary { color: var(--color-text-2); font-size: 13px; }

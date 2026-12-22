@@ -1,6 +1,7 @@
 import type { DashboardTask, JobKind, Trends } from '@/api/dashboard'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
+export { scaledBytes } from './transferSize'
 
 const stages: Record<string, string> = {
   preflight: '预检', schema: '创建结构', data: '复制数据', objects: '关联对象', validation: '校验',
@@ -24,11 +25,6 @@ export function taskStatus(t: DashboardTask, active = false) {
 }
 export const routeName = (t: DashboardTask) =>
   (getDbTypeLabel(t.source_type) || '源库') + ' → ' + (getDbTypeLabel(t.target_type) || '目标库')
-export function scaledBytes(value: number | null): string {
-  if (value === null) return '—'
-  const rank = Math.max(0, Math.min(5, Math.floor(Math.log10(value || 1) / 3)))
-  return `${(value / 1000 ** rank).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${['B','KB','MB','GB','TB','PB'][rank]}`
-}
 export function duration(seconds: number | null) {
   if (seconds === null) return '—'
   if (seconds < 1) return Math.round(seconds * 1000) + ' ms'

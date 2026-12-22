@@ -374,12 +374,14 @@ for (const view of views) {
     } finally { h.stop() }
   })
 
-  for (const status of ['done', 'failed', 'cancelled']) {
-    test(`${view} exports the original start, finish, and cross-day duration for a ${status} task`, async () => {
+  for (const [status, bytes, expected] of [
+    ['done', 0, '0 B'], ['failed', 12_680_000_000, '12.68 GB'], ['cancelled', 450_000_000, '450 MB'],
+  ]) {
+    test(`${view} exports the original timing and estimated transfer for a ${status} task`, async () => {
       const h = harness(view)
       try {
         const timing = {
-          job_id: jobID, status,
+          job_id: jobID, status, estimated_transfer_bytes: bytes,
           created_at: '2026-10-25T08:02:03', finished_at: '2026-10-26T09:04:06',
         }
         if (h.page.job) h.page.job.value = timing
@@ -389,6 +391,8 @@ for (const view of views) {
         assert.match(text, /^迁移结束时间：2026-10-26 09:04:06$/m)
         assert.match(text, /^总耗时：1 天 1 小时 2 分 3 秒$/m)
         assert.match(text, /^导出时间: /m, 'the export time remains separate from migration timing')
+        assert.ok(text.split('\n').includes(`预估传输量：${expected}`))
+        assert.ok((await exportedHtml(h)).includes(`<dt>预估传输量</dt><dd>${expected}</dd>`))
       } finally { h.stop() }
     })
   }
@@ -403,6 +407,8 @@ for (const view of views) {
       assert.match(text, /^迁移开始时间：2026-10-26 09:04:06$/m)
       assert.match(text, /^迁移结束时间：尚未结束$/m)
       assert.match(text, /^总耗时：进行中$/m)
+      assert.doesNotMatch(text, /预估传输量/)
+      assert.doesNotMatch(await exportedHtml(h), /预估传输量/)
     } finally { h.stop() }
   })
 
@@ -500,6 +506,7 @@ for (const view of views) {
       assert.match(text, /^迁移开始时间：未记录$/m)
       assert.match(text, /^迁移结束时间：未记录$/m)
       assert.match(text, /^总耗时：—$/m)
+      assert.match(text, /^预估传输量：—$/m)
       assert.doesNotMatch(text, /undefined|null|HISTORY_LINE_/)
     } finally { h.stop() }
   })
@@ -575,12 +582,13 @@ test('switching tasks while export waits for timing prevents a mismatched downlo
     h.props.jobID = '87654321-next-task'
     await Vue.nextTick()
     assert.equal(pending[1].id, '87654321-next-task')
-    pending[0].resolve({ data: { job_id: jobID, created_at: '2020-01-01T00:00:00' } })
+    pending[0].resolve({ data: { job_id: jobID, created_at: '2020-01-01T00:00:00', estimated_transfer_bytes: 6000 } })
     await oldExport
     assert.equal(h.page.exporting.value, false)
     assert.deepEqual(h.downloads, [])
     pending[1].resolve({ data: {
       job_id: '87654321-next-task', status: 'done', created_at: '2026-10-26T10:00:00', finished_at: '2026-10-26T10:00:10',
+      estimated_transfer_bytes: 1500000,
     } })
     await Vue.nextTick()
     await h.page.exportReport('txt')
@@ -589,7 +597,8 @@ test('switching tasks while export waits for timing prevents a mismatched downlo
     const text = await h.downloads[0].text()
     assert.match(text, /^Job ID: 87654321-next-task$/m)
     assert.match(text, /^迁移开始时间：2026-10-26 10:00:00$/m)
-    assert.doesNotMatch(text, /2020-01-01|12345678-report-export/)
+    assert.match(text, /^预估传输量：1\.5 MB$/m)
+    assert.doesNotMatch(text, /2020-01-01|12345678-report-export|6 KB/)
   } finally { h.stop() }
 })
 
@@ -654,7 +663,11 @@ for (const view of views) {
         warnings: [{ table: 'Order', column: 'Json', reason: '嵌套字段', count: 3 }],
       }
       h.page.repairPanel.value = { exportHistory() { assert.fail('MongoDB has no SQL repair history') } }
+      const job = h.page.job ?? h.page.timingJob
+      job.value = { job_id: jobID, status: 'failed', estimated_transfer_bytes: 555 }
       const text = await exportedText(h)
+      assert.match(text, /^预估传输量：555 B$/m)
+      assert.match(await exportedHtml(h), /<dt>预估传输量<\/dt><dd>555 B<\/dd>/)
       for (const detail of ['orders', '追加文档', 'Order → Order', 'Region、Id', '源行数 5', '追加前 11', '已提交 3', '新增文档 3',
         '失败批次 2', '不一致', '精度超限时使用文本', '集合不支持追加', 'E11000 duplicate key', '嵌套字段']) assert.ok(text.includes(detail), detail)
       assert.equal(text.split('写入失败').length, 2)
@@ -681,6 +694,11 @@ test('MongoDB preview renders partial eligibility, warnings and blocking errors 
   const app = Vue.createSSRApp(context.exports.default, { result })
   app.use(Arco.default ?? Arco)
   const html = await renderToString(app)
+  assert.doesNotMatch(html, /预估传输量/)
+  const job = { status: 'cancelled', estimated_transfer_bytes: 1000 }
+  const completed = Vue.createSSRApp(context.exports.default, { result, job, report: emptyReport() })
+  completed.use(Arco.default ?? Arco)
+  assert.match(await renderToString(completed), /预估传输量\s*<strong>1 KB<\/strong>/)
   for (const detail of ['部分可执行', 'inventory', '追加文档', '可执行 1，阻止 1', 'Products', '无主键表重试可能重复', 'Blocked', '集合元数据读取失败']) {
     assert.ok(html.includes(detail), detail)
   }
@@ -809,6 +827,7 @@ for (const view of views) {
       const html = await exportedHtml(h)
       assert.match(html, /未记录/)
       assert.match(html, /未启用/)
+      assert.match(html, /<dt>预估传输量<\/dt><dd>—<\/dd>/)
       assert.doesNotMatch(html, /undefined|null|对象修复与执行历史/)
       let rejectHistory, requests = 0
       h.page.repairPanel.value = { exportHtmlHistory: () => new Promise((_, reject) => { requests++; rejectHistory = reject }) }

@@ -78,6 +78,7 @@ type DataMigrationJob struct {
 	Summary                  string     `json:"summary"`
 	CreatedAt                time.Time  `json:"created_at"`
 	FinishedAt               *time.Time `json:"finished_at,omitempty"`
+	EstimatedTransferBytes   *int64     `json:"estimated_transfer_bytes,omitempty"`
 	LowerCaseNames           bool       `json:"lower_case_names"`
 	CharInLength             bool       `json:"char_in_length"`
 	UseNvarchar2             bool       `json:"use_nvarchar2"`
