@@ -58,7 +58,7 @@ async function copyError(text: string) {
 </script>
 
 <style scoped>
-.compatibility-functions { padding: 12px 16px; overflow-wrap: anywhere; }
+.compatibility-functions { max-height: min(480px, 50vh); overflow: auto; padding: 12px 16px; overflow-wrap: anywhere; }
 h4 { margin: 0 0 12px; }
 article { padding: 12px 0; border-bottom: 1px solid var(--color-border-2); }
 .function-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }

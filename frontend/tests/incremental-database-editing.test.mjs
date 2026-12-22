@@ -9,7 +9,8 @@ import { parse } from '@vue/compiler-sfc'
 const { descriptor } = parse(readFileSync(new URL('../src/views/IncrementalMigrationPanel.vue', import.meta.url), 'utf8'))
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
   export { form, schemas, loadSchemas, schemaLoad, ready, checking, starting, preflightResult, missingTableModalVisible,
-    selectedMissingTables, targetConnections, isDamengTarget, preflight, start, retryAfterRepair, excludeMissingAndRetry };`, {
+    selectedMissingTables, targetConnections, isDamengTarget, preflight, start, retryAfterRepair, excludeMissingAndRetry,
+    expanded, submittedJob, requestError, preflightGroups };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 
@@ -356,7 +357,90 @@ test('a connection conflict during start requires a new preflight and releases e
     assert.equal(locks.get(1), 0)
     assert.equal(locks.get(2), 0)
     assert.deepEqual(errors, ['连接已变更，请重新预检'])
+    assert.equal(p.expanded.value, true)
+    assert.equal(p.requestError.value, errors[0])
     await p.start()
     assert.equal(starts.length, 1)
   }, { start: async () => { throw { response: { status: 409, data: { error: '连接已变更，请重新预检' } } } } })
+})
+
+test('only a confirmed incremental job collapses settings and its snapshot stays independent of edits', async () => {
+  const pending = deferred()
+  await withPanel(async ({ p, props }) => {
+    props.connections[0].name = 'Orders'
+    Object.assign(p.form, { migrate_mode: 'include', table_filter: 'Order*', start_mode: 'incremental_only', start_gtid: 'uuid:1-100' })
+    p.form.excluded_tables = ['OrderArchive']
+    await p.preflight()
+    const running = p.start()
+    assert.equal(p.expanded.value, true)
+    assert.equal(p.submittedJob.value, undefined)
+    pending.resolve({ data: { job_id: 'cdc-1' } })
+    await running
+    assert.equal(p.expanded.value, false)
+    assert.equal(p.preflightResult.value, null)
+    assert.equal(p.submittedJob.value.id, 'cdc-1')
+    assert.match(p.submittedJob.value.target, /TargetCase.*public/)
+    assert.match(p.submittedJob.value.content, /GTID/)
+    p.expanded.value = true
+    p.form.table_filter = 'Other*'
+    props.connections[0].name = 'Updated'
+    assert.equal(p.submittedJob.value.source, 'Orders / SourceCase')
+    assert.match(p.submittedJob.value.scopeDetail, /Order\*.*OrderArchive/)
+    await p.preflight()
+    assert.equal(p.submittedJob.value, undefined)
+    assert.equal(p.expanded.value, true)
+  }, { start: () => pending.promise })
+})
+
+test('late start success preserves newer edits and a response without a job ID never collapses', async () => {
+  const pending = deferred()
+  await withPanel(async ({ p }) => {
+    await p.preflight()
+    const running = p.start()
+    p.form.target_schema = 'new_target'
+    pending.resolve({ data: { job_id: 'cdc-old' } })
+    await running
+    assert.equal(p.expanded.value, true)
+    assert.equal(p.form.target_schema, 'new_target')
+    assert.match(p.submittedJob.value.target, /public/)
+  }, { start: () => pending.promise })
+  await withPanel(async ({ p }) => {
+    await p.preflight()
+    await p.start()
+    assert.equal(p.expanded.value, true)
+    assert.equal(p.submittedJob.value, undefined)
+    assert.match(p.requestError.value, /未收到任务编号/)
+  })
+})
+
+test('failed launch rechecks show every issue, require explicit missing-table exclusion and support restoring all', async () => {
+  const rows = Array.from({ length: 500 }, (_, index) => ({ name: 'Orders_' + index, locator_strategy: 'full_row' }))
+  const result = {
+    ok: false, tables: rows,
+    missing_target_tables: rows.map(({ name }) => ({ source_table: name, target_schema: 'public', target_table: name })),
+    errors: rows.map(({ name }) => 'Missing ' + name), warnings: rows.map(({ name }) => 'Warning ' + name),
+  }
+  await withPanel(async ({ p, checks, starts }) => {
+    await p.preflight()
+    await p.start()
+    assert.equal(p.expanded.value, true)
+    assert.equal(p.preflightResult.value.ok, false)
+    assert.equal(p.missingTableModalVisible.value, true)
+    assert.equal(p.selectedMissingTables.value.length, 0)
+    assert.equal(p.preflightGroups.value.length, 3)
+    for (const group of p.preflightGroups.value) {
+      assert.equal(group.items.length, 500)
+      assert.match(group.items[0], /Orders_0$/)
+      assert.match(group.items.at(-1), /Orders_499$/)
+    }
+    await p.start()
+    assert.equal(starts.length, 1)
+    p.selectedMissingTables.value = ['Orders_0', 'Orders_499']
+    await p.excludeMissingAndRetry()
+    assert.deepEqual(checks.at(-1).excluded_tables, ['Orders_0', 'Orders_499'])
+    assert.equal(p.missingTableModalVisible.value, false)
+    assert.equal(p.requestError.value, '')
+    await p.retryAfterRepair()
+    assert.deepEqual(checks.at(-1).excluded_tables, [])
+  }, { start: async () => { throw { response: { status: 400, data: { error: '增量迁移预检未通过', preflight: result } } } } })
 })

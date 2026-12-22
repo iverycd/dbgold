@@ -1,5 +1,5 @@
 <template>
-  <section class="migration-timing" aria-label="迁移时间概览" :aria-busy="loading" aria-live="polite">
+  <section class="migration-timing" :class="{ compact }" aria-label="迁移时间概览" :aria-busy="loading" aria-live="polite">
     <div v-if="loading || unavailable" class="timing-state">
       <icon-clock-circle aria-hidden="true" />
       <span>{{ loading ? '正在加载迁移时间…' : '时间信息暂不可用' }}</span>
@@ -27,6 +27,7 @@ import { migrationTimingSummary, type MigrationTiming } from '@/utils/migrationR
 
 const props = defineProps<{
   job?: MigrationTiming | null
+  compact?: boolean
   loading?: boolean
   unavailable?: boolean
 }>()
@@ -94,5 +95,20 @@ const timing = computed(() => migrationTimingSummary(props.job))
     border-top: 1px solid rgb(22 163 74 / 16%);
     border-left: 0;
   }
+}
+.migration-timing.compact {
+  flex: 0 1 510px;
+  border: 0;
+  background: transparent;
+  margin: 0;
+}
+.compact .timing-grid { padding: 0; gap: 8px; grid-template-columns: 1fr 1fr .65fr; }
+.compact .timing-item + .timing-item { border: none; padding: 0; }
+.compact dt { margin-bottom: 2px; font-size: 12px; color: var(--color-text-3); }
+.compact dd { font-size: 13px; line-height: 20px; font-weight: 500; }
+.compact .timing-state { padding: 0; min-height: 30px; font-size: 12px; }
+@container migration-timing (max-width: 410px) {
+  .compact .timing-grid { grid-template-columns: 1fr; gap: 3px; }
+  .compact .timing-item { display: flex; justify-content: space-between; gap: 8px; }
 }
 </style>

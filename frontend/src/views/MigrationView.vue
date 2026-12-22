@@ -9,18 +9,24 @@
     >
       <template #extra>
         <header class="migration-page-heading">
+          <icon-swap aria-hidden="true" />
           <h2>数据库迁移</h2>
         </header>
       </template>
       <a-tab-pane key="data-migrate" title="单次迁移">
         <a-alert v-if="assessmentLoading">正在核对评估配置及连接范围…</a-alert>
         <a-form :model="dataMigrate" :disabled="assessmentLoading" layout="vertical" class="migration-form">
+          <MigrationConfigSummary
+            v-if="configSummaries.data"
+            v-model:expanded="dataMigrate.configExpanded"
+            v-bind="configSummaries.data"
+          />
           <!-- 源库 / 目标库选择 -->
-          <div class="migration-connections migration-connections-compact">
+          <div v-show="dataMigrate.configExpanded" class="migration-connections migration-connections-compact">
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="orange" size="small">源库</a-tag>
+                  <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
                   <a-tooltip
                     v-if="dataMigrate.srcDatabase && canExportRoutines"
                     :trigger="['hover', 'focus']"
@@ -95,7 +101,7 @@
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="blue" size="small">目标库</a-tag>
+                  <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -164,7 +170,7 @@
           </div>
 
           <!-- 不支持提示 -->
-          <a-alert v-if="selectedSrc?.db_type === 'sqlserver' && selectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
+          <a-alert v-if="dataMigrate.configExpanded && selectedSrc?.db_type === 'sqlserver' && selectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
               仅迁移 dbo 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
             </a-alert>
             <a-alert
@@ -175,9 +181,10 @@
             {{ dataMigrate.unsupportedMsg }}
           </a-alert>
 
-          <section class="migration-surface migration-settings"><div class="migration-section-heading"><h3>迁移设置</h3><span>选择范围与执行选项</span></div>
+          <section v-show="dataMigrate.configExpanded" class="migration-surface migration-settings">
+            <div class="migration-section-heading"><h3>迁移设置</h3></div>
           <!-- 迁移范围 -->
-          <a-form-item v-if="!isDamengNative" label="迁移范围" style="margin-bottom: 16px">
+          <a-form-item v-if="!isDamengNative" label="迁移范围" class="migration-scope">
             <a-radio-group v-model="dataMigrate.mode" :disabled="isMongoTarget && dataMigrate.running">
               <a-radio value="all">{{ isPGFamilyData ? '源 Schema 内全部表' : '全库迁移' }}</a-radio>
               <a-radio value="exclude">排除指定表</a-radio>
@@ -198,7 +205,7 @@
           </a-form-item>
 
           <!-- 迁移内容 -->
-          <a-form-item v-if="!isDamengNative && !isMongoTarget" label="迁移内容" style="margin-bottom: 16px">
+          <a-form-item v-if="!isDamengNative && !isMongoTarget" label="迁移内容" class="migration-content">
             <a-radio-group v-model="dataMigrate.content">
               <a-radio value="both">表结构 + 数据行</a-radio>
               <a-radio value="schema_only">仅创建表结构</a-radio>
@@ -427,9 +434,9 @@
 
           </section>
 
-          <MongoMigrationPanel v-if="isMongoTarget && mongoCheck" :result="mongoCheck" />
-          <DamengNativePreflightPanel v-if="isDamengNative" :result="nativeCheck" :busy="nativeCheckBusy" :disabled="dataMigrate.running || databaseSelectionBlocked('data')" @check="runNativeCheck" />
-          <PGPreflightPanel v-if="isPGPreflightSelection('data')" :target-type="pgTargetType('data')"
+          <MongoMigrationPanel v-if="dataMigrate.configExpanded && isMongoTarget && mongoCheck" :result="mongoCheck" />
+          <DamengNativePreflightPanel v-if="dataMigrate.configExpanded && isDamengNative" :result="nativeCheck" :busy="nativeCheckBusy" :disabled="dataMigrate.running || databaseSelectionBlocked('data')" @check="runNativeCheck" />
+          <PGPreflightPanel v-if="(dataMigrate.configExpanded || pgTaskSummaries.data) && isPGPreflightSelection('data')" :target-type="pgTargetType('data')"
             :result="pgTaskSummaries.data ? (pgTaskSummaries.data.preflight ?? pgTaskSummaries.data.preview) : pgChecks.data"
             :compact="!!pgTaskSummaries.data && (!pgTaskSummaries.data.preflight || preflightCanStart(pgTaskSummaries.data.preflight))"
             :summary-source="pgTaskSummaries.data?.preflight ? 'report' : 'page'"
@@ -437,17 +444,15 @@
             @view-report="showPGTaskResult('data', 'report')" @view-logs="showPGTaskResult('data', 'logs')"
             @check="runPGCheck('data')" @exclude="excludePGObject('data', $event)" @restore="restorePGObject('data', $event)" />
           <section ref="dataResultsSection" tabindex="-1" v-if="dataMigrate.running || dataMigrate.logs.length || dataMigrate.currentJobId || partitionCheckIssues" class="migration-surface migration-results">
-            <div class="migration-section-heading"><h3>执行结果</h3><span>{{ dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '迁移进行中' : '查看日志与迁移报告' }}</span></div>
-            <PartitionPreflightPanel v-if="partitionCheckIssues" :result="partitionCheckIssues" :structure-preview="isDamengDataPreflight" />
+            <PartitionPreflightPanel v-if="dataMigrate.configExpanded && partitionCheckIssues" :result="partitionCheckIssues" :structure-preview="isDamengDataPreflight" />
             <a-tabs v-model:active-key="dataMigrateResultTab" :destroy-on-hide="false" :lazy-load="false">
+              <template #extra>
+                <a-button v-if="dataMigrateResultTab === 'logs' && dataMigrate.logs.length" size="small" @click="copyLogs">复制日志</a-button>
+              </template>
               <a-tab-pane key="logs" title="执行日志">
                 <a-empty v-if="!dataMigrate.logs.length" description="等待迁移日志…" />
                 <!-- 日志区 -->
                 <div v-show="dataMigrate.logs.length">
-                  <a-space style="margin-bottom: 8px">
-                    <span style="font-weight:500">迁移日志</span>
-                    <a-button size="mini" @click="copyLogs">复制日志</a-button>
-                  </a-space>
                   <div ref="logContainer" class="migration-log-container">
                     <div
                       v-for="(line, i) in dataMigrate.logs"
@@ -460,48 +465,14 @@
               </a-tab-pane>
               <a-tab-pane v-if="dataMigrate.finished && dataMigrate.currentJobId" key="report" title="迁移报告">
                 <!-- 迁移报告 -->
-                <div v-if="dataMigrate.finished && dataMigrate.currentJobId" style="margin-top: 16px">
-                  <!-- 连接信息摘要条 -->
-                  <div v-if="dataExecutionRoute" class="report-conn-bar">
-                    <div class="report-conn-side">
-                      <a-tag :color="getDbTypeColor(dataExecutionRoute.src.db_type)" size="small" class="report-conn-type-tag">
-                        {{ getDbTypeLabel(dataExecutionRoute.src.db_type) }}
-                      </a-tag>
-                      <span class="report-conn-name">{{ dataExecutionRoute.src.name }}</span>
-                      <span class="report-conn-detail">
-                        <span class="conn-meta-label">地址</span>{{ dataExecutionRoute.src.host }}:{{ dataExecutionRoute.src.port }}
-                      </span>
-                      <span v-if="dataExecutionRoute.srcDatabase" class="report-conn-detail">
-                        <span class="conn-meta-label">库</span>{{ dataExecutionRoute.srcDatabase }}
-                      </span>
-                      <span v-if="dataExecutionRoute.srcSchema" class="report-conn-detail">
-                        <span class="conn-meta-label">Schema</span>{{ dataExecutionRoute.srcSchema }}
-                      </span>
-                    </div>
-                    <icon-arrow-right class="report-conn-arrow" />
-                    <div class="report-conn-side">
-                      <a-tag :color="getDbTypeColor(dataExecutionRoute.dst.db_type)" size="small" class="report-conn-type-tag">
-                        {{ getDbTypeLabel(dataExecutionRoute.dst.db_type) }}
-                      </a-tag>
-                      <span class="report-conn-name">{{ dataExecutionRoute.dst.name }}</span>
-                      <span class="report-conn-detail">
-                        <span class="conn-meta-label">地址</span>{{ dataExecutionRoute.dst.host }}:{{ dataExecutionRoute.dst.port }}
-                      </span>
-                      <span class="report-conn-detail">
-                        <span class="conn-meta-label">库</span>{{ targetDatabaseName(dataExecutionRoute.dst, dataExecutionRoute.dstSchema) }}
-                      </span>
-                      <span v-if="dataExecutionRoute.dstSchema && dataExecutionRoute.dst.db_type !== 'mysql'" class="report-conn-detail">
-                        <span class="conn-meta-label">Schema</span>{{ dataExecutionRoute.dstSchema }}
-                      </span>
-                    </div>
-                  </div>
+                <div v-if="dataMigrate.finished && dataMigrate.currentJobId">
                   <MigrationReportPanel ref="dataReportPanel" :key="dataMigrate.currentJobId" :jobID="dataMigrate.currentJobId" compact-partition-records @loaded="(jobID, report) => onPGReportLoaded('data', jobID, report)" />
                 </div>
               </a-tab-pane>
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
-          <MigrationActionBar :status="dataMigrationChecking ? '正在检查迁移条件' : dataMigrate.running ? '正在迁移，请关注执行日志' : dataMigrate.finished ? '执行已结束，请查看日志与报告' : isDamengNative ? '配置完成后可开始迁移' : '任务启动后可在执行日志中查看预检进度。'" :busy="dataMigrate.running">
+          <MigrationActionBar :status="executionStatus('data')" :busy="dataMigrate.running">
             <a-button
               v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB || canScaleCharLength || canRestrictTableDrop"
               :disabled="!canStartMigration"
@@ -534,12 +505,17 @@
 
       <a-tab-pane key="view-migrate" title="视图迁移">
         <a-form :model="viewMigrate" layout="vertical" class="migration-form">
+          <MigrationConfigSummary
+            v-if="configSummaries.views"
+            v-model:expanded="viewMigrate.configExpanded"
+            v-bind="configSummaries.views"
+          />
           <!-- 源库 / 目标库选择 -->
-          <div class="migration-connections migration-connections-compact">
+          <div v-show="viewMigrate.configExpanded" class="migration-connections migration-connections-compact">
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="orange" size="small">源库</a-tag>
+                  <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -598,7 +574,7 @@
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="blue" size="small">目标库</a-tag>
+                  <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -666,7 +642,7 @@
           </div>
 
           <!-- 不支持提示 -->
-          <a-alert v-if="vmSelectedSrc?.db_type === 'sqlserver' && vmSelectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
+          <a-alert v-if="viewMigrate.configExpanded && vmSelectedSrc?.db_type === 'sqlserver' && vmSelectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
               仅迁移 dbo 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
             </a-alert>
             <a-alert
@@ -677,7 +653,8 @@
             {{ viewMigrate.unsupportedMsg }}
           </a-alert>
 
-          <section class="migration-surface migration-settings"><div class="migration-section-heading"><h3>迁移设置</h3><span>选择范围与执行选项</span></div>
+          <section v-show="viewMigrate.configExpanded" class="migration-surface migration-settings">
+            <div class="migration-section-heading"><h3>视图选择</h3></div>
           <!-- 视图选择 -->
           <a-spin :loading="viewMigrate.loadingViews" style="display:block">
             <div v-if="viewMigrate.views.length > 0" style="margin-bottom: 16px">
@@ -742,9 +719,9 @@
 
           </section>
 
-          <a-alert v-if="isMySQLNativeViews" type="info">仅迁移所选视图，保留目标同名对象。请先迁移依赖表，并同时选择尚未迁移的依赖视图。视图的 DEFINER 使用目标连接账号。</a-alert>
-          <PartitionPreflightPanel v-if="isMySQLNativeViews && pgChecks.views?.partition_preflight" :result="pgChecks.views.partition_preflight" />
-          <PGPreflightPanel v-if="isPGPreflightSelection('views')" :target-type="pgTargetType('views')" :result="pgChecks.views" :excluded="pgExclusions.views" :busy="pgBusy.views" :disabled="viewMigrate.running || databaseSelectionBlocked('views') || (isPGFamilyViews && !vmCanMigrate)"
+          <a-alert v-if="viewMigrate.configExpanded && isMySQLNativeViews" type="info">仅迁移所选视图，保留目标同名对象。请先迁移依赖表，并同时选择尚未迁移的依赖视图。视图的 DEFINER 使用目标连接账号。</a-alert>
+          <PartitionPreflightPanel v-if="viewMigrate.configExpanded && isMySQLNativeViews && pgChecks.views?.partition_preflight" :result="pgChecks.views.partition_preflight" />
+          <PGPreflightPanel v-if="viewMigrate.configExpanded && isPGPreflightSelection('views')" :target-type="pgTargetType('views')" :result="pgChecks.views" :excluded="pgExclusions.views" :busy="pgBusy.views" :disabled="viewMigrate.running || databaseSelectionBlocked('views') || (isPGFamilyViews && !vmCanMigrate)"
             @check="runPGCheck('views')" @exclude="excludePGObject('views', $event)" @restore="restorePGObject('views', $event)" />
 
           <CompatibilityFunctionsPanel v-for="group in vmCompatibilityGroups" :key="group.key" :report="group.report" :kind="group.kind" />
@@ -754,47 +731,28 @@
               <h3>迁移结果</h3>
               <router-link v-if="viewMigrate.jobId" :to="`/history/data/${encodeURIComponent(viewMigrate.jobId)}#object-repair`">查看报告与对象修复</router-link>
             </div>
-            <a-space style="margin-bottom: 8px">
-              <a-tag color="green">成功 {{ vmSuccessCount }}</a-tag>
-              <a-tag :color="vmFailCount > 0 ? 'red' : 'gray'">失败 {{ vmFailCount }}</a-tag>
-            </a-space>
-            <a-table
-              :data="viewMigrate.results"
-              row-key="name"
-              :pagination="{ pageSize: 10, showTotal: true }" :scroll="{ x: 700 }"
-              size="small"
-              :row-class="record => record.error ? '' : 'migration-row-no-details'"
-              :expandable="{ icon: (_: unknown, record: any) => record.error ? undefined : null }"
-            >
-              <template #columns>
-                <a-table-column title="视图名" data-index="name" :width="280" />
-                <a-table-column title="结果" :width="100">
-                  <template #cell="{ record }">
-                    <span :style="record.error ? 'color: rgb(var(--danger-6))' : 'color: rgb(var(--success-6))'">
-                      {{ record.error ? '失败' : '成功' }}
-                    </span>
+            <a-tabs v-if="viewMigrate.results.length" :key="viewMigrate.jobId" :destroy-on-hide="false">
+              <a-tab-pane v-if="vmFailCount" key="failed" :title="'失败 ' + vmFailCount">
+                <MigrationFailureList :views="viewMigrate.results" />
+              </a-tab-pane>
+              <a-tab-pane v-if="vmSuccessRows.length" key="success" :title="'成功 ' + vmSuccessRows.length">
+                <a-table
+                  :data="vmSuccessRows"
+                  row-key="name"
+                  :pagination="{ pageSize: 10, showTotal: true }"
+                  :scroll="{ y: 360 }"
+                  size="small"
+                >
+                  <template #columns>
+                    <a-table-column title="视图名" data-index="name" />
                   </template>
-                </a-table-column>
-                <a-table-column title="错误摘要">
-                  <template #cell="{ record }">
-                    <span style="color: rgb(var(--danger-6)); font-size: 12px">{{ record.error }}</span>
-                  </template>
-                </a-table-column>
-              </template>
-              <template #expand-row="{ record }">
-                <div class="view-result-detail">
-                  <div v-if="record.error" class="view-result-error">失败原因：{{ record.error }}</div>
-                  <pre v-if="record.ddl" class="view-result-ddl">{{ record.ddl }}</pre>
-                  <template v-if="record.source_ddl">
-                    <div>源视图定义</div>
-                    <pre class="view-result-ddl">{{ record.source_ddl }}</pre>
-                  </template>
-                </div>
-              </template>
-            </a-table>
+                </a-table>
+              </a-tab-pane>
+            </a-tabs>
+            <a-empty v-else description="暂无视图执行明细" />
           </div>
         <!-- 操作按钮 -->
-          <MigrationActionBar :status="viewMigrate.running ? '正在迁移视图' : viewMigrate.results.length ? '执行已结束，请查看结果' : '配置完成后可开始迁移'" :busy="viewMigrate.running">
+          <MigrationActionBar :status="viewMigrate.running ? '正在迁移视图' : (viewMigrate.results.length || viewMigrate.jobId) ? '执行已结束，请查看结果' : '配置完成后可开始迁移'" :busy="viewMigrate.running">
             <a-button v-if="isMySQLNativeViews" :disabled="!vmCanMigrate" :loading="pgBusy.views" @click="runPGCheck('views')">
               {{ pgChecks.views ? '重新预检' : '运行预检' }}
             </a-button>
@@ -802,8 +760,10 @@
               type="primary"
               :disabled="!vmCanMigrate"
               :loading="viewMigrate.running"
+              v-if="viewMigrate.configExpanded"
               @click="handleMigrateViews"
             >开始迁移视图</a-button>
+            <a-button v-else @click="viewMigrate.configExpanded = true">重新配置</a-button>
           </MigrationActionBar>
 
         </a-form>
@@ -811,12 +771,17 @@
 
       <a-tab-pane key="object-migrate" title="对象迁移">
         <a-form :model="objMigrate" layout="vertical" class="migration-form">
+          <MigrationConfigSummary
+            v-if="configSummaries.objects"
+            v-model:expanded="objMigrate.configExpanded"
+            v-bind="configSummaries.objects"
+          />
           <!-- 源库 / 目标库选择 -->
-          <div class="migration-connections migration-connections-compact">
+          <div v-show="objMigrate.configExpanded" class="migration-connections migration-connections-compact">
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="orange" size="small">源库</a-tag>
+                  <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -875,7 +840,7 @@
             <div class="migration-connection-side">
               <a-card class="conn-card">
                 <div class="conn-card-header">
-                  <a-tag color="blue" size="small">目标库</a-tag>
+                  <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -942,7 +907,7 @@
           </div>
 
           <!-- 不支持提示 -->
-          <a-alert v-if="omSelectedSrc?.db_type === 'sqlserver' && omSelectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
+          <a-alert v-if="objMigrate.configExpanded && omSelectedSrc?.db_type === 'sqlserver' && omSelectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
               仅迁移 dbo 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
             </a-alert>
             <a-alert
@@ -953,7 +918,8 @@
             {{ objMigrate.unsupportedMsg }}
           </a-alert>
 
-          <section class="migration-surface migration-settings"><div class="migration-section-heading"><h3>迁移设置</h3><span>选择范围与执行选项</span></div>
+          <section v-show="objMigrate.configExpanded" class="migration-surface migration-settings">
+            <div class="migration-section-heading"><h3>对象选择</h3></div>
           <!-- 对象类型选择 -->
           <a-form-item label="迁移对象类型" style="margin-bottom: 16px">
             <a-checkbox-group v-model="objMigrate.objects" class="migration-object-options">
@@ -1042,8 +1008,8 @@
 
           </section>
 
-          <PartitionPreflightPanel v-if="isMySQLNativeObjects && pgChecks.objects?.partition_preflight" :result="pgChecks.objects.partition_preflight" />
-          <PGPreflightPanel v-if="isPGPreflightSelection('objects')" :target-type="pgTargetType('objects')"
+          <PartitionPreflightPanel v-if="objMigrate.configExpanded && isMySQLNativeObjects && pgChecks.objects?.partition_preflight" :result="pgChecks.objects.partition_preflight" />
+          <PGPreflightPanel v-if="(objMigrate.configExpanded || pgTaskSummaries.objects) && isPGPreflightSelection('objects')" :target-type="pgTargetType('objects')"
             :result="pgTaskSummaries.objects ? (pgTaskSummaries.objects.preflight ?? pgTaskSummaries.objects.preview) : pgChecks.objects"
             :compact="!!pgTaskSummaries.objects" :summary-source="pgTaskSummaries.objects?.preflight ? 'report' : 'page'"
             :excluded="pgExclusions.objects" :busy="pgBusy.objects" :disabled="objMigrate.running || databaseSelectionBlocked('objects') || (isPGFamilyObjects && !omCanMigrate)"
@@ -1051,16 +1017,14 @@
             @check="runPGCheck('objects')" @exclude="excludePGObject('objects', $event)" @restore="restorePGObject('objects', $event)" />
 
           <section ref="objectsResultsSection" tabindex="-1" v-if="objMigrate.running || objMigrate.logs.length || objMigrate.currentJobId" class="migration-surface migration-results">
-            <div class="migration-section-heading"><h3>执行结果</h3><span>{{ objMigrate.running ? '迁移进行中' : '查看日志与迁移报告' }}</span></div>
             <a-tabs v-model:active-key="objMigrateResultTab" :destroy-on-hide="false" :lazy-load="false">
+              <template #extra>
+                <a-button v-if="objMigrateResultTab === 'logs' && objMigrate.logs.length" size="small" @click="copyObjLogs">复制日志</a-button>
+              </template>
               <a-tab-pane key="logs" title="执行日志">
                 <a-empty v-if="!objMigrate.logs.length" description="等待迁移日志…" />
                 <!-- 日志区 -->
                 <div v-show="objMigrate.logs.length">
-                  <a-space style="margin-bottom: 8px">
-                    <span style="font-weight:500">迁移日志</span>
-                    <a-button size="mini" @click="copyObjLogs">复制日志</a-button>
-                  </a-space>
                   <div ref="objLogContainer" class="migration-log-container">
                     <div
                       v-for="(line, i) in objMigrate.logs"
@@ -1073,14 +1037,14 @@
               </a-tab-pane>
               <a-tab-pane v-if="objMigrate.finished && objMigrate.currentJobId" key="report" title="迁移报告">
                 <!-- 迁移报告 -->
-                <div v-if="objMigrate.finished && objMigrate.currentJobId" style="margin-top: 16px">
+                <div v-if="objMigrate.finished && objMigrate.currentJobId">
                   <MigrationReportPanel ref="objectReportPanel" :key="objMigrate.currentJobId" :jobID="objMigrate.currentJobId" @loaded="(jobID, report) => onPGReportLoaded('objects', jobID, report)" />
                 </div>
               </a-tab-pane>
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
-          <MigrationActionBar :status="objMigrate.running ? '正在迁移，请关注执行日志' : objMigrate.finished ? '执行已结束，请查看日志与报告' : '配置完成后可开始迁移'" :busy="objMigrate.running">
+          <MigrationActionBar :status="executionStatus('objects')" :busy="objMigrate.running">
             <a-button v-if="isMySQLNativeObjects" :disabled="!omCanMigrate" :loading="pgBusy.objects" @click="runPGCheck('objects')">
               {{ pgChecks.objects ? '重新预检' : '运行预检' }}
             </a-button>
@@ -1088,6 +1052,7 @@
               type="primary"
               :disabled="!omCanMigrate"
               :loading="objMigrate.running"
+              v-if="objMigrate.configExpanded || objMigrate.running"
               @click="startObjectMigration"
             >开始迁移对象</a-button>
             <a-button
@@ -1190,6 +1155,8 @@ import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
 import { applyTargetMigrationDefaults, charLengthOptions } from '@/utils/migrationOptions'
 import CharLengthScale from '@/components/CharLengthScale.vue'
 import { copyText } from '@/utils/clipboard'
+import MigrationConfigSummary from '@/components/MigrationConfigSummary.vue'
+import MigrationFailureList from '@/components/MigrationFailureList.vue'
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import MigrationReportPanel from './MigrationReportPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
@@ -1278,6 +1245,7 @@ const dataMigrate = reactive({
   dstMaxOpenConns: 50,
   dstMaxIdleConns: 25,
   dstConnMaxLifetime: 3600,
+  configExpanded: true,
   running: false,
   finished: false,
   logs: [] as string[],
@@ -1289,13 +1257,10 @@ const tableFilterError = ref('')
 const dataMigrationConfirmVisible = ref(false)
 const dataMigrationStarting = ref(false)
 const dataMigrationChecking = ref(false)
-const dataExecutionRoute = ref<{
-  src: Connection
-  dst: Connection
-  srcDatabase: string
-  srcSchema: string
-  dstSchema: string
-} | null>(null)
+// The editable form can change after submission. Keep display values for each run.
+const configSummaries = reactive<Record<PGCheckKind, ReturnType<typeof captureConfig>>>({
+  data: null, views: null, objects: null,
+})
 const dataMigrationContentLabel = computed(() => isMongoTarget.value ? '表数据写入同名集合' : isDamengNative.value ? 'Schema 全部对象 + 数据' : ({
   both: '表结构 + 数据行',
   schema_only: '仅创建表结构',
@@ -1570,7 +1535,17 @@ function validDataMigrationSettings(): boolean {
   return true
 }
 
+function executionStatus(kind: 'data' | 'objects') {
+  const state = kind === 'data' ? dataMigrate : objMigrate
+  if (kind === 'data' && dataMigrationChecking.value) return '正在检查迁移条件'
+  if (state.running) return state.currentJobId ? '正在迁移，请关注执行日志' : '正在提交迁移任务'
+  if (state.finished) return state.currentJobId ? '执行已结束，请查看日志与报告' : '启动未成功，请查看执行日志'
+  if (kind === 'data' && !isDamengNative.value) return '任务启动后可在执行日志中查看预检进度。'
+  return '配置完成后可开始迁移'
+}
+
 function requestDataMigration() {
+  dataMigrate.configExpanded = true
   if (!canStartMigration.value || !validDataMigrationSettings()) return
   dataMigrationConfirmVisible.value = true
 }
@@ -1594,13 +1569,10 @@ async function startDataMigration() {
   if (databaseSelectionBlocked('data') || !validDataMigrationSettings()) return
   if (isMongoTarget.value) clearPGCheck('data')
   const checkBeforeSubmit = isDamengNative.value
+  clearMigrationResults('data')
   dataMigrate.running = true
-  dataMigrate.finished = false
   dataMigrationChecking.value = checkBeforeSubmit
-  dataMigrate.logs = checkBeforeSubmit ? ['[INFO] 正在检查迁移条件…'] : []
-  dataMigrate.currentJobId = ''
-  dataMigrateResultTab.value = 'logs'
-  pgSubmissions.data = null
+  if (checkBeforeSubmit) dataMigrate.logs.push('[INFO] 正在检查迁移条件…')
   let phaseStartedAt: number | undefined
   try {
     if (checkBeforeSubmit) {
@@ -1615,19 +1587,14 @@ async function startDataMigration() {
       dataMigrationChecking.value = false
     }
     const submitted = preparePGSubmission('data')
-    if (selectedSrc.value && selectedDst.value) {
-      dataExecutionRoute.value = {
-        src: { ...selectedSrc.value }, dst: { ...selectedDst.value },
-        srcDatabase: sourceUsesSchema(selectedSrc.value) ? selectedSrc.value.database : dataMigrate.srcDatabase,
-        srcSchema: sourceUsesSchema(selectedSrc.value) ? dataMigrate.srcDatabase : '',
-        dstSchema: dataMigrate.dstSchema,
-      }
-    }
+    const summary = captureConfig('data')
     const request = dataMigrationRequest()
     dataMigrate.logs.push('[INFO] 正在提交迁移任务…')
     phaseStartedAt = performance.now()
     const res = await apiStartMigration(request)
+    if (!res.data?.job_id) throw new Error('未收到任务编号，请在任务中心确认创建结果')
     dataMigrate.currentJobId = res.data.job_id
+    showSubmittedConfig('data', summary)
     dataMigrate.logs.push(`[INFO] 迁移任务已创建，${elapsedLogTime(phaseStartedAt)}，正在连接日志流…`)
     phaseStartedAt = undefined
     savePGSubmission('data', res.data.job_id, submitted)
@@ -1848,6 +1815,7 @@ const viewMigrate = reactive({
   changeOwner: false,
   stripViewSchemas: '',
   loadingViews: false,
+  configExpanded: true,
   running: false,
   unsupportedMsg: '',
   results: [] as ObjectResult[],
@@ -1868,8 +1836,8 @@ const vmFilteredRows = computed(() => {
   return list.map((name) => ({ name }))
 })
 
-const vmSuccessCount = computed(() => viewMigrate.results.filter((r) => !r.error).length)
-const vmFailCount = computed(() => viewMigrate.results.filter((r) => r.error).length)
+const vmSuccessRows = computed(() => viewMigrate.results.filter(r => !r.error && !r.driver_error?.message))
+const vmFailCount = computed(() => viewMigrate.results.length - vmSuccessRows.value.length)
 const vmCompatibilityGroups = computed(() => compatibilityReportGroups(viewMigrate.compatibilityFunctions))
 
 const vmCanMigrate = computed(() =>
@@ -1882,12 +1850,6 @@ const vmCanMigrate = computed(() =>
   !databaseSelectionBlocked('views') &&
   !viewMigrate.running
 )
-
-watch(() => [viewMigrate.srcConnId, viewMigrate.srcDatabase, viewMigrate.dstConnId, viewMigrate.dstSchema], () => {
-  viewMigrate.jobId = ''
-  viewMigrate.results = []
-  viewMigrate.compatibilityFunctions = undefined
-})
 
 watch([() => viewMigrate.dstConnId, isPGFamilyViews, isMySQLNativeViews], ([newId, family, mysql]) => {
   const dst = connections.value.find((c) => c.id === newId)
@@ -1929,9 +1891,7 @@ async function vmLoadViews() {
   viewMigrate.loadingViews = true
   viewMigrate.views = []
   viewMigrate.selected = []
-  viewMigrate.results = []
-  viewMigrate.jobId = ''
-  viewMigrate.compatibilityFunctions = undefined
+  clearMigrationResults('views')
   try {
     const res = await listConnectionViews(viewMigrate.srcConnId, viewMigrate.srcDatabase || undefined, vmSelectedDst.value?.db_type)
     if (request !== vmLoadViewsRequest || contextKey !== sourceObjectsContextKey('views')) return
@@ -1961,9 +1921,7 @@ async function handleMigrateViews() {
     return
   }
   viewMigrate.running = true
-  viewMigrate.results = []
-  viewMigrate.jobId = ''
-  viewMigrate.compatibilityFunctions = undefined
+  clearMigrationResults('views')
   try {
     if (isPGPreflightSelection('views')) {
       const check = await ensurePGCheck('views')
@@ -1975,6 +1933,7 @@ async function handleMigrateViews() {
         )) return
       }
     }
+    const summary = captureConfig('views')
     const res = await apiMigrateViews({
       excluded_objects: isPGMySQLSelection('views') ? undefined : pgExclusions.views,
       src_conn_id: viewMigrate.srcConnId!,
@@ -1989,7 +1948,12 @@ async function handleMigrateViews() {
     viewMigrate.jobId = res.data.job_id ?? ''
     viewMigrate.results = res.data.results ?? []
     viewMigrate.compatibilityFunctions = res.data.compatibility_functions ?? undefined
-    const fail = viewMigrate.results.filter((r) => r.error).length
+    if (viewMigrate.jobId || viewMigrate.results.length) showSubmittedConfig('views', summary)
+    if (!viewMigrate.results.length && !viewMigrate.compatibilityFunctions?.failed) {
+      Message.warning(viewMigrate.jobId ? '未收到视图执行明细，请查看任务报告' : '未收到视图执行结果，请在任务中心确认')
+      return
+    }
+    const fail = vmFailCount.value
     if (viewMigrate.compatibilityFunctions?.failed) {
       const failedKinds = vmCompatibilityGroups.value.filter(group => group.report.failed > 0).map(group => group.label).join('、')
       Message.warning(`${failedKinds}初始化失败；视图迁移成功 ${viewMigrate.results.length - fail} 个，失败 ${fail} 个，请查看明细`)
@@ -2035,6 +1999,7 @@ const objMigrate = reactive({
   changeOwner: false,
   distributed: false,
   loadingTables: false,
+  configExpanded: true,
   running: false,
   finished: false,
   unsupportedMsg: '',
@@ -2178,10 +2143,8 @@ async function startObjectMigration() {
     Message.error('请至少选择一种对象类型')
     return
   }
+  clearMigrationResults('objects')
   objMigrate.running = true
-  objMigrate.finished = false
-  objMigrate.currentJobId = ''
-  pgSubmissions.objects = null
   objMigrate.logs = ['[INFO] 正在提交迁移任务…']
   try {
     if (isPGPreflightSelection('objects')) {
@@ -2193,6 +2156,7 @@ async function startObjectMigration() {
       }
     }
     const submitted = preparePGSubmission('objects')
+    const summary = captureConfig('objects')
     const res = await apiStartObjectMigration({
       excluded_objects: isPGMySQLSelection('objects') ? undefined : pgExclusions.objects,
       src_conn_id: objMigrate.srcConnId!,
@@ -2205,7 +2169,9 @@ async function startObjectMigration() {
       change_owner: !objectOmitsOwnerAndDistribution.value && objMigrate.changeOwner,
       distributed: !isPGFamilyObjects.value && !objectOmitsOwnerAndDistribution.value && objMigrate.distributed,
     })
+    if (!res.data?.job_id) throw new Error('未收到任务编号，请在任务中心确认创建结果')
     objMigrate.currentJobId = res.data.job_id
+    showSubmittedConfig('objects', summary)
     objMigrate.logs.push('[INFO] 迁移任务已创建，正在连接日志流…')
     savePGSubmission('objects', res.data.job_id, submitted)
     omConnectSSE(res.data.job_id)
@@ -2278,12 +2244,61 @@ onUnmounted(() => databaseEditors.dispose())
 function migrationState(kind: PGCheckKind) {
   return kind === 'data' ? dataMigrate : kind === 'views' ? viewMigrate : objMigrate
 }
+
+function captureConfig(kind: PGCheckKind) {
+  const state = migrationState(kind)
+  const src = connections.value.find(c => c.id === state.srcConnId)
+  const dst = connections.value.find(c => c.id === state.dstConnId)
+  if (!src || !dst) return null
+
+  const srcDB = sourceUsesSchema(src) ? src.database : state.srcDatabase
+  const srcSchema = sourceUsesSchema(src) ? state.srcDatabase : ''
+  const dstDB = targetDatabaseName(dst, state.dstSchema)
+  const dstSchema = dst.db_type === 'mysql' ? '' : state.dstSchema || (dst.db_type === 'oracle' ? dst.username : '')
+  const describe = (connection: Connection, database: string, schema: string) => [
+    connection.name, `${connection.host}:${connection.port}`, database, schema && `Schema ${schema}`,
+  ].filter(Boolean).join(' · ')
+  const route = {
+    source: [src.name, srcDB, srcSchema].filter(Boolean).join(' / '),
+    target: [dst.name, dstDB, dstSchema].filter(Boolean).join(' / '),
+    sourceType: src.db_type,
+    targetType: dst.db_type,
+    sourceDetail: describe(src, srcDB, srcSchema),
+    targetDetail: describe(dst, dstDB, dstSchema),
+  }
+  if (kind === 'views') {
+    return { ...route, scope: `${viewMigrate.selected.length} 个视图`, scopeDetail: viewMigrate.selected.join('、'), content: '视图定义' }
+  }
+  if (kind === 'objects') {
+    const tables = omSelectedTables.value
+    const signatures = omRoutineSelection.value.routine_names ?? []
+    return {
+      ...route,
+      scope: [tables.length && `${tables.length} 张表`, signatures.length && `${signatures.length} 个签名`].filter(Boolean).join(' · '),
+      scopeDetail: [...tables, ...signatures].join('\n'),
+      content: OBJECT_TYPE_OPTIONS.filter(option => objMigrate.objects.includes(option.value)).map(option => option.label).join('、'),
+    }
+  }
+  return {
+    ...route,
+    scope: dataMigrationScopeLabel.value,
+    content: isMongoTarget.value ? mongoWriteModes[dataMigrate.mongoWriteMode].label : dataMigrationContentLabel.value,
+  }
+}
+
+function showSubmittedConfig(kind: PGCheckKind, summary: ReturnType<typeof captureConfig>) {
+  configSummaries[kind] = summary
+  migrationState(kind).configExpanded = !summary
+}
+
 function migrationContextLocked(kind: PGCheckKind): boolean {
   return migrationState(kind).running || pgBusy[kind] || (kind === 'data' && (
     dataMigrationStarting.value || dataMigrationChecking.value || nativeCheckBusy.value
   ))
 }
 function clearMigrationResults(kind: PGCheckKind) {
+  configSummaries[kind] = null
+  migrationState(kind).configExpanded = true
   if (kind === 'views') {
     viewMigrate.results = []
     viewMigrate.jobId = ''
@@ -2295,7 +2310,6 @@ function clearMigrationResults(kind: PGCheckKind) {
     currentEventSource?.close()
     currentEventSource = null
     dataMigrationChecking.value = false
-    dataExecutionRoute.value = null
     dataMigrateResultTab.value = 'logs'
   } else {
     objEventSource?.close()
@@ -2341,9 +2355,7 @@ function resetSourceObjects(kind: PGCheckKind) {
     viewMigrate.loadingViews = false
     viewMigrate.views = []
     viewMigrate.selected = []
-    viewMigrate.results = []
-    viewMigrate.jobId = ''
-    viewMigrate.compatibilityFunctions = undefined
+    clearMigrationResults('views')
   } else if (kind === 'objects') {
     ++omLoadTablesRequest
     objMigrate.loadingTables = false
@@ -2587,6 +2599,7 @@ watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheck.value = null
 })
 async function runNativeCheck() {
+  dataMigrate.configExpanded = true
   if (!isDamengNative.value || databaseSelectionBlocked('data')) return
   nativeCheckAbort?.abort()
   const controller = new AbortController()
@@ -2635,6 +2648,7 @@ function clearPGCheck(kind: PGCheckKind, clearExclusions = false) {
   if (clearExclusions) pgExclusions[kind] = []
 }
 async function runPGCheck(kind: PGCheckKind) {
+  migrationState(kind).configExpanded = true
   clearPGCheck(kind)
   if (isPGMySQLSelection(kind) || databaseSelectionBlocked(kind)) return
   if (pgTargetType(kind) === 'pg_family') {
@@ -2806,16 +2820,6 @@ watch(() => objMigrate.currentJobId, () => { objMigrateResultTab.value = 'logs' 
   line-height: 1.5;
   margin-top: 4px;
 }
-.migration-log-container {
-  background: #1a1a1a;
-  color: #d4d4d4;
-  font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
-  font-size: 12px;
-  padding: 12px;
-  border-radius: 4px;
-  height: 400px;
-  overflow-y: auto;
-}
 .log-line {
   line-height: 1.6;
   white-space: pre-wrap;
@@ -2824,89 +2828,6 @@ watch(() => objMigrate.currentJobId, () => { objMigrateResultTab.value = 'logs' 
 .log-error { color: #f47174; }
 .log-warn  { color: #e5c07b; }
 .log-done  { color: #98c379; }
-.conn-card {
-  border: 1px solid var(--color-border-2);
-  border-radius: 6px;
-}
-.conn-card-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.conn-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  margin-top: 8px;
-}
-.conn-meta-item {
-  font-size: 12px;
-  color: var(--color-text-3);
-}
-.conn-meta-label {
-  color: var(--color-text-4);
-  margin-right: 3px;
-}
-.report-conn-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 16px;
-  margin-bottom: 12px;
-  background: var(--color-fill-2);
-  border: 1px solid var(--color-border-2);
-  border-radius: 6px;
-  font-size: 12px;
-  flex-wrap: wrap;
-}
-.report-conn-side {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex: 1;
-  min-width: 0;
-}
-.report-conn-type-tag {
-  flex-shrink: 0;
-}
-.report-conn-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-1);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 180px;
-}
-.report-conn-detail {
-  color: var(--color-text-3);
-  white-space: nowrap;
-}
-.report-conn-arrow {
-  font-size: 18px;
-  color: #165dff;
-  flex-shrink: 0;
-}
-.view-result-detail {
-  padding: 8px 12px;
-}
-.view-result-error {
-  color: rgb(var(--danger-6));
-  font-size: 12px;
-  margin-bottom: 6px;
-}
-.view-result-ddl {
-  background: var(--color-fill-2);
-  border: 1px solid var(--color-border-2);
-  border-radius: 4px;
-  padding: 8px 10px;
-  font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-all;
-  margin: 0;
-}
 </style>
 
 <style src="@/styles/migration-workspace.css"></style>

@@ -1,6 +1,6 @@
 <template>
   <a-alert type="warning" class="warning-note">报告记录迁移告警及需要人工处理的对象。数据转换数量仅统计已提交的分页。</a-alert>
-  <a-table :data="warnings" :pagination="{ pageSize: 10 }" size="small">
+  <a-table :data="warnings" :scroll="{ x: 640, maxHeight: 'min(480px, 50vh)' }" :pagination="{ pageSize: 10 }" size="small">
     <template #columns>
       <a-table-column title="表或 Schema" data-index="table" />
       <a-table-column title="列或对象" data-index="column" />

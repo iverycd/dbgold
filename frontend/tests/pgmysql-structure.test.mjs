@@ -100,6 +100,16 @@ test('saved MySQL preflight shows its optional scope note', async () => {
   assert.doesNotMatch(await render(legacy), /检查范围/)
 })
 
+test('long exclusion lists show a count while keeping objects accessible after the preview is invalidated', async () => {
+  const excluded = Array.from({ length: 350 }, (_, index) => ({ kind: 'table', name: 'Excluded_' + index }))
+  const html = await render(null, { readonly: false, excluded })
+  assert.match(html, /已明确排除 350 项/)
+  assert.match(html, /aria-label="已排除对象"/)
+  assert.match(html, /Excluded_0/)
+  assert.match(html, /Excluded_349/)
+  assert.doesNotMatch(html, /<details[^>]* open/)
+})
+
 test('compact preview and report summaries show attribution and counts without duplicating full details', async () => {
   const result = { ...legacy, check_scope: 'structure', issues: [{ severity: 'warning', object: { kind: 'table', name: 'T' } }] }
   const preview = await render(result, { compact: true, summarySource: 'page' })

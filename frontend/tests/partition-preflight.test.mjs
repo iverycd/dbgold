@@ -100,7 +100,7 @@ async function renderPanel(result, readonly = false) {
 }
 function page(preflightResponse = partitionPreflightResponse()) {
   const starts = [], checks = [], messages = new Map(), cancellations = []
-  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canRestrictTableDrop, canScaleCharLength, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
+  const p = load(descriptor.scriptSetup.content + "\nexport { connections, dataMigrate, startDataMigration, partitionCheckIssues, executionStatus, dataMigrationChecking, dataMigrateResultTab, getLogClass, canStartMigration, cancelDataMigration, isDamengDataPreflight, isPGXugu, isSQLServerMySQL, isMySQLNative, isOracleGaussDB, canRestrictTableDrop, canScaleCharLength, canSelectOracleReadStrategy, useOracleStream, isOscarDameng, viewMigrate, objMigrate, pgChecks, streamsTableRows, runPGCheck, pgBusy };", id => {
     switch (id) {
       case 'vue': return { ...Vue, onMounted() {}, onUnmounted() {}, provide() {} }
       case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
@@ -421,6 +421,24 @@ test('preflight failures without a partition or table plan still expose the reas
     assert.match(html, /aria-expanded="true"/)
     assert.match(html, reason)
   }
+})
+
+test('long partition issue lists lead with a blocker and keep every warning, definition and table count', async () => {
+  const issues = Array.from({ length: 350 }, (_, index) => ({
+    object: { kind: 'view', name: 'View_' + index }, severity: 'warning', reason: '告警内容' + index,
+  }))
+  issues.push({ object: { kind: 'view', name: 'BlockedView' }, severity: 'error', reason: '依赖对象缺失', definition: 'CREATE VIEW BlockedView' })
+  issues.push({ object: { kind: 'table', name: 'Orders' }, severity: 'warning', reason: '检查触发器账号' })
+  const { html } = await renderPanel({
+    ready: false, can_start: true, source_type: 'mysql', target_type: 'mysql', issues,
+    tables: [{ source_table: 'Orders', target_table: 'orders', status: 'ready', append_baseline: 41, committed_rows: 57 }],
+  }, true)
+  assert.match(html, /<details class="partition-alerts"[^>]*><summary>[^<]*351 项/)
+  assert.match(html, /阻止 1/)
+  assert.match(html, /告警 350/)
+  assert.ok(html.indexOf('依赖对象缺失') < html.indexOf('告警内容0'))
+  for (const text of ['CREATE VIEW BlockedView', '告警内容0', '告警内容349', '检查触发器账号', '追加前 41 行', '已确认提交 57 行']) assert.ok(html.includes(text))
+  assert.equal(issues[0].object.name, 'View_0')
 })
 
 test('incomplete partition metadata never falls back to an ordinary table explanation', async () => {

@@ -25,7 +25,10 @@
     <a-alert v-if="!readonly && (mysqlPreview || oraclePGPreview)" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
     <a-alert v-else-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
     <template v-if="result && expanded">
-      <a-alert v-if="result.fatal_error" type="error">{{ result.fatal_error }}<template v-if="!readonly"> 请处理问题后再次点击“开始迁移”。</template></a-alert>
+      <a-alert v-if="result.fatal_error" type="error">
+        <div class="partition-messages" tabindex="0">{{ result.fatal_error }}</div>
+        <template v-if="!readonly">请处理问题后再次点击“开始迁移”。</template>
+      </a-alert>
       <a-alert v-else-if="summary?.preflightFailed" :type="result.can_start ? 'warning' : 'error'">
         {{ result.can_start ? '部分对象未通过预检，其余对象可继续迁移。' : '预检未通过，请查看任务日志和错误明细。' }}
       </a-alert>
@@ -35,11 +38,21 @@
       <a-alert v-else-if="!summary && !result.ready" :type="result.can_start ? 'warning' : 'error'">
         {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
       </a-alert>
-      <a-alert v-for="(issue, index) in summary?.alerts ?? viewErrors" :key="index" :type="issue.severity">
-        {{ issueLabel(issue) }}
-        <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
-      </a-alert>
-      <a-alert v-for="issue in mysqlGeneralWarnings" :key="issue.reason" type="warning">{{ issue.reason }}</a-alert>
+      <details v-if="alerts.length" class="partition-alerts" :open="alerts.length <= 3">
+        <summary>
+          其他检查问题 {{ alerts.length }} 项
+          <span v-if="alertErrors" class="partition-error">阻止 {{ alertErrors }}</span>
+          <span v-if="alerts.length > alertErrors" class="partition-warning">告警 {{ alerts.length - alertErrors }}</span>
+          <span v-if="alerts.length > 3" class="partition-preview">{{ issueLabel(alerts[0]) }}</span>
+        </summary>
+        <div class="partition-messages" tabindex="0" aria-label="检查问题明细">
+          <a-alert v-for="(issue, index) in alerts" :key="index" :type="issue.severity">
+            {{ issueLabel(issue) }}
+            <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
+            <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
+          </a-alert>
+        </div>
+      </details>
       <div v-if="!summary" class="partition-summary" aria-live="polite">
         <span v-if="(mysqlPreview || pgXugu || oraclePGPreview) && result.ready && result.can_start">预检通过</span>
         <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
@@ -50,7 +63,7 @@
           <span>阻止 {{ blockedCount }}</span><span>核验失败 {{ failedCount }}</span>
         </template>
       </div>
-      <a-table v-if="summary ? summary.tables.length : !nativeViews" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, showTotal: true }" :scroll="{ x: 850 }" size="small"
+      <a-table v-if="summary ? summary.tables.length : !nativeViews" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" :scroll="{ x: 850, maxHeight: 'min(480px, 50vh)' }" size="small"
         :row-class="record => summary && !record.source && !record.plan ? 'partition-no-details' : ''"
         :expandable="{ icon: (_, record) => record.source || record.plan || record.error ? undefined : null }">
         <template #columns>
@@ -66,12 +79,20 @@
                 <div v-if="record.read_strategy">读取方式 {{ record.read_strategy === 'stream' ? '单次扫描' : record.read_strategy === 'offset' ? '分页读取（OFFSET）' : record.read_strategy }}</div>
                 <div v-if="record.append_baseline != null">追加前 {{ record.append_baseline }} 行</div>
                 <div v-if="readonly && (record.read_strategy || record.committed_rows != null)">已确认提交 {{ record.committed_rows ?? 0 }} 行</div>
-                <div v-for="definer in record.trigger_definers" :key="definer">触发器 DEFINER {{ definer }}</div>
+                <details v-if="record.trigger_definers?.length" :open="record.trigger_definers.length <= 3">
+                  <summary>触发器账号 {{ record.trigger_definers.length }} 个</summary>
+                  <div class="partition-messages" tabindex="0">
+                    <div v-for="definer in record.trigger_definers" :key="definer">触发器 DEFINER {{ definer }}</div>
+                  </div>
+                </details>
               </template>
-              <div v-for="(issue, index) in issuesByTable.get(record.source_table)" :key="index" :class="issue.severity === 'error' ? 'partition-error' : 'partition-warning'">
-                <div v-if="!summary || issue.reason !== record.error">{{ issue.reason }}</div>
-                <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
-                <details v-if="mysqlPreview && issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
+              <div v-if="issuesByTable.has(record.source_table)" class="partition-messages" tabindex="0">
+                <strong v-if="(issuesByTable.get(record.source_table)?.length ?? 0) > 1">检查问题 {{ issuesByTable.get(record.source_table)?.length }} 项</strong>
+                <div v-for="(issue, index) in issuesByTable.get(record.source_table)" :key="index" :class="issue.severity === 'error' ? 'partition-error' : 'partition-warning'">
+                  <div v-if="issue.reason !== record.error">{{ issue.reason }}</div>
+                  <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
+                  <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
+                </div>
               </div>
               <template v-if="!record.error && !issuesByTable.has(record.source_table)">{{ tableNote(record) }}</template>
             </template>
@@ -83,7 +104,7 @@
             <template v-if="record.plan">
               <p>{{ ruleLabel(record.plan.rule) }}。结构和分区名称映射随任务保存；目标使用默认物理存储设置。</p>
               <p v-if="record.plan.interval_materialization">迁移器还将恢复 {{ record.plan.interval_materialization.seeds.length }} 个现有自动叶分区（包括空叶），并保留后续自动扩展规则。下方显示可直接执行的建表 SQL；完整恢复计划保存在导出的分区记录中。</p>
-              <a-table :data="mappingRows(record)" :pagination="{ pageSize: 10 }" size="small" :scroll="{ x: 760 }">
+              <a-table :data="mappingRows(record)" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" size="small" :scroll="{ x: 760, maxHeight: 'min(300px, 38vh)' }">
                 <template #columns>
                   <a-table-column title="源叶分区" data-index="source" />
                   <a-table-column title="目标叶分区 / 原生序号" data-index="target" />
@@ -111,7 +132,8 @@ import { hasPartitions, isPartitionFailure, summarizePartitionReport } from '@/u
 import type { CompatibilityIssue, PartitionPreflight, PartitionTableResult } from '@/api/migration'
 
 const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean; compact?: boolean }>()
-const summary = computed(() => props.compact && props.readonly && props.result ? summarizePartitionReport(props.result) : null)
+const grouped = computed(() => props.result ? summarizePartitionReport(props.result) : null)
+const summary = computed(() => props.compact && props.readonly ? grouped.value : null)
 const expanded = ref(true)
 watch(summary, value => { expanded.value = value?.hasErrors ?? true }, { immediate: true })
 const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
@@ -128,24 +150,12 @@ const title = computed(() => {
   if (pgXugu.value) return props.readonly ? '虚谷迁移预检与核验记录' : '虚谷迁移预检'
   return props.readonly ? '分区迁移记录' : props.structurePreview ? '数据迁移结构预检' : '分区兼容性检查结果'
 })
-const mysqlGeneralWarnings = computed(() => !summary.value && mysqlPreview.value
-  ? props.result?.issues?.filter(issue => issue.severity === 'warning' && issue.object.kind !== 'table')
-  : [])
+const alerts = computed(() => [...(grouped.value?.alerts ?? [])].sort((a, b) => Number(b.severity === 'error') - Number(a.severity === 'error')))
+const alertErrors = computed(() => alerts.value.filter(issue => issue.severity === 'error').length)
 const partitionCount = computed(() => props.result?.tables?.filter(table => table.source).length ?? 0)
 const blockedCount = computed(() => props.result?.tables?.filter(table => table.status === 'blocked').length ?? 0)
 const failedCount = computed(() => props.result?.tables?.filter(table => table.status === 'failed' || table.status === 'incomplete').length ?? 0)
-const issuesByTable = computed(() => {
-  if (summary.value) return summary.value.tableIssues
-  const warnings = new Map<string, CompatibilityIssue[]>()
-  for (const issue of props.result?.issues ?? []) {
-    if (issue.severity !== 'warning' || issue.object.kind !== 'table') continue
-    const table = issue.object.name
-    const tableWarnings = warnings.get(table) ?? []
-    tableWarnings.push(issue)
-    warnings.set(table, tableWarnings)
-  }
-  return warnings
-})
+const issuesByTable = computed(() => grouped.value?.tableIssues ?? new Map<string, CompatibilityIssue[]>())
 function issueLabel({ object, reason }: CompatibilityIssue) {
   if (!object?.name) return reason
   return `${object.kind === 'view' ? '视图 ' : ''}${object.name} · ${reason}`
@@ -206,7 +216,7 @@ function download() {
 </script>
 
 <style scoped>
-.partition-preflight { margin: 20px 0; padding: 20px; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-1); min-width: 0; }
+.partition-preflight { margin: 20px 0; padding: 20px; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-1); min-width: 0; overflow-wrap: anywhere; }
 .partition-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
 .partition-compact { padding: 0 16px; }
 .partition-compact .partition-heading { margin: 0; }
@@ -214,8 +224,15 @@ function download() {
 .partition-toggle strong { color: var(--color-text-1); }
 .partition-action { margin-left: auto; color: rgb(var(--primary-6)); }
 .partition-toggle:hover .partition-action { text-decoration: underline; }
-.partition-compact .partition-warning { color: #b45309; }
+.partition-warning { color: #b45309; }
 .partition-error { color: var(--destructive); }
+.partition-alerts { margin: 12px 0; }
+.partition-alerts > summary { font-weight: 500; margin-bottom: 8px; }
+.partition-alerts > summary span { margin-left: 8px; }
+.partition-preview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-weight: 400; }
+.partition-alerts[open] .partition-preview { display: none; }
+.partition-messages { max-height: min(240px, 32vh); overflow: auto; }
+.partition-preflight :deep(.arco-alert-body) { min-width: 0; }
 .partition-compact :deep(.partition-no-details .arco-table-expand-btn) { display: none; }
 .partition-compact :deep(.arco-table) { margin-bottom: 12px; }
 .partition-heading h3 { margin: 0 0 6px; font-size: 16px; }.partition-heading p { margin: 0; color: var(--color-text-3); font-size: 13px; }
@@ -223,6 +240,6 @@ function download() {
 .partition-detail { padding: 12px; min-width: 0; }.partition-detail p { color: var(--color-text-2); font-size: 13px; }.partition-detail details { margin-top: 14px; }summary { cursor: pointer; color: var(--color-text-2); }
 .partition-warning + .partition-warning { margin-top: 8px; }
 .partition-suggestion { color: var(--color-text-2); font-size: 12px; }
-pre { max-height: 360px; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-fill-1); font: 12px/1.7 monospace; }
+pre { max-height: min(360px, 40vh); padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-fill-1); font: 12px/1.7 monospace; }
 .partition-preflight :deep(.arco-table-cell) { overflow-wrap: anywhere; }
 </style>

@@ -88,21 +88,43 @@ test('native start accepts a partial preflight and refuses a task-level blocker'
   }
 })
 
-test('native partial preflight and blocked inventory have clear labels with ten rows per page', async () => {
+async function renderNativePreflight(result) {
   const { descriptor } = parse(readFileSync(new URL('../src/views/DamengNativePreflightPanel.vue', import.meta.url), 'utf8'))
   const component = execute(compileScript(descriptor, { id: 'native-partial-test', inlineTemplate: true }).content, id => id === 'vue' ? Vue : migrationReportUtils).default
-  const result = { kind: 'dameng_native', ready: false, can_start: true, source: {}, target: {}, objects: [{ id: 'T', name: 'Bad', kind: 'table', status: 'blocked', units: [] }], issues: [], drops: [], conflicts: [] }
   const app = Vue.createSSRApp(component, { result })
   const pages = []
   for (const name of ['a-alert', 'a-button', 'a-tag', 'a-table-column']) app.component(name, { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) })
-  app.component('a-table', { props: ['data', 'pagination'], setup: (props, { slots }) => () => {
-    pages.push(props.pagination)
+  app.component('a-table', { props: ['data', 'pagination', 'scroll'], setup: (props, { slots }) => () => {
+    pages.push(props)
     return Vue.h('div', slots.columns?.().flatMap(column => props.data.map(record => column.children?.cell?.({ record }) ?? [])))
   } })
-  const html = await renderToString(app)
+  return { html: await renderToString(app), pages }
+}
+
+test('native partial preflight and blocked inventory have clear labels with ten rows per page', async () => {
+  const result = { kind: 'dameng_native', ready: false, can_start: true, source: {}, target: {}, objects: [{ id: 'T', name: 'Bad', kind: 'table', status: 'blocked', units: [] }], issues: [], drops: [], conflicts: [] }
+  const { html, pages } = await renderNativePreflight(result)
   assert.match(html, /部分可执行/)
   assert.match(html, /已跳过（依赖阻塞）/)
-  assert.equal(pages[0].pageSize, 10)
+  assert.equal(pages[0].pagination.pageSize, 10)
+})
+
+test('large native previews keep overwrite risk visible and surface blockers ahead of warnings without changing the report', async () => {
+  const objects = Array.from({ length: 300 }, (_, i) => ({ id: String(i), name: 'T' + i, kind: 'table', drop_sql: 'DROP TABLE T' + i }))
+  const issues = objects.map(({ name }) => ({ name, severity: 'warning', reason: 'warning' }))
+  issues.push({ name: 'Blocked', severity: 'error', reason: 'blocked' })
+  const { html, pages } = await renderNativePreflight({ ready: false, can_start: false, source: {}, target: {}, objects, issues, drops: objects })
+  assert.match(html, /已有对象及数据会被替换/)
+  assert.match(html, /删除重建清单（300）/)
+  assert.match(html, /阻止 1/)
+  assert.match(html, /告警 300/)
+  assert.equal(pages[1].data[0].name, 'Blocked')
+  assert.equal(issues[0].name, 'T0')
+  assert.equal(pages[2].data.at(-1).name, 'T299')
+  for (const page of pages) {
+    assert.equal(page.pagination.pageSize, 10)
+    assert.equal(page.scroll.maxHeight, 'min(480px, 50vh)')
+  }
 })
 
 test('native batch overwrite serializes false by default and true when selected', async () => {

@@ -340,8 +340,9 @@ export function overviewRowHasDetails(row: Record<string, unknown>) {
     : typeof row.failed === 'number' && row.failed > 0)
 }
 
-type OriginalFailureEntry = { key: string; category: string } & (
-  { name: string; item: ObjectResult & { copyProgress?: string }; stageLabel: string } | { missing: number }
+type ReportFailureItem = ReturnType<typeof reportCategories>[number]['items'][number]
+type OriginalFailureEntry = { key: string; category: string; kind?: string } & (
+  { name: string; item: ObjectResult & Partial<ReportFailureItem>; stageLabel: string } | { missing: number }
 )
 
 export function pgMySQLPreparationFailures(report: MigrationReport | null | undefined, categories: ReturnType<typeof reportCategories>) {
@@ -399,7 +400,7 @@ export function originalFailureDetails(categories: ReturnType<typeof reportCateg
       }))
       : row.items.map(item => ({ item, name: item.name || item.target_name || item.source_name, stageLabel: item.stageLabel }))
     for (const [index, detail] of items.entries()) {
-      entries.push({ ...detail, name: detail.name || '对象名未记录', key: `${row.key}:${index}`, category: row.label })
+      entries.push({ ...detail, name: detail.name || '对象名未记录', key: `${row.key}:${index}`, kind: row.key, category: row.label })
     }
     for (const [index, extension] of extensions.entries()) {
       const name = [extension.schema, extension.name].filter(Boolean).join('.')

@@ -16,7 +16,8 @@ export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, can
   loadSrcDatabases, loadDstSchemas, vmLoadSrcDatabases, vmLoadDstSchemas, omLoadSrcDatabases,
   refreshSchemas, schemaListLoading,
   vmLoadViews, omLoadTables, pgChecks, pgExclusions, runPGCheck, startDataMigration,
-  handleMigrateViews, startObjectMigration, handleExportRoutines, dataExecutionRoute,
+  handleMigrateViews, startObjectMigration, handleExportRoutines, configSummaries,
+  captureConfig, executionStatus, vmSuccessRows, vmFailCount,
   clearMigrationResults, resetDataMigration, resetObjectMigration, migrationContextLocked,
   dataMigrateResultTab, objMigrateResultTab, onPGReportLoaded, connectSSE, omConnectSSE,
   dataMigrationStarting, dataMigrationChecking, pgBusy, nativeCheckBusy,
@@ -99,7 +100,7 @@ async function completedResults(p, kind) {
     state.compatibilityFunctions = { failed: 1 }
   } else {
     Object.assign(state, { finished: true, logs: ['old migration log'], currentJobId: `old-${kind}` })
-    if (kind === 'data') p.dataExecutionRoute.value = { src: { ...p.connections.value[0] }, dst: { ...p.connections.value[1] }, srcDatabase: 'SourceDb', srcSchema: '', dstSchema: 'public' }
+    if (kind === 'data') p.configSummaries.data = p.captureConfig(kind)
     await flush()
     ;(kind === 'data' ? p.dataMigrateResultTab : p.objMigrateResultTab).value = 'report'
   }
@@ -107,6 +108,8 @@ async function completedResults(p, kind) {
 
 function assertResultsCleared(p, kind) {
   const state = workflowState(p, kind)
+  assert.equal(state.configExpanded, true)
+  assert.equal(p.configSummaries[kind], null)
   if (kind === 'views') {
     assert.equal(state.results.length, 0)
     assert.equal(state.compatibilityFunctions, undefined)
@@ -115,8 +118,109 @@ function assertResultsCleared(p, kind) {
     assert.equal(state.logs.length, 0)
     assert.equal(state.currentJobId, '')
     assert.equal((kind === 'data' ? p.dataMigrateResultTab : p.objMigrateResultTab).value, 'logs')
-    if (kind === 'data') assert.equal(p.dataExecutionRoute.value, null)
   }
+}
+
+for (const [kind, launch, endpoint] of [
+  ['data', 'startDataMigration', 'startDataMigration'],
+  ['views', 'handleMigrateViews', 'migrateViews'],
+  ['objects', 'startObjectMigration', 'startObjectMigration'],
+]) {
+  test(`${kind}: fold only after launch and retain the submitted settings independently of later edits`, async () => {
+    const scope = Vue.effectScope()
+    try {
+      let finish
+      const { p, calls } = scope.run(() => page({ migration: {
+        [endpoint]: () => new Promise(resolve => { finish = resolve }),
+      } }))
+      await flush()
+      const state = workflowState(p, kind)
+      Object.assign(p.dataMigrate, { mode: 'include', filter: 'orders*', content: 'schema_only' })
+      Object.assign(p.objMigrate, { selected: ['orders'], manualTables: 'orders,customers', objects: ['indexes'] })
+      p.viewMigrate.selected = ['Orders', 'Returns', 'Payments']
+      const pending = p[launch]()
+      assert.equal(state.configExpanded, true)
+      assert.equal(p.configSummaries[kind], null)
+      p.dataMigrate.filter = 'updated'
+      p.objMigrate.selected = ['updated']
+      p.viewMigrate.selected = ['updated']
+      finish({ data: kind === 'views' ? { results: [
+        { name: 'Orders' }, { name: 'Returns', error: 'create failed' }, { name: 'Payments', driver_error: { message: 'access denied' } },
+      ] } : { job_id: 'new-job' } })
+      await pending
+      await flush()
+      assert.equal(state.configExpanded, false)
+      const summary = p.configSummaries[kind]
+      assert.match(summary.source, /SourceDb/)
+      assert.match(summary.target, /TargetDb.*public/)
+      assert.match(summary.targetDetail, /TargetDb.*public/)
+      assert.doesNotMatch(JSON.stringify(summary), /updated/)
+      assert.equal(Object.values(p.configSummaries).filter(Boolean).length, 1)
+      if (kind === 'data') {
+        assert.match(summary.scope, /orders\*/)
+        assert.equal(summary.content, '仅创建表结构')
+      } else if (kind === 'views') {
+        assert.equal(summary.scope, '3 个视图')
+        assert.equal(p.vmFailCount.value, 2)
+        assert.deepEqual(Array.from(p.vmSuccessRows.value, row => row.name), ['Orders'])
+      } else {
+        assert.equal(summary.scope, '2 张表')
+        assert.equal(summary.content, '索引')
+      }
+      state.configExpanded = true
+      if (kind !== 'views') {
+        calls.streams.at(-1).message('[STREAM_END]')
+        p.onPGReportLoaded(kind, 'new-job', {})
+        await flush()
+      }
+      assert.equal(state.configExpanded, true)
+      assert.equal(p.configSummaries[kind], summary)
+      state.configExpanded = false
+      state.dstSchema = 'other'
+      assertResultsCleared(p, kind)
+    } finally { scope.stop() }
+  })
+
+  test(`${kind}: empty submissions do not imply a task exists or attach a log stream`, async () => {
+    const scope = Vue.effectScope()
+    try {
+      const { p, calls } = scope.run(() => page({ migration: {
+        [endpoint]: async () => ({ data: {} }),
+      } }))
+      await flush()
+      const state = workflowState(p, kind)
+      p.viewMigrate.selected = ['Orders']
+      Object.assign(p.objMigrate, { selected: ['orders'], objects: ['indexes'] })
+      await p[launch]()
+      assert.equal(state.running, false)
+      assert.equal(state.configExpanded, true)
+      assert.equal(p.configSummaries[kind], null)
+      assert.equal(calls.streams.length, 0)
+      if (kind === 'views') assert.match(calls.warnings.at(-1), /未收到视图执行结果/)
+      else {
+        assert.match(state.logs.at(-1), /未收到任务编号/)
+        assert.match(p.executionStatus(kind), /启动未成功/)
+      }
+    } finally { scope.stop() }
+  })
+
+  test(`${kind}: submission errors keep the form visible and discard stale execution summaries`, async () => {
+    const scope = Vue.effectScope()
+    try {
+      const { p } = scope.run(() => page({ migration: {
+        [endpoint]: async () => { throw new Error('submission failed') },
+      } }))
+      await flush()
+      const state = workflowState(p, kind)
+      p.viewMigrate.selected = ['Orders']
+      Object.assign(p.objMigrate, { selected: ['orders'], objects: ['indexes'] })
+      p.configSummaries[kind] = p.captureConfig(kind)
+      await p[launch]()
+      assert.equal(state.running, false)
+      assert.equal(state.configExpanded, true)
+      assert.equal(p.configSummaries[kind], null)
+    } finally { scope.stop() }
+  })
 }
 
 function assertResultsPreserved(p, kind) {
@@ -129,7 +233,7 @@ function assertResultsPreserved(p, kind) {
     assert.deepEqual(Array.from(state.logs), ['old migration log'])
     assert.equal(state.currentJobId, `old-${kind}`)
     assert.equal((kind === 'data' ? p.dataMigrateResultTab : p.objMigrateResultTab).value, 'report')
-    if (kind === 'data') assert.equal(p.dataExecutionRoute.value.dst.database, 'TargetDb')
+    if (kind === 'data') assert.match(p.configSummaries.data.targetDetail, /TargetDb/)
   }
 }
 

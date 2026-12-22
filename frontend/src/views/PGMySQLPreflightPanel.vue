@@ -34,12 +34,14 @@
       函数、存储过程和业务触发器通过原样导出后人工适配。
     </a-alert>
     <a-alert v-if="result?.kind === 'cross' && result.source.product === 'sqlserver'" type="info">SQL Server 源仅迁移所选数据库的 dbo Schema。</a-alert>
-    <div v-if="excluded.length" class="preflight-excluded">
-      <span>已明确排除 {{ excluded.length }} 项</span>
-      <a-tag v-for="item in excluded" :key="objectKey(item)" :closable="!readonly && !busy && !disabled" color="orange" @close="$emit('restore', item)">
-        {{ objectLabel(item) }}
-      </a-tag>
-    </div>
+    <details v-if="excluded.length" class="preflight-excluded" :open="excluded.length <= 5">
+      <summary>已明确排除 {{ excluded.length }} 项<span v-if="!readonly">，点击标签上的关闭按钮可恢复</span></summary>
+      <div class="preflight-excluded-list" tabindex="0" aria-label="已排除对象">
+        <a-tag v-for="item in excluded" :key="objectKey(item)" :closable="!readonly && !busy && !disabled" color="orange" @close="$emit('restore', item)">
+          {{ objectLabel(item) }}
+        </a-tag>
+      </div>
+    </details>
     <div class="preflight-stats" aria-live="polite">
       <div class="preflight-stat"><span>检查状态</span><strong :class="busy ? '' : statusClass">{{ busy ? '结构检查中' : result?.ready && preflightCanStart(result) && structureCheck ? '结构预检通过' : preflightStatusLabel(result) }}</strong></div>
       <div class="preflight-stat"><span>阻止项</span><strong :class="{ 'text-danger': errorCount > 0 }">{{ result ? errorCount : '—' }}</strong></div>
@@ -67,7 +69,7 @@
             </a-radio-group>
             <span class="preflight-count">共 {{ filteredIssues.length }} 项</span>
           </div>
-          <a-table :data="filteredIssues" :pagination="{ current: issuePage, pageSize: 10, showTotal: true }" @page-change="issuePage = $event" :scroll="{ x: 900 }" size="small">
+          <a-table :data="filteredIssues" :pagination="{ current: issuePage, pageSize: 10, simple: true, hideOnSinglePage: true }" @page-change="issuePage = $event" :scroll="{ x: 900, maxHeight: 'min(480px, 50vh)' }" size="small">
             <template #columns>
               <a-table-column title="级别" :width="80"><template #cell="{ record }"><a-tag :color="record.severity === 'error' ? 'red' : 'orange'">{{ record.severity === 'error' ? '阻止' : '提示' }}</a-tag></template></a-table-column>
               <a-table-column title="对象" :width="220"><template #cell="{ record }"><span class="preflight-object-name">{{ objectLabel(record.object) }}</span></template></a-table-column>
@@ -190,7 +192,8 @@ function download() {
 h3, p { margin: 0; } h3 { font-size: 16px; font-weight: 600; } p { margin-top: 6px; color: var(--color-text-3); font-size: 13px; }
 .preflight-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; }
 .preflight-notice { margin-bottom: 20px; }
-.preflight-excluded { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; font-size: 13px; }
+.preflight-excluded { margin-bottom: 16px; font-size: 13px; }
+.preflight-excluded-list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-height: min(240px, 35vh); margin-top: 8px; overflow: auto; }
 .preflight-excluded :deep(.arco-tag) { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .preflight-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-border-2); overflow: hidden; margin-bottom: 20px; }
 .preflight-stat { display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; background: var(--color-bg-2); }
@@ -201,22 +204,24 @@ h3, p { margin: 0; } h3 { font-size: 16px; font-weight: 600; } p { margin-top: 6
 .preflight-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 16px; }
 .preflight-toolbar > :deep(.arco-input-wrapper) { width: 260px; max-width: 100%; } .preflight-count { margin-left: auto; font-size: 12px; color: var(--color-text-3); }
 .preflight-object-name { overflow-wrap: anywhere; } .preflight-sql-details { margin-top: 8px; } summary { cursor: pointer; color: #15803d; }
-.preflight-original-sql { max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preflight-original-sql { max-height: min(280px, 35vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .preflight-ddl-browser { display: grid; grid-template-columns: 280px minmax(0, 1fr); border: 1px solid var(--color-border-2); border-radius: 8px; overflow: hidden; }
 .preflight-object-list { display: flex; flex-direction: column; gap: 12px; padding: 16px; background: var(--color-bg-2); border-right: 1px solid var(--color-border-2); min-width: 0; }
-.preflight-object-items { height: 360px; overflow-y: auto; }
+.preflight-object-items { height: min(360px, 50vh); overflow-y: auto; }
 .preflight-object { display: flex; flex-direction: column; text-align: left; gap: 4px; width: 100%; padding: 10px 12px; background: transparent; border: 1px solid transparent; border-radius: 6px; color: var(--color-text-1); cursor: pointer; }
 .preflight-object span { font-size: 11px; color: var(--color-text-3); } .preflight-object strong { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 .preflight-object:hover { background: var(--color-fill-2); } .preflight-object.is-selected { background: #f0fdf4; border-color: #bbf7d0; color: #15803d; } .preflight-object:focus-visible { outline: 2px solid #16a34a; outline-offset: -2px; }
 .preflight-ddl-detail { min-width: 0; display: flex; flex-direction: column; justify-content: center; }
 .preflight-ddl-heading { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--color-border-2); }
 .preflight-ddl-heading > div { min-width: 0; } .preflight-ddl-heading span { display: block; color: var(--color-text-3); font-size: 12px; margin-bottom: 6px; } .preflight-ddl-heading strong { font-size: 13px; overflow-wrap: anywhere; } .preflight-ddl-heading :deep(.arco-btn) { flex-shrink: 0; }
-.preflight-planned-sql { flex: 1; height: 360px; min-height: 200px; max-height: 420px; margin: 0; padding: 20px; overflow: auto; background: #f8fafc; color: #334155; font: 13px/1.8 var(--font-mono, monospace); tab-size: 2; }
+.preflight-planned-sql { flex: 1; height: 360px; min-height: min(200px, 35vh); max-height: min(420px, 50vh); margin: 0; padding: 20px; overflow: auto; background: #f8fafc; color: #334155; font: 13px/1.8 var(--font-mono, monospace); tab-size: 2; }
 .migration-preflight :deep(.arco-tabs-content), .migration-preflight :deep(.arco-tabs-pane) { min-width: 0; }
 .migration-preflight :deep(.arco-table-cell) { overflow-wrap: anywhere; }
 .migration-preflight :deep(.arco-tabs-tab-active), .migration-preflight :deep(.arco-tabs-tab:hover) { color: #15803d; }
 .migration-preflight :deep(.arco-tabs-nav-ink) { background: #16a34a; }
 @container (max-width: 767px) {
+  .preflight-toolbar :deep(.arco-radio-group) { display: flex; flex-wrap: wrap; }
+  .preflight-toolbar :deep(.arco-radio-button) { padding-inline: 8px; }
   .preflight-ddl-browser { grid-template-columns: minmax(0, 1fr); } .preflight-object-list { border-right: 0; border-bottom: 1px solid var(--color-border-2); } .preflight-object-items { height: 180px; }
   .preflight-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .preflight-stat { padding: 14px; } .preflight-stat strong { font-size: 20px; }
 }

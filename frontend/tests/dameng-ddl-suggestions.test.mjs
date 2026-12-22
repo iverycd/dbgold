@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { failureGroupUtils, loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -16,14 +16,45 @@ import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationReportPanel.vue', import.meta.url), 'utf8'))
 const script = ts.transpileModule(`${descriptor.scriptSetup.content}
 export {
-  report, loading, fetchError, noReport, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary,
-  showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, copyDDL, copyReportText, exportReport, activeTab,
-  exporting, repairSummary, updateRepairSummary, goToRepair, repairPanel, getFailurePagination, setFailurePage, setFailurePageSize,
-  pagedFailureItems, originalFailuresVisible, originalFailurePage, originalFailures, visibleOriginalFailures, showOriginalFailures, recordedFailureDDL,
+  report, loading, fetchError, noReport, timingJob, jobStatus, timingLoading, timingUnavailable, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary,
+  showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, exportReport, activeTab,
+  exporting, repairSummary, updateRepairSummary, goToRepair, repairPanel, hasInlineDetails,
+  failureCategory, failureRequest, originalFailures, showOriginalFailures,
 };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 const renderCode = compile(descriptor.template.content, { mode: 'function', prefixIdentifiers: true }).code
+
+function failureComponent(name, props, fields) {
+  const { descriptor } = parse(readFileSync(new URL('../src/components/' + name + '.vue', import.meta.url), 'utf8'))
+  const source = ts.transpileModule(descriptor.scriptSetup.content + '\nexport { ' + fields + ' }', {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const code = compile(descriptor.template.content, { mode: 'function', prefixIdentifiers: true }).code
+  return (copied, capture) => ({
+    name, props,
+    setup(values, { emit }) {
+      const context = {
+        exports: {}, defineProps: () => values, defineEmits: () => emit,
+        setTimeout() {}, clearTimeout() {},
+        require(id) {
+          if (id === 'vue') return { ...Vue, onMounted() {}, onUnmounted() {} }
+          if (id === '@/utils/migrationReport') return migrationReportUtils
+          if (id === '@/utils/migrationFailureGroups') return failureGroupUtils
+          if (id === '@/utils/clipboard') return { copyText: async value => copied.push(value) }
+          throw new Error('Unexpected import ' + id)
+        },
+      }
+      vm.runInNewContext(source, context)
+      capture?.(context.exports)
+      return context.exports
+    },
+    render: vm.runInNewContext('(function() { ' + code + ' })()', { Vue }),
+  })
+}
+const failureDetail = failureComponent('MigrationFailureDetail', ['entry', 'inline', 'repairable'], 'panel, item, emit, feedback, copyDDL, copyReportText')
+const failureList = failureComponent('MigrationFailureList', ['entries', 'views', 'initialCategory'],
+  'browser, list, narrow, inline, selected, categories, category, query, grouped, currentGroup, result, total, pageSize, page, shownGroups, shownRecords, changePage, changeView, showGroup, showDetail, closeDetail, repair')
 
 function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
   const copied = [], downloads = [], clicks = [], tabStates = [], repairInstances = []
@@ -50,7 +81,7 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
   const render = vm.runInNewContext(`(function() { ${renderCode} })()`, { Vue })
   const app = Vue.createSSRApp({ setup: () => ({ ...migrationReportUtils, ...p, jobID: 'job-manual-ddl' }), render })
   const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
-  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'MigrationReportExportButton', 'a-spin', 'a-table-column', 'PGPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
+  for (const name of ['a-alert', 'a-tag', 'a-empty', 'a-badge', 'a-collapse', 'a-collapse-item', 'MigrationReportExportButton', 'a-spin', 'MigrationTimingSummary', 'MongoMigrationPanel', 'MigrationWarningsTable', 'DamengNativePreflightPanel', 'PartitionPreflightPanel', 'OracleMySQLAutoIncrementPanel', 'a-table-column', 'PGPreflightPanel', 'AutoRepairPanel', 'DataValidationPanel', 'MigrationRowCountPanel']) app.component(name, passthrough)
   app.component('a-tabs', {
     props: ['activeKey', 'lazyLoad', 'destroyOnHide'],
     setup: (props, { slots }) => () => {
@@ -60,7 +91,11 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
     },
   })
   app.component('a-tab-pane', Arco.TabPane)
-  app.component('a-modal', { setup: (_, { slots }) => () => Vue.h('section', { role: 'dialog' }, slots.default?.()) })
+  let list
+  app.component('a-input', passthrough)
+  app.component('icon-search', passthrough)
+  app.component('MigrationFailureList', failureList(copied, value => { list = value }))
+  app.component('MigrationFailureDetail', failureDetail(copied))
   app.component('a-pagination', Arco.Pagination)
   app.component('MigrationOriginalError', MigrationOriginalError)
   app.component('CompatibilityFunctionsPanel', createCompatibilityPanel(copied))
@@ -81,11 +116,17 @@ function harness(props = { jobID: 'job-manual-ddl' }, api = {}) {
     props: ['data', 'expandable'],
     setup: (props, { slots }) => () => Vue.h('div', (props.data ?? []).flatMap(record => {
       if (!slots['expand-row']) return []
-      assert.equal(props.expandable.icon(null, record), record.autoIncrementItems.length || (record.isCompatibility ? record.items.length : record.failed) ? undefined : null)
+      assert.equal(props.expandable.icon(null, record), record.autoIncrementItems.length || (record.isCompatibility && record.items.length) ? undefined : null)
       return (record.isCompatibility || record.failed > 0) ? slots['expand-row']({ record }) : []
     })),
   })
-  return { p, app, copied, downloads, clicks, tabStates, repairInstances }
+  function detail(index = 0) {
+    const entry = p.originalFailures.value[index]
+    const detailApp = Vue.createSSRApp(failureDetail(copied), { entry, inline: true, repairable: !!entry.item.repairKind })
+    for (const name of ['a-alert', 'a-button', 'MigrationOriginalError']) detailApp.component(name, app.component(name))
+    return renderToString(detailApp)
+  }
+  return { p, app, copied, downloads, clicks, tabStates, repairInstances, detail, get list() { return list } }
 }
 
 function report(item, category = 'tables') {
@@ -108,6 +149,21 @@ function paginatedReport(count) {
   return result
 }
 
+test('the report header uses job status and preserves a blocking reason even without object failures', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const h = scope.run(harness)
+    h.p.timingJob.value = { status: 'failed', summary: '未找到匹配的表' }
+    h.p.noReport.value = true
+    assert.match(await renderToString(h.app), /未找到匹配的表/)
+    h.p.noReport.value = false
+    h.p.report.value = paginatedReport(0)
+    assert.match(await renderToString(h.app), /迁移失败[^]*未找到匹配的表/)
+    h.p.timingJob.value = { status: 'done', outcome: 'warning' }
+    assert.match(await renderToString(h.app), /已完成（有警告）/)
+  } finally { scope.stop() }
+})
+
 test('both failure links open original report errors when repair attention is zero', async () => {
   const scope = Vue.effectScope()
   try {
@@ -118,18 +174,19 @@ test('both failure links open original report errors when repair attention is ze
     h.p.updateRepairSummary({ jobID: 'job-manual-ddl', state: 'ready', repaired: 0, attention: 0 })
     const overview = await renderToString(h.app)
     assert.match(overview, /原始报告记录失败 2 项，[^]*当前无待处理对象/)
-    assert.match(overview, /原始报错[^]*first line\nsecond line/)
+    assert.doesNotMatch(overview, /CREATE TABLE Orders/)
+    assert.match(await h.detail(), /原始报错[^]*first line\nsecond line/)
     await h.clicks.find(button => button.label === '复制报错').handler()
     assert.deepEqual(h.copied, ['first line\nsecond line'])
     for (const label of ['查看失败原因', '查看原始失败原因']) {
-      h.clicks.find(button => button.label === label).handler()
-      const html = (await renderToString(h.app)).match(/<section role="dialog"[^]*?<\/section>/)[0]
-      assert.match(html, /表 · Orders/)
+      await h.clicks.find(button => button.label === label).handler()
+      assert.equal(h.p.activeTab.value, 'failures')
+      const html = await renderToString(h.app)
+      assert.match(html, /按错误原因/)
       assert.match(html, /元数据读取失败/)
-      assert.match(html, /first line\nsecond line/)
-      assert.match(html, /<details[^]*CREATE TABLE Orders/)
-      assert.match(html, /数据迁移 · Payments[^]*未保存该对象的错误原文/)
-      h.p.originalFailuresVisible.value = false
+      assert.doesNotMatch(html, /CREATE TABLE Orders/)
+      assert.match(await h.detail(), /first line\nsecond line[^]*CREATE TABLE Orders/)
+      assert.match(await h.detail(1), /未保存该对象的错误原文/)
     }
     h.p.report.value.tables.failed = 2
     h.p.showOriginalFailures()
@@ -137,36 +194,34 @@ test('both failure links open original report errors when repair attention is ze
   } finally { scope.stop() }
 })
 
-test('copy failures show confirmed commits in the overview and original failures without editing copied errors', async () => {
+test('copy failures show confirmed commits in details without editing copied errors', async () => {
   const scope = Vue.effectScope()
   try {
     const h = scope.run(harness)
     const error = '表 Orders 第 3 页写入失败: numeric field overflow'
     h.p.report.value = report({ name: 'Orders', error, failed_page: 3, committed_rows: 1742 }, 'data')
-    const overview = await renderToString(h.app)
+    const overview = await h.detail()
     assert.match(overview, /已确认提交 1742 行[^]*原始报错[^]*第 3 页写入失败/)
     assert.doesNotMatch(overview, /首个失败页/)
     await h.clicks.find(button => button.label === '复制报错').handler()
     assert.deepEqual(h.copied, [error])
-    h.p.showOriginalFailures()
-    const dialog = (await renderToString(h.app)).match(/<section role="dialog"[^]*?<\/section>/)[0]
-    assert.match(dialog, /已确认提交 1742 行[^]*第 3 页写入失败/)
+    assert.equal(h.p.originalFailures.value[0].item.copyProgress, '已确认提交 1742 行')
   } finally { scope.stop() }
 })
 
-test('overview preserves migration context and copies multiline driver diagnostics verbatim', async () => {
+test('detail preserves migration context and copies multiline driver diagnostics verbatim', async () => {
   const scope = Vue.effectScope()
   try {
     const h = scope.run(harness)
     const driver_error = { message: 'out of range\n  signed value', code: '1264', sql_state: '22003', detail: '<referenceweight>\n  decimal value', column: 'referenceweight', hint: 'increase scale' }
     h.p.report.value = report({ name: 'Orders', stage: 'execute', ddl: '', error: '迁移 Orders 建表失败', driver_error })
-    const overview = await renderToString(h.app)
+    const overview = await h.detail()
     assert.match(overview, /原始报错[^]*迁移 Orders 建表失败/)
     assert.match(overview, /数据库驱动异常[^]*out of range\n  signed value\n错误码：1264\nSQLSTATE：22003\n列：referenceweight\nDETAIL：&lt;referenceweight&gt;\n  decimal value\nHINT：increase scale/)
     await h.clicks.find(button => button.label === '复制驱动异常').handler()
     assert.deepEqual(h.copied, ['out of range\n  signed value\n错误码：1264\nSQLSTATE：22003\n列：referenceweight\nDETAIL：<referenceweight>\n  decimal value\nHINT：increase scale'])
     h.p.report.value = report({ name: 'Older', stage: 'preflight', ddl: '', error: '只能使用 INT' })
-    const earlier = await renderToString(h.app)
+    const earlier = await h.detail()
     assert.match(earlier, /原始报错[^]*只能使用 INT/)
     assert.doesNotMatch(earlier, /数据库驱动异常/)
   } finally { scope.stop() }
@@ -183,17 +238,19 @@ test('original failures page ten at a time and switch to the newly loaded job', 
     }))
     h.p.report.value = paginatedReport(11)
     h.p.showOriginalFailures()
-    assert.equal(h.p.visibleOriginalFailures.value.length, 10)
-    h.p.originalFailurePage.value = 2
-    assert.equal(h.p.visibleOriginalFailures.value[0].name, 'Orders_10')
+    await renderToString(h.app)
+    assert.equal(h.list.shownGroups.value.length, 10)
+    h.list.changePage(2)
+    assert.equal(h.list.shownGroups.value[0].entries[0].name, 'Orders_10')
     props.jobID = 'second'
     await Vue.nextTick()
-    assert.equal(h.p.originalFailuresVisible.value, false)
+    assert.equal(h.p.activeTab.value, 'overview')
     await new Promise(resolve => setImmediate(resolve))
-    h.p.showOriginalFailures()
-    assert.equal(h.p.originalFailurePage.value, 1)
-    assert.equal(h.p.visibleOriginalFailures.value.length, 1)
-    assert.equal(h.p.visibleOriginalFailures.value[0].item.error, 'new job error')
+    await h.p.showOriginalFailures()
+    await renderToString(h.app)
+    assert.equal(h.list.page.value, 1)
+    assert.equal(h.list.shownGroups.value.length, 1)
+    assert.equal(h.list.shownGroups.value[0].reason, 'new job error')
   } finally { scope.stop() }
 })
 
@@ -231,7 +288,7 @@ test('history overview expands recorded errors and preserves missing historical 
 })
 
 function memoryRenderer() {
-  const element = tag => ({ tag, children: [], style: {}, offsetWidth: 0, offsetHeight: 0, offsetTop: 0, offsetLeft: 0 })
+  const element = tag => ({ tag, children: [], addEventListener() {}, options: [], style: {}, offsetWidth: 0, offsetHeight: 0, offsetTop: 0, offsetLeft: 0 })
   const renderer = Vue.createRenderer({
     createElement: element, createText: text => ({ text }), createComment: text => ({ text }),
     setText: (node, text) => { node.text = text }, setElementText: (node, text) => { node.text = text },
@@ -259,28 +316,18 @@ function componentInstances(vnode, name) {
   return Array.isArray(vnode.children) ? vnode.children.flatMap(child => componentInstances(child, name)) : []
 }
 
-test('failure detail rendering limits each page and shows pagination only above five items', async () => {
+test('list renders only a page of summaries and never all detail text or DDL', async () => {
   const scope = Vue.effectScope()
   try {
-    for (const count of [0, 5, 6, 350]) {
+    for (const count of [0, 5, 6, 10, 11, 350, 2827]) {
       const h = scope.run(harness)
       h.p.report.value = paginatedReport(count)
       const html = await renderToString(h.app)
-      assert.equal((html.match(/class="failure-item"/g) || []).length, Math.min(count, 5))
-      assert.equal((html.match(/class="arco-pagination /g) || []).length, count > 5 ? 1 : 0)
-      if (count > 5) {
-        assert.match(html, /arco-pagination-total/)
-        assert.match(html, /arco-pagination-options/)
-        assert.doesNotMatch(html, /class="failure-name">Orders_5</)
-      }
+      assert.equal((html.match(/>查看对象<\/button>/g) || []).length, Math.min(count, 10))
+      assert.equal(html.includes('class="arco-pagination '), count > 10)
+      assert.equal(html.includes('每页条数'), count > 5)
+      assert.doesNotMatch(html, /CREATE TABLE Orders|failure-detail|failure_10"/)
     }
-    const h = scope.run(harness)
-    h.p.report.value = paginatedReport(6)
-    h.p.setFailurePageSize('tables', 50)
-    const html = await renderToString(h.app)
-    assert.equal((html.match(/class="failure-item"/g) || []).length, 6)
-    assert.match(html, /arco-pagination-options/, 'page size remains adjustable when all objects fit the larger page')
-    assert.match(html, /50 条\/页/)
   } finally { scope.stop() }
 })
 
@@ -302,52 +349,49 @@ test('real Arco pagination navigates later failures, copies and repairs the visi
         return () => Vue.h('div', '修复操作面板')
       },
     })
-    // The real select dropdown needs a DOM teleport target. SSR above covers it;
-    // keep the real pager and pagination event handling in this memory renderer.
-    app.component('a-pagination', {
-      name: 'FailurePagination',
-      props: Arco.Pagination.props,
-      emits: ['change', 'pageSizeChange'],
-      setup: (props, { emit }) => () => Vue.h(Arco.Pagination, {
-        ...props, showPageSize: false,
-        onChange: current => emit('change', current),
-        onPageSizeChange: pageSize => emit('pageSizeChange', pageSize),
-      }),
-    })
+    app.component('a-pagination', Arco.Pagination)
     app.mount(host.root); await Vue.nextTick()
+    await h.p.showOriginalFailures('表')
     const instances = name => componentInstances(app._instance.subTree, name)
     const pagination = () => instances('Pagination')[0]
     assert.equal(pagination().props.total, 350)
-    assert.equal(pagination().props.showTotal, true)
-    assert.equal(instances('FailurePagination')[0].props.showPageSize, true)
-    assert.deepEqual(Array.from(pagination().props.pageSizeOptions), [5, 10, 20, 50])
-    h.clicks.length = 0
+    assert.equal(h.list.category.value, '表')
+    h.list.changeView(false)
+    h.list.pageSize.value = 5
+    await Vue.nextTick()
     instances('Pager').find(instance => instance.props.pageNumber === 70).subTree.props.onClick({})
     await Vue.nextTick()
     assert.equal(pagination().props.current, 70)
-    assert.equal(h.p.getFailurePagination('tables').current, 70)
-    const repairButtons = h.clicks.filter(button => button.label === '去修复')
-    const copyButtons = h.clicks.filter(button => button.label === '复制 DDL')
     const expectedNames = Array.from({ length: 5 }, (_, index) => `Orders_${345 + index}`)
-    assert.equal(repairButtons.length, 5)
-    assert.equal(copyButtons.length, 5)
-    for (const button of copyButtons) await button.handler()
+    for (const record of h.list.shownRecords.value) {
+      h.clicks.length = 0
+      h.list.showDetail(record, { currentTarget: null })
+      await Vue.nextTick()
+      assert.equal(instances('MigrationFailureDetail').length, 1)
+      await h.clicks.find(button => button.label === '复制 DDL').handler()
+      h.clicks.find(button => button.label === '去修复').handler()
+      await Vue.nextTick()
+      assert.equal(h.p.activeTab.value, 'repair')
+      h.p.activeTab.value = 'failures'
+      await Vue.nextTick()
+      assert.equal(pagination().props.current, 70)
+    }
     assert.deepEqual(h.copied.slice().sort(), expectedNames.map(name => `CREATE TABLE ${name} (id INT)`).sort())
-    for (const button of repairButtons) await button.handler()
     assert.deepEqual(focused.map(target => target.name).sort(), expectedNames.slice().sort())
     assert.ok(focused.every(target => target.kind === 'tables'))
+    h.list.query.value = 'Orders_349'
+    await Vue.nextTick()
+    assert.equal(h.list.total.value, 1)
     await h.p.exportReport('txt')
     const exported = await h.downloads[0].text()
     for (let index = 0; index < 350; index++) assert.ok(exported.includes(`CREATE TABLE Orders_${index} (id INT)`), `export contains object ${index}`)
     assert.equal((exported.match(/CREATE TABLE Orders_\d+ \(id INT\)/g) || []).length, 350)
-    h.p.activeTab.value = 'overview'; await Vue.nextTick()
-    pagination().emit('pageSizeChange', 50)
+    h.list.query.value = ''
+    h.list.pageSize.value = 50
     await Vue.nextTick()
-    assert.equal(pagination().props.current, 1, 'page size changes reset the controlled page')
+    assert.equal(pagination().props.current, 1)
     assert.equal(pagination().props.pageSize, 50)
-    assert.equal(instances('FailurePagination')[0].props.showPageSize, true, 'page size controls remain available')
-    assert.equal(h.p.pagedFailureItems(h.p.tableRows.value[0]).length, 50)
-    assert.deepEqual(Array.from(pagination().props.pageSizeOptions), [5, 10, 20, 50])
+    assert.equal(h.list.shownRecords.value.length, 50)
   } finally { app?.unmount(); scope.stop() }
 })
 
@@ -426,7 +470,7 @@ test('report renders overview first and mounts repair in an inactive persistent 
     h.p.report.value.warnings = [{ table: 'Orders', column: 'Name', reason: 'warning', count: 1 }]
     const html = await renderToString(h.app)
     assert.equal(h.p.activeTab.value, 'overview')
-    assert.deepEqual(Array.from(h.tabStates[0].keys), ['overview', 'rowcount', 'validation', 'repair', 'warnings'])
+    assert.deepEqual(Array.from(h.tabStates[0].keys), ['overview', 'failures', 'rowcount', 'validation', 'repair', 'warnings'])
     assert.equal(h.tabStates[0].lazyLoad, false)
     assert.equal(h.tabStates[0].destroyOnHide, false)
     assert.deepEqual(h.repairInstances, ['job-manual-ddl'], 'repair loads before its tab is opened')
@@ -438,9 +482,10 @@ test('report renders overview first and mounts repair in an inactive persistent 
     await h.p.exportReport('txt')
     assert.match(await h.downloads[0].text(), /修复导出记录/)
     assert.equal(h.p.activeTab.value, 'overview', 'export does not open the repair tab')
-    const link = h.clicks.find(button => button.label === '去修复')
-    assert.ok(link)
-    await link.handler()
+    await h.p.showOriginalFailures('表')
+    assert.equal(h.p.activeTab.value, 'failures')
+    assert.equal(h.p.failureCategory.value, '表')
+    await h.p.goToRepair('tables', h.p.originalFailures.value[0].item)
     assert.equal(h.p.activeTab.value, 'repair')
     assert.equal(focused[0].name, 'Orders')
     assert.equal(focused[0].kind, 'tables')
@@ -480,7 +525,7 @@ test('failure details render manual DDL, copy exactly the suggestion, and export
       suggested_ddl: suggested, suggestion: '字段已建议改名；当前迁移工具不会自动应用此映射。',
       column_renames: [{ source: 'RowId', target: 'SRC_ROWID' }],
     })
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /建议 DDL（手动创建）/)
     assert.match(html, /RowId<\/code> → <code>SRC_ROWID/)
     assert.match(html, /不会自动应用此映射/)
@@ -504,7 +549,7 @@ test('data copy errors show and export a manual ALTER for the existing table', a
     const h = scope.run(harness)
     const sql = 'ALTER TABLE "APP"."CG_WIDE" ENABLE USING LONG ROW;'
     h.p.report.value = report({ name: 'cg_wide', error: '页内第 41 行: Error -2665: 记录超长', suggestion: '手动启用后接续迁移此表', suggested_ddl: sql }, 'data')
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /建议 DDL（手动执行）/)
     assert.match(html, /页内第 41 行/)
     await h.clicks.find(button => button.label === '复制建议 DDL').handler()
@@ -521,7 +566,7 @@ test('old reports omit the suggestion section and remain exportable', async () =
   try {
     const h = scope.run(harness)
     h.p.report.value = report({ name: 'T', ddl: 'CREATE TABLE T (id INT)', error: 'old failure' })
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /old failure/)
     assert.doesNotMatch(html, /建议 DDL|复制建议|column-renames/)
     await h.p.exportReport('txt')
@@ -539,7 +584,7 @@ test('unsupported SQL Server view keeps its source and manual candidate distinct
     const suggested = "CREATE VIEW app.catalogview AS SELECT column_name AS name FROM information_schema.columns WHERE table_schema='app' AND table_name='sourceview'"
     const diagnostic = '系统目录返回的原始列名作为业务值使用，无法保证大小写关联等价，需人工适配'
     h.p.report.value = report({ name: 'catalogview', ddl: '', stage: 'unsupported', error: diagnostic, source_ddl: source, suggested_ddl: suggested }, 'views')
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     for (const label of ['源端视图定义（仅供参考，需适配目标库）', '不支持自动转换', diagnostic, '建议 DDL（手动创建）']) assert.ok(html.includes(label), label)
     const sourceCopy = h.clicks.find(c => c.label === '复制源端视图定义')
     const suggestionCopy = h.clicks.find(c => c.label === '复制建议 DDL')
@@ -560,7 +605,7 @@ test('data failures display and export multiline column diagnostics without an e
     const h = scope.run(harness)
     const error = 'pq: numeric field overflow\nSQLSTATE: 22003\nDetail: precision 8, scale 2\nWhere: COPY cg_purchasebudgetandou, line 42, column Amount: "1000000"'
     h.p.report.value = report({ name: 'cg_purchasebudgetandou', ddl: '', error }, 'data')
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /失败阶段：数据待核对/)
     assert.match(html, /numeric field overflow\nSQLSTATE: 22003\nDetail: precision 8, scale 2\nWhere: COPY cg_purchasebudgetandou, line 42, column Amount/)
     assert.doesNotMatch(html, /目标 DDL：|失败阶段未记录/)
@@ -580,7 +625,7 @@ test('incomplete suggestion shows the reason and renames without a copy button',
     h.p.report.value = report({ name: 'T', ddl: '', error: '达梦禁止的列名: ROWID',
       suggestion: '无法生成完整建议 DDL：不支持转换到达梦', column_renames: [{ source: 'ROWID', target: 'SRC_ROWID' }],
     })
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /无法生成完整建议 DDL/)
     assert.match(html, /SRC_ROWID/)
     assert.ok(!h.clicks.some(c => c.label === '复制建议 DDL'))
@@ -597,7 +642,7 @@ test('unsupported index renders and copies source definition separately from tar
       source_ddl: sourceDDL, error: '表达式索引暂不支持自动转换',
       suggestion: '请参考源端表定义，手动适配目标库索引。',
     }, 'indexes')
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /索引名称：orders_idx_expr/)
     assert.match(html, /源索引名称：idx_expr/)
     assert.match(html, /目标索引名称（计划）：orders_idx_expr/)
@@ -631,7 +676,7 @@ test('legacy metadata failure explains absent DDL and keeps counting failure eve
   try {
     const h = scope.run(harness)
     h.p.report.value = report({ name: '元数据读取', ddl: '', error: 'converting NULL to string is unsupported' })
-    const html = await renderToString(h.app)
+    const html = await h.detail()
     assert.match(html, /元数据读取失败，尚未生成目标 DDL。/)
     assert.doesNotMatch(html, /DDL：—/)
     assert.equal(h.p.tableRows.value[0].totalLabel, '未知')

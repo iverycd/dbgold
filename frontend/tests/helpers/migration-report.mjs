@@ -15,6 +15,7 @@ function loadUtility(name, require, globals = {}) {
   scripts.get(name).runInNewContext(context)
   return context.exports
 }
+export const failureGroupUtils = loadUtility('migrationFailureGroups')
 export const migrationDataIssueUtils = loadUtility('migrationDataIssues')
 export const migrationReportUtils = loadUtility('migrationReport', id => {
   if (id === './connectionDatabase') return connectionDatabaseUtils

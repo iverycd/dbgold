@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { autoRepairUtils } from './helpers/auto-repairs.mjs'
-import { loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
+import { failureGroupUtils, loadMigrationReportExport, migrationDataIssueUtils, migrationReportUtils } from './helpers/migration-report.mjs'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -30,6 +30,7 @@ function panel(name, props, exports, { api = {}, emit = () => {}, copied = [], l
       }
       if (id === '@/utils/autoRepairs') return autoRepairUtils
       if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
+      if (id === '@/utils/migrationFailureGroups') return failureGroupUtils
       if (id === '@/utils/migrationReport') return migrationReportUtils
       if (id === '@/utils/migrationReportExport') return loadMigrationReportExport(context)
       if (id === '@/utils/clipboard') return { copyText: async text => copied.push(text) }
@@ -57,93 +58,139 @@ function failureReport(count) {
   }
 }
 
-test('failure detail pages cover boundary counts and all 350 objects exactly once', () => {
+function failureList(props, emit) {
+  return panel('../components/MigrationFailureList', props,
+    'page, pageSize, changePage, changeView, grouped, query, category, shownGroups, shownRecords, showGroup, currentGroup, showDetail, selected, closeDetail, repair, records, result, total', { emit })
+}
+
+function failures(count) {
+  return migrationReportUtils.originalFailureDetails(migrationReportUtils.reportCategories(failureReport(count)))
+}
+
+test('both failure views cover pagination boundaries without omissions or duplicates', async () => {
   const scope = Vue.effectScope()
   try {
-    const p = scope.run(() => panel('MigrationReportPanel', { jobID: 'job' },
-      'report, tableRows, getFailurePagination, setFailurePage, pagedFailureItems'))
-    for (const count of [0, 5, 6, 350]) {
-      const original = failureReport(count)
-      p.report.value = original
-      p.setFailurePage('tables', 1)
-      const row = p.tableRows.value.find(row => row.key === 'tables')
-      assert.equal(p.getFailurePagination('tables').pageSize, 5)
-      assert.equal(p.pagedFailureItems(row).length, Math.min(5, count))
-      const visited = []
-      for (let page = 1; page <= Math.ceil(count / 5); page++) {
-        p.setFailurePage('tables', page)
-        const items = p.pagedFailureItems(row)
-        assert.equal(items.length, Math.min(5, count - (page - 1) * 5))
-        visited.push(...Array.from(items, item => item.name))
+    for (const count of [0, 5, 6, 350, 2827]) {
+      const entries = failures(count)
+      const p = scope.run(() => failureList({ entries }))
+      assert.equal(p.grouped.value, true)
+      for (const byReason of [true, false]) {
+        p.changeView(byReason)
+        for (const size of [5, 10, 20, 50]) {
+          p.pageSize.value = size
+          await Vue.nextTick()
+          assert.equal(p.page.value, 1)
+          const visited = []
+          for (let page = 1; page <= Math.ceil(count / size); page++) {
+            p.changePage(page)
+            const slice = byReason ? p.shownGroups.value.flatMap(group => group.entries) : p.shownRecords.value
+            visited.push(...slice.map(entry => entry.key))
+          }
+          assert.deepEqual(visited, Array.from(entries, entry => entry.key))
+        }
       }
-      assert.deepEqual(visited, original.tables.items.map(item => item.name))
-      assert.equal(new Set(visited).size, count)
-      assert.equal(row.items.length, count, 'pagination preserves the complete report category')
     }
-    assert.equal(p.getFailurePagination('tables').current, 70)
   } finally { scope.stop() }
 })
 
-test('failure detail pagination isolates categories and resets the page when size changes', () => {
+test('search covers every page, keeps a selected group together and targets the chosen record', async () => {
   const scope = Vue.effectScope()
   try {
-    const p = scope.run(() => panel('MigrationReportPanel', { jobID: 'job' },
-      'report, tableRows, getFailurePagination, setFailurePage, setFailurePageSize, pagedFailureItems'))
-    const original = failureReport(65)
-    original.indexes = { ...original.tables, items: original.tables.items.map(item => ({ ...item, name: `idx_${item.name}` })) }
-    p.report.value = original
-    const row = key => p.tableRows.value.find(row => row.key === key)
-    p.setFailurePage('tables', 3)
-    p.setFailurePage('indexes', 2)
-    assert.equal(p.pagedFailureItems(row('tables'))[0].name, 'Orders_10')
-    assert.equal(p.pagedFailureItems(row('indexes'))[0].name, 'idx_Orders_5')
-    p.setFailurePageSize('tables', 20)
-    assert.equal(p.getFailurePagination('tables').current, 1)
-    assert.equal(p.getFailurePagination('tables').pageSize, 20)
-    assert.equal(p.pagedFailureItems(row('tables')).length, 20)
-    assert.equal(p.pagedFailureItems(row('tables'))[0].name, 'Orders_0')
-    assert.equal(p.getFailurePagination('indexes').current, 2)
-    assert.equal(p.getFailurePagination('indexes').pageSize, 5)
-    p.setFailurePage('tables', 3)
-    assert.equal(p.pagedFailureItems(row('tables'))[0].name, 'Orders_40')
-    p.setFailurePageSize('tables', 50)
-    assert.equal(p.getFailurePagination('tables').current, 1)
-    assert.equal(p.pagedFailureItems(row('tables')).length, 50)
-    p.setFailurePage('tables', 2)
-    assert.equal(p.pagedFailureItems(row('tables')).length, 15)
-    assert.equal(p.pagedFailureItems(row('tables'))[0].name, 'Orders_50')
-    assert.equal(original.tables.items.length, 65)
-    assert.equal(original.indexes.items.length, 65)
+    const entries = failures(350)
+    entries[348].item.error = entries[349].item.error = 'repeated error'
+    const index = { ...entries[0], category: '索引', key: 'idx', kind: 'indexes' }
+    const events = []
+    const p = scope.run(() => failureList({ entries: [...entries, index] }, (...args) => events.push(args)))
+    p.changePage(3)
+    p.category.value = '索引'
+    await Vue.nextTick()
+    assert.equal(p.page.value, 1)
+    assert.equal(p.total.value, 1)
+    p.category.value = '表'
+    p.query.value = 'REPEATED'
+    await Vue.nextTick()
+    assert.equal(p.result.value.records.length, 2)
+    p.showGroup(p.shownGroups.value[0])
+    assert.equal(p.grouped.value, false)
+    assert.deepEqual(Array.from(p.shownRecords.value, row => row.name), ['Orders_348', 'Orders_349'])
+    const button = { focus() { this.focused = true } }
+    p.showDetail(p.shownRecords.value[1], { currentTarget: button })
+    p.closeDetail()
+    await Vue.nextTick()
+    assert.equal(button.focused, true)
+    assert.equal(p.query.value, 'REPEATED')
+    p.showDetail(p.shownRecords.value[1], { currentTarget: button })
+    p.repair()
+    assert.equal(events.length, 1)
+    assert.equal(events[0][0], 'repair')
+    assert.equal(events[0][1], 'tables')
+    assert.equal(events[0][2].name, 'Orders_349')
+    p.changeView(true)
+    p.query.value = 'orders_347'
+    await Vue.nextTick()
+    assert.equal(p.shownGroups.value[0].entries[0].name, 'Orders_347')
+    p.query.value = ''
+    await Vue.nextTick()
+    p.changePage(5)
+    p.showGroup(p.shownGroups.value[0])
+    p.changeView(true)
+    assert.equal(p.page.value, 5)
   } finally { scope.stop() }
 })
 
-test('reloading a report and switching jobs reset all failure pages and page sizes', async () => {
+test('editing the search inside a group stays in that group and returning restores the original query', async () => {
   const scope = Vue.effectScope()
   try {
-    const props = Vue.reactive({ jobID: 'old-job' }), pending = []
-    const p = scope.run(() => panel('MigrationReportPanel', props,
-      'loadReport, failurePagination, getFailurePagination, setFailurePage, setFailurePageSize', {
-        api: { getDataMigrationReport: id => new Promise(resolve => pending.push({ id, resolve })) },
-      }))
-    p.setFailurePage('tables', 70)
-    p.setFailurePageSize('indexes', 50)
-    p.setFailurePage('indexes', 3)
-    const reload = p.loadReport()
-    assert.equal(Object.keys(p.failurePagination.value).length, 0, 'reset immediately when reloading starts')
-    assert.equal(p.getFailurePagination('tables').current, 1)
-    assert.equal(p.getFailurePagination('indexes').pageSize, 5)
-    pending[0].resolve({ data: failureReport(350) })
-    await reload
-    p.setFailurePageSize('tables', 20)
-    p.setFailurePage('tables', 8)
-    props.jobID = 'new-job'
+    const entries = failures(350)
+    entries[348].item.error = entries[349].item.error = 'same reason'
+    const p = scope.run(() => failureList({ entries }))
+    p.query.value = 'orders_349'
+    p.showGroup(p.shownGroups.value[0])
+    p.query.value = 'orders_347'
     await Vue.nextTick()
-    assert.equal(pending[1].id, 'new-job')
-    assert.equal(Object.keys(p.failurePagination.value).length, 0)
-    assert.equal(p.getFailurePagination('tables').current, 1)
-    assert.equal(p.getFailurePagination('tables').pageSize, 5)
-    pending[1].resolve({ data: failureReport(6) })
+    assert.equal(p.total.value, 0)
+    p.query.value = ''
     await Vue.nextTick()
+    assert.deepEqual(Array.from(p.shownRecords.value, row => row.name), ['Orders_348', 'Orders_349'])
+    p.changeView(true)
+    await Vue.nextTick()
+    assert.equal(p.query.value, 'orders_349')
+    assert.equal(p.shownGroups.value[0].entries.length, 1)
+  } finally { scope.stop() }
+})
+
+test('reloading or switching report jobs clears stale failure search, page and details', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const props = Vue.reactive({ entries: failures(350) })
+    const p = scope.run(() => failureList(props))
+    p.changeView(false)
+    p.query.value = 'Orders'
+    p.pageSize.value = 50
+    await Vue.nextTick()
+    p.changePage(4)
+    p.showDetail(p.shownRecords.value[0], { currentTarget: null })
+    props.entries = failures(6)
+    await Vue.nextTick()
+    assert.equal(p.selected.value, undefined)
+    assert.equal(p.query.value, '')
+    assert.equal(p.page.value, 1)
+    assert.equal(p.pageSize.value, 10)
+    assert.equal(p.grouped.value, true)
+    assert.equal(p.total.value, 6)
+  } finally { scope.stop() }
+})
+
+test('view failure list excludes successes and preserves the original and target view definitions', () => {
+  const scope = Vue.effectScope()
+  try {
+    const views = [{ name: 'ok', error: '', ddl: 'OK' }, { name: 'bad', error: 'denied', source_ddl: 'source', ddl: 'target' }]
+    const p = scope.run(() => failureList({ views }))
+    assert.equal(p.total.value, 1)
+    assert.equal(p.records.value[0].name, 'bad')
+    assert.equal(p.records.value[0].item.source_ddl, 'source')
+    assert.equal(p.records.value[0].item.ddl, 'target')
+    assert.equal(p.records.value[0].item.repairKind, undefined)
   } finally { scope.stop() }
 })
 
@@ -402,7 +449,7 @@ test('PG to MySQL report hides the preflight panel while showing preparation fai
     }
     const downloads = []
     const p = scope.run(() => panel('MigrationReportPanel', { jobID: 'job' },
-      'loadReport, savedPGPreflight, preflightActiveKeys, preflightSection, showPreflight, failedCount, preparationFailures, showOriginalFailures, originalFailuresVisible, visibleOriginalFailures, exportReport', {
+      'loadReport, savedPGPreflight, preflightActiveKeys, preflightSection, showPreflight, failedCount, preparationFailures, showOriginalFailures, activeTab, originalFailures, exportReport', {
         api: { getDataMigrationReport: async () => ({ data: { preflight: plan } }) },
         globals: {
           Blob,
@@ -421,9 +468,9 @@ test('PG to MySQL report hides the preflight panel while showing preparation fai
     assert.equal(p.failedCount.value, 0)
     assert.equal(p.preparationFailures.value.length, 1)
     p.showOriginalFailures()
-    assert.equal(p.originalFailuresVisible.value, true)
-    assert.equal(p.visibleOriginalFailures.value[0].category, '迁移准备问题')
-    assert.equal(p.visibleOriginalFailures.value[0].item.error, reason)
+    assert.equal(p.activeTab.value, 'failures')
+    assert.equal(p.originalFailures.value[0].category, '迁移准备问题')
+    assert.equal(p.originalFailures.value[0].item.error, reason)
     await p.exportReport('txt')
     assert.equal(downloads.length, 1)
     assert.ok((await downloads[0].text()).includes(JSON.stringify(plan, null, 2)))

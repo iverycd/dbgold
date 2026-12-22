@@ -11,7 +11,9 @@ export async function copyText(text: string): Promise<void> {
   textarea.value = text
   textarea.style.position = 'fixed'
   textarea.style.left = '-9999px'
-  document.body.appendChild(textarea)
+  const previous = document.activeElement
+  const container = previous?.closest('dialog') ?? document.body
+  container.appendChild(textarea)
   textarea.select()
   try {
     const ok = document.execCommand('copy')
@@ -19,6 +21,7 @@ export async function copyText(text: string): Promise<void> {
       throw new Error('execCommand copy failed')
     }
   } finally {
-    document.body.removeChild(textarea)
+    textarea.remove()
+    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
   }
 }

@@ -416,11 +416,13 @@ for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
       h.values.report.value = report
       if (h.values.job) h.values.job.value = { job_id: 'job-repairs' }
 
-      assert.match(h.descriptor.template.content, /<a-table\s+:data="overviewRows"\s+row-key="key"\s+:pagination="\{ pageSize: 10 \}"/)
+      const pagination = h.descriptor.template.content.match(/<a-table\s+:data="overviewRows"\s+row-key="key"\s+:pagination="([^"]+)"/)[1]
+      const pageOptions = vm.runInNewContext('(' + pagination + ')', { overviewRows: h.values.overviewRows.value })
+      assert.equal(pageOptions.pageSize, 10)
       async function pageLabels(current) {
         const app = Vue.createSSRApp({ render: () => Vue.h(Arco.Table, {
           data: h.values.overviewRows.value, rowKey: 'key', columns: [{ dataIndex: 'label' }],
-          pagination: { pageSize: 10, current },
+          pagination: { ...pageOptions, current },
         }) })
         const html = await renderToString(app)
         return Array.from(html.matchAll(/class="arco-table-td-content">([^<]+)<\/span>/g), match => match[1])
