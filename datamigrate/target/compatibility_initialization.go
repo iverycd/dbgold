@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"dbgold/datamigrate/source"
 )
 
 type compatibilityFunctionSpec struct {
@@ -107,7 +105,7 @@ func preparePGBuiltinCompatibility(ctx context.Context, db *sql.DB, schema, prod
 	if err != nil {
 		return report, fmt.Errorf("探测 %s 系统目录失败: %w", spec.name, err)
 	}
-	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path TO "+source.QuotePGIdent(schema)+", "+catalog+", public"); err != nil {
+	if _, err = tx.ExecContext(ctx, compatibilitySearchPath(schema, catalog, product)); err != nil {
 		return report, err
 	}
 	query := `SELECT p.oid,p.pronargdefaults,p.proretset,p.provariadic,p.prorettype FROM ` + catalog + `.pg_proc p JOIN ` + catalog + `.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname=$2 AND ` + spec.inputPredicate()

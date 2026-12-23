@@ -142,7 +142,7 @@ BEGIN
  -- MySQL's source INSTR arguments were reversed. Preserve an existing query.
  IF {{CAT}}.strpos(handle_url,'?')>0 THEN
   handle_url := handle_url||'&'||suffix_str;
- ELSE
+ ELSIF handle_url IS NOT NULL THEN
   handle_url := handle_url||'?'||suffix_str;
  END IF;
 

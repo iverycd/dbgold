@@ -232,13 +232,13 @@ func (f *createPVIFixture) rows(t *testing.T, ctx context.Context, table string)
 	return result
 }
 
-func requireCreatePVIRecord(t *testing.T, row createPVIRecord, expected map[string]any) {
+func requireCreatePVIRecord(t *testing.T, emptyIsNull bool, row createPVIRecord, expected map[string]any) {
 	t.Helper()
 	require.Len(t, expected, len(row), "assert every field in the independent fixture")
 	for key, want := range expected {
 		got, ok := row[key]
 		require.True(t, ok, key)
-		if want == nil {
+		if want == nil || (want == "" && emptyIsNull) {
 			require.False(t, got.Valid, key)
 		} else {
 			require.True(t, got.Valid, key)
@@ -257,6 +257,7 @@ func requireCreatePVIEmpty(t *testing.T, ctx context.Context, f *createPVIFixtur
 }
 
 func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture) {
+	emptyIsNull := storesEmptyStringAsNull(t, ctx, f.db)
 	var before, after time.Time
 	require.NoError(t, f.db.QueryRowContext(ctx, "SELECT CURRENT_TIMESTAMP").Scan(&before))
 	var handleURL string
@@ -266,7 +267,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 	pvis := f.rows(t, ctx, "workflow_pvi")
 	require.Len(t, pvis, 1)
 	date := pvis[0]["startdate"].String
-	requireCreatePVIRecord(t, pvis[0], map[string]any{
+	requireCreatePVIRecord(t, emptyIsNull, pvis[0], map[string]any{
 		"processversioninstanceguid": "pvi", "processversioninstancename": "请假流程", "processversionguid": "version", "initiator": "user",
 		"startdate": date, "status": 10, "is_subprocessversioninstance": 20, "activityguid_callme": "", "activityinstanceguid_callme": "",
 		"synctype": 10, "note": "", "processguid": "process", "is_needsendearlywarning": 20, "is_needsendovertimenotify": 20,
@@ -286,7 +287,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 		} else {
 			require.Equal(t, "first-field", row["fieldname"].String)
 		}
-		requireCreatePVIRecord(t, row, map[string]any{"fieldguid": row["fieldguid"].String, "processversioninstanceguid": "pvi", "fieldname": row["fieldname"].String, "fieldtype": fieldType, "fieldvalue": value})
+		requireCreatePVIRecord(t, emptyIsNull, row, map[string]any{"fieldguid": row["fieldguid"].String, "processversioninstanceguid": "pvi", "fieldname": row["fieldname"].String, "fieldtype": fieldType, "fieldvalue": value})
 	}
 	materials := f.rows(t, ctx, "workflow_pvi_material")
 	// Keep the original outer IN semantics: another version's row with an
@@ -302,7 +303,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 		if name == "材料二" {
 			guid = "material-two"
 		}
-		requireCreatePVIRecord(t, row, map[string]any{
+		requireCreatePVIRecord(t, emptyIsNull, row, map[string]any{
 			"materialinstanceguid": materialID, "materialinstancename": name, "adddate": date, "is_defined": 10, "processversioninstanceguid": "pvi",
 			"materialguid": guid, "materialname": name, "source": "source:" + name, "type": 3, "attachstorageinfogroupguid": "",
 			"pageurl_readandwrite": "/edit/" + name, "pageurl_read": "/read/" + name, "pageurl_print": "/print/" + name,
@@ -320,7 +321,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 		} else {
 			require.Equal(t, "table-one", row["tableid"].String)
 		}
-		requireCreatePVIRecord(t, row, map[string]any{"materialinstanceguid": materialID, "tableid": row["tableid"].String, "sql_tablename": sqlName, "pviguid": "pvi", "mistablesetinstanceguid": row["mistablesetinstanceguid"].String})
+		requireCreatePVIRecord(t, emptyIsNull, row, map[string]any{"materialinstanceguid": materialID, "tableid": row["tableid"].String, "sql_tablename": sqlName, "pviguid": "pvi", "mistablesetinstanceguid": row["mistablesetinstanceguid"].String})
 	}
 	activities := f.rows(t, ctx, "workflow_activity_instance")
 	require.Len(t, activities, 2)
@@ -335,7 +336,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 		}
 		activityIDs[guid] = row["activityinstanceguid"].String
 		generated = append(generated, row["activityinstanceguid"].String)
-		requireCreatePVIRecord(t, row, map[string]any{
+		requireCreatePVIRecord(t, emptyIsNull, row, map[string]any{
 			"activityinstanceguid": row["activityinstanceguid"].String, "processversionguid": "version", "processversioninstanceguid": "pvi",
 			"subprocessversioninstanceguid": "", "activityguid": guid, "startdate": date, "status": status, "rollbacktag": 20, "note": "",
 		})
@@ -344,7 +345,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 	require.Len(t, transitions, 1)
 	transitionID := transitions[0]["transitioninstanceguid"].String
 	generated = append(generated, transitionID)
-	requireCreatePVIRecord(t, transitions[0], map[string]any{
+	requireCreatePVIRecord(t, emptyIsNull, transitions[0], map[string]any{
 		"transitioninstanceguid": transitionID, "transitionguid": "transition", "processversioninstanceguid": "pvi",
 		"sourceactiviryguid": "start", "sourceactiviryname": "开始", "srcactinstguid": activityIDs["start"], "srcactinstname": "开始",
 		"targetactivityguid": "first", "targetactivityname": "审批", "tgtactinstguid": activityIDs["first"], "tgtactinstname": "审批",
@@ -354,7 +355,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 	require.Len(t, workItems, 1)
 	waitID := workItems[0]["waithandleguid"].String
 	generated = append(generated, waitID)
-	requireCreatePVIRecord(t, workItems[0], map[string]any{
+	requireCreatePVIRecord(t, emptyIsNull, workItems[0], map[string]any{
 		"workitemguid": "work", "activityguid": "first", "activityname": "审批", "activityinstanceguid": activityIDs["first"], "workitemname": "【审批】请假流程",
 		"workitemtype": "FirstWorkItem", "workitemmodename": "审批模式", "handleurl": handleURL, "status": 10, "priority": 7,
 		"senderguid": "user", "sendername": "李 四", "transactor": "user", "transactorname": "李 四", "jobguid": "", "waithandleguid": waitID,
@@ -365,7 +366,7 @@ func checkCreatePVIFields(t *testing.T, ctx context.Context, f *createPVIFixture
 	})
 	messages := f.rows(t, ctx, "messages_center")
 	require.Len(t, messages, 1)
-	requireCreatePVIRecord(t, messages[0], map[string]any{
+	requireCreatePVIRecord(t, emptyIsNull, messages[0], map[string]any{
 		"messageitemguid": waitID, "title": "【审批】请假流程", "messagetype": "审批模式", "content": "", "sendmode": 4, "generatedate": date,
 		"isschedule": 0, "schedulesenddate": nil, "messagetarget": "", "targetuser": "user", "targetdispname": "李 四", "fromuser": "user",
 		"fromdispname": "李 四", "frommobile": "", "handleurl": handleURL, "beizhu": "审批", "ouguid": "ou", "baseouguid": "", "isshow": 0,

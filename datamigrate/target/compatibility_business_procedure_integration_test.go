@@ -10,6 +10,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Oracle-compatible modes store empty strings as NULL. Assert the exact
+// representation rather than accepting either value on every product.
+func storesEmptyStringAsNull(t *testing.T, ctx context.Context, db *sql.DB) bool {
+	t.Helper()
+	var isNull bool
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT CAST('' AS varchar) IS NULL").Scan(&isNull))
+	return isNull
+}
+
 func testPGCompatibilityProducts(t *testing.T, check func(*testing.T, context.Context, *sql.DB, string)) {
 	t.Helper()
 	for _, product := range []struct{ name, variable, driver string }{

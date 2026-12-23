@@ -297,6 +297,12 @@ func TestCompatibilityPinsDefaultSchemaForIndependentTransactions(t *testing.T) 
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestCompatibilitySearchPath(t *testing.T) {
+	require.Equal(t, `SET LOCAL search_path TO pg_catalog, public`, compatibilitySearchPath(`a"b`, "pg_catalog", "gaussdb"))
+	require.Equal(t, `SET LOCAL search_path TO "a""b", pg_catalog, public`, compatibilitySearchPath(`a"b`, "pg_catalog", "postgres"))
+	require.Equal(t, `SET LOCAL search_path TO "app", pg_catalog, public`, compatibilitySearchPath("app", "pg_catalog", "gaussdb"))
+}
+
 func TestBuiltinQuotesSchemaAndDoesNotInventUnreadableDefinition(t *testing.T) {
 	w, mock := repairPGMock(t)
 	schema := `a"b'c\d`

@@ -98,6 +98,7 @@ func TestDemo2WorkflowVersionSQLIntegration(t *testing.T) {
 		copyCall := "CALL " + qualifiedFunction(schema, "copyprocessversion") + "($1::varchar,$2::varchar,$3::varchar)"
 		businessExec(t, ctx, db, copyCall, sourceVersion, targetVersion, newGUID)
 
+		emptyIsNull := storesEmptyStringAsNull(t, ctx, db)
 		for _, check := range demo2VersionProjectionChecks {
 			var result []byte
 			require.NoError(t, db.QueryRowContext(ctx, "SELECT pg_catalog.row_to_json(r)::text FROM "+q(check.table)+
@@ -107,6 +108,10 @@ func TestDemo2WorkflowVersionSQLIntegration(t *testing.T) {
 			checkValue := func(column, expected string) {
 				actual, exists := row[strings.ToUpper(column)]
 				require.True(t, exists, "%s.%s", check.table, column)
+				if expected == "" && emptyIsNull {
+					require.Nil(t, actual, "%s.%s", check.table, column)
+					return
+				}
 				require.NotNil(t, actual, "%s.%s", check.table, column)
 				require.Equal(t, expected, *actual, "%s.%s", check.table, column)
 			}
@@ -158,6 +163,30 @@ func TestDemo2WorkflowVersionSQLIntegration(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 2, report.Reused)
 
+		if product == "postgres" || isGaussFamilyProduct(product) {
+			t.Run("multirow_uuid", func(t *testing.T) {
+				// PostgreSQL normally has a native generator. Force the inline
+				// fallback here, leaving each target's actual selection intact.
+				if product == "postgres" {
+					businessExec(t, ctx, db, "DROP PROCEDURE "+qualifiedFunction(schema, "copyprocessversion")+"(varchar,varchar,varchar)")
+					businessExec(t, ctx, db, demo2CopyProcessVersionDDL(schema, "pg_catalog", false,
+						uuidFallbackExpression("pg_catalog")+"::varchar", false, false))
+				}
+				var ids []string
+				for _, check := range demo2VersionProjectionChecks {
+					if check.uuidColumn == "" {
+						continue
+					}
+					businessExec(t, ctx, db, "INSERT INTO "+q(check.table)+` ("PROCESSVERSIONGUID") VALUES ('multi-src'),('multi-src')`)
+					column := source.QuotePGIdent(strings.ToUpper(check.uuidColumn))
+					ids = append(ids, "SELECT "+column+" AS id FROM "+q(check.table)+` WHERE "PROCESSVERSIONGUID"='multi-dst'`)
+				}
+				businessExec(t, ctx, db, copyCall, "multi-src", "multi-dst", newGUID)
+				query := "SELECT count(DISTINCT id) FROM (" + strings.Join(ids, " UNION ALL ") +
+					`) copied WHERE id ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'`
+				require.Equal(t, 2*len(ids), demoCount(t, ctx, db, query))
+			})
+		}
 		if product == "postgres" {
 			t.Run("preinstalled_helpers", func(t *testing.T) {
 				checkDemo2VersionUsesPreinstalledHelpers(t, ctx, db, schema, w, copyCall, sourceVersion, newGUID, sourceGUID, sourceList)
@@ -215,8 +244,15 @@ func checkDemo2VersionUsesPreinstalledHelpers(t *testing.T, ctx context.Context,
 }
 
 func TestDemo2VersionGUIDFallbackMatchesBuiltinSQLIntegration(t *testing.T) {
-	db := openUUIDIntegrationDB(t, "DBGOLD_TEST_POSTGRES_DSN")
-	ctx := context.Background()
+	testPGCompatibilityProducts(t, func(t *testing.T, ctx context.Context, db *sql.DB, product string) {
+		if product != "postgres" && !isGaussFamilyProduct(product) {
+			t.Skip("GUID fallback comparison is not configured for " + product)
+		}
+		checkDemo2VersionGUIDFallback(t, ctx, db)
+	})
+}
+
+func checkDemo2VersionGUIDFallback(t *testing.T, ctx context.Context, db *sql.DB) {
 	schema := newBusinessIntegrationSchema(t, ctx, db)
 	for _, name := range []string{"convertguid", "convertguidlist"} {
 		businessExec(t, ctx, db, businessFunctionDDL(schema, "pg_catalog", name))
@@ -231,7 +267,7 @@ func TestDemo2VersionGUIDFallbackMatchesBuiltinSQLIntegration(t *testing.T) {
 	} {
 		t.Run(kind.name, func(t *testing.T) {
 			for _, expression := range kind.expressions {
-				for _, input := range []any{nil, "", ";", ";;", "abcdefghijklmnop", "中文字符尾巴  ", "a;中文字符尾巴;tail  ", "a;中文字符尾巴;;"} {
+				for _, input := range []any{nil, "", ";", ";;", "abcdefghijklmnop", "中文字符尾巴  ", "a;中文字符尾巴;tail  ", "a;中文字符尾巴;;", "b-123456789012;;a-123456789012;tail"} {
 					for _, guid := range []any{nil, "", "short", "1234567890123", "1234567890123456 ", "99999999-aaaa-bbbb-cccc-abcdefghijkl"} {
 						var want, actual sql.NullString
 						var unused int

@@ -147,6 +147,8 @@ func demo2VersionCopyValue(column, action string, hasGuid, hasGuidList bool) str
 
 // Match ConvertGuid's character-versus-byte cutoff, trailing-space handling,
 // and MySQL's negative SUBSTR start positions when the routine is unavailable.
+// Nested projections keep each intermediate alias in scope without LATERAL,
+// which is unavailable on some Gauss-family targets.
 func demo2VersionConvertGUID(column string, hasGuid bool) string {
 	if hasGuid {
 		return `{{schema}}."convertguid"($3,` + column + `::varchar)`
@@ -157,25 +159,29 @@ func demo2VersionConvertGUID(column string, hasGuid bool) string {
  ELSE (CASE WHEN input_bytes>12 AND input_chars>12 THEN {{catalog}}.substr(input_value,1,input_chars-12) ELSE '' END) ||
   (CASE WHEN start_position>0 AND take_length>0 THEN {{catalog}}.substr($3,start_position,take_length) ELSE '' END)
  END
- FROM (SELECT {{INPUT}}::text AS input_value) AS guid_input
- CROSS JOIN LATERAL (SELECT {{catalog}}.char_length({{catalog}}.rtrim(input_value)) AS input_chars,
-  {{catalog}}.octet_length({{catalog}}.convert_to({{catalog}}.rtrim(input_value),'UTF8')) AS input_bytes,
-  {{catalog}}.char_length({{catalog}}.rtrim($3))-11 AS mysql_start) AS guid_lengths
- CROSS JOIN LATERAL (SELECT CASE WHEN mysql_start<0 THEN {{catalog}}.char_length($3)+mysql_start+1 ELSE mysql_start END AS start_position,
-  CASE WHEN input_bytes<=12 THEN input_chars ELSE 12 END AS take_length) AS guid_bounds)`, "{{INPUT}}", column)
+ FROM (SELECT input_value,input_chars,input_bytes,
+  CASE WHEN mysql_start<0 THEN {{catalog}}.char_length($3)+mysql_start+1 ELSE mysql_start END AS start_position,
+  CASE WHEN input_bytes<=12 THEN input_chars ELSE 12 END AS take_length
+  FROM (SELECT input_value,{{catalog}}.char_length({{catalog}}.rtrim(input_value)) AS input_chars,
+   {{catalog}}.octet_length({{catalog}}.convert_to({{catalog}}.rtrim(input_value),'UTF8')) AS input_bytes,
+   {{catalog}}.char_length({{catalog}}.rtrim($3))-11 AS mysql_start
+   FROM (SELECT {{INPUT}}::text AS input_value) AS guid_input) AS guid_lengths) AS guid_bounds)`, "{{INPUT}}", column)
 }
 
 // ConvertGuidList remaps only semicolon-terminated items and preserves the
-// unprocessed suffix. One NULL conversion makes the concatenated result NULL.
+// unprocessed suffix. Append each delimiter before aggregation, just like the
+// function, since some targets treat NULL as empty during concatenation.
 func demo2VersionConvertGUIDList(column string, hasGuid bool) string {
-	return strings.NewReplacer("{{INPUT}}", column, "{{CONVERT_ITEM}}", demo2VersionConvertGUID("item.value", hasGuid)).Replace(`(SELECT CASE
+	// Match the helper's substr result even when an array can retain an
+	// empty element but the database treats a zero-length substring as NULL.
+	item := demo2VersionConvertGUID("{{catalog}}.substr(parts[item.ordinal],1)", hasGuid)
+	return strings.NewReplacer("{{INPUT}}", column, "{{CONVERT_ITEM}}", item).Replace(`(SELECT CASE
  WHEN raw_value IS NULL OR {{catalog}}.strpos(raw_value,';')=0 THEN raw_value
  ELSE (SELECT CASE WHEN {{catalog}}.count(converted_value)={{catalog}}.count(*) THEN
-  {{catalog}}.string_agg(converted_value::text,';' ORDER BY ordinal)||';'||parts[{{catalog}}.array_length(parts,1)] END
-  FROM (SELECT item.ordinal,{{CONVERT_ITEM}} AS converted_value
-   FROM {{catalog}}.unnest(parts) WITH ORDINALITY AS item(value,ordinal)
-   WHERE item.ordinal<{{catalog}}.array_length(parts,1)) AS converted_items)
+  {{catalog}}.string_agg(converted_value,'' ORDER BY ordinal)||parts[{{catalog}}.array_length(parts,1)] END
+  FROM (SELECT item.ordinal,{{CONVERT_ITEM}}::text||';' AS converted_value
+   FROM {{catalog}}.generate_series(1,{{catalog}}.array_length(parts,1)-1) AS item(ordinal)) AS converted_items)
  END
- FROM (SELECT {{INPUT}}::text AS raw_value) AS list_input
- CROSS JOIN LATERAL (SELECT {{catalog}}.string_to_array(raw_value,';') AS parts) AS guid_list)`)
+ FROM (SELECT raw_value,{{catalog}}.string_to_array(raw_value,';') AS parts
+  FROM (SELECT {{INPUT}}::text AS raw_value) AS list_input) AS guid_list)`)
 }

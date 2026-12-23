@@ -1,6 +1,7 @@
 package target
 
 import (
+	"fmt"
 	"strings"
 
 	"dbgold/datamigrate/source"
@@ -44,14 +45,22 @@ fieldguid processversioninstanceguid activityinstanceguid fieldname fieldtype fi
 }
 
 func changeDataToHistoryDDL(schema, catalog string, native bool) string {
-	return workflowDataMoveDDL(schema, catalog, compatibilityProcedureName, "1", false, native)
+	return workflowDataMoveDDL(schema, catalog, compatibilityProcedureName, "1", false, native, workflowCTEMove)
 }
 
 func changeDataToMainDDL(schema, catalog string, native bool) string {
-	return workflowDataMoveDDL(schema, catalog, compatibilityMainProcedureName, "", true, native)
+	return workflowDataMoveDDL(schema, catalog, compatibilityMainProcedureName, "", true, native, workflowCTEMove)
 }
 
-func workflowDataMoveDDL(schema, catalog, name, childTag string, toMain, native bool) string {
+func changeDataToHistoryFallbackDDL(schema, catalog string, native bool) string {
+	return workflowDataMoveDDL(schema, catalog, compatibilityProcedureName, "1", false, native, workflowReturningMove)
+}
+
+func changeDataToMainFallbackDDL(schema, catalog string, native bool) string {
+	return workflowDataMoveDDL(schema, catalog, compatibilityMainProcedureName, "", true, native, workflowReturningMove)
+}
+
+func workflowDataMoveDDL(schema, catalog, name, childTag string, toMain, native bool, move string) string {
 	tables := []string{"workflow_pvi"}
 	columns := []string{"processversioninstanceguid,mainpviguid,tag"}
 	keys := []string{"processversioninstanceguid"}
@@ -75,7 +84,7 @@ func workflowDataMoveDDL(schema, catalog, name, childTag string, toMain, native 
 		"{{TABLES}}", array(tables), "{{COLUMNS}}", array(columns), "{{KEYS}}", array(keys),
 		"{{SCHEMA}}", sqlFunctionBody(schema), "{{CAT}}", cat,
 		"{{PROCEDURE}}", name, "{{TAG}}", childTag, "{{OPERATION}}", operation,
-	).Replace(workflowDataMoveBody)
+	).Replace(strings.Replace(workflowDataMoveBody, "{{MOVE_BATCH}}", move, 1))
 	header := "CREATE PROCEDURE " + qualifiedFunction(schema, name) + "(IN p_processversioninstanceguid varchar)"
 	if native {
 		// The '/' shown in native-client examples is a client delimiter, not SQL.
@@ -83,6 +92,45 @@ func workflowDataMoveDDL(schema, catalog, name, childTag string, toMain, native 
 	}
 	return header + " LANGUAGE plpgsql SECURITY INVOKER AS " + sqlFunctionBody(body) + ";"
 }
+
+const workflowCTEMove = `move_sql := 'WITH moved AS (DELETE FROM '||relation_sql[source_index]||' AS src WHERE src.'
+    ||key_columns[source_index]||'=$1 RETURNING '||projection_lists[source_index]||'), archived AS (INSERT INTO '
+    ||relation_sql[source_index+1]||' ('||column_lists[source_index+1]||') SELECT '
+    ||projection_lists[source_index]||' FROM moved AS src RETURNING 1) SELECT '
+    ||'(SELECT {{CAT}}.count(*) FROM moved),(SELECT {{CAT}}.count(*) FROM archived)';
+   EXECUTE move_sql INTO moved_count,inserted_count USING current_guid;`
+
+// A named composite retains the original column types across dynamic SQL.
+// Only rows actually deleted are passed to the insert, never a second scan
+// by workflow GUID which could also match rows inserted by another session.
+// PL/pgSQL caches the type of a record field at each USING expression. Give
+// each source relation its own bind site, so that moving the next table does
+// not reuse a different composite type or require a lossy text round trip.
+var workflowReturningMove = func() string {
+	var insert strings.Builder
+	for i := range changeDataToHistoryTables {
+		fmt.Fprintf(&insert, "WHEN %d THEN EXECUTE insert_sql USING moved_row.payload;\n     ", i+1)
+	}
+	return `DECLARE
+    moved_row record;
+    insert_sql text;
+    affected bigint;
+   BEGIN
+    moved_count := 0;
+    inserted_count := 0;
+    move_sql := 'DELETE FROM '||relation_sql[source_index]||' AS src WHERE src.'
+     ||key_columns[source_index]||'=$1 RETURNING src AS payload';
+    insert_sql := 'INSERT INTO '||relation_sql[source_index+1]||' ('||column_lists[source_index+1]
+     ||') SELECT '||projection_lists[source_index]||' FROM (SELECT ($1).*) AS src';
+    FOR moved_row IN EXECUTE move_sql USING current_guid LOOP
+     CASE pair_index
+     ` + insert.String() + `END CASE;
+     GET DIAGNOSTICS affected = ROW_COUNT;
+     moved_count := moved_count+1;
+     inserted_count := inserted_count+affected;
+    END LOOP;
+   END;`
+}()
 
 const workflowDataMoveBody = `DECLARE
  required_tables text[] := {{TABLES}};
@@ -177,12 +225,7 @@ BEGIN
    source_index := pair_index*2;
    -- DELETE RETURNING and INSERT consume the exact same batch, even if an
    -- unrelated writer inserts more rows while the move is in progress.
-   move_sql := 'WITH moved AS (DELETE FROM '||relation_sql[source_index]||' AS src WHERE src.'
-    ||key_columns[source_index]||'=$1 RETURNING '||projection_lists[source_index]||'), archived AS (INSERT INTO '
-    ||relation_sql[source_index+1]||' ('||column_lists[source_index+1]||') SELECT '
-    ||projection_lists[source_index]||' FROM moved AS src RETURNING 1) SELECT '
-    ||'(SELECT {{CAT}}.count(*) FROM moved),(SELECT {{CAT}}.count(*) FROM archived)';
-   EXECUTE move_sql INTO moved_count,inserted_count USING current_guid;
+   {{MOVE_BATCH}}
    -- A destination BEFORE INSERT trigger can silently suppress an insertion.
    -- Never commit a deletion whose corresponding insertion was skipped.
    IF moved_count<>inserted_count THEN

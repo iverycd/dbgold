@@ -53,22 +53,23 @@ func TestChangeDataToHistoryMapping(t *testing.T) {
 	require.NotContains(t, ddl, "LOCK TABLE")
 }
 
-// The same archive cases are available to every supported product. No DSN
-// defaults to a user's database: these tests require an explicit disposable DB.
+// Archive and restore tests require explicitly configured disposable databases.
+var workflowIntegrationTargets = []struct{ name, variable, driver string }{
+	{"postgres", "DBGOLD_TEST_POSTGRES_DSN", "postgres"},
+	{"kingbase", "DBGOLD_TEST_KINGBASE_DSN", "postgres"},
+	{"highgo", "DBGOLD_TEST_HIGHGO_DSN", "highgo"},
+	{"gaussdb", "DBGOLD_TEST_GAUSSDB_DSN", "opengauss"},
+	{"vastbase", "DBGOLD_TEST_VASTBASE_DSN", "postgres"},
+	{"gbase", "DBGOLD_TEST_GBASE_DSN", "postgres"},
+	{"seabox", "DBGOLD_TEST_SEABOX_DSN", "postgres"},
+}
+
 func TestCompatibilityProcedureSQLIntegration(t *testing.T) {
 	type archiveCase struct {
 		name string
 		run  func(*testing.T, context.Context, *archiveFixture)
 	}
-	for _, product := range []struct{ name, variable, driver string }{
-		{"postgres", "DBGOLD_TEST_POSTGRES_DSN", "postgres"},
-		{"kingbase", "DBGOLD_TEST_KINGBASE_DSN", "postgres"},
-		{"highgo", "DBGOLD_TEST_HIGHGO_DSN", "highgo"},
-		{"gaussdb", "DBGOLD_TEST_GAUSSDB_DSN", "opengauss"},
-		{"vastbase", "DBGOLD_TEST_VASTBASE_DSN", "postgres"},
-		{"gbase", "DBGOLD_TEST_GBASE_DSN", "postgres"},
-		{"seabox", "DBGOLD_TEST_SEABOX_DSN", "postgres"},
-	} {
+	for _, product := range workflowIntegrationTargets {
 		t.Run(product.name, func(t *testing.T) {
 			dsn := os.Getenv(product.variable)
 			if dsn == "" {
@@ -80,6 +81,35 @@ func TestCompatibilityProcedureSQLIntegration(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 			require.NoError(t, db.PingContext(ctx))
+			t.Run("matched_pair_round_trip", func(t *testing.T) {
+				// Keep the probe and cleanup assertion on the same session.
+				db.SetMaxOpenConns(1)
+				defer db.SetMaxOpenConns(0)
+				schema := newBusinessIntegrationSchema(t, ctx, db)
+				w := builtinIntegrationWriter(db, schema, product.name)
+				names := CompatibilityRoutineNames{Procedures: []string{"ChangeDataToHistory", "ChangeDataToMain"}}
+				report, err := EnsureCompatibilityFunctions(ctx, w, names)
+				require.NoError(t, err)
+				require.Equal(t, 2, report.Total)
+				require.Equal(t, 2, report.Created)
+				for _, item := range report.Items {
+					usesCTE := strings.Contains(item.DDL, "WITH moved AS")
+					t.Logf("%s uses writable CTE: %t", item.Name, usesCTE)
+					if product.name == "postgres" {
+						require.True(t, usesCTE)
+					}
+				}
+				if product.name == "postgres" || product.name == "gaussdb" {
+					var leftover int
+					require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM pg_catalog.pg_class
+						WHERE relnamespace=pg_catalog.pg_my_temp_schema() AND relname LIKE 'dbgold_procedure_probe_%'`).Scan(&leftover))
+					require.Zero(t, leftover)
+				}
+				report, err = EnsureCompatibilityFunctions(ctx, w, names)
+				require.NoError(t, err)
+				require.Equal(t, 2, report.Reused)
+				checkRestoreRoundTrip(t, ctx, newArchiveFixture(t, ctx, db, schema))
+			})
 			cases := []archiveCase{
 				{"scope_fields_and_repeat", checkArchiveScope},
 				{"missing_root_record", checkArchiveMissingRoot},
@@ -171,12 +201,12 @@ func (f *archiveFixture) seed(t *testing.T, ctx context.Context, guids ...string
 	t.Helper()
 	for _, guid := range guids {
 		for _, pair := range archiveFixtureTables {
-			f.insert(t, ctx, pair, guid, "original")
+			f.insert(t, ctx, pair, false, guid, "original")
 		}
 	}
 }
 
-func (f *archiveFixture) insert(t *testing.T, ctx context.Context, pair archiveTableSpec, guid, suffix string) {
+func (f *archiveFixture) insert(t *testing.T, ctx context.Context, pair archiveTableSpec, history bool, guid, suffix string) {
 	t.Helper()
 	var values []any
 	var placeholders []string
@@ -192,7 +222,11 @@ func (f *archiveFixture) insert(t *testing.T, ctx context.Context, pair archiveT
 		values = append(values, value)
 		placeholders = append(placeholders, fmt.Sprintf("$%d", i+1))
 	}
-	businessExec(t, ctx, f.db, "INSERT INTO "+f.table(pair.source, false)+" VALUES ("+strings.Join(placeholders, ",")+")", values...)
+	name := pair.source
+	if history {
+		name = pair.history
+	}
+	businessExec(t, ctx, f.db, "INSERT INTO "+f.table(name, history)+" VALUES ("+strings.Join(placeholders, ",")+")", values...)
 }
 
 func (f *archiveFixture) rows(t *testing.T, ctx context.Context, pair archiveTableSpec, history bool, guid string) [][]sql.NullString {
@@ -224,9 +258,14 @@ func (f *archiveFixture) rows(t *testing.T, ctx context.Context, pair archiveTab
 
 func (f *archiveFixture) tag(t *testing.T, ctx context.Context, guid string) string {
 	t.Helper()
-	var value string
-	require.NoError(t, f.db.QueryRowContext(ctx, "SELECT min(\"TAG\") FROM "+f.table("workflow_pvi", false)+` WHERE "PROCESSVERSIONINSTANCEGUID"=$1`, guid).Scan(&value))
-	return value
+	var value sql.NullString
+	var count int
+	require.NoError(t, f.db.QueryRowContext(ctx, "SELECT min(\"TAG\"),count(*) FROM "+f.table("workflow_pvi", false)+` WHERE "PROCESSVERSIONINSTANCEGUID"=$1`, guid).Scan(&value, &count))
+	require.Positive(t, count, "missing workflow_pvi for %s", guid)
+	if !value.Valid {
+		require.True(t, storesEmptyStringAsNull(t, ctx, f.db), "unexpected NULL tag for %s", guid)
+	}
+	return value.String
 }
 
 func checkArchiveScope(t *testing.T, ctx context.Context, f *archiveFixture) {
@@ -245,6 +284,7 @@ func checkArchiveScope(t *testing.T, ctx context.Context, f *archiveFixture) {
 	defer conn.Close()
 	_, err = conn.ExecContext(ctx, "SET search_path TO pg_catalog")
 	require.NoError(t, err)
+	defer conn.ExecContext(ctx, "RESET search_path")
 	for repeat := 0; repeat < 2; repeat++ {
 		if repeat == 0 {
 			// Exercise the documented standalone CALL with an uncast literal.
@@ -352,6 +392,10 @@ func checkArchiveTypeConflict(t *testing.T, ctx context.Context, f *archiveFixtu
 	businessExec(t, ctx, f.db, "ALTER TABLE "+f.table("workflow_context_value_history", true)+" ALTER COLUMN fieldvalue TYPE integer USING fieldvalue::integer")
 	_, err := f.db.ExecContext(ctx, f.call(), "root")
 	require.Error(t, err)
+	if f.product == "postgres" {
+		// A type error on an earlier move must not satisfy this rollback case.
+		require.ErrorContains(t, err, "fieldvalue")
+	}
 	for _, pair := range archiveFixtureTables {
 		require.Len(t, f.rows(t, ctx, pair, false, "root"), 1)
 		require.Empty(t, f.rows(t, ctx, pair, true, "root"))
@@ -359,8 +403,24 @@ func checkArchiveTypeConflict(t *testing.T, ctx context.Context, f *archiveFixtu
 }
 
 func checkArchiveConcurrency(t *testing.T, ctx context.Context, f *archiveFixture) {
+	checkWorkflowMoveConcurrency(t, ctx, f, false)
+}
+
+func checkRestoreConcurrency(t *testing.T, ctx context.Context, f *archiveFixture) {
+	checkWorkflowMoveConcurrency(t, ctx, f, true)
+}
+
+func checkWorkflowMoveConcurrency(t *testing.T, ctx context.Context, f *archiveFixture, restore bool) {
+	t.Helper()
 	businessExec(t, ctx, f.db, "INSERT INTO "+f.table("workflow_pvi", false)+" VALUES ('root',NULL,'root-tag')")
-	f.seed(t, ctx, "root")
+	first := archiveFixtureTables[0]
+	call, destination := f.call(), f.table(first.history, true)
+	if restore {
+		seedRestoreHistory(t, ctx, f, "root")
+		call, destination = restoreCall(f), f.table(first.source, false)
+	} else {
+		f.seed(t, ctx, "root")
+	}
 	lockKey := time.Now().UnixNano()
 	gate, err := f.db.BeginTx(ctx, nil)
 	require.NoError(t, err)
@@ -369,8 +429,7 @@ func checkArchiveConcurrency(t *testing.T, ctx context.Context, f *archiveFixtur
 	require.NoError(t, err)
 	triggerFunction := qualifiedFunction(f.schema, "archive_test_gate")
 	businessExec(t, ctx, f.db, "CREATE FUNCTION "+triggerFunction+"() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_catalog.pg_advisory_xact_lock("+fmt.Sprint(lockKey)+"); RETURN NEW; END$$")
-	first := archiveFixtureTables[0]
-	businessExec(t, ctx, f.db, "CREATE TRIGGER archive_test_gate BEFORE INSERT ON "+f.table(first.history, true)+" FOR EACH ROW EXECUTE FUNCTION "+triggerFunction+"()")
+	businessExec(t, ctx, f.db, "CREATE TRIGGER archive_test_gate BEFORE INSERT ON "+destination+" FOR EACH ROW EXECUTE FUNCTION "+triggerFunction+"()")
 	conn, err := f.db.Conn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -380,28 +439,31 @@ func checkArchiveConcurrency(t *testing.T, ctx context.Context, f *archiveFixtur
 	defer gate.Rollback()
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
 	done := make(chan error, 1)
-	go func() { _, callErr := conn.ExecContext(ctx, f.call(), "root"); done <- callErr }()
+	go func() { _, callErr := conn.ExecContext(ctx, call, "root"); done <- callErr }()
 	require.Eventually(t, func() bool {
 		var waiting bool
 		queryErr := f.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event='advisory')", pid).Scan(&waiting)
 		return queryErr == nil && waiting
 	}, 10*time.Second, 20*time.Millisecond)
-	// The DELETE snapshot already ran; this new row must survive the first call.
-	f.insert(t, ctx, first, "root", "late")
+	// The batch has already been selected. New rows must not block on a
+	// table lock or be removed by a second broad delete for the same GUID.
+	insertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	f.insert(t, insertCtx, first, restore, "root", "late")
 	require.NoError(t, gate.Commit())
 	require.NoError(t, <-done)
-	remaining := f.rows(t, ctx, first, false, "root")
+	remaining := f.rows(t, ctx, first, restore, "root")
 	require.Len(t, remaining, 1)
 	require.Equal(t, "root:late", remaining[0][0].String)
-	require.Len(t, f.rows(t, ctx, first, true, "root"), 1)
+	require.Len(t, f.rows(t, ctx, first, !restore, "root"), 1)
 	// Concurrent repeats serialize on workflow_pvi and move the late row once.
 	for i := 0; i < 2; i++ {
-		go func() { _, callErr := f.db.ExecContext(ctx, f.call(), "root"); done <- callErr }()
+		go func() { _, callErr := f.db.ExecContext(ctx, call, "root"); done <- callErr }()
 	}
 	require.NoError(t, <-done)
 	require.NoError(t, <-done)
-	require.Empty(t, f.rows(t, ctx, first, false, "root"))
-	require.Len(t, f.rows(t, ctx, first, true, "root"), 2)
+	require.Empty(t, f.rows(t, ctx, first, restore, "root"))
+	require.Len(t, f.rows(t, ctx, first, !restore, "root"), 2)
 }
 
 func checkArchivePermissions(t *testing.T, ctx context.Context, f *archiveFixture) {
@@ -433,13 +495,19 @@ func checkArchivePermissions(t *testing.T, ctx context.Context, f *archiveFixtur
 
 func checkArchiveSkippedInsert(t *testing.T, ctx context.Context, f *archiveFixture) {
 	f.seed(t, ctx, "root")
+	last := archiveFixtureTables[len(archiveFixtureTables)-1]
+	f.insert(t, ctx, last, false, "root", "second")
+	before := make(map[string][][]sql.NullString)
+	for _, pair := range archiveFixtureTables {
+		before[pair.source] = f.rows(t, ctx, pair, false, "root")
+	}
 	triggerFunction := qualifiedFunction(f.schema, "skip_archive_row")
-	businessExec(t, ctx, f.db, "CREATE FUNCTION "+triggerFunction+"() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$")
-	businessExec(t, ctx, f.db, "CREATE TRIGGER skip_archive_row BEFORE INSERT ON "+f.table("workflow_context_value_history", true)+" FOR EACH ROW EXECUTE FUNCTION "+triggerFunction+"()")
+	businessExec(t, ctx, f.db, "CREATE FUNCTION "+triggerFunction+"() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.fieldguid='root:original' THEN RETURN NULL; END IF; RETURN NEW; END$$")
+	businessExec(t, ctx, f.db, "CREATE TRIGGER skip_archive_row BEFORE INSERT ON "+f.table(last.history, true)+" FOR EACH ROW EXECUTE PROCEDURE "+triggerFunction+"()")
 	_, err := f.db.ExecContext(ctx, f.call(), "root")
 	require.ErrorContains(t, err, "archive row count mismatch")
 	for _, pair := range archiveFixtureTables {
-		require.Len(t, f.rows(t, ctx, pair, false, "root"), 1)
+		require.Equal(t, before[pair.source], f.rows(t, ctx, pair, false, "root"), pair.source)
 		require.Empty(t, f.rows(t, ctx, pair, true, "root"))
 	}
 }

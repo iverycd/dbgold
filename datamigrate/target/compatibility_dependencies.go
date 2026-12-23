@@ -51,15 +51,15 @@ func prepareCompatibilityFunctionDDL(ctx context.Context, tx *sql.Tx, schema, ca
 	if name != "newid" {
 		return businessFunctionDDLWithDependency(schema, catalog, name, exists), nil
 	}
-	generator, typ := qualifiedFunction(schema, dependency), "text"
+	generator := uuidGenerator{name: qualifiedFunction(schema, dependency), typ: "text"}
 	if !exists {
-		generator, typ, err = findUUIDGenerator(ctx, tx, schema, catalog, product, report)
+		generator, err = findUUIDGenerator(ctx, tx, schema, catalog, product, report)
 		if err != nil {
 			return "", err
 		}
 	}
-	report.Items[0].Generator = generator
-	return uuidFunctionDDL(schema, name, generator, typ), nil
+	report.Items[0].Generator = generator.name
+	return generator.functionDDL(schema, name, catalog), nil
 }
 
 func prepareCompatibilityProcedureDDL(ctx context.Context, tx *sql.Tx, schema, catalog, product string, spec compatibilityProcedureSpec, report *CompatibilityFunctionsReport) (func(bool) string, error) {
@@ -116,10 +116,10 @@ func compatibilityProcedureUUIDExpression(ctx context.Context, tx *sql.Tx, schem
 	if exists {
 		return qualifiedFunction(schema, "get_uuid") + "()", nil
 	}
-	generator, typ, err := findUUIDGenerator(ctx, tx, schema, catalog, product, report)
+	generator, err := findUUIDGenerator(ctx, tx, schema, catalog, product, report)
 	if err != nil {
 		return "", err
 	}
-	report.Items[0].Generator = generator
-	return "CAST(coalesce(" + uuidNormalizer(typ, generator+"()") + ",'invalid UUID') AS " + source.QuotePGIdent(catalog) + ".uuid)", nil
+	report.Items[0].Generator = generator.name
+	return generator.procedureExpression(catalog), nil
 }

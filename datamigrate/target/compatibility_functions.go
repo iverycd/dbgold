@@ -110,11 +110,31 @@ func (w *KingbaseWriter) EnsureCompatibilityFunctions(ctx context.Context, names
 	return ensurePGCompatibility(ctx, w.db, w.schema, w.DBType(), names)
 }
 
-func uuidCandidates(product string) []string {
+// openGauss uses the GaussDB writer and product identifier.
+func isGaussFamilyProduct(product string) bool {
 	switch product {
-	case "kingbase":
-		return []string{"sys_guid", "uuid", "gen_random_uuid", "uuid_generate_v4"}
 	case "gaussdb", "vastbase", "gbase", "seabox":
+		return true
+	}
+	return false
+}
+
+// openGauss 5 replays search_path in the compiler session without escaping
+// embedded double quotes. Routine and dependency names are schema-qualified,
+// so the target can be omitted from the path for these identifiers.
+func compatibilitySearchPath(schema, catalog, product string) string {
+	path := catalog + ", public"
+	if product != "gaussdb" || !strings.Contains(schema, `"`) {
+		path = source.QuotePGIdent(schema) + ", " + path
+	}
+	return "SET LOCAL search_path TO " + path
+}
+
+func uuidCandidates(product string) []string {
+	switch {
+	case product == "kingbase":
+		return []string{"sys_guid", "uuid", "gen_random_uuid", "uuid_generate_v4"}
+	case isGaussFamilyProduct(product):
 		return []string{"uuid", "sys_guid", "gen_random_uuid", "uuid_generate_v4"}
 	default:
 		return []string{"gen_random_uuid", "uuid_generate_v4", "sys_guid", "uuid"}
@@ -298,7 +318,7 @@ func preparePGUUIDCompatibility(ctx context.Context, db *sql.DB, schema, product
 		return report, fmt.Errorf("探测 get_uuid 系统目录失败: %w", catalogErr)
 	}
 	// Transaction-local only; extension installation defaults to the target schema.
-	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path TO "+source.QuotePGIdent(schema)+", "+catalog+", public"); err != nil {
+	if _, err = tx.ExecContext(ctx, compatibilitySearchPath(schema, catalog, product)); err != nil {
 		return report, err
 	}
 	var oid int64
@@ -336,12 +356,12 @@ func preparePGUUIDCompatibility(ctx context.Context, db *sql.DB, schema, product
 		}
 		return report, nil // Read-only discovery; the deferred rollback releases the transaction.
 	}
-	generator, typ, findErr := findUUIDGenerator(ctx, tx, schema, catalog, product, report)
+	generator, findErr := findUUIDGenerator(ctx, tx, schema, catalog, product, report)
 	if findErr != nil {
 		return report, findErr
 	}
-	item.Generator = generator
-	item.DDL = uuidFunctionDDL(schema, item.Name, generator, typ)
+	item.Generator = generator.name
+	item.DDL = generator.functionDDL(schema, item.Name, catalog)
 	if _, err = executeTargetSQL(ctx, tx, item.DDL); err != nil {
 		item.markCreateFailure(ctx, err)
 		return report, fmt.Errorf("创建 %s.%s 失败: %w", schema, item.Name, err)
@@ -398,17 +418,17 @@ END;`, rawType, generator, uuidNormalizer(typ, "raw_guid"))
 
 var uuidHex = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-type uuidGenerator struct{ schema, typ string }
+type uuidCandidate struct{ schema, typ string }
 
-func listUUIDGenerators(ctx context.Context, tx *sql.Tx, catalog, schema, name string) ([]uuidGenerator, error) {
+func listUUIDGenerators(ctx context.Context, tx *sql.Tx, catalog, schema, name string) ([]uuidCandidate, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT n.nspname,t.typname FROM `+catalog+`.pg_proc p JOIN `+catalog+`.pg_namespace n ON n.oid=p.pronamespace JOIN `+catalog+`.pg_type t ON t.oid=p.prorettype WHERE p.proname=$1 AND p.pronargs=0 AND NOT p.proretset AND has_function_privilege(p.oid,'EXECUTE') AND has_schema_privilege(n.oid,'USAGE') AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY CASE WHEN n.nspname=$2 THEN 0 WHEN n.nspname=$3 THEN 1 WHEN n.nspname='public' THEN 2 ELSE 3 END,n.nspname`, name, catalog, schema)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []uuidGenerator
+	var out []uuidCandidate
 	for rows.Next() {
-		var g uuidGenerator
+		var g uuidCandidate
 		if err = rows.Scan(&g.schema, &g.typ); err != nil {
 			return nil, err
 		}
@@ -417,17 +437,18 @@ func listUUIDGenerators(ctx context.Context, tx *sql.Tx, catalog, schema, name s
 	return out, rows.Err()
 }
 
-func findUUIDGenerator(ctx context.Context, tx *sql.Tx, schema, catalog, product string, report *CompatibilityFunctionsReport) (string, string, error) {
+func findUUIDGenerator(ctx context.Context, tx *sql.Tx, schema, catalog, product string, report *CompatibilityFunctionsReport) (uuidGenerator, error) {
 	var attempts []string
+	allowFallback := isGaussFamilyProduct(product)
 	for _, name := range uuidCandidates(product) {
 		if product == "highgo" && name == "uuid_generate_v4" {
 			if err := prepareUUIDExtension(ctx, tx, catalog, schema, report); err != nil {
-				return "", "", err
+				return uuidGenerator{}, err
 			}
 		}
-		generator, typ, failures := probeUUIDGenerator(ctx, tx, schema, catalog, name)
-		if generator != "" {
-			return generator, typ, nil
+		generator, failures, err := probeUUIDGenerator(ctx, tx, schema, catalog, name, allowFallback)
+		if err != nil || generator.name != "" {
+			return generator, err
 		}
 		attempts = append(attempts, failures...)
 	}
@@ -435,48 +456,67 @@ func findUUIDGenerator(ctx context.Context, tx *sql.Tx, schema, catalog, product
 		// An existing generator may belong to another extension or be installed
 		// independently. Try every candidate before changing database extensions.
 		if err := prepareUUIDExtension(ctx, tx, catalog, schema, report); err != nil {
-			return "", "", err
+			return uuidGenerator{}, err
 		}
-		generator, typ, failures := probeUUIDGenerator(ctx, tx, schema, catalog, "uuid_generate_v4")
-		if generator != "" {
-			return generator, typ, nil
+		generator, failures, err := probeUUIDGenerator(ctx, tx, schema, catalog, "uuid_generate_v4", false)
+		if err != nil || generator.name != "" {
+			return generator, err
 		}
 		for _, failure := range failures {
 			attempts = append(attempts, "启用 uuid-ossp 后 "+failure)
 		}
 	}
-	return "", "", fmt.Errorf("get_uuid 兼容函数初始化失败 [%s]: 无可用 UUID 函数；%s", schema, strings.Join(attempts, "；"))
+	if allowFallback {
+		if err := probeUUIDFallback(ctx, tx, catalog); err != nil {
+			return uuidGenerator{}, fmt.Errorf("目标模式 %s 无可用 UUID 函数；%s；验证免扩展 UUID 表达式失败: %w", schema, strings.Join(attempts, "；"), err)
+		}
+		return uuidGenerator{name: uuidFallbackGenerator, fallback: true}, nil
+	}
+	return uuidGenerator{}, fmt.Errorf("get_uuid 兼容函数初始化失败 [%s]: 无可用 UUID 函数；%s", schema, strings.Join(attempts, "；"))
 }
 
-func probeUUIDGenerator(ctx context.Context, tx *sql.Tx, schema, catalog, name string) (string, string, []string) {
-	var candidates []uuidGenerator
+func probeUUIDGenerator(ctx context.Context, tx *sql.Tx, schema, catalog, name string, allowFallback bool) (uuidGenerator, []string, error) {
+	var candidates []uuidCandidate
 	err := compatibilityProbe(ctx, tx, func() error {
 		var e error
 		candidates, e = listUUIDGenerators(ctx, tx, catalog, schema, name)
 		return e
 	})
 	if err != nil {
-		return "", "", []string{name + ": " + err.Error()}
+		if allowFallback {
+			// A failed catalog read cannot establish that a generator is missing.
+			return uuidGenerator{}, nil, fmt.Errorf("查询 UUID 候选函数 %s 失败: %w", name, err)
+		}
+		return uuidGenerator{}, []string{name + ": " + err.Error()}, nil
 	}
 	if len(candidates) == 0 {
-		return "", "", []string{name + ": 不存在或无执行/模式访问权限"}
+		return uuidGenerator{}, []string{name + ": 不存在或无执行/模式访问权限"}, nil
 	}
 	var failures []string
 	for _, candidate := range candidates {
-		full := qualifiedFunction(candidate.schema, name)
+		generator := uuidGenerator{name: qualifiedFunction(candidate.schema, name), typ: candidate.typ}
 		var sample sql.NullString
-		err = compatibilityProbe(ctx, tx, func() error {
-			return tx.QueryRowContext(ctx, "SELECT "+uuidNormalizer(candidate.typ, "v")+" FROM (SELECT "+full+"() AS v OFFSET 0) uuid_sample").Scan(&sample)
+		statementFailed, err := runCompatibilityProbe(ctx, tx, func() error {
+			projection := uuidNormalizer(candidate.typ, "v")
+			values := []any{&sample}
+			if allowFallback && candidate.typ == "bytea" {
+				projection += ", coalesce(octet_length(v),0)"
+				values = append(values, &generator.byteaLength)
+			}
+			return tx.QueryRowContext(ctx, "SELECT "+projection+" FROM (SELECT "+generator.name+"() AS v OFFSET 0) uuid_sample").Scan(values...)
 		})
 		if err == nil && sample.Valid && uuidHex.MatchString(sample.String) {
-			return full, candidate.typ, nil
+			return generator, nil, nil
+		}
+		if allowFallback && err != nil && (!statementFailed || ctx.Err() != nil || !uuidCandidateUnavailable(err)) {
+			return uuidGenerator{}, nil, fmt.Errorf("验证 UUID 候选函数 %s 失败: %w", generator.name, err)
 		}
 		if err == nil {
 			err = fmt.Errorf("返回值不是 32 位十六进制 UUID")
 		}
-		failures = append(failures, full+": "+err.Error())
+		failures = append(failures, generator.name+": "+err.Error())
 	}
-	return "", "", failures
+	return uuidGenerator{}, failures, nil
 }
 
 func prepareUUIDExtension(ctx context.Context, tx *sql.Tx, catalog, schema string, report *CompatibilityFunctionsReport) error {

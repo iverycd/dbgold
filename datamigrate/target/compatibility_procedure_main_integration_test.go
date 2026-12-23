@@ -19,15 +19,7 @@ func TestCompatibilityProcedureMainSQLIntegration(t *testing.T) {
 		name string
 		run  func(*testing.T, context.Context, *archiveFixture)
 	}
-	for _, product := range []struct{ name, variable, driver string }{
-		{"postgres", "DBGOLD_TEST_POSTGRES_DSN", "postgres"},
-		{"kingbase", "DBGOLD_TEST_KINGBASE_DSN", "postgres"},
-		{"highgo", "DBGOLD_TEST_HIGHGO_DSN", "highgo"},
-		{"gaussdb", "DBGOLD_TEST_GAUSSDB_DSN", "opengauss"},
-		{"vastbase", "DBGOLD_TEST_VASTBASE_DSN", "postgres"},
-		{"gbase", "DBGOLD_TEST_GBASE_DSN", "postgres"},
-		{"seabox", "DBGOLD_TEST_SEABOX_DSN", "postgres"},
-	} {
+	for _, product := range workflowIntegrationTargets {
 		t.Run(product.name, func(t *testing.T) {
 			dsn := os.Getenv(product.variable)
 			if dsn == "" {
@@ -48,6 +40,7 @@ func TestCompatibilityProcedureMainSQLIntegration(t *testing.T) {
 			}
 			if product.name == "postgres" {
 				cases = append(cases,
+					restoreCase{"concurrent_insert_and_repeat", checkRestoreConcurrency},
 					restoreCase{"trigger_skipped_insert_rolls_back", checkRestoreSkippedInsert},
 					restoreCase{"caller_transaction_is_rejected", checkRestoreCallerTransaction},
 				)
@@ -76,6 +69,107 @@ func TestCompatibilityProcedureMainSQLIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Install both alternatives directly, including on servers that would
+// otherwise select the writable CTE. The GaussDB driver also covers openGauss.
+func TestCompatibilityProcedureFallbackSQLIntegration(t *testing.T) {
+	for _, product := range workflowIntegrationTargets {
+		if product.name == "kingbase" || product.name == "highgo" {
+			continue
+		}
+		t.Run(product.name, func(t *testing.T) {
+			dsn := os.Getenv(product.variable)
+			if dsn == "" {
+				t.Skip(product.variable + " is not set")
+			}
+			db, err := sql.Open(product.driver, dsn)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			checkWorkflowFallback(t, db, product.name)
+		})
+	}
+}
+
+func checkWorkflowFallback(t *testing.T, db *sql.DB, product string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	t.Run("returning_probe", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		tables := [2]string{"dbgold_probe_from", "dbgold_probe_into"}
+		for i, table := range tables {
+			_, err := tx.ExecContext(ctx, "CREATE TEMP TABLE "+table+" (probe_id varchar)")
+			require.NoError(t, err)
+			tables[i] = "pg_temp." + table
+		}
+		_, err = tx.ExecContext(ctx, workflowReturningProbe(tables))
+		require.NoError(t, err)
+		var remaining, copied int
+		require.NoError(t, tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM "+tables[0]+"), (SELECT count(*) FROM "+tables[1]+")").Scan(&remaining, &copied))
+		require.Zero(t, remaining)
+		require.Equal(t, 2, copied)
+	})
+	type moveCase struct {
+		name string
+		run  func(*testing.T, context.Context, *archiveFixture)
+	}
+	cases := []moveCase{
+		{"archive_scope_fields_and_repeat", checkArchiveScope},
+		{"restore_scope_fields_and_repeat", checkRestoreScope},
+		{"archive_restore_round_trip", checkRestoreRoundTrip},
+		{"typed_rows_without_primary_key", checkWorkflowMoveTypedRows},
+		{"archive_conflict_rolls_back_every_move", checkArchiveConflict},
+		{"restore_conflict_rolls_back_every_move", checkRestoreConflict},
+		{"archive_trigger_skipped_insert_rolls_back", checkArchiveSkippedInsert},
+		{"restore_trigger_skipped_insert_rolls_back", checkRestoreSkippedInsert},
+		{"archive_type_error_rolls_back", checkArchiveTypeConflict},
+	}
+	if product == "postgres" {
+		// The concurrency barrier relies on PostgreSQL pg_stat_activity.
+		cases = append(cases,
+			moveCase{"archive_concurrent_insert_and_repeat", checkArchiveConcurrency},
+			moveCase{"restore_concurrent_insert_and_repeat", checkRestoreConcurrency},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := newBusinessIntegrationSchema(t, ctx, db)
+			native := product != "postgres"
+			businessExec(t, ctx, db, changeDataToHistoryFallbackDDL(schema, "pg_catalog", native))
+			businessExec(t, ctx, db, changeDataToMainFallbackDDL(schema, "pg_catalog", native))
+			f := newArchiveFixture(t, ctx, db, schema)
+			f.product = product
+			tc.run(t, ctx, f)
+		})
+	}
+}
+
+func checkWorkflowMoveTypedRows(t *testing.T, ctx context.Context, f *archiveFixture) {
+	// The two row types differ in physical order, case and unmapped columns.
+	// Duplicate rows must survive both moves without assuming a primary key.
+	pair := archiveFixtureTables[len(archiveFixtureTables)-1]
+	main, history := f.table(pair.source, false), f.table(pair.history, true)
+	businessExec(t, ctx, f.db, "DROP TABLE "+main+", "+history)
+	businessExec(t, ctx, f.db, "CREATE TABLE "+main+` (
+		"FIELDVALUE" bytea, "FIELDTYPE" integer, "FIELDNAME" varchar,
+		"ACTIVITYINSTANCEGUID" varchar, "PROCESSVERSIONINSTANCEGUID" varchar, "FIELDGUID" varchar,
+		unmapped boolean DEFAULT true)`)
+	businessExec(t, ctx, f.db, "CREATE TABLE "+history+` (
+		fieldguid varchar, processversioninstanceguid varchar, activityinstanceguid varchar,
+		fieldname varchar, fieldtype integer, fieldvalue bytea)`)
+	businessExec(t, ctx, f.db, "INSERT INTO "+main+`
+		SELECT decode('00ff01','hex'), 42, '中文', NULL, 'root', 'same', false
+		FROM generate_series(1,2)`)
+	want := f.rows(t, ctx, pair, false, "root")
+	require.Len(t, want, 2)
+	businessExec(t, ctx, f.db, f.call(), "root")
+	require.Empty(t, f.rows(t, ctx, pair, false, "root"))
+	require.Equal(t, want, f.rows(t, ctx, pair, true, "root"))
+	businessExec(t, ctx, f.db, restoreCall(f), "root")
+	require.Empty(t, f.rows(t, ctx, pair, true, "root"))
+	require.Equal(t, want, f.rows(t, ctx, pair, false, "root"))
 }
 
 func restoreCall(f *archiveFixture) string {
@@ -142,6 +236,9 @@ func checkRestoreRoundTrip(t *testing.T, ctx context.Context, f *archiveFixture)
 	f.seed(t, ctx, guids...)
 	want := make(map[string][][]sql.NullString)
 	for _, pair := range archiveFixtureTables {
+		// A single-row result would not expose an incomplete RETURNING loop.
+		f.insert(t, ctx, pair, false, "root", "second")
+		f.insert(t, ctx, pair, false, "child", "second")
 		for _, guid := range guids {
 			want[pair.source+guid] = f.rows(t, ctx, pair, false, guid)
 		}
@@ -246,7 +343,7 @@ func checkRestoreSkippedInsert(t *testing.T, ctx context.Context, f *archiveFixt
 	seedRestoreHistory(t, ctx, f, "root", "child")
 	triggerFunction := qualifiedFunction(f.schema, "skip_restore_row")
 	businessExec(t, ctx, f.db, "CREATE FUNCTION "+triggerFunction+"() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.\"PROCESSVERSIONINSTANCEGUID\"='root' THEN RETURN NULL; END IF; RETURN NEW; END$$")
-	businessExec(t, ctx, f.db, "CREATE TRIGGER skip_restore_row BEFORE INSERT ON "+f.table("workflow_context_value", false)+" FOR EACH ROW EXECUTE FUNCTION "+triggerFunction+"()")
+	businessExec(t, ctx, f.db, "CREATE TRIGGER skip_restore_row BEFORE INSERT ON "+f.table("workflow_context_value", false)+" FOR EACH ROW EXECUTE PROCEDURE "+triggerFunction+"()")
 	_, err := f.db.ExecContext(ctx, restoreCall(f), "root")
 	require.ErrorContains(t, err, "row count mismatch")
 	requireRestoreUnmoved(t, ctx, f, "root", "child")

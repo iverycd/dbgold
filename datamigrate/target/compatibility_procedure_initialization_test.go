@@ -75,14 +75,26 @@ func expectProcedureCreatedForInitialization(m sqlmock.Sqlmock, schema, product 
 }
 
 func expectProcedureWritableCTEForInitialization(m sqlmock.Sqlmock, planErr error) {
+	expectWorkflowPlan(m, planErr)
+	expectWorkflowCleanup(m)
+}
+
+func expectWorkflowPlan(m sqlmock.Sqlmock, planErr error) {
 	m.ExpectExec("SAVEPOINT procedure_capability_probe").WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectExec(`CREATE TEMP TABLE "dbgold_procedure_probe_[0-9]+_[0-9]+"`).WillReturnResult(sqlmock.NewResult(0, 0))
-	plan := m.ExpectExec(`EXPLAIN WITH moved AS \(DELETE FROM pg_temp\..*RETURNING probe_id\), archived AS \(INSERT INTO pg_temp\..*RETURNING 1\) SELECT \(SELECT "pg_catalog"\.count\(\*\) FROM moved\),\(SELECT "pg_catalog"\.count\(\*\) FROM archived\)`)
+	for range 2 {
+		m.ExpectExec(`^CREATE TEMP TABLE "dbgold_procedure_probe_[0-9]+_[0-9]+" \(probe_id varchar\)$`).WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	expectUUIDSavepoint(m)
+	plan := m.ExpectExec(`EXPLAIN WITH moved AS \(DELETE FROM pg_temp\..*RETURNING src.probe_id\), archived AS \(INSERT INTO pg_temp\..*RETURNING 1\) SELECT \(SELECT "pg_catalog"\.count\(\*\) FROM moved\),\(SELECT "pg_catalog"\.count\(\*\) FROM archived\)`)
 	if planErr == nil {
 		plan.WillReturnResult(sqlmock.NewResult(0, 0))
 	} else {
 		plan.WillReturnError(planErr)
 	}
+	expectUUIDProbe(m, planErr != nil)
+}
+
+func expectWorkflowCleanup(m sqlmock.Sqlmock) {
 	m.ExpectExec("ROLLBACK TO SAVEPOINT procedure_capability_probe").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("RELEASE SAVEPOINT procedure_capability_probe").WillReturnResult(sqlmock.NewResult(0, 0))
 }
@@ -218,6 +230,99 @@ func TestProcedureWritableCTEUnsupportedDoesNotCreateOrCallProcedure(t *testing.
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+const returningProbePattern = `^DO \$dbgold_move\$.*INSERT INTO pg_temp\..*DELETE FROM .*RETURNING src AS payload.*GET DIAGNOSTICS affected = ROW_COUNT.*\$dbgold_move\$$`
+
+func TestProcedureSelectsVerifiedReturningFallback(t *testing.T) {
+	for _, product := range []string{"gaussdb", "vastbase", "gbase", "seabox"} {
+		for i, build := range []func(string, string, bool) string{changeDataToHistoryFallbackDDL, changeDataToMainFallbackDDL} {
+			spec := compatibilityProcedureSpecs[i]
+			t.Run(product+"/"+spec.name, func(t *testing.T) {
+				w, m := repairPGMock(t)
+				expectProcedureMissingForInitialization(m, "app", spec)
+				code := []pq.ErrorCode{"42601", "0A000"}[i]
+				expectWorkflowPlan(m, &pq.Error{Code: code, Message: "two DML statements in WITH are unsupported"})
+				m.ExpectExec(returningProbePattern).WillReturnResult(sqlmock.NewResult(0, 0))
+				expectWorkflowCleanup(m)
+				ddl := build("app", "pg_catalog", true)
+				expectUUIDSavepoint(m)
+				m.ExpectExec(regexp.QuoteMeta(ddl)).WillReturnResult(sqlmock.NewResult(0, 0))
+				expectUUIDProbe(m, false)
+				m.ExpectCommit()
+				report, err := ensurePGProcedureSpecCompatibility(t.Context(), w.db, "app", product, spec)
+				require.NoError(t, err)
+				require.Equal(t, 1, report.Created)
+				require.Equal(t, ddl, report.Items[0].DDL)
+				require.NotContains(t, ddl, "WITH moved")
+				require.NotContains(t, ddl, "LOCK TABLE")
+				require.Contains(t, ddl, "RETURNING src AS payload")
+				require.Contains(t, ddl, "IF moved_count<>inserted_count")
+				require.NoError(t, m.ExpectationsWereMet())
+			})
+		}
+	}
+}
+
+func TestProcedureProbeFailureDoesNotInstallUnverifiedDDL(t *testing.T) {
+	for _, stage := range []string{"temp_table", "permission", "canceled", "fallback", "rollback", "release"} {
+		t.Run(stage, func(t *testing.T) {
+			w, m := repairPGMock(t)
+			spec := compatibilityProcedureSpecs[0]
+			expectProcedureMissingForInitialization(m, "app", spec)
+			cause := &pq.Error{Code: "0A000", Message: "failure at " + stage}
+			switch stage {
+			case "temp_table":
+				m.ExpectExec("SAVEPOINT procedure_capability_probe").WillReturnResult(sqlmock.NewResult(0, 0))
+				m.ExpectExec("CREATE TEMP TABLE").WillReturnError(cause)
+				expectWorkflowCleanup(m)
+			case "permission", "canceled":
+				cause.Code = "42501"
+				if stage == "canceled" {
+					cause.Code = "57014"
+				}
+				expectProcedureWritableCTEForInitialization(m, cause)
+			case "fallback":
+				expectWorkflowPlan(m, &pq.Error{Code: "42601", Message: "original CTE rejected"})
+				m.ExpectExec(returningProbePattern).WillReturnError(cause)
+				expectWorkflowCleanup(m)
+			case "rollback":
+				expectWorkflowPlan(m, nil)
+				m.ExpectExec("ROLLBACK TO SAVEPOINT procedure_capability_probe").WillReturnError(cause)
+			case "release":
+				expectWorkflowPlan(m, nil)
+				m.ExpectExec("ROLLBACK TO SAVEPOINT procedure_capability_probe").WillReturnResult(sqlmock.NewResult(0, 0))
+				m.ExpectExec("RELEASE SAVEPOINT procedure_capability_probe").WillReturnError(cause)
+			}
+			m.ExpectRollback()
+			report, err := ensurePGProcedureSpecCompatibility(t.Context(), w.db, "app", "gaussdb", spec)
+			require.ErrorIs(t, err, cause)
+			if stage == "fallback" {
+				require.ErrorContains(t, err, "original CTE rejected")
+			}
+			require.Equal(t, 1, report.Failed)
+			require.Empty(t, report.Items[0].DDL)
+			require.NoError(t, m.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestProcedureReusesNullInputModes(t *testing.T) {
+	w, m := repairPGMock(t)
+	spec := compatibilityProcedureSpecs[0]
+	expectProcedureHeaderForInitialization(m, "app")
+	m.ExpectQuery("SELECT p.oid,p.pronargdefaults,p.provariadic,COALESCE").
+		WithArgs("app", spec.name).WillReturnRows(procedureMetadataRows().AddRow(88, 0, 0, nil))
+	expectBuiltinNoConflictsForInitialization(m, "app", spec.name, 88)
+	expectUUIDSavepoint(m)
+	m.ExpectQuery("pg_get_functiondef").WithArgs(int64(88)).
+		WillReturnRows(sqlmock.NewRows([]string{"ddl"}).AddRow("original definition"))
+	expectUUIDProbe(m, false)
+	m.ExpectRollback()
+	report, err := ensurePGProcedureSpecCompatibility(t.Context(), w.db, "app", "gaussdb", spec)
+	require.NoError(t, err)
+	require.Equal(t, 1, report.Reused)
+	require.NoError(t, m.ExpectationsWereMet())
 }
 
 func TestProcedureMissingProkindFailsOnlyItsOwnItem(t *testing.T) {

@@ -142,7 +142,7 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 	if err != nil {
 		return report, fmt.Errorf("探测 %s 系统目录失败: %w", item.Name, err)
 	}
-	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path TO "+source.QuotePGIdent(schema)+", "+catalog+", public"); err != nil {
+	if _, err = tx.ExecContext(ctx, compatibilitySearchPath(schema, catalog, product)); err != nil {
 		return report, err
 	}
 	var hasProcedureKind bool
@@ -157,7 +157,8 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 	query = selectMetadata + `n.nspname=$1 AND p.proname=$2 AND ` + spec.inputPredicate()
 	var oid, variadic int64
 	var defaults int
-	var modes string
+	// Oracle-compatible modes can treat COALESCE(..., '') as NULL.
+	var modes sql.NullString
 	err = tx.QueryRowContext(ctx, query, schema, item.Name).Scan(&oid, &defaults, &variadic, &modes)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Some compatibility modes resolve the canonical quoted name to an
@@ -188,7 +189,7 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 		return report, fmt.Errorf("已有 %s.%s 重载使标准参数或字符串字面量调用不能唯一指向目标过程，已保留原定义", schema, item.Name)
 	}
 	if oid != 0 {
-		if !spec.compatibleMetadata(defaults, variadic, modes) {
+		if !spec.compatibleMetadata(defaults, variadic, modes.String) {
 			return report, fmt.Errorf("已有 %s.%s 的参数模式或默认参数结构不兼容，已保留原定义", schema, item.Signature)
 		}
 		item.Status = "reused"
@@ -203,16 +204,24 @@ func preparePGProcedureCompatibility(ctx context.Context, db *sql.DB, schema, pr
 		}
 		return report, nil
 	}
+	preferNative := isGaussFamilyProduct(product)
 	if spec.writableCTE {
-		if err = probeCompatibilityProcedureWritableCTE(ctx, tx, catalog); err != nil {
-			return report, fmt.Errorf("%s 初始化失败: 无法验证 DELETE RETURNING 数据修改 CTE 能力: %w", item.Name, err)
+		fallback, err := probeWorkflowMove(ctx, tx, catalog, preferNative)
+		if err != nil {
+			return report, fmt.Errorf("%s 初始化失败: %w", item.Name, err)
+		}
+		if fallback {
+			if spec.name == compatibilityMainProcedureName {
+				spec.ddl = changeDataToMainFallbackDDL
+			} else {
+				spec.ddl = changeDataToHistoryFallbackDDL
+			}
 		}
 	}
 	buildDDL, err := prepareCompatibilityProcedureDDL(ctx, tx, schema, catalog, product, spec, report)
 	if err != nil {
 		return report, fmt.Errorf("准备 %s.%s 失败: %w", schema, item.Signature, err)
 	}
-	preferNative := product == "gaussdb" || product == "vastbase" || product == "gbase" || product == "seabox"
 	var preferredErr error
 	for attempt, native := range []bool{preferNative, !preferNative} {
 		item.DDL = buildDDL(native)
@@ -280,28 +289,76 @@ func compatibilityProcedureConflictingCallsPredicate(catalog string, spec compat
 	return "(" + strings.Join(calls, " OR ") + ")"
 }
 
-// The procedure defers business-table SQL until invocation, so CREATE alone
-// cannot establish support for writable CTEs. Plan the same operation on an
-// empty disposable table, without ANALYZE or CALL. Roll back the savepoint even
-// after success so no scratch object survives this capability check.
-func probeCompatibilityProcedureWritableCTE(ctx context.Context, tx *sql.Tx, catalog string) error {
+// The business tables need not exist during initialization. Test the SQL on
+// two independent temporary tables, then discard both even after success.
+func probeWorkflowMove(ctx context.Context, tx *sql.Tx, catalog string, allowFallback bool) (fallback bool, err error) {
 	const savepoint = "procedure_capability_probe"
-	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
-		return err
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return false, fmt.Errorf("创建搬移探测保存点失败: %w", err)
 	}
-	name := source.QuotePGIdent(fmt.Sprintf("dbgold_procedure_probe_%d_%d", time.Now().UnixNano(), compatibilityProcedureProbeSequence.Add(1)))
-	_, probeErr := tx.ExecContext(ctx, "CREATE TEMP TABLE "+name+" (probe_id integer) ON COMMIT DROP")
-	if probeErr == nil {
-		table := "pg_temp." + name
-		count := source.QuotePGIdent(catalog) + ".count(*)"
-		_, probeErr = tx.ExecContext(ctx, "EXPLAIN WITH moved AS (DELETE FROM "+table+" WHERE false RETURNING probe_id), archived AS (INSERT INTO "+table+" (probe_id) SELECT probe_id FROM moved RETURNING 1) SELECT (SELECT "+count+" FROM moved),(SELECT "+count+" FROM archived)")
+	defer func() {
+		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); e != nil {
+			fallback, err = false, errors.Join(err, fmt.Errorf("回滚搬移探测失败: %w", e))
+			return
+		}
+		if _, e := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint); e != nil {
+			fallback, err = false, errors.Join(err, fmt.Errorf("释放搬移探测保存点失败: %w", e))
+		}
+	}()
+
+	var tables [2]string
+	for i := range tables {
+		name := source.QuotePGIdent(fmt.Sprintf("dbgold_procedure_probe_%d_%d", time.Now().UnixNano(), compatibilityProcedureProbeSequence.Add(1)))
+		if _, err = tx.ExecContext(ctx, "CREATE TEMP TABLE "+name+" (probe_id varchar)"); err != nil {
+			return false, fmt.Errorf("创建搬移探测临时表失败: %w", err)
+		}
+		tables[i] = "pg_temp." + name
 	}
-	_, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+savepoint)
-	if rollbackErr != nil {
-		return errors.Join(probeErr, rollbackErr)
+
+	count := source.QuotePGIdent(catalog) + ".count(*)"
+	plan := "EXPLAIN WITH moved AS (DELETE FROM " + tables[0] + " AS src WHERE false RETURNING src.probe_id), archived AS (INSERT INTO " + tables[1] + " (probe_id) SELECT src.probe_id FROM moved AS src RETURNING 1) SELECT (SELECT " + count + " FROM moved),(SELECT " + count + " FROM archived)"
+	// A failed EXPLAIN aborts the current subtransaction. Only a rejected
+	// statement with a clean savepoint can justify trying another strategy.
+	rejected, planErr := runCompatibilityProbe(ctx, tx, func() error {
+		_, e := tx.ExecContext(ctx, plan)
+		return e
+	})
+	if planErr == nil {
+		return false, nil
 	}
-	_, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
-	return errors.Join(probeErr, releaseErr)
+	state := compatibilitySQLState(planErr)
+	if !allowFallback || !rejected || ctx.Err() != nil || (state != "42601" && state != "0A000") {
+		return false, fmt.Errorf("无法验证 DELETE RETURNING 数据修改 CTE 能力: %w", planErr)
+	}
+	if _, err = tx.ExecContext(ctx, workflowReturningProbe(tables)); err != nil {
+		return false, fmt.Errorf("DELETE RETURNING 数据修改 CTE 不可用: %v；兼容搬移验证失败: %w", planErr, err)
+	}
+	return true, nil
+}
+
+// Exercise the same dynamic loop and typed bind as the generated procedure.
+// EXPLAIN alone cannot verify that a cursor over DELETE RETURNING works.
+func workflowReturningProbe(tables [2]string) string {
+	return `DO $dbgold_move$
+DECLARE
+ relation_sql text[] := ARRAY['` + tables[0] + `','` + tables[1] + `'];
+ key_columns text[] := ARRAY['probe_id'];
+ column_lists text[] := ARRAY['probe_id','probe_id'];
+ projection_lists text[] := ARRAY['src.probe_id'];
+ current_guid varchar := 'sample';
+ pair_index integer := 1;
+ source_index integer := 1;
+ move_sql text;
+ moved_count bigint;
+ inserted_count bigint;
+BEGIN
+ INSERT INTO ` + tables[0] + ` VALUES ('sample'),('sample');
+ ` + workflowReturningMove + `
+ IF moved_count<>2 OR inserted_count<>2 THEN
+  RAISE EXCEPTION 'workflow move probe row count mismatch';
+ END IF;
+END;
+$dbgold_move$`
 }
 
 // PostgreSQL returns one scalar column, while some derived engines expose a

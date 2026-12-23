@@ -50,6 +50,12 @@ go test ./datamigrate -run '^TestMySQLPGTriggerIntegration$' -count=1 -v
 
 openGauss-lite 5.0.3 的本次环境未提供可用 UUID 函数，现有 `get_uuid` 初始化失败；既有 `changedatatohistory`、`changedatatomain` 的能力探测也因 `ON COMMIT DROP` 不支持而失败。这些独立兼容项会影响整体任务状态，触发器行为测试保留并输出这些诊断，不将其报告为完整任务全部成功。
 
+### 上述兼容例程的后续复测
+
+在 openGauss-lite 5.0.3 的 PG 模式复现了上述两项故障。修复后，普通用户可直接创建和复用 `get_uuid`、`newid`、`createpvi`、`copyprocessversion`，缺少原生 UUID 函数时自动使用免扩展实现。`changedatatohistory` 和 `changedatatomain` 的探测通过保存点回滚清理临时表。
+
+六个例程的专项测试在该实例、GaussDB 505.2.1.SPC0800（PG 和 A 模式）及 PostgreSQL 16.6 上通过。实库均支持数据修改 CTE，另行强制运行了基于 `DELETE RETURNING` 的备用实现，验证七组表往返及失败回滚。自动切换由模拟数据库拒绝 CTE 的测试覆盖。GaussDB 和 openGauss 的全部预置过程创建测试仍在 `pro_getbjdetails` 处失败。本次仅复测目标端例程，未重跑整条触发器迁移流程。
+
 ## v4 Kingbase 会话变量实测（2026-10-22）
 
 `TestMySQLKingbaseNativeVariableIntegration` 在 MySQL `8.0.42 Source distribution` 与 KingbaseES `V009R003C018` MySQL 模式的随机 database/schema 中通过。覆盖 `modelmaxnumber_before`、`modelmaxnumber_after` 两条定义及 bigint 边界触发器的全量迁移、同连接变量读取、大小写、NULL、连接隔离、INSERT/UPDATE 回滚后变量保留、int32 上界加一与 signed bigint 溢出，以及原失败诊断重新生成方案和完整修复重试。测试清理全部夹具。
