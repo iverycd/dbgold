@@ -76,7 +76,7 @@ type Pair struct {
 var pgProducts = []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"}
 
 func SupportedPairs() []Pair {
-	pairs := []Pair{{"mysql", "mysql"}, {"mysql", "dameng"}}
+	pairs := []Pair{{"mysql", "mysql"}, {"mysql", "dameng"}, {"dameng", "vastbase"}, {"vastbase", "dameng"}}
 	for _, target := range pgProducts {
 		pairs = append(pairs, Pair{"mysql", target})
 		for _, src := range pgProducts {
@@ -86,7 +86,12 @@ func SupportedPairs() []Pair {
 	return pairs
 }
 
+// IsDamengVastbasePair limits cross-dialect mapping to these two products.
+func IsDamengVastbasePair(src, target string) bool {
+	return src == "dameng" && target == "vastbase" || src == "vastbase" && target == "dameng"
+}
+
 func SupportsPair(src, target string) bool {
 	return src == "mysql" && (target == "mysql" || target == "dameng" || source.IsPGFamily(target)) ||
-		source.IsPGFamily(src) && source.IsPGFamily(target)
+		source.IsPGFamily(src) && source.IsPGFamily(target) || IsDamengVastbasePair(src, target)
 }

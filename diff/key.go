@@ -12,6 +12,9 @@ func (p *planner) projectKey(t *tableProjection, raw Key) Key {
 	key := raw
 	key.Name = p.mappedName(raw.Name)
 	key.Columns = mappedColumns(t, raw.Columns)
+	if p.dmVastbase && key.Kind == "check" {
+		key.Unsupported = firstReason(key.Unsupported, "跨库 CHECK 表达式需要人工核查")
+	}
 	if key.Kind != "primary" && p.src.Product == "mysql" && p.dst.Product != "mysql" {
 		key.Name = p.mysqlKeyName(t.name, key)
 	}
@@ -25,6 +28,11 @@ func (p *planner) projectKey(t *tableProjection, raw Key) Key {
 		if ref := p.tables[raw.RefTable]; ref != nil {
 			key.RefTable = ref.name
 			key.RefColumns = mappedColumns(ref, raw.RefColumns)
+			if p.dmVastbase && ref.reason != "" {
+				key.Unsupported = firstReason(key.Unsupported, "外键引用表需要先核查："+ref.reason)
+			}
+		} else if p.dmVastbase {
+			key.Unsupported = firstReason(key.Unsupported, "未找到外键的源引用表")
 		}
 	}
 	return key
@@ -215,7 +223,30 @@ func (p *planner) keyNameMatches(a, b Key) bool {
 	if a.Kind == "primary" && b.Kind == "primary" {
 		return true
 	}
+	if p.dmVastbase {
+		return a.Name != "" && p.matchName(a.Name) == p.matchName(b.Name)
+	}
 	return a.Name != "" && p.columnKey(a.Name) == p.columnKey(b.Name)
+}
+
+func (p *planner) hasKeyNameCollision(table *Table) bool {
+	if table == nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, keys := range [][]Key{table.Keys, table.Indexes} {
+		for _, k := range keys {
+			if k.Name == "" {
+				continue
+			}
+			name := p.creationKey(k.Name)
+			if seen[name] {
+				return true
+			}
+			seen[name] = true
+		}
+	}
+	return false
 }
 
 func (p *planner) compareKeys(t *tableProjection, available map[string]columnAvailability) {
@@ -302,6 +333,10 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 			} else {
 				p.planMissingKey(t, &row, key, available)
 				view.Status, view.Reason = comparisonMissing, row.Reason
+				if p.dmVastbase && key.Unsupported != "" {
+					view.Status = comparisonReview
+					t.review(view.Reason)
+				}
 			}
 			if view.Status != comparisonSame {
 				view.ChangeIDs = []string{p.add(row)}
@@ -341,7 +376,7 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 		}
 	}
 	if key.Kind == "index" {
-		scopeKey := key.Name
+		scopeKey := p.creationKey(key.Name)
 		if p.dst.Product == "mysql" {
 			scopeKey = p.indexScope(t.name, key.Name)
 		}
@@ -376,6 +411,10 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 			row.Reason = "目标引用列缺少兼容的主键或唯一约束"
 			return
 		}
+		if p.dmVastbase && ref.target != nil && !p.compatibleReferenceColumns(ref, key.RefColumns) {
+			row.Reason = "外键引用列的类型或定义需要先核查"
+			return
+		}
 		if ref.createID != "" {
 			row.DependsOn = append(row.DependsOn, ref.createID)
 		}
@@ -384,11 +423,36 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 			row.Reason = reason
 			return
 		}
+		if p.dmVastbase && p.dst.Product == "dameng" {
+			name := p.creationKey(key.Name)
+			if p.reserved[name] {
+				row.Reason = "目标外键名称已被占用"
+				return
+			}
+			p.reserved[name] = true
+		}
 		row.SQL = []string{"ALTER TABLE " + p.qualified(t.name) + " ADD " + clause}
 		if p.dst.Product == "mysql" {
 			p.reserved[foreignScope(key.Name)] = true
 		}
 	}
+}
+
+// A parent may be outside the requested scope. Check the actual referenced
+// columns rather than relying on a comparison row or a matching key name.
+func (p *planner) compatibleReferenceColumns(ref *tableProjection, names []string) bool {
+	for _, name := range names {
+		i := slices.IndexFunc(ref.definitions, func(c projectedColumn) bool { return c.definition.Name == name })
+		j := slices.IndexFunc(ref.target.Columns, func(c Column) bool { return c.Name == name })
+		if i < 0 || j < 0 {
+			return false
+		}
+		expected, actual, issue := compareDamengVastbaseColumn(ref.definitions[i], ref.target.Columns[j], p.dst)
+		if issue != "" || expected.reason != "" || expected.definition.Type != actual.Type {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *planner) indexScope(table, index string) string {

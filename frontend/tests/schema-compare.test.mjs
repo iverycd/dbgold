@@ -11,13 +11,15 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/SchemaCompareVie
 const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
   export { form, plan, planUsed, rows, selectedKeys, missingDependencies, selectedChanges, canPreview,
     previewVisible, compareError, canCompare, applyResults, applyError, loadSetup, selectConnection, runCompare, openPreview,
-    selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections,
+    selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections, sqlText,
+    preserveCaseAllowed, damengVastbase, caseModeHint, selectedTableCount,
     openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 })
 
 const connections = [
   { id: 1, db_type: 'mysql' }, { id: 2, db_type: 'postgres' }, { id: 3, db_type: 'oracle' },
+  { id: 4, db_type: 'dameng' }, { id: 5, db_type: 'vastbase' },
 ]
 
 const changes = [
@@ -40,11 +42,12 @@ function setup(t, options = {}) {
           listConnectionSchemas: options.listConnectionSchemas ?? (async id => ({ data: [id === 1 ? 'Src' : 'Dst'] })),
         }
         case '@/api/schema': return {
-          getSchemaComparePairs: async () => ({ data: [{ source: 'mysql', target: 'postgres' }] }),
+          getSchemaComparePairs: async () => ({ data: options.pairs ?? [{ source: 'mysql', target: 'postgres' }] }),
           compareSchema: async request => {
             compareCalls.push(JSON.parse(JSON.stringify(request)))
+            if (options.compareSchema) return options.compareSchema(request)
             if (options.compareError) throw options.compareError
-            return { data: { plan_id: 'plan', expires_at: new Date(Date.now() + 60_000).toISOString(), changes } }
+            return { data: { plan_id: 'plan', expires_at: new Date(Date.now() + 60_000).toISOString(), changes, ...options.plan } }
           },
           applySchemaChanges: async (planID, ids) => {
             applyCalls.push({ planID, ids: Array.from(ids) })
@@ -52,7 +55,7 @@ function setup(t, options = {}) {
             return { data: { results: [{ ...changes[3], status: 'applied' }, { ...changes[2], status: 'failed' }] } }
           },
         }
-        case '@/utils/connectionDatabase': return { isPostgresDatabase: type => type === 'postgres' }
+        case '@/utils/connectionDatabase': return { isPostgresDatabase: type => ['postgres', 'vastbase'].includes(type) }
         case '@arco-design/web-vue':
         case '@/utils/clipboard':
         case '@/utils/dbType': return {}
@@ -73,6 +76,107 @@ async function compare(view, tableInput = 'MixedCaseTable') {
   view.form.tableInput = tableInput
   await view.runCompare()
 }
+
+const crossPairs = [{ source: 'dameng', target: 'vastbase' }, { source: 'vastbase', target: 'dameng' }]
+for (const pair of crossPairs) {
+  test(`${pair.source} to ${pair.target} preserves SQL names and invalidates preview on case change`, async t => {
+    const source = connections.find(conn => conn.db_type === pair.source).id
+    const target = connections.find(conn => conn.db_type === pair.target).id
+    const toDameng = pair.target === 'dameng'
+    const newColumn = toDameng ? 'TOTAL' : 'total'
+    const sql = `ALTER TABLE "Dst"."oRdErS" ADD "${newColumn}" INT`
+    const table = { source_name: 'Orders', target_name: 'oRdErS', change_ids: ['add', 'review'] }
+    const { view, compareCalls, applyCalls } = setup(t, {
+      pairs: crossPairs,
+      listConnectionSchemas: async id => ({ data: [id === source ? 'Src' : 'Dst'] }),
+      plan: { tables: [table], changes: [
+        { id: 'add', table: 'oRdErS', object: newColumn, kind: 'column_missing', status: 'applicable', sql: [sql] },
+        { id: 'review', table: 'oRdErS', kind: 'check', status: 'manual' },
+      ] },
+    })
+    await view.loadSetup()
+    await view.selectConnection('source', source)
+    assert.deepEqual(Array.from(view.sideConnections.value.target, conn => conn.id), [target])
+    await view.selectConnection('target', target)
+    assert.equal(view.preserveCaseAllowed.value, true)
+    assert.match(view.caseModeHint.value, /忽略大小写/)
+    assert.match(view.caseModeHint.value, toDameng ? /使用大写/ : /使用小写/)
+    assert.match(view.caseModeHint.value, /目标库中的实际名称/)
+    view.form.tables = ['Orders', 'ORDERS']
+    assert.equal(view.selectedTableCount.value, 1)
+    view.form.preserveCase = true
+    assert.equal(view.selectedTableCount.value, 2)
+    view.form.preserveCase = false
+    view.form.tables = []
+    view.form.tableInput = 'Orders'
+    view.form.charInLength = view.form.useNvarchar2 = true
+    await view.runCompare()
+    assert.deepEqual(compareCalls[0], {
+      source: { connection_id: source, namespace: 'Src' }, target: { connection_id: target, namespace: 'Dst' },
+      tables: ['Orders'], preserve_case: false, char_in_length: toDameng, use_nvarchar2: toDameng,
+    })
+    view.openChangeList(view.plan.value.tables[0], ['add'])
+    assert.deepEqual(Array.from(view.visibleRows.value, row => row.id), ['add'])
+    view.selectedKeys.value = ['add', 'review']
+    view.openPreview()
+    assert.equal(view.previewVisible.value, true)
+    assert.deepEqual(Array.from(view.selectedChanges.value, row => view.sqlText(row.sql)), [sql + ';'])
+
+    view.form.preserveCase = true
+    assert.match(view.caseModeHint.value, /区分大小写.*保留源库原名/)
+    assert.equal(view.previewVisible.value, false)
+    assert.equal(view.listVisible.value, false)
+    assert.equal(view.selectedKeys.value.length, 0)
+    await view.runApply()
+    assert.equal(applyCalls.length, 0)
+    await view.runCompare()
+    assert.deepEqual(compareCalls[1], { ...compareCalls[0], preserve_case: true })
+    view.selectedKeys.value = ['review', 'add']
+    view.openPreview()
+    await view.runApply()
+    assert.deepEqual(applyCalls, [{ planID: 'plan', ids: ['add'] }])
+  })
+}
+
+test('switching between MySQL and Dameng sources resets case matching and the previous preview', async t => {
+  const { view, compareCalls } = setup(t, {
+    pairs: [...crossPairs, { source: 'mysql', target: 'vastbase' }, { source: 'mysql', target: 'dameng' }],
+  })
+  await view.loadSetup()
+  await view.selectConnection('source', 1)
+  await view.selectConnection('target', 5)
+  view.form.preserveCase = true
+  await view.runCompare()
+  assert.equal(compareCalls[0].preserve_case, true)
+  view.selectedKeys.value = ['table']
+  view.openPreview()
+  assert.equal(view.previewVisible.value, true)
+  await view.selectConnection('source', 4)
+  assert.equal(view.plan.value, null)
+  assert.equal(view.previewVisible.value, false)
+  assert.equal(view.form.preserveCase, false)
+  view.form.preserveCase = true
+  await view.selectConnection('source', 1)
+  await view.selectConnection('target', 4)
+  assert.equal(view.preserveCaseAllowed.value, false)
+  assert.equal(view.damengVastbase.value, false)
+  await view.runCompare()
+  assert.equal(compareCalls[1].preserve_case, false)
+})
+
+test('an in-flight comparison cannot restore a plan after changing case mode', async t => {
+  let finish
+  const { view } = setup(t, { pairs: crossPairs, compareSchema: () => new Promise(resolve => { finish = resolve }) })
+  await view.loadSetup()
+  await view.selectConnection('source', 4)
+  await view.selectConnection('target', 5)
+  const pending = view.runCompare()
+  view.form.preserveCase = true
+  finish({ data: { plan_id: 'obsolete', changes } })
+  await pending
+  assert.equal(view.plan.value, null)
+  assert.equal(view.canCompare.value, true)
+})
 
 test('preview and execution preserve scope and apply only selected changes in dependency order', async t => {
   const { view, compareCalls, applyCalls } = setup(t)
@@ -261,6 +365,22 @@ async function renderGrid(rows, tab = 'columns', expanded = new Set()) {
   app.component('icon-right', () => null)
   return renderToString(app)
 }
+
+test('the comparison displays actual matched names and keeps case collisions available for review', async t => {
+  const row = { ...equal, source: column('USER_ID', 'INTEGER'), expected: column('user_id', 'integer'),
+    target: column('User_Id', 'integer') }
+  const matched = { ...account, source_name: 'ORDERS', expected_name: 'orders', target_name: 'Orders', columns: [row] }
+  const review = { ...account, status: 'review', target_name: undefined, expected_name: 'users', reason: '名称冲突' }
+  const panel = directory(t, [matched, { ...review, source_name: 'Users' }, { ...review, source_name: 'USERS' }])
+  assert.deepEqual(Array.from(panel.visibleTables.value, item => item.name), ['Users', 'USERS'])
+  panel.filter.value = 'all'
+  panel.search.value = 'user_id'
+  await Vue.nextTick()
+  assert.equal(panel.active.value.title, 'ORDERS → Orders')
+  const html = await renderGrid(panel.visibleRows.value)
+  assert.match(html, /USER_ID.*→ User_Id/)
+  assert.doesNotMatch(html, /highlight/)
+})
 
 test('only the actual differing target properties are highlighted and values are escaped', async () => {
   const html = await renderGrid([equal, price, {

@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+func (c Catalog) hasDamengSetting(setting string) bool {
+	return c.Product == "dameng" && strings.Contains("\n"+c.Mode+"\n", "\n"+setting+"\n")
+}
+
 func readDamengCatalog(ctx context.Context, q Queryer, c *Catalog, selected map[string]bool) error {
 	const scope = `SELECT ID,NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME=?`
 	var id, actualName string

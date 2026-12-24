@@ -184,8 +184,9 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 	slog.Info("schema changes started", "plan_id", plan.ID, "owner_id", owner,
 		"source_connection_id", srcConn.ID, "target_connection_id", dstConn.ID,
 		"source_namespace", sourceCatalog.Namespace, "target_namespace", targetCatalog.Namespace, "change_ids", req.ChangeIDs)
-	results := executeSchemaChanges(ctx, dst, targetCatalog, changes, func(result schemaApplyResult) {
-		logSchemaCompareResult(plan, result)
+	results := executeSchemaChanges(ctx, dst, targetCatalog, changes, &schemaExecutionOptions{
+		foldNames: diff.IsDamengVastbasePair(srcConn.DBType, dstConn.DBType) && !plan.request.PreserveCase,
+		observe:   func(result schemaApplyResult) { logSchemaCompareResult(plan, result) },
 	})
 	for i := range results {
 		if results[i].Error != "" {
@@ -269,7 +270,15 @@ func logSchemaExecutionFailure(ctx context.Context, catalog diff.Catalog, table,
 	}
 }
 
-func executeSchemaChanges(ctx context.Context, db *sql.DB, catalog diff.Catalog, changes []diff.Change, observe func(schemaApplyResult)) []schemaApplyResult {
+type schemaExecutionOptions struct {
+	foldNames bool
+	observe   func(schemaApplyResult)
+}
+
+func executeSchemaChanges(ctx context.Context, db *sql.DB, catalog diff.Catalog, changes []diff.Change, opts *schemaExecutionOptions) []schemaApplyResult {
+	if opts == nil {
+		opts = &schemaExecutionOptions{}
+	}
 	groups := groupSchemaChanges(changes)
 	lastGuardedGroup := make(map[string]int)
 	for i, group := range groups {
@@ -283,8 +292,8 @@ func executeSchemaChanges(ctx context.Context, db *sql.DB, catalog diff.Catalog,
 	save := func(result schemaApplyResult) {
 		statuses[result.ID] = result.Status
 		results = append(results, result)
-		if observe != nil {
-			observe(result)
+		if opts.observe != nil {
+			opts.observe(result)
 		}
 		if result.Status == schemaUnknown {
 			stopErr = errors.New("上一项执行结果未知，请重新比对")
@@ -316,7 +325,7 @@ func executeSchemaChanges(ctx context.Context, db *sql.DB, catalog diff.Catalog,
 		}
 		if catalog.Namespace != "" {
 			names := schemaGuardTableNames(catalog, group.table, selected)
-			if err := guardSchemaTargetCatalog(ctx, db, catalog, names, true); err != nil {
+			if err := guardSchemaTargetCatalog(ctx, db, catalog, names, true, opts.foldNames); err != nil {
 				logSchemaExecutionFailure(ctx, catalog, group.table, "read target catalog", err)
 				for _, change := range selected {
 					save(schemaResult(change, schemaFailed, err))
@@ -472,10 +481,10 @@ func guardSchemaPGGroup(ctx context.Context, tx *sql.Tx, catalog *diff.Catalog, 
 			return err
 		}
 	}
-	return guardSchemaTargetCatalog(ctx, tx, *catalog, names, false)
+	return guardSchemaTargetCatalog(ctx, tx, *catalog, names, false, false)
 }
 
-func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.Catalog, names []string, checkSessionMode bool) error {
+func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.Catalog, names []string, checkSessionMode, foldNames bool) error {
 	current, err := diff.ReadCatalog(ctx, q, catalog.Product, catalog.Namespace, names)
 	if err != nil {
 		return err
@@ -490,6 +499,25 @@ func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.
 	for _, name := range names {
 		if catalog.Occupied[name] != current.Occupied[name] || repair.Hash(catalog.Tables[name]) != repair.Hash(current.Tables[name]) {
 			return fmt.Errorf("目标表 %q 结构已变化，请重新比对", name)
+		}
+	}
+	if foldNames {
+		return guardSchemaCaseConflicts(current, names)
+	}
+	return nil
+}
+
+// The scoped read only populates Tables for exact names. Occupied also
+// includes tables created under a different spelling since the full recheck.
+func guardSchemaCaseConflicts(current diff.Catalog, names []string) error {
+	for candidate, kind := range current.Occupied {
+		if kind != "TABLE" && kind != "r" && kind != "p" && kind != "f" {
+			continue
+		}
+		for _, name := range names {
+			if candidate != name && strings.EqualFold(candidate, name) {
+				return fmt.Errorf("目标表 %q 出现大小写冲突，请重新比对", name)
+			}
 		}
 	}
 	return nil

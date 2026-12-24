@@ -24,12 +24,15 @@ type tableProjection struct {
 }
 
 type planner struct {
-	src, dst    Catalog
-	options     Options
-	tables      map[string]*tableProjection
-	indexCounts map[string]int
-	reserved    map[string]bool
-	changes     []Change
+	src, dst         Catalog
+	options          Options
+	dmVastbase       bool
+	dmInsensitive    bool
+	tables           map[string]*tableProjection
+	ambiguousTargets map[string]bool
+	indexCounts      map[string]int
+	reserved         map[string]bool
+	changes          []Change
 }
 
 func Build(src, dst Catalog, options Options) []Change {
@@ -39,14 +42,36 @@ func Build(src, dst Catalog, options Options) []Change {
 
 // BuildComparison produces the DDL plan and its aligned display data in one pass.
 func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableComparison) {
-	p := planner{src: src, dst: dst, options: options, tables: map[string]*tableProjection{}, indexCounts: map[string]int{}, reserved: map[string]bool{}, changes: []Change{}}
+	dmVastbase := IsDamengVastbasePair(src.Product, dst.Product)
+	p := planner{
+		src: src, dst: dst, options: options,
+		dmVastbase:       dmVastbase,
+		dmInsensitive:    dmVastbase && dst.hasDamengSetting("CASE_SENSITIVE=0"),
+		tables:           map[string]*tableProjection{},
+		ambiguousTargets: map[string]bool{},
+		indexCounts:      map[string]int{},
+		reserved:         map[string]bool{},
+		changes:          []Change{},
+	}
 	p.preflight()
 	views := []TableComparison{}
 	matched := map[string]bool{}
-	requested := map[string]bool{}
-	scoped := len(options.Tables) > 0
+	// Keep the user's spelling when reporting a missing selection. Both
+	// source and target spellings can identify the same projected table.
+	requested := map[string]string{}
 	for _, name := range options.Tables {
-		requested[name] = false
+		requested[p.matchName(name)] = name
+	}
+	selectedName := func(name string) bool {
+		if len(options.Tables) == 0 {
+			return true
+		}
+		key := p.matchName(name)
+		_, ok := requested[key]
+		if ok {
+			requested[key] = ""
+		}
+		return ok
 	}
 	var selected []*tableProjection
 	for _, name := range sortedNames(p.tables) {
@@ -54,18 +79,18 @@ func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableCompar
 		if t.target != nil {
 			matched[t.target.Name] = true
 		}
-		_, selectedSource := requested[name]
-		_, selectedTarget := requested[t.name]
-		if selectedSource {
-			requested[name] = true
-		}
-		if selectedTarget {
-			requested[t.name] = true
-		}
-		if scoped && !selectedSource && !selectedTarget {
+		selectedSource, selectedTarget := selectedName(name), selectedName(t.name)
+		if !selectedSource && !selectedTarget {
 			continue
 		}
 		selected = append(selected, t)
+		if p.dmVastbase && t.target == nil && t.reason == "" {
+			// Reserve selected tables before any CREATE plans reserve index
+			// names. Unselected source objects do not occupy the target.
+			p.reserved[p.creationKey(t.name)] = true
+		}
+	}
+	for _, t := range selected {
 		t.initComparison()
 		if t.target == nil && t.reason == "" {
 			p.prepareCreate(t)
@@ -79,19 +104,19 @@ func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableCompar
 		if matched[name] {
 			continue
 		}
-		if scoped {
-			if _, selected := requested[name]; !selected {
-				continue
-			}
-			requested[name] = true
+		if !selectedName(name) {
+			continue
 		}
 		t := &tableProjection{name: name, target: dst.Tables[name]}
+		if p.ambiguousTargets[p.tableKey(name)] {
+			t.reason = ambiguousTargetTables
+		}
 		t.initComparison()
 		p.compareTable(t)
 		views = append(views, t.view)
 	}
-	for _, name := range sortedNames(requested) {
-		if !requested[name] {
+	for _, key := range sortedNames(requested) {
+		if name := requested[key]; name != "" {
 			t := &tableProjection{name: name, reason: "两端目录均未找到所选表"}
 			t.initComparison()
 			id := p.add(Change{Table: name, Kind: "table_unsupported", Reason: t.reason})
@@ -136,11 +161,22 @@ func (p *planner) add(c Change) string {
 }
 
 func (p *planner) mappedName(name string) string {
+	if p.dmVastbase && p.options.PreserveCase {
+		return name
+	}
 	if p.dst.Product == "dameng" {
 		return strings.ToUpper(name)
 	}
-	if p.src.Product == "mysql" && source.IsPGFamily(p.dst.Product) && !p.options.PreserveCase {
+	if p.dmVastbase || p.src.Product == "mysql" && source.IsPGFamily(p.dst.Product) && !p.options.PreserveCase {
 		return strings.ToLower(name)
+	}
+	return name
+}
+
+// Only Dameng ↔ Vastbase folds user-supplied names as well as catalog names.
+func (p *planner) matchName(name string) string {
+	if p.dmVastbase {
+		return p.mappedName(name)
 	}
 	return name
 }
@@ -149,7 +185,16 @@ func (p *planner) tableKey(value string) string {
 	if p.dst.Product == "mysql" && p.dst.CaseMode != 0 {
 		return strings.ToLower(value)
 	}
-	return value
+	return p.matchName(value)
+}
+
+// Strict matching does not change the identifier rules of a case-insensitive
+// Dameng instance. Keep its physical name reservations separate from matching.
+func (p *planner) creationKey(name string) string {
+	if p.dmInsensitive {
+		return strings.ToUpper(name)
+	}
+	return p.matchName(name)
 }
 
 func (p *planner) columnKey(value string) string {
@@ -159,22 +204,39 @@ func (p *planner) columnKey(value string) string {
 	return value
 }
 
+const ambiguousTargetTables = "多个目标表仅大小写不同，请严格区分大小写后重新比对"
+
 func (p *planner) preflight() {
 	targetTables := map[string]*Table{}
 	targetFolded := map[string]string{}
 	for _, name := range sortedNames(p.dst.Tables) {
-		targetTables[p.tableKey(name)] = p.dst.Tables[name]
+		key := p.tableKey(name)
+		if _, found := targetTables[key]; p.dmVastbase && found {
+			// Never select one of several matches, even an exact match.
+			p.ambiguousTargets[key] = true
+			targetTables[key] = nil
+		} else {
+			targetTables[key] = p.dst.Tables[name]
+		}
+	}
+	reserve := func(name string) {
+		p.reserved[p.tableKey(name)] = true
+		if p.dmInsensitive {
+			p.reserved[p.creationKey(name)] = true
+		}
+		targetFolded[strings.ToLower(name)] = name
 	}
 	for name := range p.dst.Occupied {
-		p.reserved[p.tableKey(name)] = true
-		targetFolded[strings.ToLower(name)] = name
+		reserve(name)
 	}
 	for name := range p.dst.Tables {
-		p.reserved[p.tableKey(name)] = true
-		targetFolded[strings.ToLower(name)] = name
+		reserve(name)
 		table := p.dst.Tables[name]
 		for _, index := range append(slices.Clone(table.Keys), table.Indexes...) {
 			p.reserved[p.indexScope(name, index.Name)] = true
+			if p.dmVastbase && (p.dst.Product == "dameng" || index.Kind != "foreign" && index.Kind != "check") {
+				p.reserved[p.creationKey(index.Name)] = true
+			}
 			if index.Kind == "foreign" && p.dst.Product == "mysql" {
 				p.reserved[foreignScope(index.Name)] = true
 			}
@@ -195,11 +257,16 @@ func (p *planner) preflight() {
 			if t.target.Unsupported != "" {
 				t.reason = t.target.Unsupported
 			}
+		} else if p.ambiguousTargets[key] {
+			t.reason = ambiguousTargetTables
 		} else if p.reserved[key] || targetFolded[strings.ToLower(mapped)] != "" {
 			t.reason = "目标名称已被占用或存在大小写冲突"
 		}
-		if !validIdentifier(p.dst, mapped) {
+		if !validIdentifier(p.dst, t.name) {
 			t.reason = "目标表名不符合数据库限制"
+		}
+		if p.dmVastbase {
+			key = p.creationKey(mapped)
 		}
 		if prior := byTarget[key]; prior != nil {
 			t.reason = "多个源表映射到同一目标名称"
@@ -207,21 +274,47 @@ func (p *planner) preflight() {
 		}
 		byTarget[key] = t
 		p.projectColumns(t)
+		if p.dmVastbase {
+			if p.hasKeyNameCollision(t.source) || p.hasKeyNameCollision(t.target) {
+				t.reason = "多个键或索引映射到同一目标名称"
+			}
+			continue
+		}
 		for _, index := range append(slices.Clone(table.Keys), table.Indexes...) {
 			p.indexCounts[p.mappedName(index.Name)]++
 		}
 	}
-	for _, name := range sortedNames(byTarget) {
-		p.reserved[name] = true
+	if !p.dmVastbase {
+		for name := range byTarget {
+			p.reserved[name] = true
+		}
 	}
 }
 
 func (p *planner) projectColumns(t *tableProjection) {
+	// Resolve to the stored spelling once. Keys, comments, comparisons and
+	// all subsequent DDL use that exact identifier, not the folded key.
+	var targetNames map[string]string
+	if p.dmVastbase && !p.options.PreserveCase && t.target != nil {
+		targetNames = make(map[string]string, len(t.target.Columns))
+		for _, col := range t.target.Columns {
+			key := p.mappedName(col.Name)
+			if _, found := targetNames[key]; found {
+				t.reason = "多个目标列仅大小写不同，请严格区分大小写后重新比对"
+				return
+			}
+			targetNames[key] = col.Name
+		}
+	}
 	names := make([]string, 0, len(t.source.Columns))
 	for _, c := range t.source.Columns {
-		names = append(names, p.mappedName(c.Name))
+		name := p.mappedName(c.Name)
+		if actual, found := targetNames[name]; found {
+			name = actual
+		}
+		names = append(names, name)
 	}
-	if p.dst.Product == "dameng" {
+	if p.dst.Product == "dameng" && !p.dmVastbase {
 		var err error
 		names, err = damengnames.Plan(names)
 		if err != nil {
@@ -242,23 +335,32 @@ func (p *planner) projectColumns(t *tableProjection) {
 			}
 		}
 		key := p.columnKey(name)
+		if p.dmVastbase {
+			key = p.creationKey(name)
+		}
 		if seen[key] {
 			t.reason = "多个源列映射到同一目标名称"
 			return
 		}
 		seen[key] = true
 		t.columns[c.Name] = name
-		t.definitions = append(t.definitions, projectColumn(c, name, p.src, p.dst, p.options))
+		projected := projectColumn(c, name, p.src, p.dst, p.options)
+		if p.dmVastbase && p.dst.Product == "dameng" && damengnames.Forbidden(name) {
+			// Silently renaming a reserved column could match an unrelated
+			// existing column or make a subsequent strict comparison fail.
+			projected.reason = "达梦保留列名需要人工指定替代名称"
+		}
+		t.definitions = append(t.definitions, projected)
 	}
 }
 
 func (p *planner) compareTable(t *tableProjection) {
 	start := len(p.changes)
 	if t.source == nil {
-		p.add(Change{Table: t.name, Kind: "table_extra", Target: t.target, Reason: "表仅存在于目标库"})
+		p.add(Change{Table: t.name, Kind: "table_extra", Target: t.target, Reason: firstReason(t.reason, "表仅存在于目标库")})
 	} else if t.reason != "" {
 		kind := "table_unsupported"
-		if t.target == nil {
+		if t.target == nil && !p.ambiguousTargets[p.tableKey(t.name)] {
 			kind = "table_missing"
 		}
 		object := ""
@@ -319,10 +421,11 @@ func (p *planner) prepareCreate(t *tableProjection) {
 		}
 		if reason == "" && p.dst.Product != "mysql" &&
 			(key.Kind == "unique" || key.Kind == "primary" && p.src.Product != "mysql" && key.Name != "") {
-			if p.reserved[key.Name] || slices.Contains(reserved, key.Name) {
+			scope := p.creationKey(key.Name)
+			if p.reserved[scope] || slices.Contains(reserved, scope) {
 				reason = "键的索引名称已被其他对象占用"
 			} else {
-				reserved = append(reserved, key.Name)
+				reserved = append(reserved, scope)
 			}
 		}
 		if reason != "" && c.Reason == "" {
@@ -368,6 +471,8 @@ func (p *planner) prepareCreate(t *tableProjection) {
 	t.view.Reason = c.Reason
 	if c.Reason == "" {
 		t.createID = id
+	} else if p.dmVastbase {
+		t.view.Status = comparisonReview
 	}
 }
 
@@ -412,6 +517,9 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 		case !t.canPlanObjects():
 			col.Status = t.view.Status
 			col.Reason = firstReason(src.Unsupported, current.Unsupported)
+			if p.dmVastbase && col.Expected != nil {
+				col.Reason = firstReason(col.Reason, t.definitions[i].reason)
+			}
 		case t.target == nil:
 			col.Status = comparisonMissing
 			col.ChangeIDs = []string{t.createID}
@@ -427,6 +535,10 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 				col.Status = comparisonReview
 				t.review(row.Reason)
 			case row.Reason != "":
+				if p.dmVastbase {
+					col.Status = comparisonReview
+					t.review(row.Reason)
+				}
 			case !expected.definition.Nullable || expected.definition.Default != nil || expected.definition.Identity != "":
 				row.Reason = "已有表只支持新增可空、无默认值的普通列"
 			default:
@@ -437,7 +549,12 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 			available[name] = columnAvailability{id, row.Reason == ""}
 		default:
 			expected := t.definitions[i]
-			fields := columnDifferences(p.dst.Product, expected.definition, col.Target.columnDefinition, p.src.Product == "mysql")
+			actual := col.Target.columnDefinition
+			if p.dmVastbase {
+				expected, actual, current.Unsupported = compareDamengVastbaseColumn(expected, current, p.dst)
+				col.Expected.columnDefinition = expected.definition
+			}
+			fields := columnDifferences(p.dst.Product, expected.definition, actual, p.src.Product == "mysql")
 			available[name] = columnAvailability{eligible: len(fields) == 0 && expected.reason == "" && current.Unsupported == ""}
 			if len(fields) != 0 || src.Unsupported != "" || current.Unsupported != "" || p.src.Product != p.dst.Product && expected.reason != "" {
 				reason := firstReason(expected.reason, current.Unsupported)
@@ -507,6 +624,8 @@ func (p *planner) compareComments(t *tableProjection, available map[string]colum
 		reason := ""
 		if !found && !link.eligible {
 			reason = "需先创建对应列"
+		} else if p.dmVastbase && view.Status == comparisonReview {
+			reason = "需先核查对应列的定义"
 		}
 		if id := p.comment(t, name, col.Comment, current, link.id, reason); id != "" {
 			view.ChangeIDs = append(view.ChangeIDs, id)

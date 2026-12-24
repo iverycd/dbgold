@@ -37,17 +37,15 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 	router.Use(fakeAuth(1, "user"))
 	router.POST("/compare", handler.CompareTableSchemas)
 	router.POST("/apply", handler.ApplyTableSchemaChanges)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
 
 	password := os.Getenv("DBGOLD_SCHEMA_COMPARE_TEST_PASSWORD")
-	prefix := fmt.Sprintf("sc%d", time.Now().UnixNano())
 	for _, pair := range []struct{ source, target string }{
 		{"mysql", "mysql"}, {"mysql", "postgres"}, {"mysql", "dameng"}, {"postgres", "postgres"},
 		{"mysql", "highgo"}, {"highgo", "highgo"},
 		{"mysql", "gbase"}, {"gbase", "gbase"},
 		{"mysql", "seabox"}, {"seabox", "seabox"},
 		{"mysql", "kingbase"}, {"kingbase", "kingbase"},
+		{"dameng", "vastbase"}, {"vastbase", "dameng"},
 	} {
 		t.Run(pair.source+"_to_"+pair.target, func(t *testing.T) {
 			for _, product := range []string{pair.source, pair.target} {
@@ -55,6 +53,9 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 					t.Skipf("test port for %s is not set", product)
 				}
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			prefix := fmt.Sprintf("sc%d", time.Now().UnixNano())
 			open := func(product, suffix string) (*sql.DB, *store.Connection, string) {
 				t.Helper()
 				envPrefix := "DBGOLD_SCHEMA_COMPARE_" + strings.ToUpper(product) + "_"
@@ -136,14 +137,43 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				}
 			}
 			// Account already exists at the target. Child must be created with
-			// its FK, and the source note default must remain manual.
-			account := from + ".account"
-			child := from + ".child"
+			// its FK, and the source title default must remain manual.
+			// Case-insensitive Dameng installations keep the spelling used in DDL.
+			storedName := func(product, name string) string {
+				if product == "dameng" {
+					return strings.ToUpper(name)
+				}
+				return name
+			}
+			account := from + "." + storedName(pair.source, "account")
+			child := from + "." + storedName(pair.source, "child")
+			id := storedName(pair.source, "id")
+			title := storedName(pair.source, "title")
+			memo := storedName(pair.source, "memo")
+			accountID := storedName(pair.source, "account_id")
+			childFK := storedName(pair.source, "fk_child")
+			dmVB := diff.IsDamengVastbasePair(pair.source, pair.target)
+			memoType := "VARCHAR(40)"
+			indexName := "idx_memo"
+			titleType := func(product string) string {
+				if dmVB && product == "dameng" {
+					return "VARCHAR2(30 CHAR)"
+				}
+				return "VARCHAR(30)"
+			}
+			if dmVB {
+				// Test additive DDL independently of byte vs character length.
+				memoType = "INT"
+			}
+			if pair.source == "dameng" {
+				indexName = from + ".IDX_MEMO"
+			}
 			execute(src,
-				"CREATE TABLE "+account+" (id INT PRIMARY KEY, title VARCHAR(30) DEFAULT 'source', memo VARCHAR(40))",
-				"CREATE INDEX idx_memo ON "+account+" (memo)",
-				"CREATE TABLE "+child+" (id INT PRIMARY KEY, account_id INT, CONSTRAINT fk_child FOREIGN KEY(account_id) REFERENCES "+account+"(id))",
-				"INSERT INTO "+account+" (id,title) VALUES (1,'preserve source'), (3,NULL)",
+				"CREATE TABLE "+account+" ("+id+" INT PRIMARY KEY, "+title+" "+titleType(pair.source)+" DEFAULT 'source', "+memo+" "+memoType+")",
+				"CREATE INDEX "+indexName+" ON "+account+" ("+memo+")",
+				"CREATE TABLE "+child+" ("+id+" INT PRIMARY KEY, "+accountID+" INT, CONSTRAINT "+childFK+" FOREIGN KEY("+accountID+") REFERENCES "+account+"("+id+"))",
+				"INSERT INTO "+account+" ("+id+","+title+") VALUES (1,'preserve source')",
+				"INSERT INTO "+account+" ("+id+","+title+") VALUES (3,NULL)",
 			)
 			targetAccount, targetChild := to+".account", to+".child"
 			titleColumn := "title"
@@ -160,7 +190,7 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 			} else {
 				execute(src,
 					"COMMENT ON TABLE "+account+" IS "+commentSQL,
-					"COMMENT ON COLUMN "+account+".title IS "+commentSQL,
+					"COMMENT ON COLUMN "+account+"."+title+" IS "+commentSQL,
 				)
 			}
 			if pair.target == "dameng" {
@@ -168,8 +198,9 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				titleColumn = "TITLE"
 			}
 			execute(dst,
-				"CREATE TABLE "+targetAccount+" (id INT PRIMARY KEY, "+titleColumn+" VARCHAR(30) DEFAULT 'target')",
-				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (2,'preserve target'), (4,NULL)",
+				"CREATE TABLE "+targetAccount+" (id INT PRIMARY KEY, "+titleColumn+" "+titleType(pair.target)+" DEFAULT 'target')",
+				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (2,'preserve target')",
+				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (4,NULL)",
 			)
 			type originalRow struct {
 				id    int
@@ -211,14 +242,39 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				Changes []diff.Change          `json:"changes"`
 				Tables  []diff.TableComparison `json:"tables"`
 			}
+			if dmVB {
+				request["tables"] = []string{"Account", "ACCOUNT"}
+				var scoped preview
+				post("/compare", request, http.StatusOK, &scoped)
+				require.Len(t, scoped.Tables, 1)
+				require.Equal(t, storedName(pair.source, "account"), scoped.Tables[0].SourceName)
+				require.Equal(t, storedName(pair.target, "account"), scoped.Tables[0].TargetName)
+
+				// The target lacks Child. Strict mode must keep the source spelling.
+				sourceChild := storedName(pair.source, "child")
+				request["tables"] = []string{sourceChild}
+				request["preserve_case"] = true
+				var strict preview
+				post("/compare", request, http.StatusOK, &strict)
+				require.Len(t, strict.Tables, 1)
+				require.Equal(t, sourceChild, strict.Tables[0].ExpectedName)
+				delete(request, "preserve_case")
+				delete(request, "tables")
+			}
 			var initial preview
 			post("/compare", request, http.StatusOK, &initial)
 			require.NotEmpty(t, initial.PlanID)
 			require.Len(t, initial.Tables, 2)
 			accountView := initial.Tables[0]
-			require.Equal(t, "account", accountView.SourceName)
+			require.Equal(t, storedName(pair.source, "account"), accountView.SourceName)
 			require.Len(t, accountView.Columns, 3)
-			require.Equal(t, "id", accountView.Columns[0].Source.Name)
+			require.Equal(t, storedName(pair.source, "id"), accountView.Columns[0].Source.Name)
+			if dmVB {
+				require.NotNil(t, accountView.Columns[2].Expected)
+				require.Equal(t, "same", accountView.Columns[0].Status)
+				require.Equal(t, storedName(pair.target, "memo"), accountView.Columns[2].Expected.Name)
+				require.Equal(t, storedName(pair.target, "child"), initial.Tables[1].ExpectedName)
+			}
 			require.Contains(t, accountView.Columns[1].ChangedFields, "default")
 			require.Contains(t, accountView.Columns[1].ChangedFields, "comment")
 			require.Equal(t, "missing", accountView.Columns[2].Status)
@@ -247,7 +303,7 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				require.Equal(t, "applied", result.Status, "%s: %s", result.Kind, result.Error)
 			}
 			require.Len(t, applied.Results, len(ids))
-			checkOriginalRows(src, account, "title", originalSource)
+			checkOriginalRows(src, account, title, originalSource)
 			checkOriginalRows(dst, targetAccount, titleColumn, originalTarget)
 			post("/apply", map[string]any{"plan_id": initial.PlanID, "change_ids": ids}, http.StatusConflict, nil)
 			var refreshed preview
@@ -275,11 +331,17 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 			require.Len(t, applied.Results, len(additive))
 			var last preview
 			post("/compare", request, http.StatusOK, &last)
+			if dmVB {
+				require.Len(t, last.Tables, 3)
+				require.Len(t, last.Tables[0].Columns, 3)
+				require.Equal(t, "same", last.Tables[0].Columns[2].Status, "%+v", last.Tables[0])
+				require.Equal(t, "same", last.Tables[1].Status, "%+v", last.Tables[1])
+			}
 			for _, change := range last.Changes {
 				require.NotContains(t, additive, change.ID, "selected difference should have disappeared: %+v", change)
 				require.Equal(t, diff.Manual, change.Status, "%+v", change)
 			}
-			checkOriginalRows(src, account, "title", originalSource)
+			checkOriginalRows(src, account, title, originalSource)
 			checkOriginalRows(dst, targetAccount, titleColumn, originalTarget)
 			var count int
 			require.NoError(t, dst.QueryRowContext(ctx, "SELECT COUNT(memo) FROM "+targetAccount).Scan(&count))

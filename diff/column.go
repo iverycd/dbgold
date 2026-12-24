@@ -238,6 +238,9 @@ type projectedColumn struct {
 }
 
 func projectColumn(c Column, name string, from, to Catalog, options Options) projectedColumn {
+	if IsDamengVastbasePair(from.Product, to.Product) {
+		return projectDamengVastbaseColumn(c, name, from, to, options)
+	}
 	d := displayColumn(c)
 	d.Name = name
 	out := projectedColumn{definition: d, reason: c.Unsupported}

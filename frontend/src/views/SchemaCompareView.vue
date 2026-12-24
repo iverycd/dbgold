@@ -16,7 +16,8 @@
         </template>
       </div>
       <div class="schema-actions route-controls">
-        <span class="muted">{{ form.tables.length ? '指定 ' + form.tables.length + ' 张表' : '全部表' }}</span>
+        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
+        <span class="muted">{{ form.tables.length ? '指定 ' + selectedTableCount + ' 张表' : '全部表' }}</span>
         <a-button :disabled="busy" @click="editingScope = true">
           <template #icon><icon-settings /></template>
           调整范围
@@ -93,13 +94,16 @@
         </a-form-item>
         <a-form-item v-if="preserveCaseAllowed || damengTarget" label="结构映射">
           <a-space wrap>
-            <a-checkbox v-if="preserveCaseAllowed" v-model="form.preserveCase">保留源对象名称大小写</a-checkbox>
+            <a-checkbox v-if="preserveCaseAllowed" v-model="form.preserveCase">
+              {{ damengVastbase ? '严格区分大小写' : '保留源对象名称大小写' }}
+            </a-checkbox>
             <template v-if="damengTarget">
               <a-checkbox v-model="form.charInLength">字符长度使用 CHAR 单位</a-checkbox>
               <a-checkbox v-model="form.useNvarchar2">使用 NVARCHAR</a-checkbox>
-              <span class="muted">达梦对象名称按大写比对。</span>
+              <span v-if="!damengVastbase" class="muted">达梦对象名称按大写比对。</span>
             </template>
           </a-space>
+          <template v-if="damengVastbase" #extra>{{ caseModeHint }}</template>
         </a-form-item>
 
         <div class="schema-actions scope-actions">
@@ -300,6 +304,7 @@
         <code>{{ targetConnection.host }}:{{ targetConnection.port }}</code>
         <code v-if="targetConnection.db_type !== 'mysql' && targetConnection.database">{{ targetConnection.database }} / {{ form.target.namespace }}</code>
         <code v-else>{{ form.target.namespace }}</code>
+        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
       </div>
       <p class="notice-detail">将按下列顺序执行 <strong>{{ selectedChanges.length }} 项差异</strong>。请核对目标库及 DDL。</p>
       <a-alert v-if="expired" type="warning" class="schema-notice">比对结果已过期，请重新比对。</a-alert>
@@ -389,11 +394,25 @@ const sideConnections = computed(() => ({
   source: connections.value.filter(conn => pairs.value.some(pair => pair.source === conn.db_type)),
   target: connections.value.filter(conn => pairs.value.some(pair => pair.source === sourceConnection.value?.db_type && pair.target === conn.db_type)),
 }))
-const preserveCaseAllowed = computed(() => sourceConnection.value?.db_type === 'mysql' && isPostgresDatabase(targetConnection.value?.db_type ?? ''))
 const damengTarget = computed(() => targetConnection.value?.db_type === 'dameng')
+const damengVastbase = computed(() =>
+  (sourceConnection.value?.db_type === 'dameng' && targetConnection.value?.db_type === 'vastbase') ||
+  (sourceConnection.value?.db_type === 'vastbase' && damengTarget.value))
+const preserveCaseAllowed = computed(() => damengVastbase.value ||
+  (sourceConnection.value?.db_type === 'mysql' && isPostgresDatabase(targetConnection.value?.db_type ?? '')))
+const selectedTableCount = computed(() => {
+  if (!damengVastbase.value || form.preserveCase) return form.tables.length
+  return new Set(form.tables.map(name => damengTarget.value ? name.toUpperCase() : name.toLowerCase())).size
+})
+const caseModeLabel = computed(() => form.preserveCase ? '表名和字段名区分大小写' : '表名和字段名忽略大小写')
+const caseModeHint = computed(() => {
+  const naming = form.preserveCase ? '保留源库原名' : damengTarget.value ? '使用大写' : '使用小写'
+  return `${caseModeLabel.value}。新建表和字段${naming}，已有表和字段使用目标库中的实际名称。`
+})
 const sameScope = computed(() => !!form.source.namespace && form.source.connectionId === form.target.connectionId && form.source.namespace === form.target.namespace)
 const busy = computed(() => comparing.value || applying.value)
-const canCompare = computed(() => !!sourceConnection.value && !!targetConnection.value && !!form.source.namespace && !!form.target.namespace && !sameScope.value && !busy.value)
+const canCompare = computed(() => !!sourceConnection.value && sideConnections.value.target.some(conn => conn.id === form.target.connectionId) &&
+  !!form.source.namespace && !!form.target.namespace && !sameScope.value && !busy.value)
 const rows = computed(() => (plan.value?.changes ?? []).map(change => ({ ...change, disabled: change.status !== 'applicable' })))
 const applicableCount = computed(() => rows.value.filter(row => !row.disabled).length)
 const changeById = computed(() => new Map(rows.value.map(row => [row.id, row])))
@@ -434,6 +453,7 @@ const skippedCount = computed(() => applyResults.value.filter(result => result.s
 const unknownCount = computed(() => applyResults.value.length - appliedCount.value - failedCount.value - skippedCount.value)
 
 watch([search, statusFilter, focusedIDs], () => { page.value = 1 })
+watch(damengVastbase, () => { form.preserveCase = false }, { flush: 'sync' })
 watch(form, invalidatePlan, { flush: 'sync' })
 
 let timer: ReturnType<typeof setInterval>
@@ -503,7 +523,9 @@ function openChangeList(table?: SchemaTableComparison, ids?: string[]) {
   listVisible.value = true
 }
 
+let comparisonVersion = 0
 function invalidatePlan() {
+  comparisonVersion++
   plan.value = null
   planUsed.value = false
   editingScope.value = false
@@ -531,13 +553,15 @@ async function runCompare() {
     use_nvarchar2: damengTarget.value && form.useNvarchar2,
   }
   invalidatePlan()
+  const version = comparisonVersion
   comparing.value = true
   try {
     const { data } = await compareSchema(request)
+    if (version !== comparisonVersion) return
     clock.value = Date.now()
     plan.value = data
   } catch (error) {
-    compareError.value = messageFor(error, '表结构比对失败')
+    if (version === comparisonVersion) compareError.value = messageFor(error, '表结构比对失败')
   } finally {
     comparing.value = false
   }
