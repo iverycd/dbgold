@@ -18,13 +18,13 @@ func TestGBase8aDistributionDDL(t *testing.T) {
 	s, types, warnings, err := d.PlanTable("ds", info, GBase8aDistribution{Mode: "hash", Columns: []string{"buyer", "state"}}, "id")
 	require.NoError(t, err)
 	require.Len(t, s, 1)
-	require.Equal(t, "DECIMAL(20,0)", types["buyer"])
+	require.Equal(t, "BIGINT", types["buyer"])
 	require.Len(t, warnings, 1)
 	q := JoinSQL(s)
 	require.NotContains(t, q, "DROP")
 	require.NotContains(t, q, "IF NOT EXISTS")
 	require.NotContains(t, q, "now()")
-	require.Contains(t, q, "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY")
+	require.Contains(t, q, "`id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY")
 	require.Contains(t, q, "DISTRIBUTED BY ('buyer', 'state') DEFAULT CHARSET=utf8mb4 COMMENT '首''单'")
 	require.Contains(t, q, "DEFAULT 'ok''' COMMENT '类''别'")
 	for _, dist := range []GBase8aDistribution{
@@ -38,6 +38,35 @@ func TestGBase8aDistributionDDL(t *testing.T) {
 	info.TableName = "orders_n12"
 	_, _, _, err = d.PlanTable("ds", info, GBase8aDistribution{Mode: "replicated"}, "")
 	require.Error(t, err)
+}
+
+func TestGBase8aIntegerDefaults(t *testing.T) {
+	info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+		{Name: "a", DataType: "tinyint", Default: new("-127")},
+		{Name: "b", DataType: "smallint", Default: new("00042")},
+		{Name: "c", DataType: "int", Default: new("2147483647")},
+		{Name: "d", DataType: "bigint", Default: new("9223372036854775806")},
+		{Name: "e", DataType: "tinyint", Default: new("-128")},
+		{Name: "f", DataType: "smallint", Default: new("-32768")},
+		{Name: "g", DataType: "int unsigned", Default: new("4294967295")},
+		{Name: "h", DataType: "bigint unsigned", Default: new("18446744073709551615")},
+		{Name: "i", DataType: "int", Default: new("abs(-5)"), Extra: "DEFAULT_GENERATED"},
+	}}
+	stmts, types, warnings, err := NewGBase8a().PlanTable("ds", info, GBase8aDistribution{Mode: "hash", Columns: []string{"a"}}, "")
+	require.NoError(t, err)
+	q := JoinSQL(stmts)
+	for _, value := range []string{"-127", "42", "2147483647", "9223372036854775806"} {
+		require.Contains(t, q, "DEFAULT '"+value+"'")
+	}
+	require.Len(t, warnings, 5)
+	for i, col := range info.Columns[4:8] {
+		require.Equal(t, col.Name, warnings[i].Column)
+		require.Contains(t, warnings[i].Reason, "列 "+col.Name+" 的默认值 "+*col.Default+" 超出 "+types[col.Name])
+		require.Contains(t, warnings[i].Reason, "未设置目标默认值")
+		require.NotContains(t, q, *col.Default)
+	}
+	require.Contains(t, warnings[4].Reason, "默认值无法等价转换")
+	require.NotContains(t, warnings[4].Reason, "abs(-5)")
 }
 
 func TestGBase8aOnlyEmitSupportedIndexes(t *testing.T) {

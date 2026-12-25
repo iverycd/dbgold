@@ -109,3 +109,14 @@ func TestGBase8aMySQLSourceIntegration(t *testing.T) {
 	require.NoError(t, r.db.QueryRowContext(ctx, "SELECT @@SESSION.time_zone").Scan(&zone))
 	require.Equal(t, "+08:00", zone)
 }
+
+func TestGBase8aAutoRowExactIntegerProbe(t *testing.T) {
+	db, mock := partitionCatalogMock(t)
+	r := &MySQLReader{db: db, dbName: "shop"}
+	query := "SELECT CAST(`n` AS CHAR),CAST(`k``y` AS CHAR) FROM `shop`.`orders` WHERE `id`=CAST(? AS DECIMAL(20,0))"
+	mock.ExpectQuery(regexp.QuoteMeta(query)).WithArgs("9007199254740993").
+		WillReturnRows(sqlmock.NewRows([]string{"n", "k`y"}).AddRow(nil, "18446744073709551615"))
+	values, err := r.GBase8aAutoRow(t.Context(), "orders", "id", "9007199254740993", []ColumnInfo{{Name: "n"}, {Name: "k`y"}})
+	require.NoError(t, err)
+	require.Equal(t, []any{nil, "18446744073709551615"}, values)
+}

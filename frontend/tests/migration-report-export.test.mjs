@@ -101,6 +101,17 @@ async function exportedText(h) {
   return h.downloads[0].text()
 }
 
+test('partial GBase 8a tables do not hide failed tables or change success totals', () => {
+  const report = emptyReport()
+  report.data = { total: 4, success: 1, incomplete: 2, failed: 1, items: [{ name: 'Failed', failed_page: 1, error: 'write failed' }] }
+  const data = migrationReportUtils.reportCategories(report).find(row => row.key === 'data')
+  assert.equal(data.statusLabel, '数据复制失败，2 张表数据不完整')
+  assert.equal(data.statusColor, 'red')
+  assert.equal(data.successLabel, '1')
+  assert.equal(data.failedLabel, '1')
+  assert.equal(data.items.length, 1)
+})
+
 test('routine warnings distinguish the completed table migration from failed objects and preserve their errors', async () => {
   const h = harness('DataMigrationJobDetailView')
   const { job, report, hasWarning, summaryText, failedItems, risks, reportHealthText } = h.page
@@ -371,6 +382,50 @@ for (const view of views) {
       assert.match(text, /"source_name": "P"/)
       assert.match(text, /"baseline"/)
       assert.match(text, /FOR VALUES FROM \(0\) TO \(10\)/)
+    } finally { h.stop() }
+  })
+
+  test(`${view} exports GBase 8a integer skips with actual count differences and incomplete detail notices`, async () => {
+    const h = harness(view)
+    try {
+      const job = { job_id: jobID, dst_db_type: 'gbase8a', status: 'done', outcome: 'warning' }
+      if (h.page.job) h.page.job.value = job
+      else h.page.timingJob.value = job
+      const report = h.page.report.value
+      report.partition_migration = {
+        ready: true, can_start: true, source_type: 'mysql', target_type: 'gbase8a', issues: [], tables: [{
+          source_table: 'Orders', target_table: 'orders', status: 'incomplete', committed_rows: 3,
+          skipped_rows: 2, skipped_by_partition: { P1: 2 },
+          skipped_samples: [{ table: 'Orders', partition: 'P1', row: 4, key: { ID: '<item>' }, values: { A: '18446744073709551615' } }],
+        }],
+      }
+      report.rowCounts = [{ table: 'Orders', src: 5, dst: 3, match: false }]
+      report.data = { total: 1, success: 0, failed: 0, incomplete: 1, items: [] }
+      report.data_issues = [{ table: 'Orders', kind: 'row_count_mismatch' }]
+      report.warnings = [{ table: 'Orders', reason: '整数越界跳过', count: 2 }]
+      assert.equal(h.page.rowSummary.value.mismatched, 1)
+      const data = h.page.overviewRows.value.find(row => row.key === 'data')
+      assert.equal(data.statusColor, 'orange')
+      assert.equal(data.statusLabel, '1 张表数据不完整')
+      assert.equal(data.total, data.success + data.failed + data.incomplete)
+      const text = await exportedText(h)
+      const html = await exportedHtml(h)
+      for (const output of [text, html]) {
+        for (const detail of ['已完成（有警告）', '1 张表因整数越界跳过 2 行', '1 张表数据不完整', '分区 P1 跳过 2 行', '读取序号 4', '18446744073709551615', 'NDJSON']) {
+          assert.ok(output.includes(detail), detail)
+        }
+      }
+      assert.match(text, /数据迁移\s+总计 1\s+成功 0\s+失败 0\s+状态：1 张表数据不完整/)
+      assert.match(text, /源 5 行，目标 3 行，少 2 行/)
+      assert.match(html, /<td>5<\/td><td>3<\/td><td>-2<\/td>/)
+      assert.match(html, /&lt;item&gt;/)
+      assert.doesNotMatch(html, /<item>/)
+      Object.assign(report.partition_migration.tables[0], { status: 'failed', skip_details_incomplete: true })
+      report.data = { total: 1, success: 0, failed: 1, items: [] }
+      job.status = 'failed'
+      const failed = await exportedHtml(h)
+      assert.match(failed, /部分越界行明细未保存/)
+      assert.doesNotMatch(failed, /已完成（有警告）|1 张表数据不完整/)
     } finally { h.stop() }
   })
 

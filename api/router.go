@@ -100,6 +100,7 @@ func NewRouterWithOptions(options RouterOptions) (*gin.Engine, error) {
 
 		authed.GET("/schema/export-routines", handler.ExportRoutines)
 		authed.GET("/schema/compare/supported-pairs", handler.GetSchemaComparePairs)
+		authed.GET("/schema/compare/tables", handler.ListSchemaCompareTables)
 		authed.POST("/schema/compare", handler.CompareTableSchemas)
 		authed.POST("/schema/compare/apply", handler.ApplyTableSchemaChanges)
 
@@ -114,6 +115,7 @@ func NewRouterWithOptions(options RouterOptions) (*gin.Engine, error) {
 		authed.GET("/migration/data-migrate/jobs", handler.ListDataMigrationJobs)
 		authed.GET("/migration/data-migrate/jobs/:jobID", handler.GetDataMigrationJobDetail)
 		authed.GET("/migration/data-migrate/:jobID/report", handler.GetDataMigrationReport)
+		authed.GET("/migration/data-migrate/:jobID/skipped-rows", handler.ExportDataMigrationSkippedRows)
 		authed.GET("/migration/data-migrate/:jobID/repairs", handler.ListMigrationRepairs)
 		authed.PUT("/migration/data-migrate/:jobID/repairs/binding", handler.UpdateMigrationRepairBinding)
 		authed.GET("/migration/data-migrate/:jobID/repairs/:objectID", handler.GetMigrationRepair)

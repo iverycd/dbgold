@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/target"
 	"dbgold/datamigrate/valueconv"
 )
 
@@ -96,7 +97,7 @@ func (m *Migrator) executeGBase8a(ctx context.Context) (MigrationReport, []Objec
 		}
 	}
 	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
-		m.copyGBase8aTables(ctx, run, tables, &report)
+		m.copyGBase8aTables(ctx, run.reader, run.writer, tables, &report)
 	}
 	MetricsFromContext(ctx).SetStage("objects")
 	for _, t := range tables {
@@ -104,12 +105,12 @@ func (m *Migrator) executeGBase8a(ctx context.Context) (MigrationReport, []Objec
 			continue
 		}
 		m.gbase8aTableObjects(ctx, run, t, &report)
-		if t.result.Error == "" {
+		if t.result.Error == "" && t.result.SkippedRows == 0 {
 			t.result.Status = "succeeded"
 		}
 	}
 	views := m.runGBase8aObjects(ctx, run, &report)
-	m.log.Donef("GBase 8a 迁移结束，建表成功 %d，数据迁移成功 %d，行数校验 %d 张表", report.Tables.Success, report.Data.Success, len(report.RowCounts))
+	m.log.Donef("GBase 8a 迁移结束，建表成功 %d，数据完整迁移 %d，部分迁移 %d，行数校验 %d 张表", report.Tables.Success, report.Data.Success, report.Data.Incomplete, len(report.RowCounts))
 	return report, views
 }
 
@@ -170,6 +171,11 @@ func (m *Migrator) createGBase8aTable(ctx context.Context, run *gbase8aRun, t *g
 	return ObjectResult{}
 }
 
+type gbase8aDataTarget interface {
+	gbase8aPartitionTarget
+	CopyGBase8aBatchWithHooks(context.Context, string, []string, []string, [][]any, target.GBase8aBatchHooks) (int64, error)
+}
+
 type gbase8aCopyResult struct {
 	item  ObjectResult
 	count TableRowCount
@@ -178,7 +184,7 @@ type gbase8aCopyResult struct {
 
 // DDL is ordered. Once it has succeeded, each table owns an independent
 // stream, baseline and verification result. Reduce results in selection order.
-func (m *Migrator) copyGBase8aTables(ctx context.Context, run *gbase8aRun, tables []*gbase8aTable, report *MigrationReport) {
+func (m *Migrator) copyGBase8aTables(ctx context.Context, r gbase8aPartitionSource, w gbase8aDataTarget, tables []*gbase8aTable, report *MigrationReport) {
 	metrics := MetricsFromContext(ctx)
 	metrics.plan("data", len(tables))
 	results := make([]gbase8aCopyResult, len(tables))
@@ -187,7 +193,7 @@ func (m *Migrator) copyGBase8aTables(ctx context.Context, run *gbase8aRun, table
 	for range min(len(tables), m.cfg.MaxParallel) {
 		wg.Go(func() {
 			for i := range jobs {
-				results[i] = m.copyGBase8aTable(ctx, run, tables[i])
+				results[i] = m.copyGBase8aTable(ctx, r, w, tables[i])
 			}
 		})
 	}
@@ -198,43 +204,63 @@ func (m *Migrator) copyGBase8aTables(ctx context.Context, run *gbase8aRun, table
 	wg.Wait()
 	for i, t := range tables {
 		res := results[i]
-		m.recordGBase8a(&report.Data, res.item)
+		if t.result.Status == "incomplete" {
+			report.Data.Total++
+			report.Data.Incomplete++
+		} else {
+			m.recordGBase8a(&report.Data, res.item)
+		}
 		src, dst := t.result.SourceTable, t.result.TargetTable
+		detail := res.item.Error
+		if n := t.result.SkippedRows; n > 0 {
+			reason := fmt.Sprintf("整数值超出目标范围，已跳过 %d 行，数据不完整", n)
+			if t.create.NativeAuto != "" && m.cfg.Content == "data_only" {
+				reason += fmt.Sprintf("。目标表已有自增列 %s，后续写入前请核对下一编号，避免重用已跳过的 ID", t.create.NativeAuto)
+			}
+			report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: src, Reason: reason, Count: n})
+			m.log.Warnf("表 %s • %s", src, reason)
+			if detail == "" {
+				detail = reason
+			}
+		}
 		if res.item.Stage == "copy" {
 			report.addDataFailure(src, dst, copyError, res.err)
 			continue
 		}
-		report.addRowCount(src, dst, res.count, res.err, res.item.Error)
+		report.addRowCount(src, dst, res.count, res.err, detail)
 		m.log.Dataf("表 %s 行数核对，源 %d，目标新增 %d，原有 %d，已提交 %d", src, res.count.Src, res.count.Dst, t.result.AppendBaseline, t.result.CommittedRows)
 	}
 	metrics.finishCounts(report.RowCounts)
 }
 
-func (m *Migrator) copyGBase8aTable(ctx context.Context, run *gbase8aRun, t *gbase8aTable) gbase8aCopyResult {
+func (m *Migrator) copyGBase8aTable(ctx context.Context, r gbase8aPartitionSource, w gbase8aDataTarget, t *gbase8aTable) gbase8aCopyResult {
 	src, dst := t.result.SourceTable, t.result.TargetTable
 	ctx, done := startTableCopy(ctx, src)
 	defer done()
 	batch := 0
-	total, err := t.part.Copy(ctx, run.reader, run.writer, dst, t.columns, m.cfg.PageSize, func(rows [][]any) (int64, error) {
+	total, err := t.part.Copy(ctx, r, w, dst, t.columns, m.cfg.PageSize, func(leaf string, offset int64, rows [][]any) (int64, int64, error) {
 		batch++
-		n, err := run.writer.CopyGBase8aBatch(ctx, dst, t.names, t.types, rows)
-		if n > 0 && n <= int64(len(rows)) {
-			MetricsFromContext(ctx).committed(rows[:n])
-		}
-		return n, err
+		return m.writeGBase8aPage(ctx, w, t, leaf, offset, rows)
 	})
 	if err != nil {
 		item := t.failure("copy", "", err)
 		item.FailedPage = batch
 		return gbase8aCopyResult{item: item, err: err}
 	}
-	count, err := t.part.Verify(ctx, run.reader, run.writer, dst)
-	result := gbase8aCopyResult{count: count, err: err}
-	if err != nil || !count.Match {
-		if err == nil {
-			err = fmt.Errorf("源 %d 行，目标新增 %d 行，已确认提交 %d 行，行数校验失败", count.Src, count.Dst, total)
+	count, err := t.part.Verify(ctx, r, w, dst)
+	result := gbase8aCopyResult{count: count}
+	switch {
+	case err != nil:
+		if !t.part.countsRead {
+			result.err = err
 		}
 		result.item = t.failure("verification", "", err)
+	case t.result.SkippedRows > 0 && total == 0:
+		result.item = t.failure("verification", "", fmt.Errorf("源表 %d 行全部因整数越界被跳过，未写入任何数据", count.Src))
+	case t.result.SkippedRows > 0:
+		// Verify has reconciled each leaf. Allow post-copy indexes while
+		// retaining the incomplete table status and true row difference.
+		t.result.Status = "incomplete"
 	}
 	return result
 }

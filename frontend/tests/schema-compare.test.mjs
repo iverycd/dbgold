@@ -11,7 +11,8 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/SchemaCompareVie
 const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
   export { form, plan, planUsed, rows, selectedKeys, missingDependencies, selectedChanges, canPreview,
     previewVisible, compareError, canCompare, applyResults, applyError, loadSetup, selectConnection, runCompare, openPreview,
-    selectDependencies, runApply, namespaceOptions, namespaceErrors, sideConnections, sqlText,
+    selectDependencies, runApply, selectCatalog, scopeName, lists, tableList, loadTables, loadNamespaces,
+    loadCatalogs, sideConnections, sqlText,
     preserveCaseAllowed, damengVastbase, caseModeHint, selectedTableCount,
     openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -31,18 +32,22 @@ const changes = [
 ]
 
 function setup(t, options = {}) {
-  const compareCalls = [], applyCalls = []
+  const compareCalls = [], applyCalls = [], notices = []
   const context = {
     exports: {},
     require(id) {
       switch (id) {
         case 'vue': return { ...Vue, onMounted() {}, onBeforeUnmount() {} }
         case '@/api/connections': return {
-          listConnections: async () => ({ data: connections }),
-          listConnectionSchemas: options.listConnectionSchemas ?? (async id => ({ data: [id === 1 ? 'Src' : 'Dst'] })),
+          listConnections: async () => ({ data: options.connections ?? connections }),
+        }
+        case '@/api/query': return {
+          listQueryCatalogs: options.listQueryCatalogs ?? (async id => ({ data: [id === 1 ? 'Src' : 'db'] })),
+          listQueryNamespaces: options.listQueryNamespaces ?? (async () => ({ data: ['Dst'] })),
         }
         case '@/api/schema': return {
           getSchemaComparePairs: async () => ({ data: options.pairs ?? [{ source: 'mysql', target: 'postgres' }] }),
+          listSchemaCompareTables: options.listSchemaCompareTables ?? (async () => ({ data: [] })),
           compareSchema: async request => {
             compareCalls.push(JSON.parse(JSON.stringify(request)))
             if (options.compareSchema) return options.compareSchema(request)
@@ -56,7 +61,7 @@ function setup(t, options = {}) {
           },
         }
         case '@/utils/connectionDatabase': return { isPostgresDatabase: type => ['postgres', 'vastbase'].includes(type) }
-        case '@arco-design/web-vue':
+        case '@arco-design/web-vue': return { Message: { info: message => notices.push(message) } }
         case '@/utils/clipboard':
         case '@/utils/dbType': return {}
         default: throw new Error(`Unexpected import: ${id}`)
@@ -66,7 +71,7 @@ function setup(t, options = {}) {
   const scope = Vue.effectScope()
   t.after(() => scope.stop())
   scope.run(() => vm.runInNewContext(outputText, context))
-  return { view: context.exports, compareCalls, applyCalls }
+  return { view: context.exports, compareCalls, applyCalls, notices }
 }
 
 async function compare(view, tableInput = 'MixedCaseTable') {
@@ -88,7 +93,7 @@ for (const pair of crossPairs) {
     const table = { source_name: 'Orders', target_name: 'oRdErS', change_ids: ['add', 'review'] }
     const { view, compareCalls, applyCalls } = setup(t, {
       pairs: crossPairs,
-      listConnectionSchemas: async id => ({ data: [id === source ? 'Src' : 'Dst'] }),
+      listQueryNamespaces: async id => ({ data: [id === source ? 'Src' : 'Dst'] }),
       plan: { tables: [table], changes: [
         { id: 'add', table: 'oRdErS', object: newColumn, kind: 'column_missing', status: 'applicable', sql: [sql] },
         { id: 'review', table: 'oRdErS', kind: 'check', status: 'manual' },
@@ -112,7 +117,8 @@ for (const pair of crossPairs) {
     view.form.charInLength = view.form.useNvarchar2 = true
     await view.runCompare()
     assert.deepEqual(compareCalls[0], {
-      source: { connection_id: source, namespace: 'Src' }, target: { connection_id: target, namespace: 'Dst' },
+      source: { connection_id: source, namespace: 'Src', ...(toDameng ? { catalog: 'db' } : {}) },
+      target: { connection_id: target, namespace: 'Dst', ...(toDameng ? {} : { catalog: 'db' }) },
       tables: ['Orders'], preserve_case: false, char_in_length: toDameng, use_nvarchar2: toDameng,
     })
     view.openChangeList(view.plan.value.tables[0], ['add'])
@@ -184,8 +190,8 @@ test('preview and execution preserve scope and apply only selected changes in de
   assert.deepEqual(Array.from(view.sideConnections.value.source, connection => connection.id), [1])
   assert.deepEqual(Array.from(view.sideConnections.value.target, connection => connection.id), [2])
   assert.deepEqual(compareCalls, [{
-    source: { connection_id: 1, namespace: 'Src' },
-    target: { connection_id: 2, namespace: 'Dst' },
+    source: { connection_id: 1, catalog: 'Src', namespace: 'Src' },
+    target: { connection_id: 2, catalog: 'db', namespace: 'Dst' },
     tables: ['MixedCaseTable'], preserve_case: false, char_in_length: false, use_nvarchar2: false,
   }])
   assert.equal(view.rows.value.find(change => change.id === 'extra').disabled, true)
@@ -259,17 +265,142 @@ test('a stale namespace failure cannot overwrite the latest selection when choos
   const old = new Promise((_, reject) => { rejectOld = reject })
   let calls = 0
   const { view } = setup(t, {
-    listConnectionSchemas: () => ++calls === 1 ? old : Promise.resolve({ data: ['Current'] }),
+    pairs: [{ source: 'postgres', target: 'postgres' }],
+    connections: [{ id: 2, db_type: 'postgres', database: 'db' }],
+    listQueryNamespaces: () => ++calls === 1 ? old : Promise.resolve({ data: ['Current'] }),
   })
   await view.loadSetup()
-  const stale = view.selectConnection('source', 1)
+  const stale = view.selectConnection('source', 2)
   await view.selectConnection('source', undefined)
-  await view.selectConnection('source', 1)
+  await view.selectConnection('source', 2)
   rejectOld(new Error('stale failure'))
   await stale
   assert.equal(view.form.source.namespace, 'Current')
-  assert.deepEqual(Array.from(view.namespaceOptions.source), ['Current'])
-  assert.equal(view.namespaceErrors.source, '')
+  assert.deepEqual(Array.from(view.lists.source.schemas.names), ['Current'])
+  assert.equal(view.lists.source.schemas.error, '')
+})
+
+const pgPair = [{ source: 'postgres', target: 'postgres' }]
+
+test('one connection can compare the same schema name in different catalogs without changing the saved default', async t => {
+  const conn = { id: 2, db_type: 'postgres', database: 'db_a' }
+  const schemas = [], tables = []
+  const { view, compareCalls, notices, applyCalls } = setup(t, {
+    pairs: pgPair, connections: [conn],
+    listQueryCatalogs: async () => ({ data: ['db_a', 'db_b'] }),
+    listQueryNamespaces: async (...args) => { schemas.push(args); return { data: ['public'] } },
+    listSchemaCompareTables: async ep => { tables.push({ ...ep }); return { data: ['Orders', 'orders'] } },
+  })
+  await view.loadSetup()
+  await view.selectConnection('source', 2)
+  await view.selectConnection('target', 2)
+  assert.equal(view.canCompare.value, false)
+  view.form.tables = ['Orders', 'orders']
+  view.form.tableInput = 'TargetOnly'
+  await view.selectCatalog('target', 'db_b')
+  assert.equal(view.canCompare.value, true)
+  assert.equal(view.scopeName('source'), 'db_a / public')
+  assert.equal(view.scopeName('target'), 'db_b / public')
+  assert.equal(conn.database, 'db_a')
+  assert.deepEqual(schemas, ['db_a', 'db_a', 'db_b'].map(db => [2, db, 'schema_compare']))
+  assert.deepEqual(tables, [{ connection_id: 2, catalog: 'db_a', namespace: 'public' }])
+  await view.runCompare()
+  assert.deepEqual(compareCalls[0].source, tables[0])
+  assert.deepEqual(compareCalls[0].target, { connection_id: 2, catalog: 'db_b', namespace: 'public' })
+  assert.deepEqual(compareCalls[0].tables, ['Orders', 'orders', 'TargetOnly'])
+  assert.equal(notices.length, 0)
+  view.selectedKeys.value = ['table']
+  view.openPreview()
+  await view.selectCatalog('target', 'db_c')
+  assert.equal(view.plan.value, null)
+  assert.equal(view.previewVisible.value, false)
+  await view.runApply()
+  assert.equal(applyCalls.length, 0)
+  assert.equal(view.form.tables.length, 3)
+  await view.selectCatalog('source', 'db_a')
+  assert.equal(view.form.tables.length, 3)
+  view.form.tableInput = 'unfinished'
+  await view.selectCatalog('source', 'db_b')
+  assert.equal(view.form.tables.length, 0)
+  assert.equal(view.form.tableInput, '')
+  assert.deepEqual(notices, ['已清空指定表，当前将比对全部表'])
+  assert.deepEqual(tables[1], { connection_id: 2, catalog: 'db_b', namespace: 'public' })
+  await view.runCompare()
+  assert.equal('tables' in compareCalls[1], false)
+  view.form.tables = ['Orders']
+  view.form.source.namespace = 'other'
+  assert.equal(view.form.tables.length, 0)
+  assert.equal(tables[2].namespace, 'other')
+})
+
+test('manual catalog, schema and table names survive list failures and retries', async t => {
+  let failed = true
+  const load = names => async () => {
+    if (failed) throw new Error('unavailable')
+    return { data: names }
+  }
+  const { view, compareCalls } = setup(t, {
+    pairs: pgPair,
+    listQueryCatalogs: load(['default']),
+    listQueryNamespaces: load(['public']),
+    listSchemaCompareTables: load(['visible']),
+  })
+  await view.loadSetup()
+  await view.selectConnection('source', 2)
+  await view.selectConnection('target', 2)
+  assert.match(view.lists.source.catalogs.error, /可手动输入/)
+  await view.selectCatalog('source', 'manual_a')
+  await view.selectCatalog('target', 'manual_b')
+  assert.match(view.lists.source.schemas.error, /可手动输入/)
+  assert.equal(view.canCompare.value, false)
+  view.form.source.namespace = 'acct'
+  view.form.target.namespace = 'acct'
+  view.form.tableInput = 'InVisible'
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(view.tableList.value.error, /可手动输入/)
+  failed = false
+  await Promise.all([view.loadCatalogs('source'), view.loadNamespaces('source'), view.loadTables()])
+  assert.equal(view.lists.source.catalogs.error, '')
+  assert.equal(view.lists.source.schemas.error, '')
+  assert.deepEqual(Array.from(view.tableList.value.names), ['visible'])
+  await view.runCompare()
+  assert.deepEqual(compareCalls[0].source, { connection_id: 2, catalog: 'manual_a', namespace: 'acct' })
+  assert.deepEqual(compareCalls[0].target, { connection_id: 2, catalog: 'manual_b', namespace: 'acct' })
+  assert.deepEqual(compareCalls[0].tables, ['InVisible'])
+})
+
+test('late catalogs, schemas and table names cannot replace the current source range', async t => {
+  let finishCatalogs, finishSchemas, finishTables
+  const { view } = setup(t, {
+    pairs: pgPair,
+    listQueryCatalogs: () => new Promise(resolve => { finishCatalogs = resolve }),
+    listQueryNamespaces: async (_, db) => db === 'old'
+      ? new Promise(resolve => { finishSchemas = resolve }) : { data: ['public'] },
+    listSchemaCompareTables: async ({ namespace }) => namespace === 'public'
+      ? new Promise(resolve => { finishTables = resolve }) : { data: ['current'] },
+  })
+  await view.loadSetup()
+  const oldConnection = view.selectConnection('source', 2)
+  await view.selectConnection('source')
+  finishCatalogs({ data: ['stale'] })
+  await oldConnection
+  assert.equal(view.form.source.catalog, '')
+  assert.deepEqual(Array.from(view.lists.source.catalogs.names), [])
+  const currentConnection = view.selectConnection('source', 2)
+  const oldCatalog = view.selectCatalog('source', 'old')
+  await view.selectCatalog('source', 'new')
+  finishCatalogs({ data: ['old'] })
+  finishSchemas({ data: ['stale'] })
+  await Promise.all([oldCatalog, currentConnection])
+  assert.equal(view.scopeName('source'), 'new / public')
+  assert.deepEqual(Array.from(view.lists.source.schemas.names), ['public'])
+  view.form.source.namespace = 'acct'
+  finishTables({ data: ['stale'] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(Array.from(view.tableList.value.names), ['current'])
+  await view.selectCatalog('source', '')
+  assert.equal(view.form.source.namespace, '')
+  assert.deepEqual(Array.from(view.tableList.value.names), [])
 })
 
 test('drill-down filters only the displayed changes and expiry still blocks cross-table apply', async t => {

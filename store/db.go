@@ -75,7 +75,7 @@ func InitWithError(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
 	}
-	if err := DB.AutoMigrate(&User{}, &Connection{}, &DataMigrationJob{}, &DataMigrationReport{}, &IncrementalMigrationJob{}, &IncrementalMigrationLog{}, &LoginHistory{}, &BatchMigration{}, &MigrationTicket{}, &QueryAudit{}, &MigrationRepairObject{}, &MigrationRepairBinding{}, &MigrationRepairAttempt{}, &MigrationRecoveryPreview{}, &MigrationRepairLock{}, &AnalysisJob{}, &MetricSample{}, &MetricTotal{}, &MetricCopy{}); err != nil {
+	if err := DB.AutoMigrate(&User{}, &Connection{}, &DataMigrationJob{}, &DataMigrationReport{}, &DataMigrationSkippedRow{}, &IncrementalMigrationJob{}, &IncrementalMigrationLog{}, &LoginHistory{}, &BatchMigration{}, &MigrationTicket{}, &QueryAudit{}, &MigrationRepairObject{}, &MigrationRepairBinding{}, &MigrationRepairAttempt{}, &MigrationRecoveryPreview{}, &MigrationRepairLock{}, &AnalysisJob{}, &MetricSample{}, &MetricTotal{}, &MetricCopy{}); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
 	}
 	if err := migrateSlowTables(time.Now()); err != nil {

@@ -21,17 +21,28 @@ func (w *GBase8aWriter) CopyData(ctx context.Context, table string, cols, colTyp
 // ValidateGBase8aBatch executes the exact same bindings and packet checks as
 // the writer. No connection is acquired and no target statements are run.
 func (w *GBase8aWriter) ValidateGBase8aBatch(table string, cols, colTypes []string, rows [][]any) error {
-	_, err := w.gbase8aBatch(context.Background(), table, cols, colTypes, rows, true)
+	_, err := w.gbase8aBatch(context.Background(), table, cols, colTypes, rows, true, GBase8aBatchHooks{})
 	return err
 }
 
 // CopyGBase8aBatch counts acknowledged, auto-committed statements, including
 // the successful prefix of a page whose later statement failed.
 func (w *GBase8aWriter) CopyGBase8aBatch(ctx context.Context, table string, cols, colTypes []string, rows [][]any) (int64, error) {
-	return w.gbase8aBatch(ctx, table, cols, colTypes, rows, false)
+	return w.gbase8aBatch(ctx, table, cols, colTypes, rows, false, GBase8aBatchHooks{})
 }
 
-func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, colTypes []string, rows [][]any, check bool) (int64, error) {
+// GBase8aBatchHooks receives zero-based offsets into the original source
+// page. A nil Skip keeps direct callers strict: no row is silently dropped.
+type GBase8aBatchHooks struct {
+	Skip      func(row int, columns []int) error
+	Committed func(rows [][]any)
+}
+
+func (w *GBase8aWriter) CopyGBase8aBatchWithHooks(ctx context.Context, table string, cols, colTypes []string, rows [][]any, hooks GBase8aBatchHooks) (int64, error) {
+	return w.gbase8aBatch(ctx, table, cols, colTypes, rows, false, hooks)
+}
+
+func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, colTypes []string, rows [][]any, check bool, hooks GBase8aBatchHooks) (int64, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
@@ -70,6 +81,10 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 		}
 		defer release()
 	}
+	var pending [][]any
+	if hooks.Committed != nil {
+		pending = make([][]any, 0, limit)
+	}
 	var committed int64
 	var size int64
 	batch := 0
@@ -96,6 +111,10 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 				return fmt.Errorf("表 %s 第 %d 批已提交，实际行数待核实", table, batch)
 			}
 			committed += affected
+			if hooks.Committed != nil && affected > 0 && affected <= int64(n) {
+				hooks.Committed(pending[:affected])
+				pending = pending[:0]
+			}
 			if affected != int64(n) {
 				return fmt.Errorf("表 %s 第 %d 批预期 %d 行，实际提交 %d 行", table, batch, n, affected)
 			}
@@ -116,7 +135,9 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 		size = 0
 		return nil
 	}
+	var overflow []int
 	for i, row := range rows {
+		overflow = overflow[:0]
 		if err := ctx.Err(); err != nil {
 			return committed, err
 		}
@@ -132,11 +153,25 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 				return committed, fmt.Errorf("表 %s 列 %s 第 %d 行的 NULL 会被目标 TIMESTAMP 改写为当前时间，已停止写入", table, cols[j], i+1)
 			}
 			value, err := valueconv.ConvertGBase8a(v, colTypes[j], fields[j])
+			if (check || hooks.Skip != nil) && errors.Is(err, valueconv.ErrGBase8aIntegerOverflow) {
+				// Still validate every other cell. Only an integer range
+				// failure can be accounted for by skipping this row.
+				overflow = append(overflow, j)
+				continue
+			}
 			if err != nil {
 				return committed, fmt.Errorf("表 %s 列 %s 第 %d 行: %w", table, cols[j], i+1, err)
 			}
 			bound[j] = value
 			rowBytes += gbase8aLiteralSize(value)
+		}
+		if len(overflow) != 0 {
+			if hooks.Skip != nil {
+				if err := hooks.Skip(i, overflow); err != nil {
+					return committed, err
+				}
+			}
+			continue
 		}
 		if rowBytes+int64(len(prefix))+5 > w.packet {
 			return committed, fmt.Errorf("表 %s 第 %d 行超出 GBase 8a 写入包限制 %d 字节", table, i+1, w.packet)
@@ -145,6 +180,9 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 			if err := flush(); err != nil {
 				return committed, err
 			}
+		}
+		if hooks.Committed != nil {
+			pending = append(pending, row)
 		}
 		args = append(args, bound...)
 		size += rowBytes

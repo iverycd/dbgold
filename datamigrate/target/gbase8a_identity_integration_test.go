@@ -72,6 +72,26 @@ func TestGBase8aIdentityIntegration(t *testing.T) {
 	require.Zero(t, n)
 }
 
+func TestGBase8aTinyIntIdentityIntegration(t *testing.T) {
+	w, name := gbase8aTestWriter(t)
+	ctx := t.Context()
+	info := &source.TableDDLInfo{TableName: name, Columns: []source.ColumnInfo{
+		{Name: "id", DataType: "tinyint", Extra: "auto_increment"}, {Name: "label", DataType: "varchar", Length: 10},
+	}}
+	p, err := w.PlanTable(ctx, info, GBase8aDistribution{}, false, false, GBase8aAutoRange{Min: "126", Max: "126", Next: "127"})
+	require.NoError(t, err)
+	require.Equal(t, "id", p.NativeAuto)
+	gbase8aTestCreate(t, w, name, p)
+	n, err := w.CopyGBase8aBatch(ctx, name, []string{"id", "label"}, []string{"tinyint", "varchar"}, [][]any{{126, "first"}})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	_, err = w.db.ExecContext(ctx, "INSERT INTO "+w.qualified(name)+" (label) VALUES ('next')")
+	require.NoError(t, err)
+	var id int64
+	require.NoError(t, w.db.QueryRowContext(ctx, "SELECT id FROM "+w.qualified(name)+" WHERE label='next'").Scan(&id))
+	require.EqualValues(t, 127, id)
+}
+
 func TestGBase8aDataRoundTripIntegration(t *testing.T) {
 	w, name := gbase8aTestWriter(t)
 	ctx := t.Context()
@@ -106,7 +126,7 @@ func TestGBase8aDataRoundTripIntegration(t *testing.T) {
 	raw := []byte{0, 0xff, 39, 92, 34, 10}
 	word := "中文😀\\a'\x00  "
 	rows := [][]any{
-		{0, "18446744073709551615", word, `{"x":1}`, raw, "2024-02-29 01:02:03.123456", "25:01:02.345678", "12345678901234567890.87654321"},
+		{0, "9223372036854775806", word, `{"x":1}`, raw, "2024-02-29 01:02:03.123456", "25:01:02.345678", "12345678901234567890.87654321"},
 		{1050, "0", "", nil, []byte{}, "2024-02-29 01:02:03", "00:00:00", "0"},
 	}
 	require.NoError(t, w.ValidateGBase8aBatch(name, cols, types, rows))

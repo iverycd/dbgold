@@ -7,6 +7,7 @@ export interface SchemaComparePair {
 
 interface SchemaCompareEndpoint {
   connection_id: number
+  catalog?: string
   namespace: string
 }
 
@@ -105,6 +106,9 @@ export interface SchemaApplyResult extends SchemaChangeIdentity {
 }
 
 export const getSchemaComparePairs = () => api.get<SchemaComparePair[]>('/schema/compare/supported-pairs')
+
+export const listSchemaCompareTables = (params: SchemaCompareEndpoint) =>
+  api.get<string[]>('/schema/compare/tables', { params })
 
 export const compareSchema = (data: SchemaCompareRequest) =>
   api.post<SchemaComparePlan>('/schema/compare', data, { timeout: 100_000 })

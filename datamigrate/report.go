@@ -55,6 +55,7 @@ type CategoryReport struct {
 	TotalUnknown bool           `json:"total_unknown,omitempty"`
 	Total        int            `json:"total"`
 	Success      int            `json:"success"`
+	Incomplete   int            `json:"incomplete,omitempty"`
 	Failed       int            `json:"failed"`
 	Items        []ObjectResult `json:"items"`
 }
@@ -275,6 +276,13 @@ func newMigrationReport() MigrationReport {
 
 // HasFailures is shared by all job entrypoints; read/validation failures count.
 func (r MigrationReport) HasFailures() bool {
+	if r.Data.Incomplete > 0 {
+		return r.GBase8aSkipWarning() == ""
+	}
+	return r.hasFailures()
+}
+
+func (r MigrationReport) hasFailures() bool {
 	if p := r.MongoPreflight; p != nil && (!p.Ready || p.Error != "" || len(r.DataIssues) > 0) {
 		return true
 	}

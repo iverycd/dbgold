@@ -84,7 +84,7 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 		}
 	}()
 	exec(db, "CREATE TABLE "+a+" (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(40) COMMENT '标签', amt DECIMAL(32,8), raw VARBINARY(20), z BIGINT UNSIGNED, dt DATETIME(6), KEY ix(label)) COMMENT='金额表'")
-	exec(db, "INSERT INTO "+a+" VALUES (1001,?,123456789012345678901.12345678,X'41005cff',18446744073709551615,'2025-10-30 11:23:00.123456'),(1050,'',0,NULL,0,NULL),(1020,NULL,NULL,X'',NULL,NULL)", "中文😀'\\")
+	exec(db, "INSERT INTO "+a+" VALUES (1001,?,123456789012345678901.12345678,X'41005cff',9223372036854775806,'2025-10-30 11:23:00.123456'),(1050,'',0,NULL,0,NULL),(1020,NULL,NULL,X'',NULL,NULL)", "中文😀'\\")
 	exec(db, "CREATE TABLE "+b+" (n INT, parent_id INT, CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES "+a+"(id))")
 	exec(db, "INSERT INTO "+b+" VALUES (3,1001),(4,1050),(5,NULL)")
 	exec(db, "CREATE VIEW "+vi+" AS SELECT id,label FROM "+a)
@@ -111,7 +111,7 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	}
 	require.Equal(t, "中文😀'\\", scalar("SELECT label FROM "+a+" WHERE id=1001"))
 	require.Equal(t, "A\x00\x5c\xff", scalar("SELECT raw FROM "+a+" WHERE id=1001"))
-	require.Equal(t, "18446744073709551615", scalar("SELECT z FROM "+a+" WHERE id=1001"))
+	require.Equal(t, "9223372036854775806", scalar("SELECT z FROM "+a+" WHERE id=1001"))
 	require.Equal(t, "123456789012345678901.12345678", scalar("SELECT amt FROM "+a+" WHERE id=1001"))
 	require.Contains(t, scalar("SELECT dt FROM "+a+" WHERE id=1001"), "123456")
 	require.Equal(t, "1", scalar("SELECT COUNT(*) FROM "+a+" WHERE label IS NULL"))
@@ -193,7 +193,7 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 		extra = ", hidden INT INVISIBLE DEFAULT 73, CHECK (i<0)"
 	}
 	exec(db, "CREATE TABLE "+c+" (i BIGINT, flags BIT(64), payload JSON, sz ENUM('S','L'), tags SET('a','b'), n INT DEFAULT 3, derived INT GENERATED ALWAYS AS (n+4) STORED, d DATE"+extra+")")
-	exec(db, "INSERT INTO "+c+" (i,flags,payload,sz,tags,d) VALUES (-9223372036854775808,0xffffffffffffffff,JSON_OBJECT('a',1),'L','a,b','0000-00-00')")
+	exec(db, "INSERT INTO "+c+" (i,flags,payload,sz,tags,d) VALUES (-9223372036854775806,0xffffffffffffffff,JSON_OBJECT('a',1),'L','a,b','0000-00-00')")
 	rebuild := Config{Mode: "include", Filter: c, OverwriteExisting: true}
 	loss := migrator(rebuild).Run(ctx)
 	require.False(t, loss.PartitionMigration.CanStart, "%+v", loss)
@@ -201,7 +201,7 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	exec(db, "UPDATE "+c+" SET d='2022-02-22'")
 	converted := run(rebuild)
 	require.Contains(t, fmt.Sprint(converted.Warnings), "生成列")
-	require.Equal(t, "-9223372036854775808", scalar("SELECT i FROM "+c))
+	require.Equal(t, "-9223372036854775806", scalar("SELECT i FROM "+c))
 	require.Equal(t, "18446744073709551615", scalar("SELECT flags FROM "+c))
 	require.JSONEq(t, `{"a":1}`, scalar("SELECT payload FROM "+c))
 	require.Equal(t, "a,b", scalar("SELECT tags FROM "+c))
@@ -243,14 +243,14 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	require.False(t, exists)
 
 	// A non-unique key permits AUTO_INCREMENT in MySQL but cannot guarantee
-	// safe continuation. Keep the type and index conversions separate.
+	// safe continuation. No widening warning is needed for INT(11).
 	exec(db, "DROP TABLE "+c)
 	exec(db, "CREATE TABLE "+c+" (SYSID INT AUTO_INCREMENT, KEY ix_sysid (SYSID))")
 	exec(db, "INSERT INTO "+c+" VALUES (42)")
 	nonUnique := Config{Mode: "include", Filter: c, Content: "both"}
 	manual := migrator(nonUnique).PreviewMigration(ctx, nil).(*PartitionPreflight)
 	require.True(t, manual.Ready, "%+v", manual.Issues)
-	require.Len(t, manual.Issues, 3)
+	require.Len(t, manual.Issues, 2)
 	downgrade := manual.Issues[0]
 	require.Equal(t, "warning", downgrade.Severity)
 	require.Equal(t, "SYSID", downgrade.Column)
@@ -259,8 +259,7 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	require.Contains(t, downgrade.Reason, "显式提供 ID")
 	require.NotContains(t, downgrade.Reason, "无法确认源自增范围和下一值")
 	require.Contains(t, downgrade.Definition, "AUTO_INCREMENT")
-	require.Contains(t, manual.Issues[1].Reason, "转为 BIGINT")
-	require.Contains(t, manual.Issues[2].Reason, "BTREE")
+	require.Contains(t, manual.Issues[1].Reason, "BTREE")
 
 	task := migrator(nonUnique)
 	report := task.Run(ctx)
@@ -268,15 +267,14 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	require.Equal(t, "42", scalar("SELECT SYSID FROM "+c))
 	require.NotNil(t, report.PartitionMigration)
 	require.Equal(t, manual.Issues, report.PartitionMigration.Issues)
-	require.Len(t, report.Warnings, 3)
+	require.Len(t, report.Warnings, 2)
 	warning := report.Warnings[0]
 	require.Equal(t, c, warning.Table)
 	require.Equal(t, downgrade.Column, warning.Column)
 	require.Equal(t, downgrade.Reason, warning.Reason)
 	require.Equal(t, downgrade.Definition, warning.SourceDDL)
 	require.Equal(t, int64(1), warning.Count)
-	require.Equal(t, manual.Issues[1].Reason, report.Warnings[1].Reason)
-	require.Contains(t, report.Warnings[2].Reason, manual.Issues[2].Reason)
+	require.Contains(t, report.Warnings[1].Reason, manual.Issues[1].Reason)
 
 	close(task.job.LogCh)
 	var logs []string
@@ -285,5 +283,83 @@ func TestGBase8aMigrationIntegration(t *testing.T) {
 	}
 	logText := strings.Join(logs, "\n")
 	require.Equal(t, 1, strings.Count(logText, downgrade.Reason))
-	require.Contains(t, logText, "告警 3 项")
+	require.Contains(t, logText, "告警 2 项")
+	require.Equal(t, "int", scalar("SELECT LOWER(DATA_TYPE) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='"+dst.DBName+"' AND TABLE_NAME='"+c+"' AND COLUMN_NAME='SYSID'"))
+
+	// The maximum ID would be skipped because of another integer column.
+	// The valid rows, index, and decimal text of every bad value survive.
+	exec(db, "DROP TABLE "+c)
+	exec(db, "CREATE TABLE "+c+" (id INT AUTO_INCREMENT PRIMARY KEY, n INT UNSIGNED DEFAULT 3000000000, u BIGINT UNSIGNED, d DATE, KEY ix_n(n))")
+	exec(db, "INSERT INTO "+c+" VALUES (1,7,8,NULL),(2,3000000000,18446744073709551615,NULL),(3,9,10,NULL),(4,3000000000,0,NULL)")
+	var saved []GBase8aSkippedRow
+	rebuild.SaveGBase8aSkippedRows = func(_ context.Context, batch []GBase8aSkippedRow) error {
+		saved = append(saved, batch...)
+		return nil
+	}
+	preview = migrator(rebuild).PreviewMigration(ctx, nil).(*PartitionPreflight)
+	require.True(t, preview.Ready, "%+v", preview.Issues)
+	require.Empty(t, saved)
+	require.Contains(t, fmt.Sprint(preview.Issues), "源最大 ID 4")
+	require.Contains(t, fmt.Sprint(preview.Issues), "默认值 3000000000")
+	report = run(rebuild)
+	require.NotEmpty(t, report.GBase8aSkipWarning())
+	require.Equal(t, 1, report.Indexes.Success)
+	require.Equal(t, 1, report.Data.Incomplete)
+	require.Equal(t, []TableRowCount{{Table: c, Src: 4, Dst: 2}}, report.RowCounts)
+	require.Equal(t, "4", scalar("SELECT SUM(id) FROM "+c))
+	require.Len(t, saved, 2)
+	details := map[string]map[string]string{}
+	for _, row := range saved {
+		details[row.Key["id"]] = row.Values
+	}
+	require.Equal(t, map[string]string{"n": "3000000000", "u": "18446744073709551615"}, details["2"])
+	require.Equal(t, map[string]string{"n": "3000000000"}, details["4"])
+	require.NotContains(t, strings.ToUpper(fmt.Sprint(report.Warnings)), "转为 BIGINT")
+
+	// A preexisting wider target accepts an INT UNSIGNED outside the new
+	// table's INT range. The oversized BIGINT still rejects only its row.
+	exec(g, "DROP TABLE "+c)
+	exec(g, "CREATE TABLE "+c+" (id INT, n BIGINT, u BIGINT, d DATE)")
+	report = run(Config{Mode: "include", Filter: c, Content: "data_only"})
+	require.Equal(t, []TableRowCount{{Table: c, Src: 4, Dst: 3}}, report.RowCounts)
+	require.Equal(t, "3000000000", scalar("SELECT n FROM "+c+" WHERE id=4"))
+	exec(db, "DELETE FROM "+c+" WHERE id<>2")
+	allSkipped := migrator(Config{Mode: "include", Filter: c, Content: "data_only"}).Run(ctx)
+	require.True(t, allSkipped.HasFailures())
+	require.Empty(t, allSkipped.GBase8aSkipWarning())
+	require.Equal(t, "3", scalar("SELECT COUNT(*) FROM "+c))
+}
+
+// The highest allocated ID must be checked without rounding and without
+// relying on stream order. This probe needs only a disposable source.
+func TestGBase8aMaxIdentityRowMySQLIntegration(t *testing.T) {
+	dsn := os.Getenv("DBGOLD_MYSQL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires an isolated MySQL database")
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	require.NoError(t, err)
+	require.NotEmpty(t, cfg.DBName)
+	r, err := source.NewMySQL(dsn, cfg.DBName, source.ConnPoolConfig{})
+	require.NoError(t, err)
+	defer r.Close()
+	ctx := t.Context()
+	db := r.NativeMySQLCatalog()
+	name := fmt.Sprintf("dbg8a_maxid_%d", time.Now().UnixNano())
+	_, err = db.ExecContext(ctx, "CREATE TABLE "+name+" (id BIGINT PRIMARY KEY AUTO_INCREMENT, n INT UNSIGNED, d DATE)")
+	require.NoError(t, err)
+	defer func() { _, err := db.Exec("DROP TABLE " + name); require.NoError(t, err) }()
+	_, err = db.ExecContext(ctx, "INSERT INTO "+name+" VALUES (9007199254740992,1,NULL),(9007199254740993,3000000000,NULL)")
+	require.NoError(t, err)
+	info, err := r.GBase8aTable(ctx, name)
+	require.NoError(t, err)
+	table := &gbase8aTable{columns: info.Columns, result: &PartitionTableResult{SourceTable: name}}
+	_, high, next, err := r.GBase8aAutoValues(ctx, name, "id", "")
+	require.NoError(t, err)
+	require.Equal(t, "9007199254740993", high)
+	require.Equal(t, "9007199254740994", next)
+	require.ErrorContains(t, table.checkAutoRow(ctx, r, "id", high), "列 n 超出 INT")
+	_, err = db.ExecContext(ctx, "UPDATE "+name+" SET n=IF(id=9007199254740992,3000000000,NULL)")
+	require.NoError(t, err)
+	require.NoError(t, table.checkAutoRow(ctx, r, "id", high))
 }

@@ -98,18 +98,37 @@ func (w *GBase8aWriter) PlanTable(ctx context.Context, info *source.TableDDLInfo
 		}
 	}
 	for _, c := range info.Columns {
-		src := strings.ToUpper(c.DataType)
+		src := strings.ToUpper(strings.TrimSpace(c.DataType))
+		integer := typemap.MySQLGBase8aIntegerType(src)
+		if integer != "" {
+			if strings.HasPrefix(src, "MEDIUMINT") {
+				src = "MEDIUMINT"
+			} else {
+				src = integer // INTEGER and INT are aliases, regardless of display width.
+			}
+		}
 		t := p.ColumnTypes[c.Name]
 		dst, _, _ := strings.Cut(t, "(")
 		if src == "TIMESTAMP" && dst == "TIMESTAMP" {
 			warn(c.Name, fmt.Sprintf("列 %s 按 UTC 写入，GBase 8a 按原时间文本返回，查询 UNIX_TIMESTAMP 时请使用 UTC 会话", c.Name))
 		}
-		if src != dst || strings.Contains(strings.ToLower(c.FormattedType), "unsigned") || strings.Contains(strings.ToLower(c.FormattedType), "zerofill") {
+		decl := strings.ToLower(c.DataType + " " + c.FormattedType)
+		unsigned, zerofill := strings.Contains(decl, "unsigned"), strings.Contains(decl, "zerofill")
+		if src != dst || unsigned || zerofill {
 			label := c.FormattedType
 			if label == "" || src == "ENUM" || src == "SET" {
 				label = src
 			}
 			message := fmt.Sprintf("列 %s 从 %s 转为 %s", c.Name, label, t)
+			if integer != "" && (unsigned || zerofill) {
+				if src == dst {
+					message = fmt.Sprintf("列 %s 使用 %s", c.Name, dst)
+				}
+				message += "，不保留 UNSIGNED 属性"
+				if zerofill {
+					message += "和 ZEROFILL 补零格式"
+				}
+			}
 			switch src {
 			case "JSON":
 				message += "，保留 JSON 文本，不提供原生 JSON 校验"
@@ -139,10 +158,7 @@ func (w *GBase8aWriter) gbase8aAutoTargetReason(info *source.TableDDLInfo, c sou
 	if !w.autoSupported {
 		return "无法确认目标允许会话级显式写入原 ID 并按步长 1 续号"
 	}
-	kind, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(c.DataType)), " ")
-	switch kind {
-	case "tinyint", "smallint", "mediumint", "int", "integer", "bigint":
-	default:
+	if typemap.MySQLGBase8aIntegerType(c.DataType) == "" {
 		return "自增列类型无法无损保留为原生整数"
 	}
 	if c.IsNullable {
@@ -190,8 +206,10 @@ func (w *GBase8aWriter) gbase8aAutoReason(info *source.TableDDLInfo, c source.Co
 	low, e1 := strconv.ParseInt(r.Min, 10, 64)
 	high, e2 := strconv.ParseInt(r.Max, 10, 64)
 	next, e3 := strconv.ParseInt(r.Next, 10, 64)
-	if e1 != nil || e2 != nil || e3 != nil || low > high || high >= 9223372036854775806 {
-		return "原值或下一值超出原生可用范围"
+	kind := typemap.MySQLGBase8aIntegerType(c.DataType)
+	limit := typemap.GBase8aIntegerLimit(kind)
+	if e1 != nil || e2 != nil || e3 != nil || low > high || low < -limit || high >= limit || next > limit {
+		return fmt.Sprintf("原值或下一值超出 %s 自增范围，可用最大值为 %d", kind, limit)
 	}
 	if low <= 0 {
 		return "含零或负数，目标可能改写原始 ID"
@@ -317,7 +335,7 @@ func gbase8aCompatible(mapped string, target gbase8aExistingColumn) bool {
 		case "BINARY", "VARBINARY", "BLOB", "LONGBLOB":
 			return true
 		}
-	case "SMALLINT", "INT", "BIGINT", "DECIMAL":
+	case "TINYINT", "SMALLINT", "INT", "BIGINT", "DECIMAL":
 		switch target.Kind {
 		case "TINYINT", "SMALLINT", "INT", "BIGINT", "DECIMAL":
 			return true

@@ -110,7 +110,7 @@ func TestAnalysisAndDashboardRequireAuthentication(t *testing.T) {
 		r.ServeHTTP(res, httptest.NewRequest(method, "/api/"+path, nil))
 		require.Equal(t, http.StatusUnauthorized, res.Code, "%s %s", method, path)
 	}
-	for _, path := range []string{"data-compare/tables", "data-compare/from-migration/job", "migration/dashboard", "migration/dashboard/trends"} {
+	for _, path := range []string{"schema/compare/tables", "data-compare/tables", "data-compare/from-migration/job", "migration/dashboard", "migration/dashboard/trends"} {
 		check(http.MethodGet, path)
 	}
 	for _, path := range []string{"data-compare/jobs", "assessment/jobs"} {

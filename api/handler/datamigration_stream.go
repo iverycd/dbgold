@@ -25,7 +25,7 @@ func streamDataMigrationLogs(c *gin.Context, dbJob *store.DataMigrationJob, job 
 		// The worker may have finished before the client opened the stream.
 		if dbJob.Summary != "" {
 			prefix := "[ERROR] "
-			if dbJob.Status == "cancelled" {
+			if dbJob.Status == "cancelled" || (dbJob.Status == "done" && dbJob.Outcome == store.DataMigrationOutcomeWarning) {
 				prefix = "[WARN] "
 			}
 			c.SSEvent("message", prefix+dbJob.Summary)

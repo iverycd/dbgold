@@ -28,9 +28,10 @@ type gbase8aPartitionPlan struct {
 	*PartitionTableResult
 	Clause          string
 	committedByLeaf map[string]int64
+	countsRead      bool
 }
 
-func planGBase8aPartitions(info *source.TableDDLInfo, lowerCase bool) (*gbase8aPartitionPlan, error) {
+func planGBase8aPartitions(info *source.TableDDLInfo, lowerCase bool, existingTypes map[string]string) (*gbase8aPartitionPlan, error) {
 	if info == nil || info.TableName == "" {
 		return nil, fmt.Errorf("MySQL 表元数据为空")
 	}
@@ -46,7 +47,7 @@ func planGBase8aPartitions(info *source.TableDDLInfo, lowerCase bool) (*gbase8aP
 		return p, nil
 	}
 	var err error
-	p.Plan, p.Clause, err = partition.CompileGBase8a(info, lowerCase)
+	p.Plan, p.Clause, err = partition.CompileGBase8aForTarget(info, lowerCase, existingTypes)
 	if err != nil {
 		p.Status, p.Error = "blocked", err.Error()
 		return p, err
@@ -135,7 +136,7 @@ func (p *gbase8aPartitionPlan) targetSpec() *source.PartitionSpec {
 }
 
 func (p *gbase8aPartitionPlan) Copy(ctx context.Context, r gbase8aPartitionSource, w gbase8aPartitionTarget,
-	table string, columns []source.ColumnInfo, batchSize int, consume func([][]any) (int64, error)) (int64, error) {
+	table string, columns []source.ColumnInfo, batchSize int, consume func(leaf string, offset int64, rows [][]any) (committed, skipped int64, err error)) (int64, error) {
 	if p.Source != nil && p.Plan == nil || p.committedByLeaf != nil || consume == nil {
 		return 0, fmt.Errorf("表 %s 的分区迁移计划未就绪或已经执行", table)
 	}
@@ -167,19 +168,31 @@ func (p *gbase8aPartitionPlan) Copy(ctx context.Context, r gbase8aPartitionSourc
 		}
 		key := partition.LeafKey(m.SourceSchema, m.SourceName)
 		p.committedByLeaf[key] = 0
+		var offset int64
 		err = r.StreamGBase8aRows(ctx, p.SourceTable, m.SourceName, columns, batchSize, func(rows [][]any) error {
 			batch++
-			n, writeErr := consume(rows)
+			n, skipped, writeErr := consume(m.SourceName, offset, rows)
+			offset += int64(len(rows))
 			if n < 0 || n > int64(len(rows)) {
 				return fmt.Errorf("第 %d 批返回无效的已提交行数 %d", batch, n)
+			}
+			if skipped < 0 || skipped > int64(len(rows))-n {
+				return fmt.Errorf("第 %d 批返回无效的跳过行数 %d", batch, skipped)
+			}
+			if skipped > 0 {
+				if p.SkippedByPartition == nil {
+					p.SkippedByPartition = map[string]int64{}
+				}
+				p.SkippedByPartition[key] += skipped
+				p.SkippedRows += skipped
 			}
 			p.CommittedRows += n
 			p.committedByLeaf[key] += n
 			if writeErr != nil {
 				return fmt.Errorf("第 %d 批写入失败，累计已提交 %d 行: %w", batch, p.CommittedRows, writeErr)
 			}
-			if n != int64(len(rows)) {
-				return fmt.Errorf("第 %d 批读取 %d 行，仅确认提交 %d 行", batch, len(rows), n)
+			if n+skipped != int64(len(rows)) {
+				return fmt.Errorf("第 %d 批读取 %d 行，已跳过 %d 行，仅确认提交 %d 行", batch, len(rows), skipped, n)
 			}
 			return ctx.Err()
 		})
@@ -229,17 +242,19 @@ func (p *gbase8aPartitionPlan) Verify(ctx context.Context, r gbase8aPartitionSou
 		}
 		count.Src += s
 		count.Dst += d - b
-		if mismatch == nil && (s != d-b || s != c) {
+		skipped := p.SkippedByPartition[src]
+		if mismatch == nil && (d-b != c || s-skipped != c) {
 			label := table
 			if src != "" {
 				label += " 分区 " + m.SourceName
 			}
-			mismatch = fmt.Errorf("%s 行数不一致，源=%d 已提交=%d 目标新增=%d 追加前=%d", label, s, c, d-b, b)
+			mismatch = fmt.Errorf("%s 行数不一致，源=%d 已提交=%d 跳过=%d 目标新增=%d 追加前=%d", label, s, c, skipped, d-b, b)
 		}
 	}
-	if mismatch == nil && count.Src != p.CommittedRows {
-		mismatch = fmt.Errorf("表 %s 的源行数 %d 与已提交总数 %d 不一致", table, count.Src, p.CommittedRows)
+	p.countsRead = true
+	if mismatch == nil && (count.Src-p.SkippedRows != p.CommittedRows || count.Dst != p.CommittedRows) {
+		mismatch = fmt.Errorf("表 %s 的源行数 %d、跳过 %d、已提交 %d 和目标新增 %d 不一致", table, count.Src, p.SkippedRows, p.CommittedRows, count.Dst)
 	}
-	count.Match = mismatch == nil
+	count.Match = mismatch == nil && p.SkippedRows == 0
 	return count, mismatch
 }

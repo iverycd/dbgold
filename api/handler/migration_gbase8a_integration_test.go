@@ -31,7 +31,7 @@ func TestGBase8aMigrationHTTPIntegration(t *testing.T) {
 		t.Skip("set DBGOLD_GBASE8A_HTTP_SOURCE_DSN and DBGOLD_GBASE8A_HTTP_TARGET_DSN to disposable test databases")
 	}
 	migrationHandlerTestDB(t)
-	require.NoError(t, store.DB.AutoMigrate(&store.DataMigrationReport{}, &store.MigrationRepairLock{}, &store.MetricTotal{}, &store.MetricSample{}, &store.MetricCopy{}))
+	require.NoError(t, store.DB.AutoMigrate(&store.DataMigrationReport{}, &store.DataMigrationSkippedRow{}, &store.MigrationRepairLock{}, &store.MetricTotal{}, &store.MetricSample{}, &store.MetricCopy{}))
 	srv := gin.New()
 	srv.Use(func(c *gin.Context) { c.Set("userID", uint(7)) })
 	srv.POST("/connections", CreateConnection)
@@ -44,6 +44,7 @@ func TestGBase8aMigrationHTTPIntegration(t *testing.T) {
 	srv.POST("/migration/view-migrate", MigrateViews)
 	srv.GET("/migration/data-migrate/jobs/:jobID", GetDataMigrationJobDetail)
 	srv.GET("/migration/data-migrate/:jobID/report", GetDataMigrationReport)
+	srv.GET("/migration/data-migrate/:jobID/skipped-rows", ExportDataMigrationSkippedRows)
 	httpServer := httptest.NewServer(srv)
 	defer httpServer.Close()
 	client := httpServer.Client()
@@ -144,7 +145,7 @@ func TestGBase8aMigrationHTTPIntegration(t *testing.T) {
 		require.NotContains(t, string(content), fn)
 		require.NotContains(t, string(content), "CREATE EVENT")
 	}
-	run := func(endpoint string, opts gin.H) datamigrate.MigrationReport {
+	run := func(endpoint string, opts gin.H) (datamigrate.MigrationReport, store.DataMigrationJob) {
 		t.Helper()
 		opts["src_conn_id"], opts["dst_conn_id"] = source.ID, target.ID
 		opts["src_database"], opts["target_schema"] = source.Database, target.Database
@@ -171,10 +172,10 @@ func TestGBase8aMigrationHTTPIntegration(t *testing.T) {
 		call("/migration/data-migrate/"+result.JobID+"/report", nil, &report)
 		require.Equal(t, "done", details.Status, "%s: %s %+v", endpoint, details.Summary, report)
 		require.NotNil(t, report.PartitionMigration)
-		return report
+		return report, details
 	}
 	body := gin.H{"migrate_mode": "include", "table_filter": table, "gbase8a_distributions": gin.H{table: gin.H{"mode": "hash", "columns": []string{"region"}}}}
-	report := run("data-migrate", body)
+	report, _ := run("data-migrate", body)
 	require.Len(t, report.RowCounts, 1)
 	require.True(t, report.RowCounts[0].Match)
 	require.EqualValues(t, 2, report.RowCounts[0].Dst)
@@ -186,10 +187,25 @@ func TestGBase8aMigrationHTTPIntegration(t *testing.T) {
 	}
 	call("/migration/data/preflight", body, &blocked)
 	require.False(t, blocked.Partition.CanStart)
+
+	// The job's full export must come from the stored rows, including uint64
+	// values that would lose precision if passed through a floating point type.
+	exec("ALTER TABLE " + table + " ADD COLUMN amount BIGINT UNSIGNED")
+	exec("UPDATE " + table + " SET amount = 18446744073709551615 WHERE id = 1")
 	body["overwrite_existing"] = true
-	require.Equal(t, 1, run("data-migrate", body).Tables.Success)
-	require.Equal(t, 1, run("view-migrate", gin.H{"view_names": []string{view}}).Views.Success)
-	objects := run("object-migrate", gin.H{"migrate_objects": []string{"functions", "procedures"}, "routine_names": []string{fn, proc}})
+	report, details := run("data-migrate", body)
+	require.Equal(t, 1, report.Tables.Success)
+	require.Equal(t, "warning", details.Outcome)
+	require.EqualValues(t, 1, report.PartitionMigration.Tables[0].SkippedRows)
+	require.False(t, report.PartitionMigration.Tables[0].SkipDetailsIncomplete)
+	var skipped datamigrate.GBase8aSkippedRow
+	call("/migration/data-migrate/"+details.JobID+"/skipped-rows", nil, &skipped)
+	require.Equal(t, table, skipped.Table)
+	require.Equal(t, "18446744073709551615", skipped.Values["amount"])
+
+	views, _ := run("view-migrate", gin.H{"view_names": []string{view}})
+	require.Equal(t, 1, views.Views.Success)
+	objects, _ := run("object-migrate", gin.H{"migrate_objects": []string{"functions", "procedures"}, "routine_names": []string{fn, proc}})
 	require.Equal(t, 1, objects.Functions.Success)
 	require.Equal(t, 1, objects.Procedures.Success)
 }

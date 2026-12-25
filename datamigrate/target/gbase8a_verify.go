@@ -68,7 +68,7 @@ func gbase8aDefaultEqual(kind, got, want string) bool {
 		return true
 	}
 	switch kind {
-	case "DECIMAL", "FLOAT", "DOUBLE", "BIGINT", "INT", "SMALLINT":
+	case "DECIMAL", "FLOAT", "DOUBLE", "BIGINT", "INT", "SMALLINT", "TINYINT":
 		a, ok := new(big.Rat).SetString(got)
 		b, valid := new(big.Rat).SetString(want)
 		return ok && valid && a.Cmp(b) == 0

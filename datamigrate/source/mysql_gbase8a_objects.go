@@ -111,3 +111,19 @@ func (r *MySQLReader) GBase8aObjectDDL(ctx context.Context, kind, name string) (
 	}
 	return "", fmt.Errorf("无法读取 %s %s 的源定义，请检查 SHOW CREATE 权限", kind, name)
 }
+
+// GBase8aAutoRow fetches only the potentially overflowing fields on a known
+// unique identity row. Compare exact numbers even for IDs above 2^53.
+func (r *MySQLReader) GBase8aAutoRow(ctx context.Context, table, id, high string, columns []ColumnInfo) ([]any, error) {
+	q := sqlsyntax.QuoteIdent
+	exprs := make([]string, len(columns))
+	values, dest := make([]any, len(columns)), make([]any, len(columns))
+	for i, c := range columns {
+		exprs[i] = "CAST(" + q(c.Name) + " AS CHAR)"
+		dest[i] = &values[i]
+	}
+	query := "SELECT " + strings.Join(exprs, ",") + " FROM " + q(r.dbName) + "." + q(table) +
+		" WHERE " + q(id) + "=CAST(? AS DECIMAL(20,0))"
+	err := r.queryRowContext(ctx, query, high).Scan(dest...)
+	return values, err
+}

@@ -364,10 +364,14 @@ func ListQueryNamespaces(c *gin.Context) {
 		if err != nil {
 			return nil, err
 		}
+		forStructure := c.Query("scope") == "schema_compare"
 		names := []string{}
 		for _, row := range rows {
 			if len(row) != 1 {
 				return nil, fmt.Errorf("Schema 目录列数不符")
+			}
+			if forStructure && !selectableStructureNamespace(r.product, row[0]) {
+				continue
 			}
 			if !source.IsPGFamily(r.product) || !pgschema.IsHidden(row[0]) {
 				names = append(names, row[0])

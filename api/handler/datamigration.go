@@ -579,6 +579,9 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		TargetDBType:         dstConn.DBType,
 		StripViewSchemas:     stripSchemas,
 	}
+	if isGBase8aPair(srcConn.DBType, dstConn.DBType) {
+		cfg.SaveGBase8aSkippedRows = gbase8aSkippedRowsSaver(dbJob.JobID)
+	}
 	started, proceed = startup.begin("初始化迁移准备信息")
 	if !proceed {
 		return
@@ -623,6 +626,8 @@ func finishDataMigration(ctx context.Context, dbJob *store.DataMigrationJob, rep
 	summary := ""
 	if ctx.Err() != nil {
 		status = "cancelled"
+	} else if warning := report.GBase8aSkipWarning(); warning != "" {
+		dbJob.Outcome, summary = store.DataMigrationOutcomeWarning, warning
 	} else if report.HasFailures() {
 		status = "failed"
 		if dbJob.MigrateObjects == "" && report.MongoPreflight == nil {
@@ -1494,20 +1499,22 @@ func GetDataMigrationJobDetail(c *gin.Context) {
 	c.JSON(http.StatusOK, detail)
 }
 
+func ownedMigrationReportJob(c *gin.Context) *store.DataMigrationJob {
+	dbJob, err := store.GetDataMigrationJob(c.Param("jobID"))
+	if err != nil || dbJob == nil || (!middleware.IsAdmin(c) && dbJob.OwnerID != middleware.GetCurrentUserID(c)) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "报告不存在"})
+		return nil
+	}
+	return dbJob
+}
+
 // GetDataMigrationReport 返回指定任务的迁移报告 JSON
 func GetDataMigrationReport(c *gin.Context) {
-	jobID := c.Param("jobID")
-	// 归属校验：普通用户只能查看自己任务的报告
-	dbJob, err := store.GetDataMigrationJob(jobID)
-	if err != nil || dbJob == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "报告不存在"})
+	dbJob := ownedMigrationReportJob(c)
+	if dbJob == nil {
 		return
 	}
-	if !middleware.IsAdmin(c) && dbJob.OwnerID != middleware.GetCurrentUserID(c) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "报告不存在"})
-		return
-	}
-	r, err := store.GetDataMigrationReport(jobID)
+	r, err := store.GetDataMigrationReport(dbJob.JobID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "报告不存在"})
 		return

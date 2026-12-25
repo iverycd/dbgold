@@ -81,6 +81,7 @@
         <div class="metric-item">
           <span class="metric-label">报告项</span>
           <strong>{{ objectSuccessCount }} / {{ objectTotalCount }}</strong>
+          <span v-if="report?.data?.incomplete" class="metric-note">{{ report.data.incomplete }} 张表数据不完整</span>
           <a-button v-if="recordedFailedItems.length" type="text" size="mini" @click="activeTab = 'failures'">原始报告记录失败 {{ failedObjectCount }} 项</a-button>
           <span v-else class="metric-note">原始报告记录失败 {{ failedObjectCount }} 项</span>
         </div>
@@ -123,7 +124,7 @@
 
       <section class="detail-tabs-surface">
         <DamengNativePreflightPanel v-if="report?.native_schema" :result="report.native_schema.preflight" :inventory="report.native_schema.inventory" :verification="report.native_schema.verification" readonly />
-        <PartitionPreflightPanel v-if="report?.partition_migration" :result="report.partition_migration" readonly />
+        <PartitionPreflightPanel v-if="report?.partition_migration" :result="report.partition_migration" :jobID="jobID" readonly />
         <a-collapse v-if="reportPreflightPanel" style="margin: 16px 0">
           <a-collapse-item key="pg-preflight" :header="`迁移前预检记录（${preflightStatusLabel(reportPreflightPanel)}）`">
             <PGPreflightPanel :result="reportPreflightPanel" :excluded="reportPreflightPanel.excluded" readonly />
@@ -170,7 +171,7 @@
                   <a-table-column title="成功率" :width="180">
                     <template #cell="{ record }">
                       <span v-if="record.isInformational || record.total <= 0">—</span>
-                      <a-progress v-else size="small" :percent="record.success / record.total" :show-text="false" :status="record.failed > 0 ? 'warning' : 'success'" />
+                      <a-progress v-else size="small" :percent="record.success / record.total" :show-text="false" :status="record.failed || record.incomplete ? 'warning' : 'success'" />
                     </template>
                   </a-table-column>
                   <a-table-column title="状态">
@@ -449,7 +450,7 @@ const pendingTriggerCount = computed(() => report.value?.trigger_migration_enabl
   ? Math.max(0, report.value.triggers.total - report.value.triggers.success - report.value.triggers.failed) : 0)
 const reportHealthText = computed(() => {
   if (!report.value) return job.value?.status === 'running' ? '生成中' : '暂无报告'
-  if (hasWarning.value) return '需要处理'
+  if (hasWarning.value || report.value.data?.incomplete) return '需要处理'
   const plan = report.value.preflight
   const mysqlTaskFailed = plan && !reportPreflightPanel.value && (plan.can_start === false || job.value?.status === 'failed')
   if (mysqlTaskFailed || report.value.pg_family_preflight && (!report.value.pg_family_preflight.ready || job.value?.status === 'failed') || nativeSchemaNeedsAttention(report.value) || failedObjectCount.value || preparationFailures.value.length || rowIssueCount.value || contentValidationAttention.value) return '需要处理'

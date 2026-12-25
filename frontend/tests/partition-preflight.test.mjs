@@ -30,6 +30,9 @@ const actionNode = pageNodes.find(node => node.tag === 'MigrationActionBar')
 const renderResults = new Function('Vue', compile(resultsNode.loc.source + actionNode.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
 function panelImport(id) {
   if (id === 'vue') return Vue
+  if (id === '@arco-design/web-vue') return { Message: { error: assert.fail } }
+  if (id === '@/api/migration') return { downloadMigrationSkippedRows: async jobID => jobID }
+  if (id === '@/utils/migrationReport') return migrationReportUtils
   if (id === '@/utils/connectionDatabase') return connectionDatabaseUtils
   if (id === '@/utils/dbType') return dbTypeUtils
   if (id === '@/utils/partitionReport') return load(readFileSync(new URL('../src/utils/partitionReport.ts', import.meta.url), 'utf8'))
@@ -341,7 +344,7 @@ async function renderSavedReport(view, report, compactPartitionRecords = false) 
   const panel = nodes.find(node => node.tag === 'PartitionPreflightPanel')
   const warnings = nodes.find(node => node.tag === 'a-tab-pane' && node.loc.source.includes('<MigrationWarningsTable'))
   const render = new Function('Vue', compile(panel.loc.source + warnings.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
-  const app = Vue.createSSRApp({ render: () => render({ report, compactPartitionRecords }, []) })
+  const app = Vue.createSSRApp({ render: () => render({ report, compactPartitionRecords, jobID: 'saved-job' }, []) })
   const tables = []
   registerShells(app, { tables })
   app.component('PartitionPreflightPanel', partitionPanel)
@@ -353,6 +356,67 @@ function renderTableReport(overrides) {
   const { partition_preflight } = partitionPreflightResponse(overrides).data
   return renderSavedReport('MigrationReportPanel', { partition_migration: partition_preflight }, true)
 }
+
+test('GBase 8a reports surface integer skips by table and partition, separately from failures', async () => {
+  const affected = {
+    source_table: 'Orders', target_table: 'orders', status: 'incomplete', committed_rows: 3,
+    skipped_rows: 2, skipped_by_partition: { P1: 2 }, source_rows: { P1: 5 }, target_rows: { P1: 3 },
+    plan: { mapping: [{ source_name: 'P1', target_name: 'P1' }], statements: [] },
+    skipped_samples: [{ table: 'Orders', partition: 'P1', row: 4, key: { ID: '<key>' }, values: { A: '18446744073709551615', B: '2147483648' } }],
+  }
+  const plan = partitionPreflightResponse({ target_type: 'gbase8a', tables: [
+    { source_table: 'Clean', target_table: 'clean', status: 'succeeded', source_rows: { '': 8 }, target_rows: { '': 8 }, baseline: { '': 0 } }, affected,
+  ] }).data.partition_preflight
+  for (const view of ['MigrationReportPanel', 'DataMigrationJobDetailView']) {
+    const render = () => renderSavedReport(view, { partition_migration: plan }, view === 'MigrationReportPanel')
+    const { html, tables } = await render()
+    assert.equal(tables[0].data[0].source_table, 'Orders')
+    assert.equal(tables[1].data[0].skippedRows, 2)
+    assert.equal(tables[1].data[0].addedRows, 3)
+    if (view === 'MigrationReportPanel') assert.match(html, /分区表 1/)
+    for (const text of ['数据不完整', '已确认提交 3 行', '已跳过 2 行', '下载越界行明细', 'NDJSON', '查看越界示例', '分区 P1', '读取序号 4', '&lt;key&gt;', '18446744073709551615', '2147483648']) {
+      assert.ok(html.includes(text), view + ' ' + text)
+    }
+    assert.doesNotMatch(html, /核验失败 1|预检异常|未记录具体原因|<key>/)
+    affected.skip_details_incomplete = true
+    const partial = await render()
+    assert.match(partial.html, /下载已保存明细/)
+    assert.match(partial.html, /部分越界行明细未保存/)
+    delete affected.skip_details_incomplete
+  }
+  const failed = await renderTableReport({ target_type: 'gbase8a', tables: [{ ...affected, status: 'failed', error: '核对异常' }] })
+  assert.match(failed.html, /核验失败/)
+  assert.doesNotMatch(failed.html, /数据不完整/)
+  const ordinary = await renderTableReport({ target_type: 'gbase8a', tables: [{
+    source_table: 'Orders', target_table: 'orders', status: 'incomplete', committed_rows: 3,
+    skipped_rows: 2, skipped_by_partition: { '': 2 }, source_rows: { '': 5 }, target_rows: { '': 3 },
+  }] })
+  assert.match(ordinary.html, /普通表/)
+  assert.doesNotMatch(ordinary.html, /分区方式未记录|分区表 1|查看越界示例/)
+  const clean = await renderTableReport({ target_type: 'gbase8a', tables: [plan.tables[0]] })
+  assert.doesNotMatch(clean.html, /越界|NDJSON|数据不完整|分区表 1/)
+})
+
+test('skipped rows download uses authenticated API and preserves NDJSON bytes, including oversized integer strings', async () => {
+  const ndjson = new Blob(['{"row":4,"values":{"A":"18446744073709551615"}}\n{"row":7,"values":{"B":"2147483648"}}\n'])
+  const downloads = []
+  const api = { get: async (url, options) => {
+    assert.equal(url, '/migration/data-migrate/job%2B1/skipped-rows')
+    assert.equal(options.responseType, 'blob')
+    return { data: ndjson }
+  } }
+  const source = readFileSync(new URL('../src/api/migration.ts', import.meta.url), 'utf8')
+  const { downloadMigrationSkippedRows } = load(source, id => id === './index' ? { default: api } : { isAxiosError: () => true }, {
+    URL: { createObjectURL(blob) { assert.equal(blob, ndjson); return 'blob:skipped' }, revokeObjectURL() {} },
+    document: { createElement: () => ({ click() { downloads.push(this.download) } }) },
+    window: { setTimeout: callback => callback() }, Response,
+  })
+  await downloadMigrationSkippedRows('job+1')
+  assert.deepEqual(downloads, ['migration-job+1-skipped-rows.ndjson'])
+  api.get = async () => { throw { response: { data: new Blob(['{"error":"明细文件已清理"}']) } } }
+  await assert.rejects(downloadMigrationSkippedRows('job+1'), /明细文件已清理/)
+  assert.equal(downloads.length, 1)
+})
 
 test('only the table migration footer hides a clean ordinary-only report', async () => {
   const compactReports = [...pageNodes, ...batchNodes].filter(node => node.tag === 'MigrationReportPanel' &&
@@ -654,7 +718,7 @@ test('standalone partition preview requires a complete result', async () => {
 })
 
 test('partition details show exact mapping counts, append baselines and native SQL Server ordinals', () => {
-  const panel = load(panelDescriptor.scriptSetup.content + '\nexport { mappingRows, statusLabel, plannedSQL };', panelImport, { defineProps: () => ({}) })
+  const panel = load(panelDescriptor.scriptSetup.content + '\nexport { mappingRows, plannedSQL };', panelImport, { defineProps: () => ({}) })
   const table = {
     plan: { mapping: [{ source_schema: 'Source', source_name: 'P', target_name: '2', target_ordinal: 2 }], statements: [{ SQL: 'CREATE PARTITION FUNCTION ...' }] },
     source_rows: { 'Source.P': 4 }, target_rows: { '2': 9 }, baseline: { '2': 5 },
@@ -664,7 +728,7 @@ test('partition details show exact mapping counts, append baselines and native S
   assert.equal(rows[0].baselineRows, 5)
   assert.equal(rows[0].addedRows, 4)
   assert.equal(rows[0].target, '原生分区 2')
-  assert.equal(panel.statusLabel('blocked'), '已阻止')
+  assert.equal(migrationReportUtils.partitionStatusLabel({ status: 'blocked' }), '已阻止')
   assert.match(panel.plannedSQL(table), /CREATE PARTITION FUNCTION/)
   const interval = { plan: { interval_materialization: { seeds: [{ partition_name: 'P_AUTO' }] }, statements: [
     { SQL: 'CREATE TABLE t(k INT) PARTITION BY RANGE(k) INTERVAL(10)' },

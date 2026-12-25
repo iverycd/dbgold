@@ -3,7 +3,7 @@ import type {
 } from '@/api/migration'
 import { formatDriverError } from './migrationDataIssues'
 import {
-  autoIncrementStatus, compatibilityReportGroups, describeFailure, migrationPGPreflight, preflightCanStart, preflightStatusLabel,
+  autoIncrementStatus, compatibilityReportGroups, describeFailure, migrationPGPreflight, partitionStatusLabel, preflightCanStart, preflightStatusLabel, skippedRowLines,
 } from './migrationReport'
 
 interface Item { name: string; status?: string; lines: string[] }
@@ -67,10 +67,6 @@ function compatibilityPlan(plan: PGPreflight): Section {
   }
 }
 
-const partitionStatuses: Record<string, string> = {
-  ordinary: '普通表', ready: '可迁移', succeeded: '核验通过', blocked: '已阻止', failed: '核验失败', incomplete: '未完成',
-}
-
 function partitionDetails(result: PartitionPreflight, title: string): Section {
   const items = (result.issues ?? []).map(issueDetail)
   if (result.fatal_error) items.unshift({ name: '任务', status: '预检失败', lines: [result.fatal_error] })
@@ -85,6 +81,7 @@ function partitionDetails(result: PartitionPreflight, title: string): Section {
     if (row.read_strategy) lines.push(`读取方式：${row.read_strategy}`)
     if (row.append_baseline != null) lines.push(`追加前 ${row.append_baseline} 行`)
     if (row.committed_rows != null) lines.push(`已提交 ${row.committed_rows} 行`)
+    for (const line of skippedRowLines(row)) lines.push(line)
     if (row.trigger_definers?.length) lines.push(`触发器 DEFINER：${row.trigger_definers.join('、')}`)
     if (plan?.rule) lines.push(`分区规则：${plan.rule}`)
     for (const m of plan?.mapping ?? []) {
@@ -94,7 +91,9 @@ function partitionDetails(result: PartitionPreflight, title: string): Section {
     }
     // Keep the original keys, including ordinal and unmapped leaves in incomplete checks.
     for (const [label, counts] of [['源分区', row.source_rows], ['目标原有', row.baseline], ['目标分区', row.target_rows]] as const) {
-      for (const [key, count] of Object.entries(counts ?? {})) lines.push(`${label} ${key}：${count} 行`)
+      for (const [key, count] of Object.entries(counts ?? {})) {
+        if (key || !row.skipped_rows) lines.push(`${label} ${key}：${count} 行`)
+      }
     }
     const name = target_table && source_table !== target_table ? `${source_table} → ${target_table}` : source_table
     if (error || source?.unsupported || !['succeeded', 'ordinary', 'ready'].includes(status)) {
@@ -107,7 +106,7 @@ function partitionDetails(result: PartitionPreflight, title: string): Section {
       if (lines.length || source_table !== target_table) ordinary.push([name, ...lines].join(' · '))
       continue
     }
-    items.push({ name, status: partitionStatuses[status] || status || '状态未记录', lines: lines.length ? lines : [`目标表：${target_table || '未记录'}`] })
+    items.push({ name, status: partitionStatusLabel(row), lines: lines.length ? lines : [`目标表：${target_table || '未记录'}`] })
   }
   if (ordinary.length) items.push({ name: '普通表映射与核验记录', status: `${ordinary.length} 张表`, lines: ordinary })
   const blocked = (result.can_start ?? result.ready) === false

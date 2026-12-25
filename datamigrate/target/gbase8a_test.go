@@ -2,6 +2,7 @@ package target
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -86,16 +87,102 @@ func TestGBase8aIdentityFallback(t *testing.T) {
 				require.Error(t, w.ValidateGBase8aBatch("users", []string{"id"}, []string{"bigint"}, [][]any{{0}}))
 			} else {
 				require.Empty(t, p.NativeAuto)
-				require.Equal(t, "DECIMAL(20,0)", p.ColumnTypes["id"])
+				require.Equal(t, "BIGINT", p.ColumnTypes["id"])
 				require.NotEmpty(t, p.Warnings)
 				require.Contains(t, p.Warnings[0].Reason, "普通数值列")
 				if tc.label == "missing" || tc.label == "empty error" {
 					require.Contains(t, p.Warnings[0].Reason, "无法确认源自增范围和下一值")
 				}
-				require.NoError(t, w.ValidateGBase8aBatch("users", []string{"id"}, []string{"bigint"}, [][]any{{"18446744073709551615"}}))
+				require.NoError(t, w.ValidateGBase8aBatch("users", []string{"id"}, []string{"bigint"}, [][]any{{0}, {"9223372036854775806"}}))
 			}
 		})
 	}
+}
+
+func TestGBase8aNativeAutoIntegerLimits(t *testing.T) {
+	for _, tc := range []struct {
+		src, target string
+		limit       int64
+	}{
+		{"tinyint", "TINYINT", 127},
+		{"smallint", "SMALLINT", 32767},
+		{"int", "INT", 2147483647},
+		{"bigint", "BIGINT", 9223372036854775806},
+	} {
+		t.Run(tc.src, func(t *testing.T) {
+			w := &GBase8aWriter{schema: "dst", autoSupported: true}
+			info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{{
+				Name: "id", DataType: tc.src, FormattedType: tc.src + " unsigned", Extra: "auto_increment",
+			}}}
+			last := strconv.FormatInt(tc.limit, 10)
+			for _, r := range []GBase8aAutoRange{
+				{Min: "1", Max: strconv.FormatInt(tc.limit-1, 10), Next: last},
+				{Min: "1", Max: last, Next: strconv.FormatInt(tc.limit+1, 10)},
+			} {
+				p, err := w.PlanTable(t.Context(), info, GBase8aDistribution{}, false, false, r)
+				require.NoError(t, err)
+				require.Equal(t, tc.target, p.ColumnTypes["id"])
+				if r.Next == last {
+					require.Equal(t, "id", p.NativeAuto)
+					require.Contains(t, p.Statements[0].SQL, tc.target+" NOT NULL AUTO_INCREMENT PRIMARY KEY")
+				} else {
+					require.Empty(t, p.NativeAuto)
+					require.NotContains(t, p.Statements[0].SQL, "AUTO_INCREMENT")
+					require.Contains(t, p.Warnings[0].Reason, "原值或下一值超出")
+				}
+			}
+		})
+	}
+}
+
+func TestGBase8aIntegerMappingWarnings(t *testing.T) {
+	w := &GBase8aWriter{schema: "dst"}
+	info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+		{Name: "a", DataType: "tinyint", FormattedType: "tinyint(1)"},
+		{Name: "b", DataType: "smallint"},
+		{Name: "c", DataType: "integer", FormattedType: "integer(11)"},
+		{Name: "d", DataType: "bigint"},
+		{Name: "e", DataType: "mediumint"},
+		{Name: "f", DataType: "int", FormattedType: "int(11) unsigned"},
+		{Name: "g", DataType: "tinyint", FormattedType: "tinyint(4) unsigned zerofill"},
+	}}
+	p, err := w.PlanTable(t.Context(), info, GBase8aDistribution{}, false, false)
+	require.NoError(t, err)
+	require.False(t, p.CheckValues)
+	require.Len(t, p.Warnings, 3)
+	require.Contains(t, p.Warnings[0].Reason, "MEDIUMINT 转为 INT")
+	require.Contains(t, p.Warnings[1].Reason, "不保留 UNSIGNED")
+	require.NotContains(t, p.Warnings[1].Reason, "转为")
+	require.Contains(t, p.Warnings[2].Reason, "ZEROFILL")
+}
+
+func TestGBase8aIntegerAppendUsesExistingTypes(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	rows := sqlmock.NewRows([]string{"name", "kind", "decl", "length", "precision", "scale", "charset", "nullable", "default", "extra", "comment", "ordinal"}).
+		AddRow("a", "int", "int(11)", nil, 10, 0, nil, "NO", nil, "", "", 1).
+		AddRow("b", "bigint", "bigint(20)", nil, 19, 0, nil, "NO", nil, "", "", 2).
+		AddRow("c", "smallint", "smallint(6)", nil, 5, 0, nil, "NO", nil, "", "", 3).
+		AddRow("d", "decimal", "decimal(20,0)", nil, 20, 0, nil, "NO", nil, "", "", 4)
+	m.ExpectQuery("FROM information_schema.COLUMNS").WithArgs("dst", "orders").WillReturnRows(rows)
+	m.ExpectQuery("FROM information_schema.TRIGGERS").WithArgs("dst", "orders").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	w := &GBase8aWriter{db: db, schema: "dst"}
+	info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+		{Name: "a", DataType: "int", FormattedType: "int(11)"}, {Name: "b", DataType: "int"},
+		{Name: "c", DataType: "tinyint"}, {Name: "d", DataType: "bigint", FormattedType: "bigint unsigned"},
+	}}
+	p, err := w.PlanTable(t.Context(), info, GBase8aDistribution{}, true, false)
+	require.NoError(t, err)
+	require.Empty(t, p.Statements)
+	require.True(t, p.CheckValues)
+	require.Equal(t, "BIGINT(20)", p.ColumnTypes["b"])
+	require.Equal(t, "INT", p.columns["a"].Kind)
+	require.Equal(t, "BIGINT", p.columns["b"].Kind)
+	require.Equal(t, "SMALLINT", p.columns["c"].Kind)
+	require.Equal(t, "DECIMAL", p.columns["d"].Kind)
+	require.Len(t, p.Warnings, 3)
+	require.NoError(t, m.ExpectationsWereMet())
 }
 
 func TestGBase8aAutoSourceFailureWarnsOnce(t *testing.T) {
@@ -115,8 +202,9 @@ func TestGBase8aAutoSourceFailureWarnsOnce(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, p.NativeAuto)
 			require.NotContains(t, p.Statements[0].SQL, "AUTO_INCREMENT")
-			require.Len(t, p.Warnings, 2)
-			auto, conversion := p.Warnings[0], p.Warnings[1]
+			require.Equal(t, "INT", p.ColumnTypes["SYSID"])
+			require.Len(t, p.Warnings, 1)
+			auto := p.Warnings[0]
 			require.Equal(t, "SYSID", auto.Column)
 			require.Contains(t, auto.Reason, tc.cause)
 			require.Contains(t, auto.Reason, "普通数值列")
@@ -125,8 +213,6 @@ func TestGBase8aAutoSourceFailureWarnsOnce(t *testing.T) {
 			if tc.dist.Mode == "hash" {
 				require.Contains(t, auto.Reason, "HASH 分布键")
 			}
-			require.Equal(t, "SYSID", conversion.Column)
-			require.Contains(t, conversion.Reason, "int(11) 转为 BIGINT")
 		})
 	}
 }

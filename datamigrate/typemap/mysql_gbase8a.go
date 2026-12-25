@@ -14,23 +14,48 @@ func init() {
 	})
 }
 
-// MySQLToGBase8a covers the full source integer range, including values
-// reserved by the GNode storage layer. The cluster's SQL parser accepts a
-// wider range than a data node can actually store (V953 manual §5.1.3).
+// GBase8aIntegerLimit returns the maximum absolute value GNode can store.
+// The SQL parser accepts a wider range (V953 manual §5.1.3).
+// Zero denotes a non-integer target.
+func GBase8aIntegerLimit(kind string) int64 {
+	switch kind {
+	case "TINYINT":
+		return 127
+	case "SMALLINT":
+		return 32767
+	case "INT":
+		return 2147483647
+	case "BIGINT":
+		return 9223372036854775806
+	}
+	return 0
+}
+
+// MySQLGBase8aIntegerType maps only integer sources. Display width,
+// UNSIGNED and ZEROFILL do not change the target's storage type.
+func MySQLGBase8aIntegerType(src string) string {
+	kind := strings.TrimSpace(src)
+	if i := strings.IndexAny(kind, "( \t"); i >= 0 {
+		kind = kind[:i]
+	}
+	kind = strings.ToUpper(kind)
+	switch kind {
+	case "TINYINT", "SMALLINT", "INT", "BIGINT":
+		return kind
+	case "MEDIUMINT", "INTEGER":
+		return "INT"
+	}
+	return ""
+}
+
 func MySQLToGBase8a(c source.ColumnInfo) (string, error) {
+	if t := MySQLGBase8aIntegerType(c.DataType); t != "" {
+		return t, nil
+	}
 	kind, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(c.DataType)), " ")
 	switch kind {
-	case "tinyint", "bool", "boolean", "year":
+	case "bool", "boolean", "year":
 		return "SMALLINT", nil
-	case "smallint", "mediumint":
-		return "INT", nil
-	case "int", "integer":
-		return "BIGINT", nil
-	case "bigint":
-		if strings.Contains(strings.ToLower(c.DataType+" "+c.FormattedType), "unsigned") {
-			return "DECIMAL(20,0)", nil
-		}
-		return "DECIMAL(19,0)", nil
 	case "bit":
 		return "DECIMAL(20,0)", nil
 	case "decimal", "numeric", "dec", "fixed":

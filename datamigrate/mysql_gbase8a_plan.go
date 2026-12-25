@@ -2,12 +2,15 @@ package datamigrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
+	"dbgold/datamigrate/typemap"
+	"dbgold/datamigrate/valueconv"
 )
 
 func (m *Migrator) isGBase8a() bool {
@@ -32,6 +35,7 @@ type gbase8aTable struct {
 	create         target.GBase8aTablePlan
 	columns        []source.ColumnInfo
 	names, types   []string
+	primary        []int
 	indexes        []source.IndexInfo
 	comments       []source.CommentInfo
 	drop           bool
@@ -211,31 +215,29 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 	if err != nil {
 		return err
 	}
-	t.part, err = planGBase8aPartitions(info, m.cfg.LowerCaseNames)
-	if t.part != nil {
-		t.result = t.part.PartitionTableResult
-		t.result.sourceDefinition = ddl
-		t.result.SourceTable, t.result.TargetTable = src, dst
-	}
-	if err != nil {
+	planPartitions := func(existingTypes map[string]string) error {
+		part, err := planGBase8aPartitions(info, m.cfg.LowerCaseNames, existingTypes)
+		if part != nil {
+			t.part = part
+			t.result = part.PartitionTableResult
+			t.result.sourceDefinition = ddl
+			t.result.SourceTable, t.result.TargetTable = src, dst
+		}
 		return err
 	}
-	if dataOnly {
-		if err = t.part.CheckTarget(ctx, w, dst); err != nil {
+	if !dataOnly {
+		if err := planPartitions(nil); err != nil {
 			return err
 		}
 	}
 	// Carry the complete SHOW CREATE once per table, not once for every
-	// widened column. Constraint diagnostics keep their own source DDL.
+	// changed column. Constraint diagnostics keep their own source DDL.
 	definition := ddl
 	warn := func(column, reason string) {
 		run.preview.Issues = append(run.preview.Issues, CompatibilityIssue{
 			Object: tableRef(src), Column: column, Severity: "warning", Reason: reason, Definition: definition,
 		})
 		definition = ""
-	}
-	if info.Partition != nil {
-		warn("", "分区按插入路由和边界迁移，GBase 8a 不支持通过 UPDATE 修改分区键")
 	}
 	mapped := *info
 	mapped.TableName = dst
@@ -271,11 +273,36 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 		}
 		return err
 	}
+	if dataOnly {
+		if err := planPartitions(t.create.ColumnTypes); err != nil {
+			return err
+		}
+		if err := t.part.CheckTarget(ctx, w, dst); err != nil {
+			return err
+		}
+		pk, err := r.GetPrimaryKey(ctx, src)
+		if err != nil {
+			return fmt.Errorf("读取源表 %s 主键: %w", src, err)
+		}
+		t.setPrimaryKey(pk)
+	} else if t.create.NativeAuto != "" && auto.Max != "" && m.cfg.Content == "both" {
+		if err := t.checkAutoRow(ctx, r, autoColumn, auto.Max); err != nil {
+			// A skipped maximum ID would lower the target's next allocation.
+			auto.SourceErr = err
+			t.create, err = w.PlanTable(ctx, &mapped, dist, false, m.cfg.skipTargetConstraintChecks(), auto)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	if t.create.NativeAuto != "" && m.cfg.Content == "schema_only" && auto.Next != "1" {
 		warn(t.create.NativeAuto, "仅结构迁移不导入历史 ID，目标自增列从初始值编号")
 	}
 	for _, warning := range t.create.Warnings {
 		warn(warning.Column, warning.Reason)
+	}
+	if info.Partition != nil {
+		warn("", "分区按插入路由和边界迁移，GBase 8a 不支持通过 UPDATE 修改分区键")
 	}
 	if !dataOnly {
 		if len(t.create.Statements) == 0 {
@@ -323,6 +350,9 @@ func (m *Migrator) planGBase8aIndexes(ctx context.Context, run *gbase8aRun, t *g
 		return err
 	}
 	for _, idx := range indexes {
+		if idx.IsPrimary && !m.cfg.objectMode() {
+			t.setPrimaryKey(idx.Columns)
+		}
 		if idx.IsPrimary && m.cfg.objectMode() || m.crossExcluded("index", src, idx.IndexName) {
 			continue
 		}
@@ -339,6 +369,43 @@ func (m *Migrator) planGBase8aIndexes(ctx context.Context, run *gbase8aRun, t *g
 		t.indexes = append(t.indexes, idx)
 		if strings.EqualFold(idx.Method, "BTREE") {
 			run.issue(ref, "warning", "普通 BTREE 索引改为 HASH 索引，不保留排序能力", t.result.sourceDefinition)
+		}
+	}
+	return nil
+}
+
+func (t *gbase8aTable) setPrimaryKey(names []string) {
+	for i, c := range t.columns {
+		if slices.Contains(names, c.Name) {
+			t.primary = append(t.primary, i)
+		}
+	}
+}
+
+// Only probe the unique maximum ID, and only the other integer columns.
+// Skipping a lower ID cannot change the next allocation.
+func (t *gbase8aTable) checkAutoRow(ctx context.Context, r *source.MySQLReader, auto, maxID string) error {
+	var cols []source.ColumnInfo
+	for _, c := range t.columns {
+		if c.Name != auto && typemap.MySQLGBase8aIntegerType(c.DataType) != "" {
+			cols = append(cols, c)
+		}
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+	values, err := r.GBase8aAutoRow(ctx, t.result.SourceTable, auto, maxID, cols)
+	if err != nil {
+		return fmt.Errorf("无法核对源最大 ID 所在行: %w", err)
+	}
+	for i, c := range cols {
+		kind := typemap.MySQLGBase8aIntegerType(c.DataType)
+		_, err := valueconv.ConvertGBase8a(values[i], c.DataType, valueconv.GBase8aColumn{Kind: kind})
+		if errors.Is(err, valueconv.ErrGBase8aIntegerOverflow) {
+			return fmt.Errorf("源最大 ID %s 所在行的列 %s 超出 %s 范围，跳过该行后无法安全续号", maxID, c.Name, kind)
+		}
+		if err != nil {
+			return fmt.Errorf("无法核对源最大 ID 所在行的列 %s: %w", c.Name, err)
 		}
 	}
 	return nil

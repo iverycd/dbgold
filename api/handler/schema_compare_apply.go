@@ -125,12 +125,16 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	srcConn, dstConn, ok := ownedSchemaCompareConnections(c, plan.request)
+	savedSrc, savedDst, ok := ownedSchemaCompareConnections(c, plan.request)
 	if !ok {
 		return
 	}
-	if plan.sourceConfig != schemaConnectionDigest(srcConn) || plan.targetConfig != schemaConnectionDigest(dstConn) {
+	if plan.sourceConfig != schemaConnectionDigest(savedSrc) || plan.targetConfig != schemaConnectionDigest(savedDst) {
 		schemaApplyConflict(c, "源库或目标库连接配置已变化，请重新比对")
+		return
+	}
+	srcConn, dstConn, ok := selectedSchemaCompareConnections(c, savedSrc, savedDst, plan.request)
+	if !ok {
 		return
 	}
 	release, err := lockSchemaApplyTarget(dstConn, plan)
@@ -146,13 +150,13 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), schemaApplyTimeout)
 	defer cancel()
-	src, err := openSchemaCompareDB(srcConn, plan.request.Source.Namespace)
+	src, err := openQueryDB(srcConn)
 	if err != nil {
 		schemaCompareError(c, err, srcConn)
 		return
 	}
 	defer src.Close()
-	dst, err := openSchemaCompareDB(dstConn, plan.request.Target.Namespace)
+	dst, err := openQueryDB(dstConn)
 	if err != nil {
 		schemaCompareError(c, err, dstConn)
 		return
@@ -173,7 +177,7 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !store.SameConnectionExecution(srcConn, currentSource) || !store.SameConnectionExecution(dstConn, currentTarget) {
+	if !store.SameConnectionExecution(savedSrc, currentSource) || !store.SameConnectionExecution(savedDst, currentTarget) {
 		schemaApplyConflict(c, "源库或目标库连接配置已变化，请重新比对")
 		return
 	}
@@ -183,6 +187,7 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 	}
 	slog.Info("schema changes started", "plan_id", plan.ID, "owner_id", owner,
 		"source_connection_id", srcConn.ID, "target_connection_id", dstConn.ID,
+		"source_database", srcConn.Database, "target_database", dstConn.Database,
 		"source_namespace", sourceCatalog.Namespace, "target_namespace", targetCatalog.Namespace, "change_ids", req.ChangeIDs)
 	results := executeSchemaChanges(ctx, dst, targetCatalog, changes, &schemaExecutionOptions{
 		foldNames: diff.IsDamengVastbasePair(srcConn.DBType, dstConn.DBType) && !plan.request.PreserveCase,

@@ -39,6 +39,7 @@ func (*GBase8aDialect) MapType(c source.ColumnInfo, src string, _ TypeOpt) strin
 }
 
 var gbase8aReplicaSuffix = regexp.MustCompile(`(?i)_n[0-9]+$`)
+var gbase8aIntegerLiteral = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
 func gbase8aString(s string) string {
 	// Single-quote doubling keeps this a single literal even when backslash
@@ -131,18 +132,14 @@ func (d *GBase8aDialect) PlanTable(schema string, info *source.TableDDLInfo, dis
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("列 %s: %w", c.Name, err)
 		}
-		kind, _, _ := strings.Cut(strings.TrimSpace(c.DataType), " ")
-		if c.Name == native && strings.EqualFold(kind, "bigint") {
-			// The writer has checked the live ID bounds and next allocation.
-			t = "BIGINT"
-		}
 		types[c.Name] = t
+		extra := strings.ToLower(c.Extra)
 		def := "  " + d.QuoteIdent(c.Name) + " " + t
 		if !c.IsNullable {
 			def += " NOT NULL"
 		}
 		if c.Name == native {
-			if c.IsNullable || !strings.Contains(strings.ToLower(c.Extra), "auto_increment") || !(t == "BIGINT" || t == "INT" || t == "SMALLINT") {
+			if c.IsNullable || !strings.Contains(extra, "auto_increment") || typemap.MySQLGBase8aIntegerType(c.DataType) == "" {
 				return nil, nil, nil, fmt.Errorf("列 %s 不能声明原生自增", c.Name)
 			}
 			def += " AUTO_INCREMENT PRIMARY KEY"
@@ -151,10 +148,14 @@ func (d *GBase8aDialect) PlanTable(schema string, info *source.TableDDLInfo, dis
 			if ok {
 				def += " DEFAULT " + gbase8aString(v)
 			} else {
-				warnings = append(warnings, GBase8aWarning{Column: c.Name, Reason: fmt.Sprintf("列 %s 的默认值无法等价转换，未设置目标默认值", c.Name)})
+				reason := fmt.Sprintf("列 %s 的默认值无法等价转换，未设置目标默认值", c.Name)
+				if typemap.MySQLGBase8aIntegerType(c.DataType) != "" && !strings.Contains(extra, "default_generated") && gbase8aIntegerLiteral.MatchString(*c.Default) {
+					reason = fmt.Sprintf("列 %s 的默认值 %s 超出 %s 可用范围，未设置目标默认值", c.Name, *c.Default, t)
+				}
+				warnings = append(warnings, GBase8aWarning{Column: c.Name, Reason: reason})
 			}
 		}
-		if strings.Contains(strings.ToLower(c.Extra), "on update") {
+		if strings.Contains(extra, "on update") {
 			warnings = append(warnings, GBase8aWarning{Column: c.Name, Reason: fmt.Sprintf("列 %s 的 ON UPDATE 行为未保留", c.Name)})
 		}
 		if c.Comment != "" {
@@ -194,6 +195,13 @@ func GBase8aDefaultValue(c source.ColumnInfo, t string) (string, bool) {
 	v := *c.Default
 	if strings.Contains(strings.ToLower(c.Extra), "default_generated") || strings.ContainsRune(v, 0) {
 		return "", false
+	}
+	if limit := typemap.GBase8aIntegerLimit(t); limit > 0 {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < -limit || n > limit {
+			return "", false
+		}
+		return strconv.FormatInt(n, 10), true
 	}
 	switch t {
 	case "LONGTEXT", "TEXT", "BLOB", "LONGBLOB":

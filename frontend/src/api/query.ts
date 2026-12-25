@@ -87,8 +87,8 @@ function executionPath(session: string, execution: string) {
 
 export const listQueryCapabilities = () => api.get<QueryCapability[]>('/query/capabilities')
 export const listQueryCatalogs = (id: number) => api.get<string[]>(`/query/connections/${id}/catalogs`)
-export const listQueryNamespaces = (id: number, catalog: string) =>
-  api.get<string[]>(`/query/connections/${id}/namespaces`, { params: { catalog } })
+export const listQueryNamespaces = (id: number, catalog: string, scope?: 'schema_compare') =>
+  api.get<string[]>(`/query/connections/${id}/namespaces`, { params: { catalog, scope } })
 export const listQueryObjects = (ctx: QueryContext, q = '') =>
   api.get<QueryObject[]>(`/query/connections/${ctx.connection_id}/objects`, { params: { catalog: ctx.catalog, namespace: ctx.namespace, q } })
 export const listQueryColumns = (ctx: QueryContext, object: string) =>

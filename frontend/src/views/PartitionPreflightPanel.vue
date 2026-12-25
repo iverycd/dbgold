@@ -7,6 +7,7 @@
         <span v-if="summary.partitionCount">分区表 {{ summary.partitionCount }}</span>
         <span v-if="summary.errorCount" class="partition-error">异常表 {{ summary.errorCount }}</span>
         <span v-else-if="summary.hasErrors" class="partition-error">预检异常</span>
+        <span v-if="summary.incompleteCount" class="partition-warning">数据不完整 {{ summary.incompleteCount }} 张表</span>
         <span v-if="summary.warningCount" class="partition-warning">告警 {{ summary.warningCount }}</span>
         <span class="partition-action">{{ expanded ? '收起明细' : '展开明细' }}</span>
       </button>
@@ -19,10 +20,17 @@
         <p v-else-if="oraclePGPreview">按所选表列出预检结果和分区计划。</p>
         <p v-else>{{ pgXugu ? '按所选表列出结构、分区及数据兼容性检查结果。' : readonly ? '本次任务保存的分区计划、名称映射及核验结果' : structurePreview ? '只读检查已有目标列和分区结构。' : '开始迁移时自动检查原生分区结构与目标路由是否能够等价保留' }}</p>
       </div>
-      <a-space v-if="expanded" wrap>
-        <a-button v-if="result" @click="download">{{ mysqlPreview || pgXugu || structurePreview || oraclePGPreview ? '导出预检记录' : '导出分区记录' }}</a-button>
+      <a-space v-if="expanded || grouped?.skippedRows" wrap>
+        <template v-if="readonly && grouped?.skippedRows">
+          <span class="partition-warning">整数越界，已跳过 {{ grouped.skippedRows }} 行</span>
+          <a-button v-if="jobID" :loading="downloading" @click="downloadSkipped">
+            {{ grouped.skipDetailsIncomplete ? '下载已保存明细' : '下载越界行明细' }}（NDJSON）
+          </a-button>
+        </template>
+        <a-button v-if="expanded && result" @click="download">{{ mysqlPreview || pgXugu || structurePreview || oraclePGPreview ? '导出预检记录' : '导出分区记录' }}</a-button>
       </a-space>
     </div>
+    <a-alert v-if="readonly && grouped?.skipDetailsIncomplete" type="warning">{{ incompleteSkipNotice }}</a-alert>
     <a-alert v-if="!readonly && (mysqlPreview || oraclePGPreview)" type="info">本次预检只读取数据。开始迁移时会再次自动预检。迁移和校验期间请暂停源库和目标库的业务写入及结构变更。</a-alert>
     <a-alert v-else-if="!readonly && !structurePreview && !pgXugu" type="info">开始迁移时会自动检查分区兼容性，检查本身不会修改数据库。迁移和校验期间请停止源库与目标库的业务写入及结构变更。</a-alert>
     <template v-if="result && expanded">
@@ -66,16 +74,17 @@
         <template v-else>
           <span>逻辑表 {{ result.tables?.length ?? 0 }}</span><span>分区表 {{ partitionCount }}</span>
           <span>阻止 {{ blockedCount }}</span><span>核验失败 {{ failedCount }}</span>
+          <span v-if="grouped?.incompleteCount" class="partition-warning">数据不完整 {{ grouped.incompleteCount }} 张表</span>
         </template>
       </div>
-      <a-table v-if="summary ? summary.tables.length : !nativeViews && !routinePreview" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" :scroll="{ x: 850, maxHeight: 'min(480px, 50vh)' }" size="small"
+      <a-table v-if="summary ? summary.tables.length : !nativeViews && !routinePreview" :data="summary || grouped?.skippedRows ? grouped?.tables : result.tables" row-key="source_table" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" :scroll="{ x: 850, maxHeight: 'min(480px, 50vh)' }" size="small"
         :row-class="record => summary && !record.source && !record.plan ? 'partition-no-details' : ''"
         :expandable="{ icon: (_, record) => record.source || record.plan || record.error ? undefined : null }">
         <template #columns>
           <a-table-column title="源逻辑表" data-index="source_table" />
           <a-table-column title="目标表" data-index="target_table" />
           <a-table-column title="源分区方式" :width="160"><template #cell="{ record }">{{ partitionMethod(record) }}<span v-if="record.source?.automatic"> · 自动扩展</span></template></a-table-column>
-          <a-table-column title="状态" :width="130"><template #cell="{ record }"><a-tag :color="statusColor(record.status)">{{ statusLabel(record.status) }}</a-tag></template></a-table-column>
+          <a-table-column title="状态" :width="130"><template #cell="{ record }"><a-tag :color="statusColor(record.status)">{{ partitionStatusLabel(record) }}</a-tag></template></a-table-column>
           <a-table-column title="说明">
             <template #cell="{ record }">
               <div v-if="record.error" :class="{ 'partition-error': summary }">{{ record.error }}</div>
@@ -84,6 +93,13 @@
                 <div v-if="record.read_strategy">读取方式 {{ record.read_strategy === 'stream' ? '单次扫描' : record.read_strategy === 'offset' ? '分页读取（OFFSET）' : record.read_strategy }}</div>
                 <div v-if="record.append_baseline != null">追加前 {{ record.append_baseline }} 行</div>
                 <div v-if="readonly && (record.read_strategy || record.committed_rows != null)">已确认提交 {{ record.committed_rows ?? 0 }} 行</div>
+                <template v-if="readonly && record.skipped_rows">
+                  <div class="partition-warning">整数越界，已跳过 {{ record.skipped_rows }} 行{{ record.skip_details_incomplete ? '（明细未完整保存）' : '' }}</div>
+                  <details v-if="record.skipped_samples?.length">
+                    <summary>查看越界示例（{{ record.skipped_samples.length }}）</summary>
+                    <div v-for="(sample, index) in record.skipped_samples" :key="index">{{ skippedRowSample(sample) }}</div>
+                  </details>
+                </template>
                 <details v-if="record.trigger_definers?.length" :open="record.trigger_definers.length <= 3">
                   <summary>触发器账号 {{ record.trigger_definers.length }} 个</summary>
                   <div class="partition-messages" tabindex="0">
@@ -114,6 +130,7 @@
                   <a-table-column title="源叶分区" data-index="source" />
                   <a-table-column title="目标叶分区 / 原生序号" data-index="target" />
                   <a-table-column title="源行数" data-index="sourceRows" :width="110" />
+                  <a-table-column v-if="record.skipped_rows" title="越界跳过行数" data-index="skippedRows" :width="130" />
                   <a-table-column title="目标原有行数" data-index="baselineRows" :width="130" />
                   <a-table-column title="目标新增行数" data-index="addedRows" :width="130" />
                 </template>
@@ -131,16 +148,18 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { Message } from '@arco-design/web-vue'
 import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { hasPartitions, isPartitionFailure, summarizePartitionReport } from '@/utils/partitionReport'
-import type { CompatibilityIssue, PartitionPreflight, PartitionTableResult } from '@/api/migration'
+import { incompleteSkipNotice, partitionStatusLabel, skippedRowSample } from '@/utils/migrationReport'
+import { downloadMigrationSkippedRows, type CompatibilityIssue, type PartitionPreflight, type PartitionTableResult } from '@/api/migration'
 
-const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean; compact?: boolean }>()
+const props = defineProps<{ result?: PartitionPreflight | null; readonly?: boolean; structurePreview?: boolean; compact?: boolean; jobID?: string }>()
 const grouped = computed(() => props.result ? summarizePartitionReport(props.result) : null)
 const summary = computed(() => props.compact && props.readonly ? grouped.value : null)
 const expanded = ref(true)
-watch(summary, value => { expanded.value = value?.hasErrors ?? true }, { immediate: true })
+watch(summary, value => { expanded.value = !value || value.hasErrors || !!value.skippedRows }, { immediate: true })
 const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
 const nativeMySQL = computed(() => props.result?.source_type === 'mysql' && props.result.target_type === 'mysql')
 const gbase8a = computed(() => props.result?.target_type === 'gbase8a')
@@ -164,7 +183,7 @@ const alerts = computed(() => [...(grouped.value?.alerts ?? [])].sort((a, b) => 
 const alertErrors = computed(() => alerts.value.filter(issue => issue.severity === 'error').length)
 const partitionCount = computed(() => props.result?.tables?.filter(table => table.source).length ?? 0)
 const blockedCount = computed(() => props.result?.tables?.filter(table => table.status === 'blocked').length ?? 0)
-const failedCount = computed(() => props.result?.tables?.filter(table => table.status === 'failed' || table.status === 'incomplete').length ?? 0)
+const failedCount = computed(() => props.result?.tables?.filter(table => table.status === 'failed' || table.status === 'incomplete' && !table.skipped_rows).length ?? 0)
 const issuesByTable = computed(() => grouped.value?.tableIssues ?? new Map<string, CompatibilityIssue[]>())
 function issueLabel({ object, reason }: CompatibilityIssue) {
   if (!object?.name) return reason
@@ -176,15 +195,13 @@ function partitionMethod(row: PartitionTableResult) {
   return row.source?.method || '普通表'
 }
 function tableNote(row: PartitionTableResult) {
+  if (row.skipped_rows) return ''
   if (summary.value) {
     if (row.source?.unsupported) return ''
     if (isPartitionFailure(row.status)) return '未记录具体原因，请查看任务日志'
     if (!row.plan && hasPartitions(row)) return '未记录分区计划'
   }
   return row.plan ? '已生成原生分区计划' : '按普通表流程执行'
-}
-function statusLabel(status: string) {
-  return ({ ordinary: '普通表', ready: '可迁移', blocked: '已阻止', succeeded: '核验通过', failed: '核验失败', incomplete: '未完成' } as Record<string, string>)[status] ?? status
 }
 function statusColor(status: string) {
   return ({ ordinary: 'gray', ready: 'green', blocked: 'red', succeeded: 'green', failed: 'red', incomplete: 'orange' } as Record<string, string>)[status] ?? 'gray'
@@ -207,6 +224,7 @@ function mappingRows(table: PartitionTableResult) {
       source: mapping.source_schema ? `${mapping.source_schema}.${mapping.source_name}` : mapping.source_name,
       target: mapping.target_ordinal ? `原生分区 ${mapping.target_ordinal}` : mapping.target_schema ? `${mapping.target_schema}.${mapping.target_name}` : mapping.target_name,
       sourceRows: sourceRows ?? '—', baselineRows: table.target_rows || table.baseline ? baselineRows : '—',
+      skippedRows: nativeCount(table.skipped_by_partition, mapping.source_schema, mapping.source_name) ?? 0,
       addedRows: targetRows === undefined ? '—' : targetRows - baselineRows,
     }
   })
@@ -215,6 +233,18 @@ function plannedSQL(table: PartitionTableResult) {
   return table.plan?.statements
     .filter(statement => !table.plan?.interval_materialization || !statement.SQL.includes('/* DBGOLD_INTERVAL_MATERIALIZE '))
     .map(statement => statement.SQL).join(';\n') ?? ''
+}
+const downloading = ref(false)
+async function downloadSkipped() {
+  if (!props.jobID || downloading.value) return
+  downloading.value = true
+  try {
+    await downloadMigrationSkippedRows(props.jobID)
+  } catch (error) {
+    Message.error(error instanceof Error ? error.message : '下载越界行明细失败')
+  } finally {
+    downloading.value = false
+  }
 }
 function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))

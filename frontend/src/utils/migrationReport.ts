@@ -1,4 +1,4 @@
-import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult, DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
+import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult, DataValidationValue, DataValidationReport, CategoryReport, CompatibilityFunctionsReport, MigrationReport, MigrationSkippedRow, PartitionTableResult, ObjectResult, TriggerAdaptationReport } from '@/api/migration'
 import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
 import { isPostgresDatabase } from './connectionDatabase'
 import { scaledBytes } from './transferSize'
@@ -15,6 +15,46 @@ export const migrationWarningLabel = '已完成（有警告）'
 
 export function isMigrationWarning(job?: { status: string; outcome?: string } | null) {
   return job?.status === 'done' && job.outcome === 'warning'
+}
+
+export const incompleteSkipNotice = '部分越界行明细未保存，下载文件可能不完整。'
+
+const partitionStatuses: Record<string, string> = {
+  ordinary: '普通表', ready: '可迁移', succeeded: '核验通过', blocked: '已阻止', failed: '核验失败', incomplete: '未完成',
+}
+
+export function partitionStatusLabel({ status, skipped_rows }: PartitionTableResult) {
+  if (status === 'incomplete' && skipped_rows) return '数据不完整'
+  return partitionStatuses[status] || status || '状态未记录'
+}
+
+export function skippedRowSummary(report: MigrationReport, job?: DataMigrationJob | null) {
+  const affected = report.partition_migration?.tables?.filter(row => row.skipped_rows)
+  if (!affected?.length) return ''
+  const total = affected.reduce((sum, row) => sum + (row.skipped_rows ?? 0), 0)
+  const status = isMigrationWarning(job) ? migrationWarningLabel + ' · ' : ''
+  const notice = affected.some(row => row.skip_details_incomplete) ? incompleteSkipNotice : ''
+  return `${status}${affected.length} 张表因整数越界跳过 ${total} 行。${notice}可在任务报告中单独下载越界行明细（NDJSON）。`
+}
+
+export function skippedRowSample(sample: MigrationSkippedRow) {
+  return [
+    sample.partition && `分区 ${sample.partition}`,
+    `读取序号 ${sample.row}`,
+    sample.key && `主键 ${JSON.stringify(sample.key)}`,
+    `越界值 ${JSON.stringify(sample.values)}`,
+  ].filter(Boolean).join(' · ')
+}
+
+export function skippedRowLines(table: PartitionTableResult) {
+  if (!table.skipped_rows) return []
+  const lines = [`整数越界，已跳过 ${table.skipped_rows} 行`]
+  for (const [partition, count] of Object.entries(table.skipped_by_partition ?? {})) {
+    if (partition) lines.push(`分区 ${partition} 跳过 ${count} 行`)
+  }
+  for (const sample of table.skipped_samples ?? []) lines.push(`示例 · ${skippedRowSample(sample)}`)
+  if (table.skip_details_incomplete) lines.push(incompleteSkipNotice)
+  return lines
 }
 
 // Historical PG/MySQL reports keep their original field and wire shape.
@@ -262,7 +302,11 @@ export function reportCategories(report: MigrationReport) {
         presentation.statusColor = reasons.has(issueLabels.copy_error) ? 'red' : 'orange'
       }
     }
-    if (key === 'data' && category.total > 0 && category.total === category.success && !category.failed && !report.data?.total_unknown &&
+    if (key === 'data' && report.data?.incomplete) {
+      const partial = `${report.data.incomplete} 张表数据不完整`
+      presentation.statusLabel = category.failed ? `${presentation.statusLabel}，${partial}` : partial
+      if (!category.failed) presentation.statusColor = 'orange'
+    } else if (key === 'data' && category.total > 0 && category.total === category.success && !category.failed && !report.data?.total_unknown &&
         !dataIssues.issues.some(issue => issue.kind === 'copy_error' || issue.kind === 'unknown')) {
       const summary = summarizeRowCounts(report, dataIssues)
       if (summary.countErrors || summary.mismatched || summary.unknown) {

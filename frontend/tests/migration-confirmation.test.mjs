@@ -924,6 +924,7 @@ test('GBase 8a keeps existing tables and uses one submission with the exact dist
   const initialModal = await renderConfirmation(p)
   assert.match(initialModal.html, /保留并跳过冲突表/)
   assert.match(initialModal.html, /默认随机分布/)
+  assert.match(initialModal.html, /整数超出目标列范围时将跳过整行/)
   assert.ok(!initialModal.html.includes('目标 Schema'))
   assert.equal(initialModal.modalProps.okButtonProps.status, 'normal')
   p.dataMigrationConfirmVisible.value = false
@@ -941,6 +942,7 @@ test('GBase 8a keeps existing tables and uses one submission with the exact dist
   const modal = await renderConfirmation(p)
   assert.equal(modal.modalProps.okButtonProps.status, 'danger')
   assert.match(modal.html, /被删除重建，现有数据会丢失/)
+  assert.match(modal.html, /重建后的表将为空/)
   await p.confirmDataMigration()
   assert.equal(starts.length, 1)
   assert.equal(checks.length, 1)

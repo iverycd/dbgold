@@ -13,6 +13,12 @@ import (
 // grammar accepts one integer key, not MySQL's COLUMNS syntax. The cluster
 // folds partition names independently of the table/column naming preference.
 func CompileGBase8a(info *source.TableDDLInfo, lowerCase bool) (*Plan, string, error) {
+	return CompileGBase8aForTarget(info, lowerCase, nil)
+}
+
+// CompileGBase8aForTarget validates an append against the existing key type.
+// A nil types map uses the CREATE mapping for a new table.
+func CompileGBase8aForTarget(info *source.TableDDLInfo, lowerCase bool, types map[string]string) (*Plan, string, error) {
 	if info == nil || info.Partition == nil {
 		return nil, "", fmt.Errorf("缺少 MySQL 分区元数据")
 	}
@@ -47,10 +53,17 @@ func CompileGBase8a(info *source.TableDDLInfo, lowerCase bool) (*Plan, string, e
 		return nil, "", fmt.Errorf("分区列 %s 不在源表中", key.Column)
 	}
 	kind, err := typemap.MySQLToGBase8a(col)
-	if err != nil || (kind != "SMALLINT" && kind != "INT" && kind != "BIGINT") {
+	if err != nil || typemap.GBase8aIntegerLimit(kind) == 0 {
 		return nil, "", fmt.Errorf("分区列 %s 的 %s 类型不能按 GBase 8a 整数分区路由无损保留", key.Column, col.DataType)
 	}
-	if err := checkGBase8aBoundaries(s); err != nil {
+	if types != nil {
+		decl := types[columnName(col.Name)]
+		kind, _, _ = strings.Cut(strings.ToUpper(strings.TrimSpace(decl)), "(")
+		if typemap.GBase8aIntegerLimit(kind) == 0 {
+			return nil, "", fmt.Errorf("目标分区列 %s 的类型 %q 无法确认整数分区路由", key.Column, decl)
+		}
+	}
+	if err := checkGBase8aBoundaries(s, kind); err != nil {
 		return nil, "", err
 	}
 	p := &Plan{Source: source.ClonePartitionSpec(s), Target: source.ClonePartitionSpec(s), Rule: "mysql-gbase8a-integer-" + strings.ToLower(baseMethod(s.Method))}
@@ -73,7 +86,15 @@ func CompileGBase8a(info *source.TableDDLInfo, lowerCase bool) (*Plan, string, e
 
 // Reject non-integral constants before constructing any target SQL. This also
 // guards against ambiguous or partially read catalogs before an overwrite.
-func checkGBase8aBoundaries(s *source.PartitionSpec) error {
+func checkGBase8aBoundaries(s *source.PartitionSpec, kind string) error {
+	limit := typemap.GBase8aIntegerLimit(kind)
+	number := func(v source.PartitionValue, name string) (int64, error) {
+		n, err := strconv.ParseInt(v.Text, 10, 64)
+		if v.Kind != "number" || err != nil || n < -limit || n > limit {
+			return 0, fmt.Errorf("分区 %s 的边界 %q 无法用目标 %s 表示", name, v.Text, kind)
+		}
+		return n, nil
+	}
 	seen := map[string]bool{}
 	var prev int64
 	for i, p := range s.Partitions {
@@ -88,8 +109,11 @@ func checkGBase8aBoundaries(s *source.PartitionSpec) error {
 			if v.Kind == "maxvalue" && i == len(s.Partitions)-1 {
 				continue
 			}
-			n, err := strconv.ParseInt(v.Text, 10, 64)
-			if v.Kind != "number" || err != nil || (i > 0 && n <= prev) {
+			n, err := number(v, p.Name)
+			if err != nil {
+				return err
+			}
+			if i > 0 && n <= prev {
 				return fmt.Errorf("RANGE 分区 %s 需要严格递增的整数上界或末尾 MAXVALUE", p.Name)
 			}
 			prev = n
@@ -101,9 +125,9 @@ func checkGBase8aBoundaries(s *source.PartitionSpec) error {
 			}
 			value := "NULL"
 			if vs[0].Kind != "null" {
-				n, err := strconv.ParseInt(vs[0].Text, 10, 64)
-				if vs[0].Kind != "number" || err != nil {
-					return fmt.Errorf("LIST 分区 %s 只允许整数或 NULL", p.Name)
+				n, err := number(vs[0], p.Name)
+				if err != nil {
+					return err
 				}
 				value = strconv.FormatInt(n, 10)
 			}

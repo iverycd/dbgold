@@ -51,9 +51,9 @@ func newGBase8aPartitionFixture(t *testing.T) (*gbase8aPartitionPlan, *gbase8aPa
 		{Schema: "src", Name: "B", Ordinal: 2, Values: [][]source.PartitionValue{{{Kind: "number", Text: "2"}}}},
 		{Schema: "src", Name: "Empty", Ordinal: 3, Values: [][]source.PartitionValue{{{Kind: "number", Text: "3"}}}},
 	}}
-	p, err := planGBase8aPartitions(&source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{{Name: "id", DataType: "int"}}, Partition: s}, false)
+	p, err := planGBase8aPartitions(&source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{{Name: "id", DataType: "int"}}, Partition: s}, false, nil)
 	require.NoError(t, err)
-	require.NoError(t, p.Bind("dst", []dialect.Statement{{SQL: "CREATE TABLE orders (id BIGINT)" + p.Clause}}))
+	require.NoError(t, p.Bind("dst", []dialect.Statement{{SQL: "CREATE TABLE orders (id INT)" + p.Clause}}))
 	require.NotEmpty(t, p.Report().Plan.Fingerprint)
 	r := &gbase8aPartitionFixture{spec: s, rows: map[string]int64{"src.A": 2, "src.B": 1, "src.Empty": 0}}
 	w := &gbase8aPartitionFixture{spec: source.ClonePartitionSpec(p.Plan.Target), rows: map[string]int64{"dst.a": 7, "dst.b": 5, "dst.empty": 1}}
@@ -64,13 +64,13 @@ func TestGBase8aPartitionAppendCounts(t *testing.T) {
 	for _, test := range []string{"ok", "wrong leaf", "wrong commits", "moved boundary", "missing count"} {
 		t.Run(test, func(t *testing.T) {
 			p, r, w := newGBase8aPartitionFixture(t)
-			n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(rows [][]any) (int64, error) {
+			n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(_ string, _ int64, rows [][]any) (int64, int64, error) {
 				if rows[0][0] == "A" {
 					w.rows["dst.a"] += 2
 				} else {
 					w.rows["dst.b"]++
 				}
-				return int64(len(rows)), nil
+				return int64(len(rows)), 0, nil
 			})
 			require.NoError(t, err)
 			require.Equal(t, int64(3), n)
@@ -121,9 +121,9 @@ func TestGBase8aPartitionDriftStopsBeforeWrite(t *testing.T) {
 			case "missing source":
 				r.spec = nil
 			}
-			n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(rows [][]any) (int64, error) {
+			n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(_ string, _ int64, rows [][]any) (int64, int64, error) {
 				t.Fatal("unexpected target write")
-				return 0, nil
+				return 0, 0, nil
 			})
 			require.Error(t, err)
 			require.Zero(t, n)
@@ -135,7 +135,7 @@ func TestGBase8aPartitionDriftStopsBeforeWrite(t *testing.T) {
 func TestGBase8aPartialBatchCannotSucceed(t *testing.T) {
 	p, r, w := newGBase8aPartitionFixture(t)
 	sentinel := errors.New("second statement failed")
-	n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func([][]any) (int64, error) { return 1, sentinel })
+	n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(string, int64, [][]any) (int64, int64, error) { return 1, 0, sentinel })
 	require.ErrorIs(t, err, sentinel)
 	require.Equal(t, int64(1), n)
 	require.Equal(t, []string{"A"}, r.streams)
@@ -146,12 +146,15 @@ func TestGBase8aPartialBatchCannotSucceed(t *testing.T) {
 }
 
 func TestGBase8aOrdinaryTableAppend(t *testing.T) {
-	p, err := planGBase8aPartitions(&source.TableDDLInfo{TableName: "Orders"}, true)
+	p, err := planGBase8aPartitions(&source.TableDDLInfo{TableName: "Orders"}, true, nil)
 	require.NoError(t, err)
 	require.Nil(t, p.Report())
 	r := &gbase8aPartitionFixture{rows: map[string]int64{"": 3}}
 	w := &gbase8aPartitionFixture{rows: map[string]int64{"": 7}}
-	n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(rows [][]any) (int64, error) { w.rows[""] += int64(len(rows)); return int64(len(rows)), nil })
+	n, err := p.Copy(t.Context(), r, w, "orders", nil, 10, func(_ string, _ int64, rows [][]any) (int64, int64, error) {
+		w.rows[""] += int64(len(rows))
+		return int64(len(rows)), 0, nil
+	})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), n)
 	require.Equal(t, int64(7), p.AppendBaseline)

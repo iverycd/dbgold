@@ -15,12 +15,16 @@ func TestMySQLToGBase8aTypeDomains(t *testing.T) {
 		size       int64
 		want       string
 	}{
-		{"tinyint", "tinyint(4)", 0, "SMALLINT"},
-		{"smallint", "smallint unsigned", 0, "INT"},
+		{"tinyint", "tinyint(4)", 0, "TINYINT"},
+		{"tinyint", "tinyint(1) unsigned", 0, "TINYINT"},
+		{"smallint", "smallint unsigned", 0, "SMALLINT"},
 		{"mediumint", "", 0, "INT"},
-		{"int", "int(11)", 0, "BIGINT"},
-		{"bigint", "", 0, "DECIMAL(19,0)"},
-		{"bigint", "bigint(20) unsigned", 0, "DECIMAL(20,0)"},
+		{"int", "int(11)", 0, "INT"},
+		{"INT(11) UNSIGNED ZEROFILL", "", 0, "INT"},
+		{"integer", "", 0, "INT"},
+		{"bigint", "", 0, "BIGINT"},
+		{"bigint", "bigint(20) unsigned", 0, "BIGINT"},
+		{"year", "", 0, "SMALLINT"},
 		{"decimal", "", 0, "DECIMAL(65,30)"},
 		{"float", "", 0, "DOUBLE"},
 		{"bit", "bit(64)", 0, "DECIMAL(20,0)"},

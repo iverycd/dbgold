@@ -3,7 +3,7 @@ import type { HtmlRepairHistory } from './migrationRepair'
 import { formatAutoRepairs } from './autoRepairs'
 import {
   formatDataValidation, formatEstimatedTransfer, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
-  formatReportRowCounts, formatReportWarnings, migrationPGPreflight, xuguTrailingSpaceNotice,
+  formatReportRowCounts, formatReportWarnings, migrationPGPreflight, partitionStatusLabel, skippedRowLines, skippedRowSummary, xuguTrailingSpaceNotice,
 } from './migrationReport'
 import { renderMigrationReportHtml } from './migrationReportHtml'
 
@@ -55,6 +55,16 @@ function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin'], h
     append(formatMongoMigrationReport(report, job))
   } else {
     if (report.xugu_trim_trailing_spaces) lines.push(xuguTrailingSpaceNotice, '')
+    const skipped = skippedRowSummary(report, job)
+    if (skipped) {
+      lines.push('=== 整数越界跳行 ===', skipped)
+      for (const table of report.partition_migration?.tables ?? []) {
+        if (!table.skipped_rows) continue
+        lines.push(`${table.source_table} · ${partitionStatusLabel(table)}`)
+        append(skippedRowLines(table))
+      }
+      lines.push('')
+    }
     append(formatAutoRepairs(report.auto_repairs))
     const preflight = migrationPGPreflight(report)
     if (preflight) lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '')

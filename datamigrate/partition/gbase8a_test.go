@@ -63,12 +63,11 @@ func TestGBase8aPartitionRejectsUnprovenRoutes(t *testing.T) {
 		"subpartition": func(i *source.TableDDLInfo) {
 			i.Partition.Partitions[0].Subpartition = &source.PartitionSpec{Method: "KEY"}
 		},
-		"large unsigned integer": func(i *source.TableDDLInfo) { i.Columns[0].DataType = "bigint" },
-		"text":                   func(i *source.TableDDLInfo) { i.Columns[0].DataType = "varchar" },
-		"name collapse":          func(i *source.TableDDLInfo) { i.Partition.Partitions[1].Name = "lo" },
-		"incomplete order":       func(i *source.TableDDLInfo) { i.Partition.Partitions[0].Ordinal = 3 },
-		"hole":                   func(i *source.TableDDLInfo) { i.Partition.Partitions[1].Lower[0].Text = "1" },
-		"injection":              func(i *source.TableDDLInfo) { i.Partition.Partitions[0].Upper[0].Text = "1); DROP TABLE t; --" },
+		"text":             func(i *source.TableDDLInfo) { i.Columns[0].DataType = "varchar" },
+		"name collapse":    func(i *source.TableDDLInfo) { i.Partition.Partitions[1].Name = "lo" },
+		"incomplete order": func(i *source.TableDDLInfo) { i.Partition.Partitions[0].Ordinal = 3 },
+		"hole":             func(i *source.TableDDLInfo) { i.Partition.Partitions[1].Lower[0].Text = "1" },
+		"injection":        func(i *source.TableDDLInfo) { i.Partition.Partitions[0].Upper[0].Text = "1); DROP TABLE t; --" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			info := gbase8aPartitionFixture("RANGE COLUMNS")
@@ -83,6 +82,59 @@ func TestGBase8aPartitionRejectsUnprovenRoutes(t *testing.T) {
 	info.Partition.Partitions[1].Values = info.Partition.Partitions[0].Values
 	_, _, err := CompileGBase8a(info, false)
 	require.ErrorContains(t, err, "重复")
+}
+
+func TestGBase8aPartitionIntegerBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		kind, valid, invalid string
+	}{
+		{"TINYINT", "-127", "-128"},
+		{"SMALLINT", "32767", "32768"},
+		{"INT", "2147483647", "2147483648"},
+		{"BIGINT", "9223372036854775806", "18446744073709551615"},
+	} {
+		for _, method := range []string{"RANGE", "LIST"} {
+			t.Run(tc.kind+"/"+method, func(t *testing.T) {
+				info := gbase8aPartitionFixture(method)
+				info.Columns[0].DataType = tc.kind
+				partitions := info.Partition.Partitions
+				for _, value := range []string{tc.valid, tc.invalid} {
+					if method == "RANGE" {
+						partitions[0].Upper[0].Text = value
+						partitions[1].Lower[0].Text = value
+					} else {
+						partitions[1].Values[0][0].Text = value
+					}
+					p, q, err := CompileGBase8a(info, true)
+					if value == tc.valid {
+						require.NoError(t, err)
+						require.Equal(t, tc.kind, p.Target.Keys[0].DataType)
+						require.Contains(t, q, value)
+					} else {
+						require.ErrorContains(t, err, tc.kind)
+						require.Nil(t, p)
+						require.Empty(t, q)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGBase8aPartitionAppendUsesActualKeyType(t *testing.T) {
+	info := gbase8aPartitionFixture("LIST")
+	info.Columns[0].FormattedType = "int(11) unsigned"
+	info.Partition.Partitions[1].Values[0][0].Text = "4294967295"
+	_, _, err := CompileGBase8a(info, true)
+	require.ErrorContains(t, err, "INT")
+	p, _, err := CompileGBase8aForTarget(info, true, map[string]string{"id": "bigint(20)"})
+	require.NoError(t, err)
+	require.Equal(t, "BIGINT", p.Target.Keys[0].DataType)
+	info.Partition.Partitions[1].Values[0][0].Text = "128"
+	for _, decl := range []string{"tinyint(4)", "DECIMAL(20,0)", ""} {
+		_, _, err := CompileGBase8aForTarget(info, false, map[string]string{"Id": decl})
+		require.Error(t, err, decl)
+	}
 }
 
 func TestGBase8aPartitionRoutingIntegration(t *testing.T) {
@@ -101,31 +153,35 @@ func TestGBase8aPartitionRoutingIntegration(t *testing.T) {
 	var version string
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT VERSION() FROM dual").Scan(&version))
 	require.Contains(t, version, "9.5.3.28")
-	for _, method := range []string{"RANGE", "LIST"} {
-		t.Run(method, func(t *testing.T) {
-			name := fmt.Sprintf("dbg8a_route_%d", time.Now().UnixNano())
-			p, q, err := CompileGBase8a(gbase8aPartitionFixture(method), false)
-			require.NoError(t, err)
-			for i := range p.Target.Partitions {
-				p.Target.Partitions[i].Schema = cfg.DBName
-			}
-			dist := " REPLICATED"
-			if method == "LIST" {
-				dist = " DISTRIBUTED BY ('Id')"
-			}
-			_, err = db.ExecContext(ctx, "CREATE TABLE "+name+" (`Id` BIGINT)"+dist+q)
-			require.NoError(t, err)
-			defer func() { _, err := db.Exec("DROP TABLE " + name); require.NoError(t, err) }()
-			actual, err := source.ReadPartitionMetadata(ctx, db, "mysql", cfg.DBName, name)
-			require.NoError(t, err)
-			require.NotNil(t, actual)
-			actual.RowMovement = "disabled"
-			require.NoError(t, Equivalent(p.Target, actual))
-			_, err = db.ExecContext(ctx, "INSERT INTO "+name+" VALUES (NULL),(-5),(0),(0),(1)")
-			require.NoError(t, err)
-			counts, err := source.CountPartitionRows(ctx, db, "mysql", cfg.DBName, name, p.Target)
-			require.NoError(t, err)
-			require.Equal(t, map[string]int64{cfg.DBName + ".lo": 2, cfg.DBName + ".hi": 3}, counts)
-		})
+	for _, kind := range []string{"tinyint", "int", "bigint"} {
+		for _, method := range []string{"RANGE", "LIST"} {
+			t.Run(kind+"/"+method, func(t *testing.T) {
+				name := fmt.Sprintf("dbg8a_route_%d", time.Now().UnixNano())
+				info := gbase8aPartitionFixture(method)
+				info.Columns[0].DataType = kind
+				p, q, err := CompileGBase8a(info, false)
+				require.NoError(t, err)
+				for i := range p.Target.Partitions {
+					p.Target.Partitions[i].Schema = cfg.DBName
+				}
+				dist := " REPLICATED"
+				if method == "LIST" {
+					dist = " DISTRIBUTED BY ('Id')"
+				}
+				_, err = db.ExecContext(ctx, "CREATE TABLE "+name+" (`Id` "+p.Target.Keys[0].DataType+")"+dist+q)
+				require.NoError(t, err)
+				defer func() { _, err := db.Exec("DROP TABLE " + name); require.NoError(t, err) }()
+				actual, err := source.ReadPartitionMetadata(ctx, db, "mysql", cfg.DBName, name)
+				require.NoError(t, err)
+				require.NotNil(t, actual)
+				actual.RowMovement = "disabled"
+				require.NoError(t, Equivalent(p.Target, actual))
+				_, err = db.ExecContext(ctx, "INSERT INTO "+name+" VALUES (NULL),(-5),(0),(0),(1)")
+				require.NoError(t, err)
+				counts, err := source.CountPartitionRows(ctx, db, "mysql", cfg.DBName, name, p.Target)
+				require.NoError(t, err)
+				require.Equal(t, map[string]int64{cfg.DBName + ".lo": 2, cfg.DBName + ".hi": 3}, counts)
+			})
+		}
 	}
 }

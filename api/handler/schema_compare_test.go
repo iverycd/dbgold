@@ -58,6 +58,56 @@ func TestSchemaCompareEmptyTableSelectionUsesWholeSchema(t *testing.T) {
 	require.Nil(t, req.Tables)
 }
 
+func TestSchemaCompareDatabaseSelection(t *testing.T) {
+	for _, tc := range []struct {
+		product, catalog, namespace, database string
+	}{
+		{"postgres", "Sales 2026", "public", "Sales 2026"},
+		{"vastbase", "", "public", "saved"},
+		{"mysql", "Sales", "Sales", "Sales"},
+		{"mysql", "", "Sales", "Sales"},
+		{"dameng", "", "APP", "saved"},
+	} {
+		saved := &store.Connection{DBType: tc.product, Database: "saved"}
+		chosen, err := resolveSchemaCompareEndpoint(saved, schemaCompareEndpoint{Catalog: tc.catalog, Namespace: tc.namespace})
+		require.NoError(t, err)
+		require.NotSame(t, saved, chosen)
+		require.Equal(t, tc.database, chosen.Database)
+		require.Equal(t, "saved", saved.Database)
+	}
+	for _, tc := range []struct{ product, catalog, namespace string }{
+		{"mysql", "a", "b"}, {"mysql", "", "information_schema"},
+		{"dameng", "other", "APP"}, {"dameng", "", "SYSDBA"},
+		{"postgres", "app", "pg_catalog"}, {"gaussdb", "app", "dbe_perf"},
+		{"kingbase", "app", "sys_catalog"}, {"postgres", "app\x00", "public"},
+	} {
+		_, err := resolveSchemaCompareEndpoint(&store.Connection{DBType: tc.product}, schemaCompareEndpoint{Catalog: tc.catalog, Namespace: tc.namespace})
+		require.Error(t, err, "%+v", tc)
+	}
+}
+
+func TestSchemaCompareDatabaseScopeAndAccess(t *testing.T) {
+	saved := &store.Connection{DBType: "postgres", Database: "default", Host: "127.0.0.1", Port: 5432}
+	selected, err := resolveSchemaCompareEndpoint(saved, schemaCompareEndpoint{Catalog: "other", Namespace: "public"})
+	require.NoError(t, err)
+	catalog := diff.Catalog{Namespace: "public"}
+	require.NotEqual(t, schemaCompareScope(saved, catalog), schemaCompareScope(selected, catalog))
+	require.Equal(t, migrationScope(selected, "public"), schemaCompareScope(selected, catalog))
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	for _, result := range []*sqlmock.Rows{
+		sqlmock.NewRows([]string{"db", "schema"}),
+		sqlmock.NewRows([]string{"db", "schema"}).AddRow("default", "public"),
+		sqlmock.NewRows([]string{"db", "schema"}).AddRow("other", "PUBLIC"),
+	} {
+		mock.ExpectQuery("has_schema_privilege").WithArgs("public").WillReturnRows(result)
+		require.Error(t, checkSchemaCompareAccess(t.Context(), db, selected, "public"))
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSchemaCompareResponseIncludesAlignedColumnsOutsideCachedPlan(t *testing.T) {
 	catalog := func(typ string) diff.Catalog {
 		return diff.Catalog{Product: "postgres", Tables: map[string]*diff.Table{

@@ -1148,6 +1148,10 @@
           <template v-if="dataMigrate.content === 'data_only'">数据将追加到目标表，按新增行数校验。重复执行可能导致数据重复。</template>
           <template v-else-if="dataMigrate.overwriteExisting">范围内的目标同名表将<strong>被删除重建，现有数据会丢失</strong>。请确认已完成备份。</template>
           <template v-else>保留目标同名表，跳过冲突表，继续迁移其他可执行表。</template>
+          <template v-if="dataMigrate.content !== 'schema_only'">
+            整数超出目标列范围时将跳过整行，明细可在报告中下载。
+            <template v-if="dataMigrate.overwriteExisting">若一张表的所有行都被跳过，重建后的表将为空。</template>
+          </template>
           请暂停两端写入及结构变更，直至迁移和校验结束。
         </template>
         <template v-else-if="isMySQLNative">

@@ -2,6 +2,7 @@ package valueconv
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -9,7 +10,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"dbgold/datamigrate/typemap"
 )
+
+// ErrGBase8aIntegerOverflow applies only to a valid MySQL integer that an
+// integer target cannot store. Other conversion failures must stop the copy.
+var ErrGBase8aIntegerOverflow = errors.New("整数超出 GBase 8a 目标列范围")
 
 // GBase8aColumn is the checked target descriptor, shared by the read-only
 // value preflight and the write path. Name resolution belongs to the writer.
@@ -86,17 +93,23 @@ func ConvertGBase8a(v any, src string, target GBase8aColumn) (any, error) {
 			}
 			return s, nil
 		}
-		limit := int64(9223372036854775806)
-		switch target.Kind {
-		case "TINYINT":
-			limit = 127
-		case "SMALLINT":
-			limit = 32767
-		case "INT":
-			limit = 2147483647
-		}
+		limit := typemap.GBase8aIntegerLimit(target.Kind)
 		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			// A BIGINT UNSIGNED can exceed int64. ParseInt can also report
+			// ErrRange before reading a malformed suffix, so check all digits.
+			digits := s
+			if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+				digits = s[1:]
+			}
+			if !errors.Is(err, strconv.ErrRange) || strings.Trim(digits, "0123456789") != "" {
+				return nil, fmt.Errorf("无效的 GBase 8a %s 整数值", target.Kind)
+			}
+		}
 		if err != nil || n < -limit || n > limit {
+			if typemap.MySQLGBase8aIntegerType(src) != "" {
+				return nil, fmt.Errorf("%w（%s）", ErrGBase8aIntegerOverflow, target.Kind)
+			}
 			return nil, fmt.Errorf("整数超出 GBase 8a %s 范围", target.Kind)
 		}
 		if target.Auto && (n <= 0 || n == limit) {

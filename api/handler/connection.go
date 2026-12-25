@@ -447,22 +447,7 @@ func ListConnectionSchemas(c *gin.Context) {
 	defer db.Close()
 
 	rows, err := db.QueryContext(c.Request.Context(),
-		`SELECT nspname FROM pg_namespace WHERE nspname NOT IN (
-		   'information_schema','pg_catalog','pg_toast',
-		   'cstore','dbe_perf','snapshot','blockchain','db4ai','prvt_ilm','sys',
-		   'dbe_ilm_admin','sqladvisor','dbe_pldebugger','dbe_pldeveloper','dbe_sql_util',
-		   'pkg_util','dbe_scheduler','pkg_service','dbe_raw','dbe_utility','dbe_output',
-		   'dbe_xml','dbe_xmldom','dbe_xmlparser','dbe_describe','dbe_stats','dbe_profiler',
-		   'dbe_heat_map','dbe_ilm','dbe_compression','dbe_xmlgen','resource_manager',
-		   'dbe_file','dbe_random','dbe_application_info','dbe_sql','dbe_lob','dbe_task',
-		   'dbe_match','dbe_session',
-		   'pg_aoseg','pg_bitmapindex','sc_toolkit','stat_perf',
-		   '_seaboxts_catalog','_seaboxts_internal','seaboxts_information','sdaudit',
-		   'pg_temp_1','pg_toast_temp_1',
-		   'dbms_pipe','dbms_alert','plvdate','plvstr','plvchr','dbms_output',
-		   'plvsubst','dbms_utility','plvlex','utl_file','dbms_assert','dbms_random',
-		   'oracle','plunit','wmsys','mysql'
-		 )`)
+		`SELECT nspname FROM pg_namespace`)
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
@@ -476,7 +461,7 @@ func ListConnectionSchemas(c *gin.Context) {
 		if err := rows.Scan(&s); err != nil {
 			continue
 		}
-		if pgschema.IsHidden(s) {
+		if pgschema.IsSystem(s) {
 			continue
 		}
 		schemas = append(schemas, s)

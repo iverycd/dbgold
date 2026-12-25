@@ -20,7 +20,9 @@ import (
 
 // Config 迁移任务配置
 type Config struct {
-	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions,omitempty"`
+	// Called synchronously per batch, possibly concurrently for different tables.
+	SaveGBase8aSkippedRows func(context.Context, []GBase8aSkippedRow) error `json:"-"`
+	GBase8aDistributions   map[string]target.GBase8aDistribution            `json:"gbase8a_distributions,omitempty"`
 	// MigrationPurpose isolates CDC bootstrap from full partition migration.
 	MigrationPurpose        string                   `json:"MigrationPurpose,omitempty"`
 	OverwriteExisting       bool                     `json:"OverwriteExisting,omitempty"`

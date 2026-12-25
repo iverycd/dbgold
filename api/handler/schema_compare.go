@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"dbgold/datamigrate/repair"
+	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
 	"dbgold/diff"
 	"dbgold/internal/pgschema"
@@ -35,6 +36,7 @@ const (
 
 type schemaCompareEndpoint struct {
 	ConnectionID uint   `json:"connection_id"`
+	Catalog      string `json:"catalog,omitempty"`
 	Namespace    string `json:"namespace"`
 }
 
@@ -128,7 +130,7 @@ func validSchemaObjectName(value string) bool {
 
 func validateSchemaCompareRequest(req *schemaCompareRequest) error {
 	for _, endpoint := range []schemaCompareEndpoint{req.Source, req.Target} {
-		if endpoint.ConnectionID == 0 || !validSchemaObjectName(endpoint.Namespace) {
+		if endpoint.ConnectionID == 0 || !validSchemaObjectName(endpoint.Namespace) || strings.ContainsRune(endpoint.Catalog, 0) {
 			return errors.New("请选择源库和目标库连接及数据库 / Schema")
 		}
 	}
@@ -172,17 +174,80 @@ func schemaCompareNamespaceAllowed(product, namespace string) bool {
 	}
 }
 
-func openSchemaCompareDB(conn *store.Connection, namespace string) (*sql.DB, error) {
-	driverName := pgCompatibleDriverName(conn.DBType)
-	selected := *conn
+// Keep the same exclusions for picker results and manually entered names.
+func selectableStructureNamespace(product, namespace string) bool {
+	if !validSchemaObjectName(namespace) || !schemaCompareNamespaceAllowed(product, namespace) {
+		return false
+	}
+	switch product {
+	case "dameng":
+		return !slices.Contains([]string{"sysdba", "sysdbo", "ctisys", "sysusers"}, strings.ToLower(namespace))
+	case "mysql":
+		return true
+	default:
+		return source.IsPGFamily(product) && !pgschema.IsSystem(namespace)
+	}
+}
+
+// The stored connection is kept intact for the preview's configuration checks.
+func resolveSchemaCompareEndpoint(conn *store.Connection, ep schemaCompareEndpoint) (*store.Connection, error) {
+	if !selectableStructureNamespace(conn.DBType, ep.Namespace) {
+		return nil, fmt.Errorf("请选择业务数据库 / Schema，无法使用「%s」", ep.Namespace)
+	}
 	switch conn.DBType {
 	case "mysql":
-		driverName = "mysql"
-		selected.Database = namespace
+		if ep.Catalog != "" && ep.Catalog != ep.Namespace {
+			return nil, errors.New("数据库与选择的范围不一致")
+		}
+		// Older requests placed the selected MySQL database in namespace only.
+		ep.Catalog = ep.Namespace
 	case "dameng":
-		driverName = "dm"
+		if ep.Catalog != "" && ep.Catalog != conn.Database {
+			return nil, errors.New("达梦实例由连接确定，请选择 Schema")
+		}
 	}
-	return sql.Open(driverName, buildDSN(&selected))
+	return queryCatalogConnection(conn, ep.Catalog)
+}
+
+func selectedSchemaCompareConnections(c *gin.Context, savedSrc, savedDst *store.Connection, req schemaCompareRequest) (*store.Connection, *store.Connection, bool) {
+	src, err := resolveSchemaCompareEndpoint(savedSrc, req.Source)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "源库：" + err.Error()})
+		return nil, nil, false
+	}
+	dst, err := resolveSchemaCompareEndpoint(savedDst, req.Target)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目标库：" + err.Error()})
+		return nil, nil, false
+	}
+	return src, dst, true
+}
+
+// Validate an exact name without requiring permission to list every database.
+// In particular, a missing schema must not look like an empty target.
+func checkSchemaCompareAccess(ctx context.Context, db *sql.DB, conn *store.Connection, namespace string) error {
+	var name string
+	var err error
+	switch conn.DBType {
+	case "mysql":
+		err = db.QueryRowContext(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME=BINARY ?`, namespace).Scan(&name)
+	case "dameng":
+		err = db.QueryRowContext(ctx, `SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME=?`, namespace).Scan(&name)
+	default:
+		var database string
+		err = db.QueryRowContext(ctx, `SELECT current_database(), n.nspname
+			FROM pg_database d, pg_namespace n
+			WHERE d.datname=current_database() AND NOT d.datistemplate AND d.datallowconn
+			  AND has_database_privilege(current_user, d.datname, 'CONNECT')
+			  AND n.nspname=$1 AND has_schema_privilege(n.oid, 'USAGE')`, namespace).Scan(&database, &name)
+		if err == nil && conn.Database != "" && database != conn.Database {
+			return fmt.Errorf("实际连接的数据库「%s」与选择的数据库「%s」不一致", database, conn.Database)
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && name != namespace) {
+		return errors.New("所选数据库或 Schema 不存在或无权访问")
+	}
+	return err
 }
 
 type schemaCatalogTimeout struct {
@@ -208,17 +273,28 @@ func schemaCatalogReadError(role, product, namespace string, limit time.Duration
 }
 
 func readSchemaCompareCatalogs(ctx context.Context, src, dst *sql.DB, srcConn, dstConn *store.Connection, req schemaCompareRequest, limit time.Duration) (diff.Catalog, diff.Catalog, error) {
-	// The planner needs the whole inventory for mapped-name collisions,
-	// target-only tables and foreign keys that reference unselected tables.
-	sourceCatalog, err := diff.ReadCatalog(ctx, src, srcConn.DBType, req.Source.Namespace, nil)
-	if err != nil {
-		return diff.Catalog{}, diff.Catalog{}, schemaCatalogReadError("源库", srcConn.DBType, req.Source.Namespace, limit, err)
+	read := func(role string, db *sql.DB, conn *store.Connection, namespace string) (diff.Catalog, error) {
+		// The MySQL and DM readers already require an exact database/schema
+		// match. PG also needs to verify the effective database and USAGE.
+		if source.IsPGFamily(conn.DBType) {
+			if err := checkSchemaCompareAccess(ctx, db, conn, namespace); err != nil {
+				return diff.Catalog{}, fmt.Errorf("无法访问%s「%s / %s」: %w", role, conn.Database, namespace, err)
+			}
+		}
+		// The planner needs the whole inventory for mapped-name collisions,
+		// target-only tables and foreign keys that reference unselected tables.
+		catalog, err := diff.ReadCatalog(ctx, db, conn.DBType, namespace, nil)
+		if err != nil {
+			return diff.Catalog{}, schemaCatalogReadError(role, conn.DBType, namespace, limit, err)
+		}
+		return catalog, nil
 	}
-	targetCatalog, err := diff.ReadCatalog(ctx, dst, dstConn.DBType, req.Target.Namespace, nil)
+	sourceCatalog, err := read("源库", src, srcConn, req.Source.Namespace)
 	if err != nil {
-		return diff.Catalog{}, diff.Catalog{}, schemaCatalogReadError("目标库", dstConn.DBType, req.Target.Namespace, limit, err)
+		return diff.Catalog{}, diff.Catalog{}, err
 	}
-	return sourceCatalog, targetCatalog, nil
+	targetCatalog, err := read("目标库", dst, dstConn, req.Target.Namespace)
+	return sourceCatalog, targetCatalog, err
 }
 
 func discardSchemaCompareSession(conn *sql.Conn) {
@@ -273,28 +349,28 @@ func CompareTableSchemas(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	srcConn, dstConn, ok := ownedSchemaCompareConnections(c, req)
+	savedSrc, savedDst, ok := ownedSchemaCompareConnections(c, req)
 	if !ok {
 		return
 	}
-	if !diff.SupportsPair(srcConn.DBType, dstConn.DBType) {
+	if !diff.SupportsPair(savedSrc.DBType, savedDst.DBType) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "暂不支持该数据库结构比对组合"})
 		return
 	}
-	if !schemaCompareNamespaceAllowed(srcConn.DBType, req.Source.Namespace) || !schemaCompareNamespaceAllowed(dstConn.DBType, req.Target.Namespace) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择业务数据库 / Schema"})
+	srcConn, dstConn, ok := selectedSchemaCompareConnections(c, savedSrc, savedDst, req)
+	if !ok {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), schemaCompareTimeout)
 	defer cancel()
-	src, err := openSchemaCompareDB(srcConn, req.Source.Namespace)
+	src, err := openQueryDB(srcConn)
 	if err != nil {
 		schemaCompareError(c, err, srcConn)
 		return
 	}
 	defer src.Close()
-	dst, err := openSchemaCompareDB(dstConn, req.Target.Namespace)
+	dst, err := openQueryDB(dstConn)
 	if err != nil {
 		schemaCompareError(c, err, dstConn)
 		return
@@ -337,7 +413,7 @@ func CompareTableSchemas(c *gin.Context) {
 	plan := &schemaComparePlan{
 		ID: uuid.NewString(), ExpiresAt: now.Add(schemaCompareTTL), Changes: changes,
 		owner: middleware.GetCurrentUserID(c), request: req,
-		sourceConfig: schemaConnectionDigest(srcConn), targetConfig: schemaConnectionDigest(dstConn),
+		sourceConfig: schemaConnectionDigest(savedSrc), targetConfig: schemaConnectionDigest(savedDst),
 		sourceDigest: repair.Hash(sourceCatalog), targetDigest: repair.Hash(targetCatalog),
 		targetScope: targetScope, targetSchema: targetCatalog.Namespace,
 	}

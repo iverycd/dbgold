@@ -6,7 +6,7 @@ import { indexMigrationDataIssues, reportDataIssueDetails, rowCountEntries, summ
 import {
   dataValidationLabel, dataValidationNeedsAttention, dataValidationStatus, formatEstimatedTransfer, formatValidationSamples,
   migrationOverviewRows, migrationTimingSummary, mongoMigrationSummary, pgMySQLPreparationFailures,
-  reportCategories, reportFailureFields, xuguTrailingSpaceNotice,
+  reportCategories, reportFailureFields, skippedRowSummary, xuguTrailingSpaceNotice,
 } from './migrationReport'
 import { reportPlanDetails } from './migrationReportPlanDetails'
 
@@ -291,6 +291,8 @@ function relationalLayout({ report, job, partitionTitle }: ReportSnapshot, repai
     id: 'overview', title: '迁移概览', summary: `${categories.length} 类对象`, body: overview,
   }]
   if (report.xugu_trim_trailing_spaces) sections[0].body += `<p class="notice">${escape(xuguTrailingSpaceNotice)}</p>`
+  const skipped = skippedRowSummary(report, job)
+  if (skipped) sections[0].body += `<p class="notice">${escape(skipped)}</p>`
   const failures = failureSection(categories, report)
   if (failures) sections.push(failures)
   const entries = rowCountEntries(report, index)

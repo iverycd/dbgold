@@ -31,6 +31,13 @@ type PartitionPreflight struct {
 }
 
 type PartitionTableResult struct {
+	// Standalone callers without a persistence callback receive the details in memory.
+	SkippedDetails        []GBase8aSkippedRow `json:"-"`
+	SkippedRows           int64               `json:"skipped_rows,omitempty"`
+	SkippedByPartition    map[string]int64    `json:"skipped_by_partition,omitempty"`
+	SkippedSamples        []GBase8aSkippedRow `json:"skipped_samples,omitempty"`
+	SkipDetailsIncomplete bool                `json:"skip_details_incomplete,omitempty"`
+
 	ReadStrategy        string   `json:"read_strategy,omitempty"`
 	CommittedRows       int64    `json:"committed_rows,omitempty"`
 	AppendBaseline      int64    `json:"append_baseline,omitempty"`

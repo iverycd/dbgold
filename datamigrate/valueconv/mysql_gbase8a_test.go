@@ -44,3 +44,55 @@ func TestGBase8aCheckedValues(t *testing.T) {
 		require.Error(t, err, tc.src)
 	}
 }
+
+func TestGBase8aIntegerOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		kind  string
+		limit int64
+	}{
+		{"TINYINT", 127},
+		{"SMALLINT", 32767},
+		{"INT", 2147483647},
+		{"BIGINT", 9223372036854775806},
+	} {
+		target := GBase8aColumn{Kind: tc.kind}
+		for _, n := range []int64{-tc.limit, tc.limit} {
+			got, err := ConvertGBase8a(n, tc.kind, target)
+			require.NoError(t, err)
+			require.Equal(t, n, got)
+		}
+		for _, n := range []int64{-tc.limit - 1, tc.limit + 1} {
+			_, err := ConvertGBase8a(n, tc.kind, target)
+			require.ErrorIs(t, err, ErrGBase8aIntegerOverflow, tc.kind)
+		}
+	}
+	for _, v := range []any{[]byte("18446744073709551615"), uint64(math.MaxUint64), int64(math.MinInt64)} {
+		_, err := ConvertGBase8a(v, "bigint(20) unsigned", GBase8aColumn{Kind: "BIGINT"})
+		require.ErrorIs(t, err, ErrGBase8aIntegerOverflow)
+	}
+	_, err := ConvertGBase8a("4294967295", "integer", GBase8aColumn{Kind: "INT"})
+	require.ErrorIs(t, err, ErrGBase8aIntegerOverflow)
+	v, err := ConvertGBase8a("4294967295", "integer", GBase8aColumn{Kind: "BIGINT"})
+	require.NoError(t, err)
+	require.Equal(t, int64(4294967295), v)
+}
+
+func TestGBase8aOtherErrorsAreNotIntegerOverflow(t *testing.T) {
+	tiny := GBase8aColumn{Kind: "TINYINT"}
+	auto := GBase8aColumn{Kind: "TINYINT", Auto: true}
+	for _, tc := range []struct {
+		src string
+		col GBase8aColumn
+		v   any
+	}{
+		{"tinyint", auto, 0}, {"tinyint", auto, nil}, {"tinyint", auto, -1}, {"tinyint", auto, 127},
+		{"int", tiny, "1e3"}, {"int", tiny, "128.0"}, {"int", tiny, 128.0},
+		{"bigint", tiny, "18446744073709551615999bad"},
+		{"decimal", tiny, "128"}, {"bit", tiny, []byte{255}}, {"year", tiny, 2025},
+		{"bigint", GBase8aColumn{Kind: "DECIMAL", Precision: 2}, "123"},
+	} {
+		_, err := ConvertGBase8a(tc.v, tc.src, tc.col)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrGBase8aIntegerOverflow, tc.v)
+	}
+}

@@ -231,6 +231,7 @@ export interface CategoryReport {
   total: number
   total_unknown?: boolean
   success: number
+  incomplete?: number
   failed: number
   items: ObjectResult[]
 }
@@ -386,6 +387,23 @@ export interface AutoRepair {
 
 export const getDataMigrationReport = (jobID: string) =>
   api.get<MigrationReport>(`/migration/data-migrate/${jobID}/report`)
+
+export async function downloadMigrationSkippedRows(jobID: string) {
+  // Keep NDJSON intact, including integer strings beyond JavaScript's safe range.
+  const path = `/migration/data-migrate/${encodeURIComponent(jobID)}/skipped-rows`
+  const { data } = await api.get<Blob>(path, { responseType: 'blob', timeout: 0 }).catch(async error => {
+    if (isAxiosError(error) && error.response?.data instanceof Blob) {
+      const detail = await new Response(error.response.data).json().catch(() => null)
+      if (detail?.error) throw new Error(detail.error)
+    }
+    throw new Error('下载越界行明细失败，请稍后重试')
+  })
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(data)
+  link.download = `migration-${jobID}-skipped-rows.ndjson`
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 10000)
+}
 
 // ===== MySQL Binlog CDC =====
 
@@ -951,9 +969,20 @@ export interface PartitionPlan {
   key_columns?: { column: string; data_type: string; nullable: boolean }[]
   interval_materialization?: { schema: string; table: string; columns: string[]; values: PartitionValue[]; key_index: number; seeds: { partition_name: string; value: PartitionValue }[] }
 }
+export interface MigrationSkippedRow {
+  table: string
+  partition?: string
+  row: number
+  key?: Record<string, string>
+  values: Record<string, string>
+}
 export interface PartitionTableResult {
   read_strategy?: string
   committed_rows?: number
+  skipped_rows?: number
+  skipped_by_partition?: Record<string, number>
+  skipped_samples?: MigrationSkippedRow[]
+  skip_details_incomplete?: boolean
   append_baseline?: number
   trigger_definers?: string[]
   source_table: string; target_table: string; status: string; error?: string; source?: PartitionSpec; plan?: PartitionPlan

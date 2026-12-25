@@ -157,7 +157,7 @@
         </a-tabs>
       </div>
       <DamengNativePreflightPanel v-if="report.native_schema" :result="report.native_schema.preflight" :inventory="report.native_schema.inventory" :verification="report.native_schema.verification" readonly />
-      <PartitionPreflightPanel v-if="report.partition_migration" :result="report.partition_migration" readonly :compact="compactPartitionRecords" />
+      <PartitionPreflightPanel v-if="report.partition_migration" :result="report.partition_migration" :jobID="jobID" readonly :compact="compactPartitionRecords" />
       <div v-if="savedPGPreflight" ref="preflightSection" style="margin-top: 16px" tabindex="-1" aria-label="迁移前预检记录">
         <a-collapse v-model:active-key="preflightActiveKeys">
           <a-collapse-item key="preflight" :header="`迁移前预检记录（${preflightStatusLabel(savedPGPreflight)}）`">

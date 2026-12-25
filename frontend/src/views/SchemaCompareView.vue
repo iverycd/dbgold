@@ -11,7 +11,7 @@
             </a-tag>
             <strong :title="chosenConnections[side.key]?.name">{{ chosenConnections[side.key]?.name }}</strong>
             <span class="separator">/</span>
-            <code :title="form[side.key].namespace">{{ form[side.key].namespace }}</code>
+            <code :title="scopeName(side.key)">{{ scopeName(side.key) }}</code>
           </div>
         </template>
       </div>
@@ -44,7 +44,7 @@
             </header>
             <a-form-item label="连接" required>
               <a-select
-                :model-value="form[side.key].connectionId"
+                :model-value="form[side.key].connectionId || undefined"
                 :disabled="side.key === 'target' && !sourceConnection"
                 :loading="initializing"
                 :placeholder="side.key === 'target' && !sourceConnection ? '请先选择源库连接' : '选择数据库连接'"
@@ -58,24 +58,40 @@
                 </a-option>
               </a-select>
             </a-form-item>
-            <a-form-item :label="chosenConnections[side.key]?.db_type === 'mysql' ? '数据库' : 'Schema'" required>
-              <a-select
-                v-model="form[side.key].namespace"
-                :disabled="!form[side.key].connectionId || !namespaceOptions[side.key].length"
-                :loading="namespaceLoading[side.key]"
-                :placeholder="form[side.key].connectionId ? '选择比对范围' : '请先选择连接'"
-                allow-search
-              >
-                <a-option v-for="name in namespaceOptions[side.key]" :key="name" :value="name">{{ name }}</a-option>
-              </a-select>
-            </a-form-item>
+            <div class="scope-fields">
+              <a-form-item v-if="!isDameng(side.key)" label="数据库" required>
+                <a-select
+                  :model-value="form[side.key].catalog || undefined"
+                  :options="lists[side.key].catalogs.names"
+                  :loading="lists[side.key].catalogs.loading"
+                  :disabled="!chosenConnections[side.key]"
+                  :placeholder="chosenConnections[side.key] ? '选择或输入数据库' : '请先选择连接'"
+                  allow-search allow-clear allow-create
+                  @change="selectCatalog(side.key, String($event || ''))"
+                />
+              </a-form-item>
+              <a-form-item v-if="!isMySQL(side.key)" label="Schema" required>
+                <a-select
+                  :model-value="form[side.key].namespace || undefined"
+                  :options="lists[side.key].schemas.names"
+                  :loading="lists[side.key].schemas.loading"
+                  :disabled="!hasDatabase(side.key)"
+                  :placeholder="hasDatabase(side.key) ? '选择或输入 Schema' : '请先选择数据库'"
+                  allow-search allow-clear allow-create
+                  @change="form[side.key].namespace = String($event || '')"
+                />
+              </a-form-item>
+            </div>
             <p v-if="chosenConnections[side.key]" class="connection-meta">
               <span>{{ chosenConnections[side.key]?.host }}:{{ chosenConnections[side.key]?.port }}</span>
-              <span v-if="chosenConnections[side.key]?.database">{{ chosenConnections[side.key]?.database }}</span>
               <span>{{ chosenConnections[side.key]?.username }}</span>
             </p>
-            <a-alert v-if="namespaceErrors[side.key]" type="error">
-              {{ namespaceErrors[side.key] }}
+            <a-alert v-if="lists[side.key].catalogs.error" type="warning">
+              {{ lists[side.key].catalogs.error }}
+              <a-button type="text" size="small" @click="loadCatalogs(side.key)">重试</a-button>
+            </a-alert>
+            <a-alert v-if="lists[side.key].schemas.error" type="warning">
+              {{ lists[side.key].schemas.error }}
               <a-button type="text" size="small" @click="loadNamespaces(side.key)">重试</a-button>
             </a-alert>
           </div>
@@ -83,14 +99,24 @@
         </div>
 
         <a-form-item label="指定表">
-          <a-input-tag
+          <a-select
             v-model="form.tables"
             v-model:input-value="form.tableInput"
-            :retain-input-value="{ blur: true }"
-            placeholder="留空比对全部表，输入原始表名后按回车添加"
-            allow-clear
+            :options="tableList.names"
+            :loading="tableList.loading"
+            :disabled="!form.source.namespace"
+            :allow-search="{ retainInputValue: true }"
+            :max-tag-count="8"
+            :virtual-list-props="tableList.names.length > 100 ? { height: 220 } : undefined"
+            :placeholder="form.source.namespace ? '留空比对全部表，搜索或输入表名后按回车添加' : '请先选择源库范围'"
+            multiple allow-clear allow-create
+            @change="form.tableInput = ''"
             @blur="commitTableInput"
           />
+          <template v-if="tableList.error" #extra>
+            {{ tableList.error }}
+            <a-button type="text" size="small" @click="loadTables">重试</a-button>
+          </template>
         </a-form-item>
         <a-form-item v-if="preserveCaseAllowed || damengTarget" label="结构映射">
           <a-space wrap>
@@ -302,8 +328,7 @@
           <a-tag v-if="targetConnection.env" size="small">{{ targetConnection.env }}</a-tag>
         </div>
         <code>{{ targetConnection.host }}:{{ targetConnection.port }}</code>
-        <code v-if="targetConnection.db_type !== 'mysql' && targetConnection.database">{{ targetConnection.database }} / {{ form.target.namespace }}</code>
-        <code v-else>{{ form.target.namespace }}</code>
+        <code>{{ scopeName('target') }}</code>
         <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
       </div>
       <p class="notice-detail">将按下列顺序执行 <strong>{{ selectedChanges.length }} 项差异</strong>。请核对目标库及 DDL。</p>
@@ -336,9 +361,10 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import SchemaComparison from '@/components/SchemaComparison.vue'
-import { listConnections, listConnectionSchemas, type Connection } from '@/api/connections'
+import { listConnections, type Connection } from '@/api/connections'
+import { listQueryCatalogs, listQueryNamespaces } from '@/api/query'
 import {
-  applySchemaChanges, compareSchema, getSchemaComparePairs,
+  applySchemaChanges, compareSchema, getSchemaComparePairs, listSchemaCompareTables,
   type SchemaApplyResult, type SchemaChange, type SchemaComparePair, type SchemaComparePlan, type SchemaTableComparison,
 } from '@/api/schema'
 import { copyText } from '@/utils/clipboard'
@@ -347,20 +373,20 @@ import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
 
 const sides = [{ key: 'source', title: '源库' }, { key: 'target', title: '目标库' }] as const
 type Side = typeof sides[number]['key']
-type Scope = { connectionId?: number; namespace: string }
+const emptyScope = () => ({ connectionId: 0, catalog: '', namespace: '' })
 const form = reactive({
-  source: { namespace: '' } as Scope,
-  target: { namespace: '' } as Scope,
+  source: emptyScope(),
+  target: emptyScope(),
   tables: [] as string[],
   tableInput: '',
   preserveCase: false,
   charInLength: false,
   useNvarchar2: false,
 })
-const namespaceOptions = reactive<Record<Side, string[]>>({ source: [], target: [] })
-const namespaceLoading = reactive<Record<Side, boolean>>({ source: false, target: false })
-const namespaceErrors = reactive<Record<Side, string>>({ source: '', target: '' })
-const namespaceRequest = { source: 0, target: 0 }
+const nameList = () => ({ names: [] as string[], loading: false, error: '' })
+const scopeLists = () => ({ catalogs: nameList(), schemas: nameList() })
+const lists = reactive({ source: scopeLists(), target: scopeLists() })
+const tableList = ref(nameList())
 const connections = ref<Connection[]>([])
 const pairs = ref<SchemaComparePair[]>([])
 const initializing = ref(false)
@@ -394,7 +420,18 @@ const sideConnections = computed(() => ({
   source: connections.value.filter(conn => pairs.value.some(pair => pair.source === conn.db_type)),
   target: connections.value.filter(conn => pairs.value.some(pair => pair.source === sourceConnection.value?.db_type && pair.target === conn.db_type)),
 }))
-const damengTarget = computed(() => targetConnection.value?.db_type === 'dameng')
+const isDameng = (side: Side) => chosenConnections.value[side]?.db_type === 'dameng'
+const isMySQL = (side: Side) => chosenConnections.value[side]?.db_type === 'mysql'
+const hasDatabase = (side: Side) => isDameng(side) || !!form[side].catalog
+function scopeName(side: Side) {
+  const { catalog, namespace } = form[side]
+  return isMySQL(side) || isDameng(side) ? namespace : `${catalog} / ${namespace}`
+}
+function endpoint(side: Side) {
+  const { connectionId, catalog, namespace } = form[side]
+  return { connection_id: connectionId, catalog: catalog || undefined, namespace }
+}
+const damengTarget = computed(() => isDameng('target'))
 const damengVastbase = computed(() =>
   (sourceConnection.value?.db_type === 'dameng' && targetConnection.value?.db_type === 'vastbase') ||
   (sourceConnection.value?.db_type === 'vastbase' && damengTarget.value))
@@ -409,10 +446,11 @@ const caseModeHint = computed(() => {
   const naming = form.preserveCase ? '保留源库原名' : damengTarget.value ? '使用大写' : '使用小写'
   return `${caseModeLabel.value}。新建表和字段${naming}，已有表和字段使用目标库中的实际名称。`
 })
-const sameScope = computed(() => !!form.source.namespace && form.source.connectionId === form.target.connectionId && form.source.namespace === form.target.namespace)
+const sameScope = computed(() => !!form.source.namespace && form.source.connectionId === form.target.connectionId &&
+  form.source.catalog === form.target.catalog && form.source.namespace === form.target.namespace)
 const busy = computed(() => comparing.value || applying.value)
 const canCompare = computed(() => !!sourceConnection.value && sideConnections.value.target.some(conn => conn.id === form.target.connectionId) &&
-  !!form.source.namespace && !!form.target.namespace && !sameScope.value && !busy.value)
+  sides.every(({ key }) => hasDatabase(key) && form[key].namespace) && !sameScope.value && !busy.value)
 const rows = computed(() => (plan.value?.changes ?? []).map(change => ({ ...change, disabled: change.status !== 'applicable' })))
 const applicableCount = computed(() => rows.value.filter(row => !row.disabled).length)
 const changeById = computed(() => new Map(rows.value.map(row => [row.id, row])))
@@ -455,6 +493,15 @@ const unknownCount = computed(() => applyResults.value.length - appliedCount.val
 watch([search, statusFilter, focusedIDs], () => { page.value = 1 })
 watch(damengVastbase, () => { form.preserveCase = false }, { flush: 'sync' })
 watch(form, invalidatePlan, { flush: 'sync' })
+watch(() => form.source, () => {
+  if (form.tables.length || form.tableInput) {
+    form.tables = []
+    form.tableInput = ''
+    Message.info('已清空指定表，当前将比对全部表')
+  }
+  tableList.value = nameList()
+  if (form.source.namespace) void loadTables()
+}, { deep: true, flush: 'sync' })
 
 let timer: ReturnType<typeof setInterval>
 onMounted(() => {
@@ -478,34 +525,62 @@ async function loadSetup() {
   }
 }
 
-async function selectConnection(side: Side, id?: number) {
-  form[side].connectionId = id
+async function selectConnection(side: Side, id = 0) {
+  if (form[side].connectionId === id) return
+  const conn = connections.value.find(item => item.id === id)
+  const catalog = conn?.db_type === 'dameng' ? '' : conn?.database || ''
+  form[side] = { connectionId: id, catalog, namespace: conn?.db_type === 'mysql' ? catalog : '' }
+  lists[side] = scopeLists()
   if (side === 'source' && !sideConnections.value.target.some(conn => conn.id === form.target.connectionId)) {
-    form.target.connectionId = undefined
-    void loadNamespaces('target')
+    void selectConnection('target')
   }
+  if (conn) await Promise.all([loadCatalogs(side), loadNamespaces(side)])
+}
+
+// Each scope owns its lists. Replacing a list detaches any pending response for the old scope.
+async function loadNames(list: ReturnType<typeof nameList>, label: string, fetch: () => Promise<{ data: string[] }>) {
+  if (list.loading) return
+  list.loading = true
+  list.error = ''
+  try {
+    const { data } = await fetch()
+    list.names = data ?? []
+  } catch (error) {
+    list.error = messageFor(error, `${label}列表加载失败`) + '，可手动输入'
+  } finally {
+    list.loading = false
+  }
+}
+
+async function loadCatalogs(side: Side) {
+  if (isDameng(side)) return
+  const scope = form[side]
+  const list = lists[side].catalogs
+  await loadNames(list, '数据库', () => listQueryCatalogs(scope.connectionId))
+  if (form[side] === scope && !scope.catalog && list.names.length === 1) {
+    await selectCatalog(side, list.names[0])
+  }
+}
+
+async function selectCatalog(side: Side, catalog: string) {
+  if (catalog === form[side].catalog) return
+  form[side] = { ...form[side], catalog, namespace: isMySQL(side) ? catalog : '' }
+  lists[side].schemas = nameList()
   await loadNamespaces(side)
 }
 
 async function loadNamespaces(side: Side) {
-  const id = form[side].connectionId
-  const request = ++namespaceRequest[side]
-  form[side].namespace = ''
-  namespaceOptions[side] = []
-  namespaceErrors[side] = ''
-  namespaceLoading[side] = !!id
-  if (!id) return
-  try {
-    const { data } = await listConnectionSchemas(id)
-    if (namespaceRequest[side] !== request) return
-    namespaceOptions[side] = data ?? []
-    if (namespaceOptions[side].length === 1) form[side].namespace = namespaceOptions[side][0]
-    if (!namespaceOptions[side].length) namespaceErrors[side] = '此连接没有可用的比对范围。'
-  } catch (error) {
-    if (namespaceRequest[side] === request) namespaceErrors[side] = messageFor(error, '加载比对范围失败')
-  } finally {
-    if (namespaceRequest[side] === request) namespaceLoading[side] = false
+  if (isMySQL(side) || !hasDatabase(side)) return
+  const list = lists[side].schemas
+  const { connectionId, catalog } = form[side]
+  await loadNames(list, 'Schema', () => listQueryNamespaces(connectionId, catalog, 'schema_compare'))
+  if (lists[side].schemas === list && !form[side].namespace && list.names.length === 1) {
+    form[side].namespace = list.names[0]
   }
+}
+
+function loadTables() {
+  return loadNames(tableList.value, '表', () => listSchemaCompareTables(endpoint('source')))
 }
 
 function clearListFilters() {
@@ -545,8 +620,8 @@ async function runCompare() {
   if (!canCompare.value || !sourceConnection.value || !targetConnection.value) return
   commitTableInput()
   const request = {
-    source: { connection_id: sourceConnection.value.id, namespace: form.source.namespace },
-    target: { connection_id: targetConnection.value.id, namespace: form.target.namespace },
+    source: endpoint('source'),
+    target: endpoint('target'),
     tables: form.tables.length ? [...form.tables] : undefined,
     preserve_case: preserveCaseAllowed.value && form.preserveCase,
     char_in_length: damengTarget.value && form.charInLength,
@@ -715,9 +790,8 @@ code, .list-name { font: 13px/1.55 var(--font-mono); overflow-wrap: anywhere; }
 .scope-form :deep(.arco-form-item) { margin-bottom: 14px; }
 .scope-form :deep(.arco-form-item-label-col) { margin-bottom: 5px; }
 .scope-form :deep(.arco-form-label-text) { font-size: 13px !important; }
-.scope-form :deep(.arco-input-tag) { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-surface); }
-.scope-form :deep(.arco-input-tag-focus) { border-color: var(--accent); }
-.schema-side :deep(.arco-form-item:last-child) { margin-bottom: 0; }
+.scope-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 0 12px; }
+.scope-fields :deep(.arco-form-item) { min-width: 0; }
 .connection-meta {
   display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding-top: 10px;
   border-top: 1px solid var(--border); font-family: var(--font-mono); overflow-wrap: anywhere;
