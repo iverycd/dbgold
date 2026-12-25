@@ -15,5 +15,5 @@ export function isMySQLToPostgresFamily(source?: string, target?: string): boole
 }
 
 export function supportsDatabaseEditing(dbType: string): boolean {
-  return dbType === 'mysql' || dbType === 'sqlserver' || dbType === 'oscar' || dbType === 'mongodb' || isPostgresDatabase(dbType)
+  return dbType === 'mysql' || dbType === 'gbase8a' || dbType === 'sqlserver' || dbType === 'oscar' || dbType === 'mongodb' || isPostgresDatabase(dbType)
 }

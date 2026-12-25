@@ -15,14 +15,14 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vu
 const modalTemplate = descriptor.template.content.match(/<a-modal[\s\S]*?<\/a-modal>/)[0]
 const renderModal = new Function('Vue', compile(modalTemplate, { mode: 'function' }).code)(Vue)
 
-function page({ start, preflight, objectStart, clock = performance, copyText, createEventSource } = {}) {
+function page({ start, preflight, objectStart, downloadRoutines, clock = performance, copyText, createEventSource } = {}) {
   const starts = [], checks = [], errors = []
   const compiled = ts.transpileModule(`${descriptor.scriptSetup.content}
     export { connections, dataMigrate, supportedPairs, dataTargetConnections, srcConnections, pgConnections,
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
-      isSQLServerMySQL, isMySQLNative, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
+      isSQLServerMySQL, isMySQLNative, isGBase8a, distributions, handleExportRoutines, objectTypeOptions, pgRequest, viewMigrate, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
       canRestrictTableDrop, canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
@@ -32,12 +32,13 @@ function page({ start, preflight, objectStart, clock = performance, copyText, cr
       switch (id) {
         case 'vue': return { ...Vue, provide() {}, onMounted() {}, onUnmounted() {} }
         case 'vue-router': return { useRoute: () => ({ query: {} }), onBeforeRouteLeave() {} }
-        case '@arco-design/web-vue': return { Message: { error: msg => errors.push(msg) }, Modal: {} }
+        case '@arco-design/web-vue': return { Message: { success() {}, error: msg => errors.push(msg) }, Modal: {} }
         case '@/utils/clipboard': return { copyText }
         case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
       case '@/utils/migrationReport': return migrationReportUtils
         case '@/utils/migrationOptions': return migrationOptionsUtils
+        case '@/api/schema': return { downloadRoutines }
         case '@/api/migration': return {
           startDataMigration: async request => { starts.push(request); return start ? start(request) : { data: { job_id: 'new-job' } } },
           startObjectMigration: async request => objectStart ? objectStart(request) : { data: { job_id: 'object-job' } },
@@ -899,4 +900,103 @@ test('MySQL native confirmation preserves names, protects tables, and starts onc
       assert.equal(starts[0].table_filter, 'Orders')
     } finally { scope.stop() }
   }
+})
+
+test('GBase 8a keeps existing tables and uses one submission with the exact distribution rules previewed', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p, starts, checks, errors } = scope.run(() => page())
+  p.supportedPairs.value = [{ source: 'mysql', target: 'gbase8a', supports_routines: true }]
+  p.connections.value.push({ id: 3, name: 'GBase 8a', db_type: 'gbase8a', host: 'cluster', port: 5258, database: 'warehouse' })
+  p.dataMigrate.dstConnId = 3
+  p.checkPairSupport()
+  await p.loadDstSchemas(3)
+  await Vue.nextTick()
+  assert.ok(p.dataTargetConnections.value.some(c => c.id === 3))
+  assert.equal(p.srcConnections.value.some(c => c.id === 3), false)
+  assert.equal(p.isPGFamilyData.value || p.isMySQLNative.value, false)
+  const initial = p.dataMigrationRequest()
+  assert.equal(initial.target_schema, 'warehouse')
+  for (const key of ['lower_case_names', 'overwrite_existing', 'distributed', 'change_owner', 'migrate_triggers', 'validate_data']) assert.equal(initial[key], false, key)
+  assert.equal(initial.gbase8a_distributions, undefined)
+  assert.equal(initial.intra_table_parallel, 1)
+  p.requestDataMigration()
+  const initialModal = await renderConfirmation(p)
+  assert.match(initialModal.html, /保留并跳过冲突表/)
+  assert.match(initialModal.html, /默认随机分布/)
+  assert.ok(!initialModal.html.includes('目标 Schema'))
+  assert.equal(initialModal.modalProps.okButtonProps.status, 'normal')
+  p.dataMigrationConfirmVisible.value = false
+  p.distributions.value = [{ table: 'Orders', mode: 'hash', columns: [] }]
+  p.requestDataMigration()
+  assert.equal(p.dataMigrationConfirmVisible.value, false)
+  assert.match(errors.at(-1), /哈希分布列/)
+  p.distributions.value[0].columns = ['Tenant', 'Region']
+  p.distributions.value.push({ table: 'Dictionary', mode: 'replicated', columns: ['hidden'] })
+  p.dataMigrate.overwriteExisting = true
+  await Vue.nextTick()
+  await p.runPGCheck('data')
+  assert.equal(checks.length, 1)
+  p.requestDataMigration()
+  const modal = await renderConfirmation(p)
+  assert.equal(modal.modalProps.okButtonProps.status, 'danger')
+  assert.match(modal.html, /被删除重建，现有数据会丢失/)
+  await p.confirmDataMigration()
+  assert.equal(starts.length, 1)
+  assert.equal(checks.length, 1)
+  assert.equal(starts[0].overwrite_existing, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(starts[0].gbase8a_distributions)), {
+    Orders: { mode: 'hash', columns: ['Tenant', 'Region'] }, Dictionary: { mode: 'replicated' },
+  })
+  assert.deepEqual(checks[0], starts[0])
+})
+
+test('GBase 8a hides structural settings for append and keeps object and view selection explicit', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const { p } = scope.run(() => page())
+  p.supportedPairs.value = [{ source: 'mysql', target: 'gbase8a', supports_routines: true }]
+  p.connections.value.push({ id: 3, db_type: 'gbase8a', database: 'warehouse' })
+  p.dataMigrate.dstConnId = 3
+  await p.loadDstSchemas(3)
+  p.distributions.value = [{ table: 'orders', mode: 'hash', columns: ['id'] }]
+  p.dataMigrate.overwriteExisting = true
+  p.dataMigrate.content = 'data_only'
+  await Vue.nextTick()
+  assert.equal(p.dataMigrationRequest().overwrite_existing, false)
+  assert.equal(p.dataMigrationRequest().gbase8a_distributions, undefined)
+  assert.match((await renderConfirmation(p)).html, /追加到目标表/)
+  p.dataMigrate.dstConnId = 2
+  await Vue.nextTick()
+  assert.equal(p.distributions.value.length, 0)
+  const common = { srcConnId: 1, dstConnId: 3, srcDatabase: 'source_db', dstSchema: 'warehouse' }
+  Object.assign(p.objMigrate, common, { objects: ['functions', 'procedures'], routineNames: ['Calc'] })
+  assert.deepEqual(Array.from(p.objectTypeOptions.value, o => o.value), ['indexes', 'comments', 'functions', 'procedures'])
+  const objects = p.pgRequest('objects')
+  assert.equal(objects.table_names.length, 0)
+  assert.equal(objects.routine_names[0], 'Calc')
+  Object.assign(p.viewMigrate, common, { selected: ['v_orders'], stripViewSchemas: 'unrelated' })
+  const views = p.pgRequest('views')
+  assert.equal(views.view_names[0], 'v_orders')
+  assert.equal(views.strip_view_schemas, undefined)
+})
+
+test('GBase 8a trigger SQL export follows the table filter and blocks blank filtered requests', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const exports = []
+  const { p } = scope.run(() => page({ downloadRoutines: (...args) => exports.push(args) }))
+  p.connections.value[1].db_type = 'gbase8a'
+  for (const mode of ['include', 'exclude', 'all']) {
+    Object.assign(p.dataMigrate, { mode, filter: 'Orders,Line*' })
+    await p.handleExportRoutines()
+    assert.deepEqual(JSON.parse(JSON.stringify(exports.at(-1))), [1, 'source_db',
+      { migrate_mode: mode, table_filter: mode === 'all' ? '' : 'Orders,Line*' }])
+  }
+  Object.assign(p.dataMigrate, { mode: 'exclude', filter: '' })
+  await p.handleExportRoutines()
+  assert.equal(exports.length, 3)
+  p.connections.value[1].db_type = 'postgres'
+  await p.handleExportRoutines()
+  assert.equal(exports.at(-1)[2], undefined)
 })

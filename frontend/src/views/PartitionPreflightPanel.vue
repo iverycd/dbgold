@@ -13,6 +13,7 @@
       <div v-else>
         <h3>{{ title }}</h3>
         <p v-if="nativeViews">仅处理所选视图。目标同名对象会保留，依赖对象需已存在于目标库或包含在所选视图中。</p>
+        <p v-else-if="gbase8a">按所选范围检查表结构、分区、分布方式和对象依赖。请核对无法等价转换的约束及自增列告警。</p>
         <p v-else-if="nativeMySQL">按所选范围列出迁移条件、阻止原因和触发器账号。<template v-if="readonly">含数据的任务还会显示已确认提交的行数。</template></p>
         <p v-else-if="mysqlPreview">按所选普通表和分区表列出结构、类型及数据兼容性检查结果。<template v-if="readonly">分区表还会显示分区映射及核验结果。</template></p>
         <p v-else-if="oraclePGPreview">按所选表列出预检结果和分区计划。</p>
@@ -34,6 +35,9 @@
       </a-alert>
       <a-alert v-else-if="!summary && nativeViews && !result.ready" :type="result.can_start ? 'warning' : 'error'">
         {{ result.can_start ? '部分视图未通过预检，其余视图可继续迁移。' : '没有可迁移的视图，请先处理以下问题。' }}
+      </a-alert>
+      <a-alert v-else-if="!summary && routinePreview && !result.ready" :type="result.can_start ? 'warning' : 'error'">
+        {{ result.can_start ? '部分例程未通过预检，其余例程可继续迁移。' : '没有可迁移的例程，请先处理以下问题。' }}
       </a-alert>
       <a-alert v-else-if="!summary && !result.ready" :type="result.can_start ? 'warning' : 'error'">
         {{ readonly ? '本次执行前存在阻止项，请结合下方各表的执行和核验状态查看。' : result.can_start ? '部分表已被阻止，将跳过受影响表及其依赖对象，其余表继续迁移。请展开明细核对受影响的表。' : '当前任务不能开始，请处理阻止原因后再次点击“开始迁移”。' }}
@@ -58,12 +62,13 @@
         <span v-else-if="structurePreview && result.ready && result.can_start">结构预检通过</span>
         <span>{{ result.source_type }} → {{ result.target_type }}</span>
         <span v-if="nativeViews">阻止视图 {{ viewErrors.length }}</span>
+        <span v-else-if="routinePreview">阻止例程 {{ alertErrors }}</span>
         <template v-else>
           <span>逻辑表 {{ result.tables?.length ?? 0 }}</span><span>分区表 {{ partitionCount }}</span>
           <span>阻止 {{ blockedCount }}</span><span>核验失败 {{ failedCount }}</span>
         </template>
       </div>
-      <a-table v-if="summary ? summary.tables.length : !nativeViews" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" :scroll="{ x: 850, maxHeight: 'min(480px, 50vh)' }" size="small"
+      <a-table v-if="summary ? summary.tables.length : !nativeViews && !routinePreview" :data="summary?.tables ?? result.tables" row-key="source_table" :pagination="{ pageSize: 10, simple: true, hideOnSinglePage: true }" :scroll="{ x: 850, maxHeight: 'min(480px, 50vh)' }" size="small"
         :row-class="record => summary && !record.source && !record.plan ? 'partition-no-details' : ''"
         :expandable="{ icon: (_, record) => record.source || record.plan || record.error ? undefined : null }">
         <template #columns>
@@ -75,7 +80,7 @@
             <template #cell="{ record }">
               <div v-if="record.error" :class="{ 'partition-error': summary }">{{ record.error }}</div>
               <div v-else-if="summary && record.source?.unsupported" class="partition-error">{{ record.source.unsupported }}</div>
-              <template v-if="nativeMySQL">
+              <template v-if="nativeMySQL || gbase8a">
                 <div v-if="record.read_strategy">读取方式 {{ record.read_strategy === 'stream' ? '单次扫描' : record.read_strategy === 'offset' ? '分页读取（OFFSET）' : record.read_strategy }}</div>
                 <div v-if="record.append_baseline != null">追加前 {{ record.append_baseline }} 行</div>
                 <div v-if="readonly && (record.read_strategy || record.committed_rows != null)">已确认提交 {{ record.committed_rows ?? 0 }} 行</div>
@@ -138,11 +143,16 @@ const expanded = ref(true)
 watch(summary, value => { expanded.value = value?.hasErrors ?? true }, { immediate: true })
 const pgXugu = computed(() => props.result?.target_type === 'xugu' && isPostgresDatabase(props.result.source_type))
 const nativeMySQL = computed(() => props.result?.source_type === 'mysql' && props.result.target_type === 'mysql')
-const nativeViews = computed(() => nativeMySQL.value && !props.result?.tables?.length && !props.result?.fatal_error)
+const gbase8a = computed(() => props.result?.target_type === 'gbase8a')
+const routinePreview = computed(() => gbase8a.value && !props.result?.tables?.length &&
+  props.result?.issues?.some(issue => issue.object.kind === 'function' || issue.object.kind === 'procedure'))
+const nativeViews = computed(() => !props.result?.tables?.length && !props.result?.fatal_error &&
+  (nativeMySQL.value || gbase8a.value && props.result?.issues?.some(issue => issue.object.kind === 'view')))
 const viewErrors = computed(() => nativeViews.value ? props.result?.issues?.filter(issue => issue.severity === 'error' && issue.object.kind === 'view') ?? [] : [])
-const mysqlPreview = computed(() => nativeMySQL.value || props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
+const mysqlPreview = computed(() => nativeMySQL.value || gbase8a.value || props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
 const oraclePGPreview = computed(() => isOracleToPostgresFamily(props.result?.source_type, props.result?.target_type))
 const title = computed(() => {
+  if (gbase8a.value) return props.readonly ? 'MySQL → GBase 8a 迁移预检与核验记录' : 'MySQL → GBase 8a 迁移预检'
   if (summary.value) return summary.value.partitionCount ? '分区迁移记录' : '迁移预检与核验记录'
   if (oraclePGPreview.value && props.result) return `Oracle → ${getDbTypeLabel(props.result.target_type)} 迁移预检${props.readonly ? '与核验记录' : ''}`
   if (nativeMySQL.value) return props.readonly ? 'MySQL → MySQL 迁移预检与核验记录' : 'MySQL → MySQL 迁移预检'
@@ -158,7 +168,8 @@ const failedCount = computed(() => props.result?.tables?.filter(table => table.s
 const issuesByTable = computed(() => grouped.value?.tableIssues ?? new Map<string, CompatibilityIssue[]>())
 function issueLabel({ object, reason }: CompatibilityIssue) {
   if (!object?.name) return reason
-  return `${object.kind === 'view' ? '视图 ' : ''}${object.name} · ${reason}`
+  const labels: Record<string, string> = { view: '视图 ', function: '函数 ', procedure: '存储过程 ' }
+  return `${labels[object.kind] ?? ''}${object.name} · ${reason}`
 }
 function partitionMethod(row: PartitionTableResult) {
   if (summary.value && hasPartitions(row)) return row.source?.method || row.plan?.source?.method || '分区方式未记录'
@@ -209,7 +220,7 @@ function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oraclePGPreview.value ? `oracle-${props.result?.target_type}-preflight.json` : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
+  link.download = gbase8a.value ? 'mysql-gbase8a-preflight.json' : nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oraclePGPreview.value ? `oracle-${props.result?.target_type}-preflight.json` : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
   link.click()
   URL.revokeObjectURL(url)
 }

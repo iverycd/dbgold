@@ -150,16 +150,23 @@ type mysqlXuguIdentity struct {
 // MySQL 8 may serve information_schema.TABLES.AUTO_INCREMENT from its
 // statistics cache. SHOW CREATE TABLE carries the live allocator option.
 func (r *MySQLReader) xuguIdentityMetadata(ctx context.Context, table, column string) (mysqlXuguIdentity, error) {
+	return r.mysqlIdentityMetadata(ctx, table, column, "")
+}
+
+func (r *MySQLReader) mysqlIdentityMetadata(ctx context.Context, table, column, ddl string) (mysqlXuguIdentity, error) {
 	var step, offset uint64
 	if err := r.queryRowContext(ctx, "SELECT @@SESSION.auto_increment_increment, @@SESSION.auto_increment_offset").Scan(&step, &offset); err != nil {
 		return mysqlXuguIdentity{}, err
 	}
 	if step != 1 || offset != 1 {
-		return mysqlXuguIdentity{}, fmt.Errorf("源自增步长 %d、偏移 %d 尚不能等价映射为虚谷 IDENTITY", step, offset)
+		return mysqlXuguIdentity{}, fmt.Errorf("源自增步长 %d、偏移 %d 无法按目标默认步长续号", step, offset)
 	}
-	ddl, err := r.GetTableSourceDDL(ctx, table)
-	if err != nil {
-		return mysqlXuguIdentity{}, err
+	if ddl == "" {
+		var err error
+		ddl, err = r.GetTableSourceDDL(ctx, table)
+		if err != nil {
+			return mysqlXuguIdentity{}, err
+		}
 	}
 	stmt, err := parser.New().ParseOneStmt(ddl, "utf8mb4", "utf8mb4_bin")
 	if err != nil {
@@ -180,7 +187,7 @@ func (r *MySQLReader) xuguIdentityMetadata(ctx context.Context, table, column st
 	}
 	leading, unique, primaryKey := xuguIdentityKeys(create, column)
 	if strings.EqualFold(engine, "MyISAM") && !leading {
-		return mysqlXuguIdentity{}, fmt.Errorf("MyISAM 复合索引按键前缀分别自增，无法映射为虚谷表级 IDENTITY")
+		return mysqlXuguIdentity{}, fmt.Errorf("MyISAM 复合索引按键前缀分别自增，无法映射为表级自增列")
 	}
 	return mysqlXuguIdentity{next: seed, unique: unique, primaryKey: primaryKey}, nil
 }

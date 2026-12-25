@@ -785,6 +785,10 @@ func (r *MySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 }
 
 func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bool) ([]FKInfo, error) {
+	return r.mysqlForeignKeysInScope(ctx, requireRuleMetadata, "")
+}
+
+func (r *MySQLReader) mysqlForeignKeysInScope(ctx context.Context, requireRuleMetadata bool, selectedTable string) ([]FKInfo, error) {
 	// Split the catalog reads to avoid a slow join on large MySQL databases.
 	type constraintKey struct {
 		table string
@@ -795,10 +799,15 @@ func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bo
 		onDelete string
 		onUpdate string
 	}
+	scope, args := "", []any{r.dbName}
+	if selectedTable != "" {
+		scope = " AND TABLE_NAME = ?"
+		args = append(args, selectedTable)
+	}
 	metaRows, err := r.queryContext(ctx,
 		`SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, DELETE_RULE, UPDATE_RULE
 		 FROM information_schema.REFERENTIAL_CONSTRAINTS
-		 WHERE CONSTRAINT_SCHEMA = ?`, r.dbName)
+		 WHERE CONSTRAINT_SCHEMA = ?`+scope, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -808,6 +817,9 @@ func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bo
 		if err := metaRows.Scan(&name, &table, &refTable, &onDelete, &onUpdate); err != nil {
 			metaRows.Close()
 			return nil, err
+		}
+		if selectedTable != "" && table != selectedTable {
+			continue
 		}
 		metadata[constraintKey{table, name}] = fkMeta{refTable: refTable, onDelete: onDelete, onUpdate: onUpdate}
 	}
@@ -827,9 +839,9 @@ func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bo
 		`SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA,
 		        REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
 		 FROM information_schema.KEY_COLUMN_USAGE
-		 WHERE TABLE_SCHEMA = ?
+		 WHERE TABLE_SCHEMA = ?`+scope+`
 		   AND REFERENCED_TABLE_NAME IS NOT NULL
-		 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`, r.dbName)
+		 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -844,6 +856,9 @@ func (r *MySQLReader) getForeignKeys(ctx context.Context, requireRuleMetadata bo
 		var refSchema sql.NullString
 		if err := rows.Scan(&table, &name, &col, &refSchema, &refTable, &refCol); err != nil {
 			return nil, err
+		}
+		if selectedTable != "" && table != selectedTable {
+			continue
 		}
 		key := constraintKey{table, name}
 		index, exists := indexes[key]

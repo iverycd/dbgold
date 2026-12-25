@@ -18,6 +18,10 @@ func NewDriver(dbType string) (Driver, error) {
 	switch dbType {
 	case "mongodb":
 		return mongodb.New(), nil
+	case "gbase8a":
+		// Share the wire protocol, without exposing MySQL's optional schema
+		// or routine export interfaces on a target-only connection.
+		return struct{ Driver }{mysql.New()}, nil
 	case "mysql":
 		return mysql.New(), nil
 	case "postgres":

@@ -46,6 +46,10 @@ func ownedRepairJobWithXuguDDL(c *gin.Context, write, allowXuguDDL bool) (*store
 		c.JSON(404, gin.H{"error": "任务不存在"})
 		return nil, false
 	}
+	if j.DstDBType == "gbase8a" {
+		repairError(c, fmt.Errorf("GBase 8a 任务暂不支持 SQL 修复"))
+		return nil, false
+	}
 	if j.DstDBType == "mongodb" {
 		repairError(c, fmt.Errorf("MongoDB 任务不支持 SQL 修复"))
 		return nil, false
@@ -68,13 +72,13 @@ func migrationScope(c *store.Connection, schema string) string {
 	database := c.Database
 	// A selected MySQL schema overrides the DSN database. Connections with
 	// different defaults must still serialize writes to the same destination.
-	if family == "mysql" && schema != "" {
+	if (family == "mysql" || family == "gbase8a") && schema != "" {
 		database = schema
 	}
 	if source.IsPGFamily(family) {
 		family = "postgres"
 	}
-	if family == "xugu" {
+	if family == "xugu" || family == "gbase8a" {
 		// With a case-insensitive catalog, callers can spell the same
 		// namespace differently. Serialize those jobs on one lock.
 		database, schema = strings.ToLower(database), strings.ToLower(schema)
@@ -1567,7 +1571,7 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 	}
 	cfg.TargetSchema = schema
 	cfg.PGFamilySameEndpoint = pgFamilySameEndpoint(src, dst)
-	cfg.CaptureRepair = true
+	cfg.CaptureRepair = dst.DBType != "gbase8a"
 	cfg.XuguIndexRepair = src.DBType == "mysql" && dst.DBType == "xugu"
 	j.DstSchema = schema
 	migrationSourceLocation(j, src, override)
@@ -1579,8 +1583,10 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 	if e = store.AcquireMigrationScope(scope, j.JobID); e != nil {
 		return nil, e
 	}
-	cfg.RepairSink = func(m datamigrate.RepairManifest) error { return persistMigrationManifest(j, src, dst, m) }
-	cfg.RepairObjectSink = func(o repair.Object) error { return persistMigrationRepairObject(j.JobID, o) }
+	if cfg.CaptureRepair {
+		cfg.RepairSink = func(m datamigrate.RepairManifest) error { return persistMigrationManifest(j, src, dst, m) }
+		cfg.RepairObjectSink = func(o repair.Object) error { return persistMigrationRepairObject(j.JobID, o) }
+	}
 	return func() {
 		if e := store.ReleaseMigrationScope(scope, j.JobID); e != nil {
 			slog.Error("release migration target lock", "job", j.JobID, "err", e)

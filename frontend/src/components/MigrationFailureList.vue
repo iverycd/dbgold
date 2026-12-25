@@ -76,7 +76,7 @@
         </template>
       </div>
     </div>
-    <MigrationFailureDetail v-if="selected" :entry="selected" :inline="inline" :repairable="!!selected.item.repairKind"
+    <MigrationFailureDetail v-if="selected" :entry="selected" :inline="inline" :repairable="!disableRepair && !!selected.item.repairKind"
       @close="closeDetail" @repair="repair" />
   </section>
 </template>
@@ -88,7 +88,7 @@ import { groupFailures, type FailureEntry, type FailureGroup, type FailureRecord
 import { describeFailure } from '@/utils/migrationReport'
 import MigrationFailureDetail from './MigrationFailureDetail.vue'
 
-const props = defineProps<{ entries?: FailureEntry[]; views?: ObjectResult[]; initialCategory?: string }>()
+const props = defineProps<{ entries?: FailureEntry[]; views?: ObjectResult[]; initialCategory?: string; disableRepair?: boolean }>()
 const emit = defineEmits<{ repair: [kind: string, item: ObjectResult] }>()
 const browser = ref<HTMLElement>()
 const list = ref<HTMLElement>()

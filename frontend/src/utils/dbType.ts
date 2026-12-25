@@ -8,6 +8,7 @@ const DB_TYPE_CONFIG: Record<string, { color: string; label: string }> = {
   seabox:        { color: 'arcoblue',   label: 'SeaBox' },
   highgo:        { color: 'blue',       label: 'HighGo 瀚高' },
   vastbase:      { color: 'arcoblue',   label: 'Vastbase 海量数据库' },
+  gbase8a:       { color: 'cyan',       label: 'GBase 8a' },
   gbase:         { color: 'green',      label: 'GBase（PG兼容）' },
   kingbase:      { color: 'green',      label: 'Kingbase 人大金仓' },
   xugu:          { color: 'cyan',       label: 'Xugu（虚谷数据库）' },

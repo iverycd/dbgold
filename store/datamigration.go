@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ type PageResult[T any] struct {
 const DataMigrationOutcomeWarning = "warning"
 
 type DataMigrationJob struct {
+	GBase8aDistributions json.RawMessage `gorm:"column:gbase8a_distributions;type:text;serializer:json" json:"gbase8a_distributions,omitempty"`
+
 	// Legacy MySQL copies could drop existing tables even when OverwriteExisting
 	// was false. Mark only tasks that actually apply the native protection rule.
 	MySQLNative              bool       `gorm:"column:mysql_native;not null;default:false" json:"mysql_native,omitempty"`

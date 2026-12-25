@@ -40,6 +40,9 @@ func (m *Migrator) RunSelectedViews(ctx context.Context) (MigrationReport, []Obj
 	previousContent := m.cfg.Content
 	m.cfg.Content = "schema_only"
 	defer func() { m.cfg.Content = previousContent }()
+	if m.isGBase8a() {
+		return m.executeGBase8a(ctx)
+	}
 	if m.isCrossOracle() || m.isOraclePGSQLServer() || m.isPGOracle() || m.isPGFamilyMigration() || m.isNativeMySQL() {
 		report = m.Run(ctx)
 		return report, m.plannedViewResults(report)

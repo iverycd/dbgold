@@ -20,6 +20,7 @@ import (
 
 // Config 迁移任务配置
 type Config struct {
+	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions,omitempty"`
 	// MigrationPurpose isolates CDC bootstrap from full partition migration.
 	MigrationPurpose        string                   `json:"MigrationPurpose,omitempty"`
 	OverwriteExisting       bool                     `json:"OverwriteExisting,omitempty"`
@@ -162,6 +163,19 @@ type sourceTypeSetter interface {
 
 // NewMigrator 创建 Migrator
 func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Config) *Migrator {
+	if _, ok := writer.(*target.GBase8aWriter); ok {
+		cfg.TargetDBType = "gbase8a"
+		if cfg.Mode == "" {
+			cfg.Mode = "all"
+		}
+		if cfg.Content == "" {
+			cfg.Content = "both"
+		}
+		if cfg.PageSize <= 0 {
+			cfg.PageSize = 2000
+		}
+		cfg.MaxParallel = max(1, cfg.MaxParallel)
+	}
 	_, nativeReader := reader.(*source.MySQLReader)
 	_, nativeWriter := writer.(*target.MySQLWriter)
 	if nativeReader && nativeWriter && cfg.MigrationPurpose != "cdc" {
@@ -388,6 +402,10 @@ func (m *Migrator) stripViewSchemas(def string) string {
 func (m *Migrator) Run(ctx context.Context) MigrationReport {
 	metrics := MetricsFromContext(ctx)
 	metrics.SetStage("preflight")
+	if m.isGBase8a() {
+		report, _ := m.executeGBase8a(ctx)
+		return report
+	}
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
 	m.resetViewMigrationState()
@@ -2223,7 +2241,7 @@ func (m *Migrator) migrateViews(ctx context.Context, viewNames []string) []Objec
 	if len(viewNames) == 0 {
 		return []ObjectResult{{Name: "视图范围", Error: "必须选择视图"}}
 	}
-	if m.isPGFamilyMigration() || m.isNativeMySQL() {
+	if m.isPGFamilyMigration() || m.isNativeMySQL() || m.isGBase8a() {
 		saved := m.cfg.ViewNames
 		m.cfg.ViewNames = viewNames
 		defer func() { m.cfg.ViewNames = saved }()

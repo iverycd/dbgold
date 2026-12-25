@@ -179,7 +179,7 @@ async function loadConnections() {
   try {
     const [list, supported] = await Promise.all([listConnections(), getSupportedPairs()])
     connections.value = list.data ?? []
-    pairs.value = supported.data ?? []
+    pairs.value = (supported.data ?? []).filter(pair => pair.target !== 'gbase8a')
   } catch {
     loadError.value = '无法读取连接或支持的迁移方向'
   } finally {

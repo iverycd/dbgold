@@ -54,6 +54,15 @@ func (req *startDataMigrationRequest) validateCharLengthOptions(src, dst string)
 }
 
 func validateObjectMigrationOptions(src, dst string, objects []string) error {
+	if isGBase8aPair(src, dst) {
+		for _, name := range objects {
+			switch name {
+			case "indexes", "comments", "functions", "procedures":
+			default:
+				return fmt.Errorf("GBase 8a 暂不支持单独迁移此对象类型 %s", name)
+			}
+		}
+	}
 	if dst == "mongodb" {
 		return fmt.Errorf("MongoDB 不支持单独迁移关系型对象")
 	}
@@ -96,7 +105,7 @@ func resolveOwnerAndDistribution(src, dst string, changeOwner, distributed bool)
 	if isPGFamilyPair(src, dst) {
 		return changeOwner, false
 	}
-	if isMySQLNativePair(src, dst) || dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
+	if isMySQLNativePair(src, dst) || dst == "gbase8a" || dst == "xugu" || src == "oscar" && (dst == "mysql" || dst == "dameng") {
 		return false, false
 	}
 	return changeOwner, distributed

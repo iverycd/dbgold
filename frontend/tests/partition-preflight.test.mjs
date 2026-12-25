@@ -810,3 +810,19 @@ test('Oracle character length failures are visible in the saved preflight for or
   assert.match(html, /varchar\(20\).*pq: length rejected/)
   assert.doesNotMatch(html, /再次自动预检/)
 })
+
+test('GBase 8a preflight and saved report distinguish table warnings and routine-only requests', async () => {
+  const result = partitionPreflightResponse({
+    source_type: 'mysql', target_type: 'gbase8a',
+    tables: [{ source_table: 'orders', target_table: 'orders', status: 'succeeded', committed_rows: 7, append_baseline: 2 }],
+    issues: [{ object: { kind: 'table', name: 'orders' }, severity: 'warning', reason: '自增属性已降级' }],
+  }).data.partition_preflight
+  const { html } = await renderPanel(result, true)
+  for (const text of ['MySQL → GBase 8a 迁移预检与核验记录', '自增属性已降级', '追加前 2 行', '已确认提交 7 行']) assert.ok(html.includes(text), text)
+  const routines = await renderPanel({ ...result, ready: false, can_start: false, tables: [],
+    issues: [{ object: { kind: 'procedure', name: 'calculate' }, severity: 'error', reason: '缺少依赖' }],
+  })
+  assert.match(routines.html, /存储过程 calculate/)
+  assert.match(routines.html, /阻止例程 1/)
+  assert.doesNotMatch(routines.html, /逻辑表|阻止视图|SQL Server/)
+})

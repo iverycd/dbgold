@@ -51,7 +51,13 @@ export interface CharLengthOptions {
   scale_fixed_char?: boolean
 }
 
+export interface GBase8aDistribution {
+  mode: 'random' | 'hash' | 'replicated'
+  columns?: string[]
+}
+
 export interface StartDataMigrationRequest extends CharLengthOptions {
+  gbase8a_distributions?: Record<string, GBase8aDistribution>
   mongo_write_mode?: MongoWriteMode
   mongo_expected_target?: {
     host: string
@@ -106,6 +112,7 @@ export interface ConnSnapshot {
 }
 
 export interface DataMigrationJob extends CharLengthOptions {
+  gbase8a_distributions?: Record<string, GBase8aDistribution>
   mysql_native?: boolean
   routine_names?: string[]
   overwrite_existing?: boolean

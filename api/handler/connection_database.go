@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"dbgold/datamigrate/source"
+	"dbgold/datamigrate/target"
 	"dbgold/driver"
 	"dbgold/driver/mongodb"
 	"dbgold/store"
@@ -24,13 +25,22 @@ type updateConnectionDatabaseRequest struct {
 }
 
 func supportsConnectionDatabase(dbType string) bool {
-	return source.IsPGFamily(dbType) || dbType == "mysql" || dbType == "sqlserver" || dbType == "oscar" || dbType == "mongodb"
+	return source.IsPGFamily(dbType) || dbType == "mysql" || dbType == "gbase8a" || dbType == "sqlserver" || dbType == "oscar" || dbType == "mongodb"
 }
 
 func testDatabaseConnection(ctx context.Context, conn *store.Connection) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := validateXuguConnection(conn); err != nil {
+		return err
+	}
+	if conn.DBType == "gbase8a" {
+		db, err := sql.Open("mysql", buildDSN(conn))
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		_, err = target.CheckGBase8aVersion(ctx, db)
 		return err
 	}
 	d, err := driver.NewDriver(conn.DBType)
@@ -145,6 +155,10 @@ func listConnectionCatalogs(c *gin.Context, query func(context.Context, *store.C
 		c.JSON(http.StatusOK, []string{})
 		return
 	}
+	sendConnectionCatalogs(c, conn, query)
+}
+
+func sendConnectionCatalogs(c *gin.Context, conn *store.Connection, query func(context.Context, *store.Connection) ([]string, error)) {
 	catalogs, err := query(c.Request.Context(), conn)
 	if err != nil {
 		c.Error(err)
@@ -159,6 +173,10 @@ func listConnectionCatalogs(c *gin.Context, query func(context.Context, *store.C
 
 func connectionCatalogQuery(dbType string) (string, string) {
 	switch dbType {
+	case "gbase8a":
+		return "mysql", `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+			WHERE LOWER(SCHEMA_NAME) NOT IN ('information_schema','gbase','mysql','performance_schema','sys','gclusterdb','gctmpdb')
+			ORDER BY SCHEMA_NAME`
 	case "mysql":
 		return "mysql", `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
 			WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys')
@@ -196,8 +214,8 @@ func queryConnectionCatalogs(ctx context.Context, conn *store.Connection) ([]str
 	return readConnectionCatalogs(ctx, db, query)
 }
 
-func readConnectionCatalogs(ctx context.Context, db *sql.DB, query string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, query)
+func readConnectionCatalogs(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

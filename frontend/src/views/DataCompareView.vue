@@ -269,7 +269,7 @@ async function initialize() {
     const [conns, pairs, previous] = await Promise.all([listConnections(), getSupportedPairs(), migration ? compareFromMigration(migration) : undefined])
     if (token !== serial.setup) return
     connections.value = conns.data
-    supported.value = pairs.data
+    supported.value = pairs.data.filter(pair => pair.target !== 'gbase8a')
     form.value = previous?.data || editing || defaults()
     editing = undefined
     if (form.value.source.connection_id) await Promise.all(sides.map(loadEndpoint))

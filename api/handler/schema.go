@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"dbgold/datamigrate"
 	"dbgold/driver"
+	"dbgold/driver/mysql"
 	"dbgold/middleware"
 	"dbgold/schema"
 	"dbgold/store"
 	"fmt"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -50,6 +53,15 @@ func ExportRoutines(c *gin.Context) {
 		return
 	}
 	defer d.Close()
+	if c.Query("scope") != "" || c.Query("migrate_mode") != "" || c.Query("table_filter") != "" {
+		mysqlDriver, ok := d.(*mysql.Driver)
+		if !ok || c.Query("scope") != "triggers" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "按表导出仅支持 MySQL 触发器"})
+			return
+		}
+		exportMySQLTableTriggers(c, mysqlDriver, conn, dbName)
+		return
+	}
 	re, ok := d.(routineExporter)
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "该源库类型暂不支持导出函数/存储过程/触发器: " + conn.DBType})
@@ -81,6 +93,39 @@ func ExportRoutines(c *gin.Context) {
 	filename := fmt.Sprintf("%s_%s_routines_triggers.sql", conn.DBType, dbName)
 	c.Header("Content-Disposition", "attachment; filename=\""+filename+"\"")
 	c.Data(http.StatusOK, "application/sql; charset=utf-8", []byte(content))
+}
+
+func exportMySQLTableTriggers(c *gin.Context, d *mysql.Driver, conn *store.Connection, database string) {
+	ctx := c.Request.Context()
+	mode, filter := c.Query("migrate_mode"), c.Query("table_filter")
+	if err := validateMySQLTableScope(mode, filter); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := d.Connect(ctx, driver.ConnectOptions{DSN: mysqlDSN(conn, database, false)}); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	tables, err := d.BaseTableNames(ctx, database)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	selected := datamigrate.FilterTables(tables, mode, filter)
+	if len(selected) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "当前筛选范围没有匹配的 MySQL 普通表"})
+		return
+	}
+	triggers, err := d.ExtractTableTriggers(ctx, database, selected)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "-- MySQL 源表 %d 张，触发器 %d 个\n-- 以下为源库触发器原始 DDL，使用前请手动适配目标库。\n\n", len(selected), len(triggers))
+	writeExportObjects(&b, triggers)
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "mysql_" + database + "_triggers.sql"}))
+	c.Data(http.StatusOK, "application/sql; charset=utf-8", []byte(b.String()))
 }
 
 func buildRoutineTriggerSQL(dbType, dbName string, routines, triggers []schema.Routine) string {

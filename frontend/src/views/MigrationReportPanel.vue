@@ -41,7 +41,7 @@
         <div><span>数据内容校验</span><strong :class="{ 'report-danger': dataValidationNeedsAttention(report.dataValidation) }">{{ dataValidationLabel(report.dataValidation) }}</strong></div>
         <div><span>迁移告警</span><strong>{{ report.warnings?.length || 0 }}</strong></div>
       </div>
-      <div class="report-repair-summary" aria-live="polite">
+      <div v-if="!disableRepair" class="report-repair-summary" aria-live="polite">
         <span>原始报告记录失败 {{ failedCount }} 项，</span>
         <span v-if="repairSummary.state === 'loading'">修复状态加载中</span>
         <span v-else-if="repairSummary.state === 'unknown'">修复状态未知，请在对象修复中刷新重试</span>
@@ -121,6 +121,7 @@
             <MigrationFailureList
               :key="failureRequest"
               :entries="originalFailures"
+              :disable-repair="disableRepair"
               :initial-category="failureCategory"
               @repair="goToRepair"
             />
@@ -139,7 +140,7 @@
           <a-tab-pane key="validation" title="数据内容校验">
             <DataValidationPanel :report="report.dataValidation" />
           </a-tab-pane>
-          <a-tab-pane key="repair">
+          <a-tab-pane v-if="!disableRepair" key="repair">
             <template #title>
               对象修复
               <a-badge v-if="repairSummary.state === 'ready' && repairSummary.attention > 0" :count="repairSummary.attention" :dot-style="repairSummary.review === repairSummary.attention ? { backgroundColor: 'rgb(var(--orange-6))' } : undefined" style="margin-left: 6px" />
@@ -198,7 +199,7 @@ import {
   type MigrationReport,
 } from '@/api/migration'
 
-const props = defineProps<{ jobID: string; compactPartitionRecords?: boolean }>()
+const props = defineProps<{ jobID: string; compactPartitionRecords?: boolean; disableRepair?: boolean }>()
 const emit = defineEmits<{ loaded: [jobID: string, report: MigrationReport] }>()
 
 const repairPanel = ref<InstanceType<typeof MigrationRepairPanel> | null>(null)

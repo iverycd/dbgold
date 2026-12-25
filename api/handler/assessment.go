@@ -140,6 +140,9 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 	if err != nil {
 		return w, errors.New("目标库连接不存在或无权访问")
 	}
+	if dst.DBType == "gbase8a" {
+		return w, errors.New("GBase 8a 暂不支持独立迁移评估，请在表迁移中使用预检")
+	}
 	req, err := cfg.migrationPreview(src, dst)
 	if err != nil {
 		return w, err

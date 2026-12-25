@@ -1,0 +1,273 @@
+package datamigrate
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"dbgold/datamigrate/dialect"
+	"dbgold/datamigrate/valueconv"
+)
+
+func (m *Migrator) executeGBase8a(ctx context.Context) (MigrationReport, []ObjectResult) {
+	report := newMigrationReport()
+	m.log.Info("开始 MySQL → GBase 8a 自动预检")
+	run := m.planGBase8a(ctx, func(v PartitionCheckProgress) {
+		if v.Total > 0 && (v.Checked%50 == 0 || v.Checked == v.Total) {
+			m.log.Infof("已预检 %d/%d 张表", v.Checked, v.Total)
+		}
+	})
+	p := run.preview
+	report.PartitionMigration = p
+	for _, issue := range p.Issues {
+		name := issue.Object.Name
+		if issue.Object.Table != "" {
+			name = issue.Object.Table + "." + name
+		}
+		if issue.Severity == "warning" {
+			table := issue.Object.Table
+			if table == "" {
+				table = issue.Object.Name
+			}
+			reason := issue.Reason
+			if issue.Object.Table != "" {
+				reason = issue.Object.Name + " " + reason
+			}
+			report.Warnings = append(report.Warnings, valueconv.MigrationWarning{Table: table, Column: issue.Column, Reason: reason, Count: 1, SourceDDL: issue.Definition})
+			m.log.Warnf("预检 %s • %s", name, issue.Reason)
+		} else {
+			m.log.Errorf("预检阻止 %s • %s", name, issue.Reason)
+		}
+	}
+	var names []string
+	byName := map[string]*gbase8aTable{}
+	for _, t := range run.tables {
+		if t.result.Status == "blocked" {
+			c := &report.Tables
+			if m.cfg.Content == "data_only" {
+				c = &report.Data
+			}
+			if m.cfg.objectMode() {
+				for _, kind := range m.cfg.Objects {
+					switch kind {
+					case "indexes":
+						m.recordGBase8a(&report.Indexes, t.failure("preflight", "", nil))
+					case "comments":
+						m.recordGBase8a(&report.Comments, t.failure("preflight", "", nil))
+					}
+				}
+			} else {
+				m.recordGBase8a(c, t.failure("preflight", "", nil))
+			}
+			continue
+		}
+		names = append(names, t.result.SourceTable)
+		byName[t.result.SourceTable] = t
+	}
+	if !p.CanStart {
+		m.log.Errorf("自动预检失败 • %s", p.FatalError)
+		if len(run.objects) == 0 && len(m.cfg.ViewNames) > 0 {
+			item := ObjectResult{Name: "视图预检", Stage: "preflight", Error: p.FatalError}
+			m.recordGBase8a(&report.Views, item)
+			return report, report.Views.Items
+		}
+		views := m.runGBase8aObjects(ctx, run, &report)
+		return report, views
+	}
+	m.log.Infof("自动预检完成，可执行 %d 张表，阻止 %d 张表，告警 %d 项", len(names), len(run.tables)-len(names), len(report.Warnings))
+	m.planSchemaMetrics(ctx, len(names))
+	if !m.cfg.objectMode() && m.cfg.Content != "data_only" {
+		for _, name := range orderSelectedTableDrops(names, run.foreignKeys) {
+			t := byName[name]
+			done := MetricsFromContext(ctx).table(name)
+			item := m.createGBase8aTable(ctx, run, t)
+			done()
+			m.recordGBase8a(&report.Tables, item)
+			if item.Error == "" && t.inlineComments > 0 {
+				report.Comments.Total += t.inlineComments
+				report.Comments.Success += t.inlineComments
+			}
+		}
+	}
+	var tables []*gbase8aTable
+	for _, name := range names {
+		if t := byName[name]; t.result.Error == "" {
+			tables = append(tables, t)
+		}
+	}
+	if !m.cfg.objectMode() && len(m.cfg.ViewNames) == 0 && m.cfg.Content != "schema_only" {
+		m.copyGBase8aTables(ctx, run, tables, &report)
+	}
+	MetricsFromContext(ctx).SetStage("objects")
+	for _, t := range tables {
+		if t.result.Error != "" {
+			continue
+		}
+		m.gbase8aTableObjects(ctx, run, t, &report)
+		if t.result.Error == "" {
+			t.result.Status = "succeeded"
+		}
+	}
+	views := m.runGBase8aObjects(ctx, run, &report)
+	m.log.Donef("GBase 8a 迁移结束，建表成功 %d，数据迁移成功 %d，行数校验 %d 张表", report.Tables.Success, report.Data.Success, len(report.RowCounts))
+	return report, views
+}
+
+func (m *Migrator) recordGBase8a(c *CategoryReport, item ObjectResult) {
+	c.Total++
+	if item.Error == "" {
+		c.Success++
+		return
+	}
+	c.Failed++
+	c.Items = append(c.Items, item)
+	m.log.Errorf("%s [%s] %s", item.Name, item.Stage, item.Error)
+}
+
+func (t *gbase8aTable) failure(stage, ddl string, err error) ObjectResult {
+	p := t.result
+	if err != nil {
+		p.Error, p.Status = err.Error(), "failed"
+	}
+	obj := ObjectResult{Name: p.SourceTable, Table: p.SourceTable, TargetTable: p.TargetTable, Stage: stage, DDL: ddl, SourceDDL: p.sourceDefinition, Error: p.Error, CommittedRows: p.CommittedRows}
+	if err != nil {
+		obj = obj.withDriverError(err)
+	}
+	return obj
+}
+
+func (m *Migrator) createGBase8aTable(ctx context.Context, run *gbase8aRun, t *gbase8aTable) ObjectResult {
+	dst := t.result.TargetTable
+	w := run.writer
+	if err := t.part.CheckSource(ctx, run.reader); err != nil {
+		return t.failure("preflight", "", err)
+	}
+	if t.drop {
+		current, err := run.reader.GetTableSourceDDL(ctx, t.result.SourceTable)
+		if err != nil {
+			return t.failure("preflight", "", err)
+		}
+		if current != t.result.sourceDefinition {
+			return t.failure("preflight", "", fmt.Errorf("预检后源表定义或自增计数已变化，保留目标表"))
+		}
+		drop := "DROP TABLE " + w.Dialect().QualifyTable(w.Schema(), dst)
+		m.log.DDL(drop)
+		if err := w.DropTable(ctx, dst); err != nil {
+			return t.failure("drop", drop, err)
+		}
+	}
+	ddl := dialect.JoinSQL(t.create.Statements)
+	m.log.DDL(ddl)
+	if err := w.CreateTable(ctx, t.create.Statements); err != nil {
+		return t.failure("create", ddl, err)
+	}
+	if err := w.VerifyGBase8aTable(ctx, dst, t.create); err != nil {
+		return t.failure("verification", ddl, err)
+	}
+	if err := t.part.CheckTarget(ctx, w, dst); err != nil {
+		return t.failure("verification", ddl, err)
+	}
+	return ObjectResult{}
+}
+
+type gbase8aCopyResult struct {
+	item  ObjectResult
+	count TableRowCount
+	err   error
+}
+
+// DDL is ordered. Once it has succeeded, each table owns an independent
+// stream, baseline and verification result. Reduce results in selection order.
+func (m *Migrator) copyGBase8aTables(ctx context.Context, run *gbase8aRun, tables []*gbase8aTable, report *MigrationReport) {
+	metrics := MetricsFromContext(ctx)
+	metrics.plan("data", len(tables))
+	results := make([]gbase8aCopyResult, len(tables))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(len(tables), m.cfg.MaxParallel) {
+		wg.Go(func() {
+			for i := range jobs {
+				results[i] = m.copyGBase8aTable(ctx, run, tables[i])
+			}
+		})
+	}
+	for i := range tables {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	for i, t := range tables {
+		res := results[i]
+		m.recordGBase8a(&report.Data, res.item)
+		src, dst := t.result.SourceTable, t.result.TargetTable
+		if res.item.Stage == "copy" {
+			report.addDataFailure(src, dst, copyError, res.err)
+			continue
+		}
+		report.addRowCount(src, dst, res.count, res.err, res.item.Error)
+		m.log.Dataf("表 %s 行数核对，源 %d，目标新增 %d，原有 %d，已提交 %d", src, res.count.Src, res.count.Dst, t.result.AppendBaseline, t.result.CommittedRows)
+	}
+	metrics.finishCounts(report.RowCounts)
+}
+
+func (m *Migrator) copyGBase8aTable(ctx context.Context, run *gbase8aRun, t *gbase8aTable) gbase8aCopyResult {
+	src, dst := t.result.SourceTable, t.result.TargetTable
+	ctx, done := startTableCopy(ctx, src)
+	defer done()
+	batch := 0
+	total, err := t.part.Copy(ctx, run.reader, run.writer, dst, t.columns, m.cfg.PageSize, func(rows [][]any) (int64, error) {
+		batch++
+		n, err := run.writer.CopyGBase8aBatch(ctx, dst, t.names, t.types, rows)
+		if n > 0 && n <= int64(len(rows)) {
+			MetricsFromContext(ctx).committed(rows[:n])
+		}
+		return n, err
+	})
+	if err != nil {
+		item := t.failure("copy", "", err)
+		item.FailedPage = batch
+		return gbase8aCopyResult{item: item, err: err}
+	}
+	count, err := t.part.Verify(ctx, run.reader, run.writer, dst)
+	result := gbase8aCopyResult{count: count, err: err}
+	if err != nil || !count.Match {
+		if err == nil {
+			err = fmt.Errorf("源 %d 行，目标新增 %d 行，已确认提交 %d 行，行数校验失败", count.Src, count.Dst, total)
+		}
+		result.item = t.failure("verification", "", err)
+	}
+	return result
+}
+
+func (m *Migrator) gbase8aTableObjects(ctx context.Context, run *gbase8aRun, t *gbase8aTable, report *MigrationReport) {
+	w := run.writer
+	for _, idx := range t.indexes {
+		ddl := dialect.JoinSQL(w.Dialect().IndexStatements(w.Schema(), idx))
+		m.log.Index(ddl)
+		var item ObjectResult
+		if err := w.CreateIndex(ctx, idx); err != nil {
+			t.result.Status, t.result.Error = "failed", err.Error()
+			item = objectResultForError(idx.IndexName, ddl, err)
+			item.Table, item.SourceDDL, item.Stage = t.result.SourceTable, t.result.sourceDefinition, "create"
+		}
+		m.recordGBase8a(&report.Indexes, item)
+	}
+	if !m.cfg.objectMode() {
+		return
+	}
+	for _, c := range t.comments {
+		c.TableName = t.result.TargetTable
+		c.ColumnName = m.objName(c.ColumnName)
+		var item ObjectResult
+		if err := w.CreateComment(ctx, c); err != nil {
+			t.result.Status, t.result.Error = "failed", err.Error()
+			name := c.TableName
+			if c.ColumnName != "" {
+				name += "." + c.ColumnName
+			}
+			item = objectResultForError(name, "", err)
+			item.Table, item.SourceDDL, item.Stage = t.result.SourceTable, t.result.sourceDefinition, "execute"
+		}
+		m.recordGBase8a(&report.Comments, item)
+	}
+}

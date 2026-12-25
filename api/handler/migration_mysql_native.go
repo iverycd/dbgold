@@ -20,6 +20,12 @@ func (req *startDataMigrationRequest) resolveMigrationOptions(src, dst string, p
 	if err := req.validateCharLengthOptions(src, dst); err != nil {
 		return err
 	}
+	if isGBase8aPair(src, dst) {
+		return req.resolveGBase8aOptions(preview)
+	}
+	if len(req.GBase8aDistributions) != 0 {
+		return fmt.Errorf("逐表分布配置仅适用于 MySQL → GBase 8a")
+	}
 	if !isMySQLNativePair(src, dst) {
 		return req.resolvePGFamilyOptions(src, dst, preview)
 	}

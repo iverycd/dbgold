@@ -10,13 +10,13 @@ export function applyTargetMigrationDefaults(
   state: { lowerCaseNames: boolean; changeOwner: boolean; distributed?: boolean; charInLength?: boolean; useNvarchar2?: boolean },
   targetType?: string,
 ) {
-  state.lowerCaseNames = targetType !== 'dameng' && targetType !== 'oscar' && targetType !== 'oracle'
+  state.lowerCaseNames = targetType !== 'gbase8a' && targetType !== 'dameng' && targetType !== 'oscar' && targetType !== 'oracle'
   state.changeOwner = PG_OWNER_DEFAULT_TYPES.has(targetType ?? '')
-  if (targetType === 'sqlserver' || targetType === 'xugu') {
+  if (targetType === 'sqlserver' || targetType === 'xugu' || targetType === 'gbase8a') {
     if ('charInLength' in state) state.charInLength = false
     if ('useNvarchar2' in state) state.useNvarchar2 = false
   }
-  if ((targetType === 'oscar' || targetType === 'oracle' || targetType === 'sqlserver' || targetType === 'xugu') && 'distributed' in state) state.distributed = false
+  if ((targetType === 'oscar' || targetType === 'oracle' || targetType === 'sqlserver' || targetType === 'xugu' || targetType === 'gbase8a') && 'distributed' in state) state.distributed = false
 }
 
 export function defaultBatchOwnerOptions() {

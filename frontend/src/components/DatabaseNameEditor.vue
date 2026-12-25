@@ -54,7 +54,7 @@
     <p v-else-if="editor.dirty" class="database-editor-hint">
       数据库名称尚未保存，请验证并保存后继续。
     </p>
-    <p v-if="editor.dirty && connection.db_type !== 'mongodb'" class="database-editor-hint">历史任务修复仍需使用指向原数据库的连接。</p>
+    <p v-if="editor.dirty && connection.db_type !== 'mongodb' && connection.db_type !== 'gbase8a'" class="database-editor-hint">历史任务修复仍需使用指向原数据库的连接。</p>
   </div>
 </template>
 

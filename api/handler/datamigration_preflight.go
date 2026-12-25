@@ -158,6 +158,7 @@ func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Conne
 		MigrateTriggers:         resolveTriggerMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateTriggers),
 		MigrateRoutines:         resolveRoutineMigration(src.DBType, dst.DBType, req.MigrateContent, req.MigrateRoutines),
 		RoutineNames:            req.RoutineNames,
+		GBase8aDistributions:    req.GBase8aDistributions,
 		OverwriteExisting:       req.OverwriteExisting,
 		RestrictTableDrop:       req.RestrictTableDrop,
 		Mode:                    req.MigrateMode,
@@ -191,7 +192,7 @@ func withMigrationPreview(ctx context.Context, owner uint, src, dst *store.Conne
 		}
 	}
 	cfg.ChangeOwner, cfg.Distributed = resolveOwnerAndDistribution(src.DBType, dst.DBType, cfg.ChangeOwner, cfg.Distributed)
-	if isPGFamilyPair(src.DBType, dst.DBType) {
+	if isPGFamilyPair(src.DBType, dst.DBType) || dst.DBType == "gbase8a" {
 		schema, err := target.ResolveRepairSchema(ctx, writer)
 		if err != nil {
 			return http.StatusBadGateway, err

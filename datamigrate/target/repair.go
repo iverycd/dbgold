@@ -33,6 +33,8 @@ func repairAccess(w Writer) (repairTarget, error) {
 		return repairTarget{v.db, v.schema, "postgres"}, nil
 	case *GBaseWriter:
 		return repairTarget{v.db, v.schema, "postgres"}, nil
+	case *GBase8aWriter:
+		return repairTarget{v.db, v.schema, "mysql"}, nil
 	case *VastbaseWriter:
 		return repairTarget{v.db, v.schema, "postgres"}, nil
 	case *HighGoWriter:
@@ -99,6 +101,8 @@ func setRepairSchema(w Writer, schema string) {
 	case *PostgresWriter:
 		v.schema = schema
 	case *GBaseWriter:
+		v.schema = schema
+	case *GBase8aWriter:
 		v.schema = schema
 	case *VastbaseWriter:
 		v.schema = schema

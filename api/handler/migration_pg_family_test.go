@@ -30,7 +30,7 @@ func TestPGFamilyPairCapabilities(t *testing.T) {
 	pairs := map[pair]SupportedPair{}
 	for _, capability := range all {
 		if !isPGFamilyPair(capability.Source, capability.Target) {
-			require.False(t, capability.SupportsRoutines)
+			require.Equal(t, isGBase8aPair(capability.Source, capability.Target), capability.SupportsRoutines)
 			continue
 		}
 		key := pair{capability.Source, capability.Target}

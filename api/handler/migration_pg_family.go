@@ -51,18 +51,22 @@ func selectsRoutines(objects []string) bool {
 // selection on the server, never by constructing a SQL call from the request.
 func validateMigrationSelection(src, dst string, objects, tables, routines []string) error {
 	wantsRoutines := selectsRoutines(objects)
-	if wantsRoutines && !isPGFamilyPair(src, dst) {
-		return fmt.Errorf("仅 PG 内核数据库互迁支持选择函数和存储过程")
+	nameKind := "签名"
+	if isGBase8aPair(src, dst) {
+		nameKind = "名称"
+	}
+	if wantsRoutines && !isPGFamilyPair(src, dst) && !isGBase8aPair(src, dst) {
+		return fmt.Errorf("仅 PG 内核数据库互迁及 MySQL → GBase 8a 支持选择函数和存储过程")
 	}
 	if !wantsRoutines && len(routines) > 0 {
-		return fmt.Errorf("指定例程签名时必须选择函数或存储过程")
+		return fmt.Errorf("指定例程%s时必须选择函数或存储过程", nameKind)
 	}
 	if wantsRoutines && len(routines) == 0 {
-		return fmt.Errorf("请至少选择一个函数或存储过程签名")
+		return fmt.Errorf("请至少选择一个函数或存储过程%s", nameKind)
 	}
 	for _, signature := range routines {
 		if strings.TrimSpace(signature) == "" {
-			return fmt.Errorf("函数和存储过程签名不能为空")
+			return fmt.Errorf("函数和存储过程%s不能为空", nameKind)
 		}
 	}
 	needsTables := slices.ContainsFunc(objects, func(kind string) bool {
@@ -83,6 +87,9 @@ func validateMigrationSelection(src, dst string, objects, tables, routines []str
 }
 
 func resolveRoutineMigration(src, dst, content string, requested *bool) bool {
+	if isGBase8aPair(src, dst) {
+		return content != "data_only" && requested != nil && *requested
+	}
 	return isPGFamilyPair(src, dst) && content != "data_only" && (requested == nil || *requested)
 }
 
@@ -149,8 +156,8 @@ func ListConnectionRoutines(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !source.IsPGFamily(conn.DBType) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "仅 PG 内核源库支持查询例程签名"})
+	if !source.IsPGFamily(conn.DBType) && conn.DBType != "mysql" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "仅 PG 内核源库和 MySQL 支持查询例程"})
 		return
 	}
 	var kinds []string
@@ -162,6 +169,10 @@ func ListConnectionRoutines(c *gin.Context) {
 				return
 			}
 		}
+	}
+	if conn.DBType == "mysql" {
+		listMySQLRoutineNames(c, conn, kinds)
+		return
 	}
 	ctx := c.Request.Context()
 	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, conn.DBType)

@@ -27,9 +27,9 @@ import (
 
 type connectionRequest struct {
 	Name            string `json:"name" binding:"required"`
-	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu mongodb"`
+	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase gbase8a kingbase oscar xugu mongodb"`
 	Host            string `json:"host" binding:"required"`
-	Port            int    `json:"port" binding:"required_unless=DBType mongodb,omitempty,min=1,max=65535"`
+	Port            int    `json:"port" binding:"omitempty,min=1,max=65535"`
 	Database        string `json:"database"`
 	Username        string `json:"username" binding:"required_unless=DBType mongodb"`
 	Password        string `json:"password" binding:"required_unless=DBType mongodb"`
@@ -42,9 +42,9 @@ type connectionRequest struct {
 
 type updateConnectionRequest struct {
 	Name            string `json:"name" binding:"required"`
-	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase kingbase oscar xugu mongodb"`
+	DBType          string `json:"db_type" binding:"required,oneof=mysql postgres oracle sqlserver gaussdb dameng seabox highgo vastbase gbase gbase8a kingbase oscar xugu mongodb"`
 	Host            string `json:"host" binding:"required"`
-	Port            int    `json:"port" binding:"required_unless=DBType mongodb,omitempty,min=1,max=65535"`
+	Port            int    `json:"port" binding:"omitempty,min=1,max=65535"`
 	Database        string `json:"database"`
 	Username        string `json:"username" binding:"required_unless=DBType mongodb"`
 	Password        string `json:"password"`
@@ -65,6 +65,9 @@ func (body updateConnectionRequest) connection() *store.Connection {
 	conn := &store.Connection{
 		Name: body.Name, DBType: body.DBType, Host: body.Host, Port: body.Port,
 		Database: body.Database, Username: body.Username, Password: body.Password, Env: body.Env,
+	}
+	if body.DBType == "gbase8a" && conn.Port == 0 {
+		conn.Port = 5258
 	}
 	if body.DBType == "mongodb" {
 		if conn.Port == 0 {
@@ -94,18 +97,26 @@ func validateConnection(conn *store.Connection) error {
 	if conn.DBType == "mongodb" {
 		return mongodb.ValidateOptions(connectionOptions(conn))
 	}
+	if conn.Port == 0 {
+		return errors.New("请填写端口号")
+	}
 	return validateXuguConnection(conn)
+}
+
+func mysqlDSN(c *store.Connection, database string, parseTime bool) string {
+	cfg := mysql.NewConfig()
+	cfg.User, cfg.Passwd, cfg.DBName = c.Username, c.Password, database
+	cfg.Net, cfg.Addr = "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	cfg.ParseTime = parseTime
+	cfg.InterpolateParams = c.DBType == "gbase8a"
+	cfg.Params = map[string]string{"charset": "utf8mb4"}
+	return cfg.FormatDSN()
 }
 
 func buildDSN(c *store.Connection) string {
 	switch c.DBType {
-	case "mysql":
-		cfg := mysql.NewConfig()
-		cfg.User, cfg.Passwd, cfg.DBName = c.Username, c.Password, c.Database
-		cfg.Net, cfg.Addr = "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
-		cfg.ParseTime = true
-		cfg.Params = map[string]string{"charset": "utf8mb4"}
-		return cfg.FormatDSN()
+	case "gbase8a", "mysql":
+		return mysqlDSN(c, c.Database, c.DBType == "mysql")
 	case "postgres", "gaussdb", "seabox", "highgo", "vastbase", "gbase", "kingbase":
 		return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
 			pgDSNValue(c.Host), c.Port, pgDSNValue(c.Username), pgDSNValue(c.Password), pgDSNValue(c.Database))
@@ -329,14 +340,8 @@ func ListConnectionDatabases(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if conn.DBType == "mongodb" {
-		catalogs, err := queryConnectionCatalogs(c.Request.Context(), conn)
-		if err != nil {
-			c.Error(err)
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusOK, catalogs)
+	if conn.DBType == "mongodb" || conn.DBType == "gbase8a" {
+		sendConnectionCatalogs(c, conn, queryConnectionCatalogs)
 		return
 	}
 	if conn.DBType == "oracle" {
@@ -394,6 +399,10 @@ func ListConnectionSchemas(c *gin.Context) {
 		return
 	}
 
+	if conn.DBType == "gbase8a" {
+		sendConnectionCatalogs(c, conn, queryConnectionCatalogs)
+		return
+	}
 	if conn.DBType == "sqlserver" {
 		listSQLServerSchemas(c, conn)
 		return

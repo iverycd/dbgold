@@ -101,6 +101,7 @@ var supportedPairs = withPGFamilyPairs([]SupportedPair{
 	{Source: "dameng", Target: "vastbase"},
 	{Source: "oracle", Target: "vastbase"},
 	{Source: "mysql", Target: "gbase"},
+	{Source: "mysql", Target: "gbase8a", SupportsRoutines: true},
 	{Source: "sqlserver", Target: "gbase"},
 	{Source: "dameng", Target: "gbase"},
 	{Source: "oracle", Target: "gbase"},
@@ -193,6 +194,8 @@ type startDataMigrationRequest struct {
 	ScaleFixedChar          bool                                 `json:"scale_fixed_char,omitempty"`
 	CreateMissingOnly       bool                                 `json:"create_missing_only"`
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride `json:"pg_mysql_numeric_overrides"`
+
+	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions"`
 
 	OverwriteExisting  bool                    `json:"overwrite_existing"`
 	RestrictTableDrop  bool                    `json:"restrict_table_drop"`
@@ -325,6 +328,7 @@ func StartDataMigration(c *gin.Context) {
 		OracleReadStrategy:   req.OracleReadStrategy,
 		CharLengthMultiplier: effectiveCharLengthMultiplier(req.CharLengthMultiplier),
 		ScaleFixedChar:       req.ScaleFixedChar,
+		GBase8aDistributions: encodeGBase8aDistributions(req.GBase8aDistributions),
 
 		ValidateData:       req.ValidateData,
 		MigrateTriggers:    migrateTriggers,
@@ -379,6 +383,7 @@ func StartDataMigration(c *gin.Context) {
 		PGMySQLNumericOverrides: req.PGMySQLNumericOverrides,
 		CharLengthMultiplier:    dbJob.CharLengthMultiplier,
 		ScaleFixedChar:          dbJob.ScaleFixedChar,
+		GBase8aDistributions:    req.GBase8aDistributions,
 
 		OverwriteExisting:  req.OverwriteExisting,
 		RestrictTableDrop:  dbJob.RestrictTableDrop,
@@ -428,6 +433,8 @@ type migrationParams struct {
 	OracleReadStrategy      string
 	CreateMissingOnly       bool
 	PGMySQLNumericOverrides []datamigrate.PGMySQLNumericOverride
+
+	GBase8aDistributions map[string]target.GBase8aDistribution
 
 	OverwriteExisting bool
 	RestrictTableDrop bool
@@ -509,7 +516,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		MaxIdleConns:    p.DstMaxIdleConns,
 		ConnMaxLifetime: time.Duration(p.DstConnMaxLifetime) * time.Second,
 	}
-	writer, writerErr := buildDstWriter(dstConn, p.TargetSchema, dstPool, srcConn.DBType)
+	writer, writerErr := buildDstWriterContext(ctx, dstConn, p.TargetSchema, dstPool, srcConn.DBType)
 	if writerErr == nil {
 		defer writer.Close()
 	}
@@ -547,6 +554,7 @@ func runDataMigration(ctx context.Context, job *datamigrate.Job, dbJob *store.Da
 		CreateMissingOnly:       p.CreateMissingOnly,
 		PGMySQLNumericOverrides: p.PGMySQLNumericOverrides,
 
+		GBase8aDistributions: p.GBase8aDistributions,
 		OverwriteExisting:    p.OverwriteExisting,
 		RestrictTableDrop:    p.RestrictTableDrop,
 		ValidateData:         p.ValidateData,
@@ -643,6 +651,8 @@ func updateJobStatus(ctx context.Context, job *store.DataMigrationJob, status, s
 }
 
 type startObjectMigrationRequest struct {
+	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions" binding:"isdefault"`
+
 	RestrictTableDrop    bool     `json:"restrict_table_drop" binding:"isdefault"`
 	CharLengthMultiplier *float64 `json:"char_length_multiplier" binding:"isdefault"`
 	ScaleFixedChar       bool     `json:"scale_fixed_char" binding:"isdefault"`
@@ -701,6 +711,10 @@ func StartObjectMigration(c *gin.Context) {
 	}
 	changeOwner := migrationChangeOwner(srcConn.DBType, dstConn.DBType, req.ChangeOwner)
 	changeOwner, req.Distributed = resolveOwnerAndDistribution(srcConn.DBType, dstConn.DBType, changeOwner, req.Distributed)
+	if dstConn.DBType == "gbase8a" && len(req.ExcludedObjects) != 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "GBase 8a 请直接选择要迁移的对象"})
+		return
+	}
 	if !isSupportedPair(srcConn.DBType, dstConn.DBType) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": fmt.Sprintf("不支持 %s → %s 的数据迁移", srcConn.DBType, dstConn.DBType),
@@ -759,7 +773,7 @@ func StartObjectMigration(c *gin.Context) {
 		DstConnDatabase: dstConn.Database,
 		DstConnUsername: dstConn.Username,
 	}
-	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 		dbJob.TableFilter = strings.Join(req.TableNames, ",")
 	}
 	if srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
@@ -809,7 +823,7 @@ func StartObjectMigration(c *gin.Context) {
 			MaxIdleConns:    req.DstMaxIdleConns,
 			ConnMaxLifetime: time.Duration(req.DstConnMaxLifetime) * time.Second,
 		}
-		writer, writerErr := buildDstWriter(dstConn, req.TargetSchema, dstPool, srcConn.DBType)
+		writer, writerErr := buildDstWriterContext(ctx, dstConn, req.TargetSchema, dstPool, srcConn.DBType)
 		if writerErr == nil {
 			defer writer.Close()
 		}
@@ -849,7 +863,7 @@ func StartObjectMigration(c *gin.Context) {
 			ChangeOwner:          changeOwner,
 			TargetDBType:         dstConn.DBType,
 		}
-		if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+		if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 			cfg.Content = "schema_only"
 		}
 		started, proceed = startup.begin("初始化迁移准备信息")
@@ -940,6 +954,10 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 			scope = srcDatabase
 		}
 		return source.NewMongoSourceContext(ctx, conn.DBType, dsn, scope, pool)
+	}
+	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "gbase8a" {
+		// Keep zero dates and fractional seconds as source text.
+		return source.NewMySQL(mysqlDSN(conn, db, false), db, pool)
 	}
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "xugu" {
 		return source.NewMySQLForXugu(dsn, db, pool)
@@ -1041,6 +1059,8 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 		return source.NewPostgresProduct(conn.DBType, "opengauss", dsn, srcDatabase, pool)
 	case "mongodb":
 		return nil, fmt.Errorf("MongoDB 仅支持作为单次迁移的目标库")
+	case "gbase8a":
+		return nil, fmt.Errorf("GBase 8a 仅支持作为目标库")
 	case "xugu":
 		return nil, fmt.Errorf("虚谷暂不支持作为迁移源库")
 	default: // mysql
@@ -1089,6 +1109,8 @@ func buildDstWriterContext(ctx context.Context, dstConn *store.Connection, targe
 		return target.NewHighGo(dstDSN, targetSchema, pool)
 	case "vastbase":
 		return target.NewVastbase(dstDSN, targetSchema, pool)
+	case "gbase8a":
+		return target.NewGBase8a(ctx, dstDSN, targetSchema, pool)
 	case "gbase":
 		return target.NewGBase(dstDSN, targetSchema, pool)
 	case "kingbase":
@@ -1110,7 +1132,7 @@ func buildDstWriterContext(ctx context.Context, dstConn *store.Connection, targe
 }
 
 func isSQLMigrationPair(src, dst string) bool {
-	return dst != "mongodb" && isSupportedPair(src, dst)
+	return dst != "mongodb" && dst != "gbase8a" && isSupportedPair(src, dst)
 }
 
 // isSupportedPair 校验源→目标迁移组合是否受支持
@@ -1214,6 +1236,8 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
+	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions" binding:"isdefault"`
+
 	RestrictTableDrop       bool                                 `json:"restrict_table_drop" binding:"isdefault"`
 	CharLengthMultiplier    *float64                             `json:"char_length_multiplier" binding:"isdefault"`
 	ScaleFixedChar          bool                                 `json:"scale_fixed_char" binding:"isdefault"`
@@ -1254,6 +1278,10 @@ func MigrateViews(c *gin.Context) {
 		return
 	}
 
+	if dstConn.DBType == "gbase8a" && len(req.ExcludedObjects) != 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "GBase 8a 请直接选择要迁移的对象"})
+		return
+	}
 	if !isSupportedPair(srcConn.DBType, dstConn.DBType) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": fmt.Sprintf("不支持 %s → %s 的数据迁移", srcConn.DBType, dstConn.DBType),
@@ -1261,7 +1289,7 @@ func MigrateViews(c *gin.Context) {
 		return
 	}
 
-	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 		if err := validateMySQLViewNames(req.ViewNames); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -1288,7 +1316,7 @@ func MigrateViews(c *gin.Context) {
 	}
 	defer reader.Close()
 
-	writer, writerErr := buildDstWriter(dstConn, req.TargetSchema, target.ConnPoolConfig{}, srcConn.DBType)
+	writer, writerErr := buildDstWriterContext(c.Request.Context(), dstConn, req.TargetSchema, target.ConnPoolConfig{}, srcConn.DBType)
 	if writerErr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("连接目标库失败: %v", writerErr)})
 		return
@@ -1310,7 +1338,7 @@ func MigrateViews(c *gin.Context) {
 		}
 	}
 
-	if isPGXuguPair(srcConn.DBType, dstConn.DBType) || isPGFamilyPair(srcConn.DBType, dstConn.DBType) {
+	if isPGXuguPair(srcConn.DBType, dstConn.DBType) || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 		req.StripViewSchemas = ""
 	}
 	var stripSchemas []string
@@ -1356,7 +1384,7 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 		SrcConnName: srcConn.Name, SrcConnHost: srcConn.Host, SrcConnPort: srcConn.Port, SrcConnDatabase: srcConn.Database, SrcConnUsername: srcConn.Username,
 		DstConnName: dstConn.Name, DstConnHost: dstConn.Host, DstConnPort: dstConn.Port, DstConnDatabase: dstConn.Database, DstConnUsername: dstConn.Username,
 	}
-	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) {
+	if isMySQLNativePair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 		dbJob.TableFilter = strings.Join(req.ViewNames, ",")
 	}
 	sourceSchema := resolvedMigrationSourceScope(reader, srcConn.DBType, dstConn.DBType, req.SrcDatabase)

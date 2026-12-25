@@ -258,6 +258,9 @@ func DataCompareFromMigration(c *gin.Context) {
 // Reapply on submit as well as preload so older clients cannot lose the
 // original exact exclusions when editing an include pattern or switching modes.
 func (cfg *compareConfig) applyMigrationExclusions(j *store.DataMigrationJob) error {
+	if j.DstDBType == "gbase8a" {
+		return errors.New("GBase 8a 任务请在迁移报告中查看行数校验")
+	}
 	if j.Status == "running" || j.MigrateObjects != "" {
 		return errors.New("仅支持从已结束的表迁移任务带入数据比对")
 	}

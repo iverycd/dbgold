@@ -98,6 +98,7 @@
             <a-option value="highgo">HighGo（瀚高）</a-option>
             <a-option value="vastbase">Vastbase（海量数据库）</a-option>
             <a-option value="gbase">GBase（PG兼容）</a-option>
+            <a-option value="gbase8a">GBase 8a（9.5.3.28）</a-option>
             <a-option value="kingbase">Kingbase（人大金仓）</a-option>
             <a-option value="xugu">Xugu（虚谷数据库）</a-option>
             <a-option value="oscar">Oscar（神通数据库）</a-option>
@@ -273,6 +274,7 @@ const defaultPortMap: Record<string, number> = {
   highgo: 5866,
   vastbase: 5432,
   gbase: 15400,
+  gbase8a: 5258,
   kingbase: 54321,
   oscar: 2003,
   xugu: 5138,

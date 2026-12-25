@@ -19,7 +19,7 @@ DBGold 是一款集迁移执行、过程查看与结果核对于一体的数据�
 
 | 源数据库 | 单次迁移目标 | 增量迁移目标 |
 |---|---|---|
-| MySQL | PostgreSQL 内核系列、达梦、Oracle、SQL Server、MySQL、神通 | PostgreSQL 内核系列、达梦 |
+| MySQL | PostgreSQL 内核系列、达梦、Oracle、SQL Server、MySQL、神通、[GBase 8a](mysql-gbase8a.md) | PostgreSQL 内核系列、达梦 |
 | Oracle | PostgreSQL 内核系列、达梦、SQL Server、MySQL、神通 | 暂不支持 |
 | SQL Server | PostgreSQL 内核系列、达梦、Oracle、MySQL、神通 | 暂不支持 |
 | 达梦 | PostgreSQL 内核系列、Oracle、SQL Server、MySQL、达梦、神通 | 暂不支持 |

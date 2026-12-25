@@ -32,7 +32,7 @@ func TestTableTypeRepairSupportedDirectionDeclarations(t *testing.T) {
 				require.Contains(t, response.TableAlterBlocker, "原始计划")
 				return
 			}
-			if pair.Target == "mongodb" {
+			if pair.Target == "mongodb" || pair.Target == "gbase8a" {
 				require.False(t, response.TableTypeEditable)
 				require.False(t, response.TableAlterEditable)
 				return

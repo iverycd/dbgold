@@ -1,9 +1,11 @@
 package mysql
 
 import (
+	"context"
 	"database/sql"
 	"dbgold/schema"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -49,33 +51,69 @@ func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
 // ExtractTriggers 返回源库所有触发器的原始 DDL。
 // 不做任何语法转换，用 DELIMITER 包裹以便整体在 MySQL 客户端回放。
 func (d *Driver) ExtractTriggers(dbName string) ([]schema.Routine, error) {
-	if d.db == nil {
-		return nil, fmt.Errorf("not connected")
-	}
-	rows, err := d.db.Query(
-		`SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS
+	ctx := context.Background()
+	names, err := d.catalogNames(ctx, `SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS
 		 WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME`, dbName)
 	if err != nil {
 		return nil, err
 	}
+	return d.triggerDefinitions(ctx, dbName, names)
+}
+
+// BaseTableNames uses the same source scope as a MySQL table migration.
+func (d *Driver) BaseTableNames(ctx context.Context, dbName string) ([]string, error) {
+	return d.catalogNames(ctx, `SELECT TABLE_NAME FROM information_schema.TABLES
+		 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME`, dbName)
+}
+
+// ExtractTableTriggers takes exact catalog names. In particular an empty
+// selection can never degrade to a database-wide trigger export.
+func (d *Driver) ExtractTableTriggers(ctx context.Context, dbName string, tables []string) ([]schema.Routine, error) {
+	var names []string
+	for batch := range slices.Chunk(tables, 500) {
+		args := make([]any, 1, len(batch)+1)
+		args[0] = dbName
+		for _, table := range batch {
+			args = append(args, table)
+		}
+		// INFORMATION_SCHEMA may compare table names case-insensitively
+		// even when two case-distinct tables exist.
+		query := `SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS
+		 WHERE TRIGGER_SCHEMA = ? AND CAST(EVENT_OBJECT_TABLE AS BINARY) IN (?` + strings.Repeat(",?", len(batch)-1) + ") ORDER BY TRIGGER_NAME"
+		selected, err := d.catalogNames(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, selected...)
+	}
+	slices.Sort(names)
+	return d.triggerDefinitions(ctx, dbName, names)
+}
+
+func (d *Driver) catalogNames(ctx context.Context, query string, args ...any) ([]string, error) {
+	if d.db == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	rows, err := d.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var names []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		names = append(names, name)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
+	return names, rows.Err()
+}
 
+func (d *Driver) triggerDefinitions(ctx context.Context, dbName string, names []string) ([]schema.Routine, error) {
 	var triggers []schema.Routine
 	for _, name := range names {
-		ddl, err := d.showCreateTrigger(dbName, name)
+		ddl, err := d.showCreateTrigger(ctx, dbName, name)
 		if err != nil {
 			return nil, fmt.Errorf("show create trigger %s: %w", name, err)
 		}
@@ -125,9 +163,9 @@ func (d *Driver) showCreateRoutine(routineType, dbName, name string) (string, er
 
 // showCreateTrigger 执行 SHOW CREATE TRIGGER，返回 "Create Trigger" 列的内容。
 // SHOW CREATE 的列数随 MySQL 版本变化，故动态定位 Create 列。
-func (d *Driver) showCreateTrigger(dbName, name string) (string, error) {
+func (d *Driver) showCreateTrigger(ctx context.Context, dbName, name string) (string, error) {
 	q := fmt.Sprintf("SHOW CREATE TRIGGER `%s`.`%s`", escapeIdentifier(dbName), escapeIdentifier(name))
-	rows, err := d.db.Query(q)
+	rows, err := d.db.QueryContext(ctx, q)
 	if err != nil {
 		return "", err
 	}

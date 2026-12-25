@@ -30,7 +30,7 @@
                   <a-tooltip
                     v-if="dataMigrate.srcDatabase && canExportRoutines"
                     :trigger="['hover', 'focus']"
-                    content="导出源库自定义函数/存储过程/触发器原始 DDL 为 .sql 文件。跨厂商语法不兼容，导出内容未做转换，需手动适配目标库。"
+                    :content="isGBase8a ? '仅导出当前表筛选范围内的 MySQL 触发器原文，使用前请手动适配目标库。' : '导出源库自定义函数/存储过程/触发器原始 DDL 为 .sql 文件。跨厂商语法不兼容，导出内容未做转换，需手动适配目标库。'"
                   >
                     <a-button
                       class="conn-card-export"
@@ -41,7 +41,7 @@
                       @click="handleExportRoutines"
                     >
                       <template #icon><icon-download /></template>
-                      导出 SQL
+                      {{ isGBase8a ? '导出触发器 SQL' : '导出 SQL' }}
                     </a-button>
                   </a-tooltip>
                 </div>
@@ -134,7 +134,7 @@
                 </div>
                 <DatabaseNameEditor :connection="selectedDst" :disabled="migrationContextLocked('data')" />
                 <p v-if="isMongoTarget && !selectedDst?.database" class="adv-hint">请先输入并保存目标数据库名称。</p>
-                <div v-if="dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql' && !isMongoTarget" class="migration-schema-field">
+                <div v-if="dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql' && selectedDst?.db_type !== 'gbase8a' && !isMongoTarget" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="dataMigrate.dstSchema"
@@ -238,6 +238,35 @@
             <a-checkbox v-model="dataMigrate.overwriteExisting">覆盖目标同名对象（删除后重建，默认关闭）</a-checkbox>
           </a-form-item>
 
+          <template v-if="isGBase8a">
+            <a-form-item v-if="configureDistribution" label="目标同名表">
+              <a-checkbox v-model="dataMigrate.overwriteExisting">删除后重建（默认关闭）</a-checkbox>
+            </a-form-item>
+            <a-form-item v-if="configureDistribution" label="表分布方式">
+              <div class="distribution-settings">
+                <div>默认随机分布。可为迁移范围内的表指定其他分布方式。</div>
+                <div v-for="(row, i) in distributions" :key="i" class="distribution-row">
+                  <a-input v-model="row.table" aria-label="源表名" placeholder="源表名（区分大小写）" />
+                  <a-select v-model="row.mode" aria-label="分布方式">
+                    <a-option value="random">随机分布</a-option>
+                    <a-option value="hash">哈希分布</a-option>
+                    <a-option value="replicated">复制表</a-option>
+                  </a-select>
+                  <a-input-tag v-if="row.mode === 'hash'" v-model="row.columns" aria-label="哈希分布列"
+                    placeholder="输入源列名，回车确认" allow-clear />
+                  <a-button type="text" status="danger" @click="distributions.splice(i, 1)">移除</a-button>
+                </div>
+                <a-button size="small" @click="distributions.push({ table: '', mode: 'hash', columns: [] })">添加分布配置</a-button>
+              </div>
+            </a-form-item>
+            <a-alert :type="dataMigrate.overwriteExisting ? 'warning' : 'info'" style="margin-bottom:16px">
+              <template v-if="dataMigrate.content === 'data_only'">向已有表追加数据，按新增行数校验。重复执行可能导致数据重复。</template>
+              <template v-else-if="dataMigrate.overwriteExisting">将删除并重建迁移范围内的目标同名表，已有数据会丢失。请先备份。</template>
+              <template v-else>保留目标同名表并跳过冲突表。分区不能等价转换时将跳过该表。</template>
+              请暂停两端写入及结构变更，直至迁移和校验结束。触发器仅支持导出原文。
+            </a-alert>
+          </template>
+
           <template v-if="isMySQLNative">
             <a-form-item v-if="dataMigrate.content !== 'data_only'" label="目标同名表">
               <a-checkbox v-model="dataMigrate.overwriteExisting">删除后重建（默认关闭）</a-checkbox>
@@ -319,7 +348,7 @@
                   </a-form-item>
                   <a-row :gutter="16">
                     <a-col :span="8">
-                      <a-form-item :label="useOracleStream ? '每次提交行数' : streamsTableRows || isOscarDameng || isPGXugu || isPGFamilyData ? '每批行数' : '每页行数'">
+                      <a-form-item :label="useOracleStream ? '每次提交行数' : streamsTableRows || isOscarDameng || isPGXugu || isPGFamilyData || isGBase8a ? '每批行数' : '每页行数'">
                         <a-input-number v-model="dataMigrate.pageSize" :min="1000" :max="500000" :step="1000" style="width: 100%" />
                       </a-form-item>
                     </a-col>
@@ -328,7 +357,7 @@
                         <a-input-number v-model="dataMigrate.maxParallel" :min="1" :max="50" style="width: 100%" />
                       </a-form-item>
                     </a-col>
-                    <a-col v-if="!isOscarDameng && !isPGXugu && !isPGFamilyData" :span="8">
+                    <a-col v-if="!isOscarDameng && !isPGXugu && !isPGFamilyData && !isGBase8a" :span="8">
                       <a-form-item :label="streamsTableRows ? '表内写入并发数' : '表内分页并发数'">
                         <a-input-number v-model="dataMigrate.intraTableParallel" :min="1" :max="20" style="width: 100%" />
                       </a-form-item>
@@ -346,10 +375,10 @@
                     <a-col v-if="!isDamengNative && !dataOmitsOwnerAndDistribution && (!isPGFamilyData || dataMigrate.content !== 'data_only')" :span="12">
                       <a-checkbox v-model="dataMigrate.changeOwner" :disabled="selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">更改对象 owner 为 Schema 同名角色</a-checkbox>
                     </a-col>
-                    <a-col v-if="!isPGFamilyData && !isMySQLNative && !isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
+                    <a-col v-if="!isPGFamilyData && !isMySQLNative && !isGBase8a && !isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
                       <a-checkbox v-model="dataMigrate.charInLength" :disabled="selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">char 长度单位（CHAR）</a-checkbox>
                     </a-col>
-                    <a-col v-if="!isPGFamilyData && !isMySQLNative && !isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
+                    <a-col v-if="!isPGFamilyData && !isMySQLNative && !isGBase8a && !isDamengNative && !isOscarDameng && selectedDst?.db_type !== 'xugu'" :span="12">
                       <a-checkbox :disabled="selectedDst?.db_type === 'sqlserver'" v-model="dataMigrate.useNvarchar2" class="adv-check">{{ selectedSrc?.db_type === 'oracle' && selectedDst?.db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 nvarchar2' }}</a-checkbox>
                     </a-col>
                     <a-col v-if="canScaleCharLength" :span="24">
@@ -364,7 +393,7 @@
                     <a-col v-if="!isDamengNative && !dataOmitsOwnerAndDistribution && !isPGFamilyData" :span="12">
                       <a-checkbox v-model="dataMigrate.distributed" :disabled="selectedDst?.db_type === 'oscar' || selectedDst?.db_type === 'oracle' || selectedDst?.db_type === 'sqlserver'" class="adv-check">分布式模式（GaussDB 建表时设置 HASH 分布键，唯一键按需使用 GSI）</a-checkbox>
                     </a-col>
-                    <a-col :span="24">
+                    <a-col v-if="!isGBase8a" :span="24">
                       <a-checkbox v-model="dataMigrate.validateData" :disabled="dataMigrate.content === 'schema_only' || selectedDst?.db_type === 'xugu'" class="adv-check">迁移后校验数据内容</a-checkbox>
                       <div v-if="selectedDst?.db_type === 'xugu'" class="adv-hint">虚谷目标在数据复制后核对行数，暂不支持逐行内容校验。</div>
                       <div v-else-if="dataMigrate.validateData" class="adv-hint">全量读取源库与目标库，比对数据内容并记录差异，会增加耗时。请停止两端业务写入，直至迁移与校验结束。</div>
@@ -379,7 +408,7 @@
                     </a-col>
                   </a-row>
 
-                  <template v-if="!isDamengNative && !isOscarDameng && !isPGXugu && !isPGFamilyData && !isMySQLNative"><div class="adv-section-title">视图剥离模式名</div>
+                  <template v-if="!isDamengNative && !isOscarDameng && !isPGXugu && !isPGFamilyData && !isMySQLNative && !isGBase8a"><div class="adv-section-title">视图剥离模式名</div>
                   <a-input
                     v-model="dataMigrate.stripViewSchemas"
                     placeholder="逗号分隔，如 financeplatform_3.0, otherdb"
@@ -466,7 +495,7 @@
               <a-tab-pane v-if="dataMigrate.finished && dataMigrate.currentJobId" key="report" title="迁移报告">
                 <!-- 迁移报告 -->
                 <div v-if="dataMigrate.finished && dataMigrate.currentJobId">
-                  <MigrationReportPanel ref="dataReportPanel" :key="dataMigrate.currentJobId" :jobID="dataMigrate.currentJobId" compact-partition-records @loaded="(jobID, report) => onPGReportLoaded('data', jobID, report)" />
+                  <MigrationReportPanel ref="dataReportPanel" :disable-repair="isGBase8a" :key="dataMigrate.currentJobId" :jobID="dataMigrate.currentJobId" compact-partition-records @loaded="(jobID, report) => onPGReportLoaded('data', jobID, report)" />
                 </div>
               </a-tab-pane>
             </a-tabs>
@@ -474,7 +503,7 @@
           <!-- 操作按钮 -->
           <MigrationActionBar :status="executionStatus('data')" :busy="dataMigrate.running">
             <a-button
-              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isMongoTarget || isOracleGaussDB || canScaleCharLength || canRestrictTableDrop"
+              v-if="isDamengDataPreflight || isPGXugu || isSQLServerMySQL || isMySQLNative || isGBase8a || isMongoTarget || isOracleGaussDB || canScaleCharLength || canRestrictTableDrop"
               :disabled="!canStartMigration"
               :loading="pgBusy.data"
               @click="runPGCheck('data')"
@@ -606,7 +635,7 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ vmSelectedDst.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="vmSelectedDst" :disabled="migrationContextLocked('views')" />
-                <div v-if="viewMigrate.dstConnId && vmSelectedDst?.db_type !== 'mysql'" class="migration-schema-field">
+                <div v-if="viewMigrate.dstConnId && vmSelectedDst?.db_type !== 'mysql' && vmSelectedDst?.db_type !== 'gbase8a'" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="viewMigrate.dstSchema"
@@ -705,7 +734,7 @@
                   <a-checkbox v-model="viewMigrate.changeOwner" :disabled="vmSelectedDst?.db_type === 'oracle' || vmSelectedDst?.db_type === 'sqlserver'" class="adv-check">更改对象 owner 为 Schema 同名角色</a-checkbox>
                 </a-col>
               </a-row>
-              <template v-if="!viewPGXugu && !isPGFamilyViews">
+              <template v-if="!viewPGXugu && !isPGFamilyViews && !isGBase8aViews">
                 <div class="adv-section-title">视图剥离模式名</div>
                 <a-input
                   v-model="viewMigrate.stripViewSchemas"
@@ -719,8 +748,9 @@
 
           </section>
 
+          <a-alert v-if="viewMigrate.configExpanded && isGBase8aViews" type="info">仅迁移所选视图。请先迁移依赖表，并同时选择尚未迁移的依赖视图。</a-alert>
           <a-alert v-if="viewMigrate.configExpanded && isMySQLNativeViews" type="info">仅迁移所选视图，保留目标同名对象。请先迁移依赖表，并同时选择尚未迁移的依赖视图。视图的 DEFINER 使用目标连接账号。</a-alert>
-          <PartitionPreflightPanel v-if="viewMigrate.configExpanded && isMySQLNativeViews && pgChecks.views?.partition_preflight" :result="pgChecks.views.partition_preflight" />
+          <PartitionPreflightPanel v-if="viewMigrate.configExpanded && (isMySQLNativeViews || isGBase8aViews) && pgChecks.views?.partition_preflight" :result="pgChecks.views.partition_preflight" />
           <PGPreflightPanel v-if="viewMigrate.configExpanded && isPGPreflightSelection('views')" :target-type="pgTargetType('views')" :result="pgChecks.views" :excluded="pgExclusions.views" :busy="pgBusy.views" :disabled="viewMigrate.running || databaseSelectionBlocked('views') || (isPGFamilyViews && !vmCanMigrate)"
             @check="runPGCheck('views')" @exclude="excludePGObject('views', $event)" @restore="restorePGObject('views', $event)" />
 
@@ -733,7 +763,7 @@
             </div>
             <a-tabs v-if="viewMigrate.results.length" :key="viewMigrate.jobId" :destroy-on-hide="false">
               <a-tab-pane v-if="vmFailCount" key="failed" :title="'失败 ' + vmFailCount">
-                <MigrationFailureList :views="viewMigrate.results" />
+                <MigrationFailureList :views="viewMigrate.results" :disable-repair="isGBase8aViews" />
               </a-tab-pane>
               <a-tab-pane v-if="vmSuccessRows.length" key="success" :title="'成功 ' + vmSuccessRows.length">
                 <a-table
@@ -753,7 +783,7 @@
           </div>
         <!-- 操作按钮 -->
           <MigrationActionBar :status="viewMigrate.running ? '正在迁移视图' : (viewMigrate.results.length || viewMigrate.jobId) ? '执行已结束，请查看结果' : '配置完成后可开始迁移'" :busy="viewMigrate.running">
-            <a-button v-if="isMySQLNativeViews" :disabled="!vmCanMigrate" :loading="pgBusy.views" @click="runPGCheck('views')">
+            <a-button v-if="isMySQLNativeViews || isGBase8aViews" :disabled="!vmCanMigrate" :loading="pgBusy.views" @click="runPGCheck('views')">
               {{ pgChecks.views ? '重新预检' : '运行预检' }}
             </a-button>
             <a-button
@@ -872,7 +902,7 @@
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ omSelectedDst.username }}</span>
                 </div>
                 <DatabaseNameEditor :connection="omSelectedDst" :disabled="migrationContextLocked('objects')" />
-                <div v-if="objMigrate.dstConnId && omSelectedDst?.db_type !== 'mysql'" class="migration-schema-field">
+                <div v-if="objMigrate.dstConnId && omSelectedDst?.db_type !== 'mysql' && omSelectedDst?.db_type !== 'gbase8a'" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="objMigrate.dstSchema"
@@ -929,13 +959,13 @@
 
           <a-alert v-if="objMigrate.objects.includes('triggers')" type="info">{{ triggerMigrationHint(omSelectedDst?.db_type, isPGFamilyObjects) }}</a-alert>
 
-          <a-form-item v-if="omRoutineKinds.length" label="函数和存储过程签名">
+          <a-form-item v-if="omRoutineKinds.length" :label="isGBase8aObjects ? '函数和存储过程名称' : '函数和存储过程签名'">
             <a-select v-model="objMigrate.routineNames" :loading="objMigrate.loadingRoutines"
               :disabled="migrationContextLocked('objects') || !objMigrate.srcDatabase"
-              multiple allow-search allow-clear placeholder="按完整签名选择，可选多个重载">
+              multiple allow-search allow-clear :placeholder="isGBase8aObjects ? '选择源库例程名，可多选' : '按完整签名选择，可选多个重载'">
               <a-option v-for="signature in objMigrate.routines" :key="signature" :value="signature">{{ signature }}</a-option>
             </a-select>
-            <template #extra>仅迁移勾选的签名。单独迁移函数或存储过程时，无需选表。</template>
+            <template #extra>{{ isGBase8aObjects ? '按名称和所选类型迁移。若同时勾选函数和存储过程，将迁移该名称下的两类对象。' : '仅迁移勾选的签名。' }}单独迁移函数或存储过程时，无需选表。</template>
           </a-form-item>
 
           <!-- 表选择 -->
@@ -1008,7 +1038,7 @@
 
           </section>
 
-          <PartitionPreflightPanel v-if="objMigrate.configExpanded && isMySQLNativeObjects && pgChecks.objects?.partition_preflight" :result="pgChecks.objects.partition_preflight" />
+          <PartitionPreflightPanel v-if="objMigrate.configExpanded && (isMySQLNativeObjects || isGBase8aObjects) && pgChecks.objects?.partition_preflight" :result="pgChecks.objects.partition_preflight" />
           <PGPreflightPanel v-if="(objMigrate.configExpanded || pgTaskSummaries.objects) && isPGPreflightSelection('objects')" :target-type="pgTargetType('objects')"
             :result="pgTaskSummaries.objects ? (pgTaskSummaries.objects.preflight ?? pgTaskSummaries.objects.preview) : pgChecks.objects"
             :compact="!!pgTaskSummaries.objects" :summary-source="pgTaskSummaries.objects?.preflight ? 'report' : 'page'"
@@ -1038,14 +1068,14 @@
               <a-tab-pane v-if="objMigrate.finished && objMigrate.currentJobId" key="report" title="迁移报告">
                 <!-- 迁移报告 -->
                 <div v-if="objMigrate.finished && objMigrate.currentJobId">
-                  <MigrationReportPanel ref="objectReportPanel" :key="objMigrate.currentJobId" :jobID="objMigrate.currentJobId" @loaded="(jobID, report) => onPGReportLoaded('objects', jobID, report)" />
+                  <MigrationReportPanel ref="objectReportPanel" :disable-repair="isGBase8aObjects" :key="objMigrate.currentJobId" :jobID="objMigrate.currentJobId" @loaded="(jobID, report) => onPGReportLoaded('objects', jobID, report)" />
                 </div>
               </a-tab-pane>
             </a-tabs>
           </section>
           <!-- 操作按钮 -->
           <MigrationActionBar :status="executionStatus('objects')" :busy="objMigrate.running">
-            <a-button v-if="isMySQLNativeObjects" :disabled="!omCanMigrate" :loading="pgBusy.objects" @click="runPGCheck('objects')">
+            <a-button v-if="isMySQLNativeObjects || isGBase8aObjects" :disabled="!omCanMigrate" :loading="pgBusy.objects" @click="runPGCheck('objects')">
               {{ pgChecks.objects ? '重新预检' : '运行预检' }}
             </a-button>
             <a-button
@@ -1081,14 +1111,14 @@
       :esc-to-close="true"
       ok-text="确认并开始"
       cancel-text="取消"
-      :ok-button-props="{ status: selectedDst?.db_type === 'mongodb' ? (dataMigrate.mongoWriteMode === 'overwrite' ? 'danger' : 'normal') : isDamengNative || isPGFamilyData || isMySQLNative ? (dataMigrate.overwriteExisting ? 'danger' : 'normal') : dataMigrate.content === 'data_only' ? 'normal' : 'danger' }"
+      :ok-button-props="{ status: selectedDst?.db_type === 'mongodb' ? (dataMigrate.mongoWriteMode === 'overwrite' ? 'danger' : 'normal') : isDamengNative || isPGFamilyData || isMySQLNative || isGBase8a ? (dataMigrate.overwriteExisting ? 'danger' : 'normal') : dataMigrate.content === 'data_only' ? 'normal' : 'danger' }"
       @ok="confirmDataMigration"
     >
       <dl class="migration-confirm-summary">
         <div><dt>目标连接</dt><dd>{{ selectedDst?.name }} <span class="migration-confirm-address">{{ selectedDst?.host }}:{{ selectedDst?.port }}</span></dd></div>
         <div><dt>目标数据库</dt><dd>{{ selectedDst ? targetDatabaseName(selectedDst, dataMigrate.dstSchema) : '未选择' }}</dd></div>
         <div v-if="selectedDst?.db_type === 'mongodb'"><dt>写入方式</dt><dd>{{ mongoWriteModes[dataMigrate.mongoWriteMode].label }}</dd></div>
-        <div v-else-if="selectedDst?.db_type !== 'mysql'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
+        <div v-else-if="selectedDst?.db_type !== 'mysql' && selectedDst?.db_type !== 'gbase8a'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
         <div><dt>迁移范围</dt><dd>{{ dataMigrationScopeLabel }}</dd></div>
         <div v-if="canRestrictTableDrop"><dt>目标表删除方式</dt><dd>{{ dataMigrate.restrictTableDrop ? '非级联删除（不使用 CASCADE）' : '级联删除（使用 CASCADE）' }}</dd></div>
@@ -1097,10 +1127,11 @@
           <dd>{{ charScaleOptions.scale_fixed_char ? 'VARCHAR 和 CHAR' : 'VARCHAR' }} × {{ charScaleOptions.char_length_multiplier }}</dd>
         </div>
         <div v-if="useOracleStream"><dt>普通表读取方式</dt><dd>单次扫描（源库已停写）</dd></div>
-        <template v-if="(isPGFamilyData || isMySQLNative) && dataMigrate.content !== 'data_only'">
+        <template v-if="(isPGFamilyData || isMySQLNative || isGBase8a) && dataMigrate.content !== 'data_only'">
           <div><dt>目标同名表</dt><dd>{{ dataMigrate.overwriteExisting ? '删除后重建' : '保留并跳过冲突表' }}</dd></div>
           <div v-if="isPGFamilyData"><dt>函数和存储过程</dt><dd>{{ dataMigrate.migrateRoutines ? '迁移' : '不迁移' }}</dd></div>
-          <div><dt>触发器</dt><dd>{{ dataMigrate.migrateTriggers ? '迁移' : '不迁移' }}</dd></div>
+          <div v-if="isGBase8a"><dt>表分布方式</dt><dd>默认随机分布，逐表配置 {{ distributions.length }} 张</dd></div>
+          <div v-else><dt>触发器</dt><dd>{{ dataMigrate.migrateTriggers ? '迁移' : '不迁移' }}</dd></div>
         </template>
         <div v-if="isDamengNative"><dt>同名对象覆盖</dt><dd>{{ dataMigrate.overwriteExisting ? '已启用：删除后重建' : '关闭：发现冲突将阻止迁移' }}</dd></div>
       </dl>
@@ -1112,6 +1143,12 @@
         <template v-else-if="isDamengNative">
           <template v-if="dataMigrate.overwriteExisting">计划内的目标同名对象将<strong>删除后重建</strong>，相关已有数据会被替换。请核对预检删除清单。</template>
           <template v-else>同名对象覆盖已关闭。发现冲突会在目标写入前阻止本次任务，请保持源库停写至迁移和核对完成。</template>
+        </template>
+        <template v-else-if="isGBase8a">
+          <template v-if="dataMigrate.content === 'data_only'">数据将追加到目标表，按新增行数校验。重复执行可能导致数据重复。</template>
+          <template v-else-if="dataMigrate.overwriteExisting">范围内的目标同名表将<strong>被删除重建，现有数据会丢失</strong>。请确认已完成备份。</template>
+          <template v-else>保留目标同名表，跳过冲突表，继续迁移其他可执行表。</template>
+          请暂停两端写入及结构变更，直至迁移和校验结束。
         </template>
         <template v-else-if="isMySQLNative">
           <template v-if="dataMigrate.content === 'data_only'">数据将追加到目标表，按新增行数校验。目标表存在 INSERT 触发器时跳过该表。</template>
@@ -1180,6 +1217,7 @@ import {
   type DamengNativePreflight,
   type MongoPreflight,
   type MongoWriteMode,
+  type GBase8aDistribution,
   type PGPreflight,
   type PGPreflightRequest,
   type MigrationObjectRef,
@@ -1274,7 +1312,7 @@ const dataMigrationScopeLabel = computed(() => {
 })
 
 function validateTableFilter(): boolean {
-  if ((isMongoTarget.value || isPGFamilyData.value) && dataMigrate.mode !== 'all' && !dataMigrate.filter.split(',').some(name => name.trim())) {
+  if ((isMongoTarget.value || isPGFamilyData.value || isGBase8a.value) && dataMigrate.mode !== 'all' && !dataMigrate.filter.split(',').some(name => name.trim())) {
     tableFilterError.value = '请至少填写一个表名或通配符'
     return false
   }
@@ -1284,7 +1322,7 @@ function validateTableFilter(): boolean {
   }
   const parts = dataMigrate.filter.split(',')
   const validName = isMongoTarget.value ? /^[\p{L}\p{M}\p{N}_.%*-]+$/u
-    : isPGXugu.value || isPGFamilyData.value ? /^[\p{L}\p{M}\p{N}_*%-]+$/u : /^[a-zA-Z0-9_*%-]+$/
+    : isPGXugu.value || isPGFamilyData.value || isGBase8a.value ? /^[\p{L}\p{M}\p{N}_*%-]+$/u : /^[a-zA-Z0-9_*%-]+$/
   for (const part of parts) {
     const trimmed = part.trim()
     if (trimmed && !validName.test(trimmed)) {
@@ -1315,7 +1353,7 @@ const srcConnections = computed(() =>
 const pgConnections = computed(() =>
   connections.value.filter(
     (c) =>
-      (c.db_type === 'postgres' || c.db_type === 'gaussdb' || c.db_type === 'seabox' || c.db_type === 'dameng' || c.db_type === 'highgo' || c.db_type === 'vastbase' || c.db_type === 'gbase' || c.db_type === 'kingbase' || c.db_type === 'mysql' || c.db_type === 'oscar' || c.db_type === 'oracle' || c.db_type === 'sqlserver' || c.db_type === 'xugu') &&
+      (c.db_type === 'postgres' || c.db_type === 'gaussdb' || c.db_type === 'seabox' || c.db_type === 'dameng' || c.db_type === 'highgo' || c.db_type === 'vastbase' || c.db_type === 'gbase' || c.db_type === 'kingbase' || c.db_type === 'mysql' || c.db_type === 'oscar' || c.db_type === 'oracle' || c.db_type === 'sqlserver' || c.db_type === 'xugu' || c.db_type === 'gbase8a') &&
       (!dstEnvFilter.value || c.env === dstEnvFilter.value)
   )
 )
@@ -1331,14 +1369,21 @@ const dataTargetConnections = computed(() => {
 // 支持导出函数/存储过程/触发器的源库类型（与后端可选导出接口实现保持一致）
 const ROUTINE_EXPORT_TYPES = ['mysql', 'oracle', 'sqlserver', 'dameng', 'postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']
 const canExportRoutines = computed(() =>
-  !isMongoTarget.value && !!selectedSrc.value && ROUTINE_EXPORT_TYPES.includes(selectedSrc.value.db_type)
+  !isMongoTarget.value && !!selectedSrc.value && (!isGBase8a.value || selectedSrc.value.db_type === 'mysql') && ROUTINE_EXPORT_TYPES.includes(selectedSrc.value.db_type)
 )
 const exportingRoutines = ref(false)
 const handleExportRoutines = async () => {
   if (!dataMigrate.srcConnId || !dataMigrate.srcDatabase || databaseSelectionBlocked('data')) return
+  if (isGBase8a.value && !validateTableFilter()) return
   exportingRoutines.value = true
   try {
-    await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase)
+    if (isGBase8a.value) {
+      await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase, {
+        migrate_mode: dataMigrate.mode, table_filter: dataMigrate.mode === 'all' ? '' : dataMigrate.filter,
+      })
+    } else {
+      await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase)
+    }
     Message.success('导出成功')
   } catch (e: any) {
     Message.error(`导出失败: ${e?.message ?? e}`)
@@ -1348,7 +1393,7 @@ const handleExportRoutines = async () => {
 }
 // MySQL 的目标 Schema 就是实际写入的数据库，可能与连接默认库不同。
 function targetDatabaseName(connection: Connection, targetSchema: string): string {
-  if (connection.db_type === 'mysql') {
+  if (connection.db_type === 'mysql' || connection.db_type === 'gbase8a') {
     return targetSchema || connection.database || '未选择'
   }
   return connection.database || '未配置'
@@ -1357,6 +1402,33 @@ function targetDatabaseName(connection: Connection, targetSchema: string): strin
 const selectedDst = computed(() =>
   connections.value.find((c) => c.id === dataMigrate.dstConnId)
 )
+const isGBase8a = computed(() => selectedDst.value?.db_type === 'gbase8a')
+type DistributionRow = { table: string; mode: GBase8aDistribution['mode']; columns: string[] }
+const distributions = ref<DistributionRow[]>([])
+const configureDistribution = computed(() => isGBase8a.value && dataMigrate.content !== 'data_only')
+function distributionRequest(): Record<string, GBase8aDistribution> {
+  return Object.fromEntries(distributions.value.map(({ table, mode, columns }) => [
+    table.trim(), mode === 'hash' ? { mode, columns: columns.map(c => c.trim()) } : { mode },
+  ]))
+}
+function validDistributions(): boolean {
+  const names = new Set<string>()
+  for (const row of distributions.value) {
+    const name = row.table.trim()
+    if (!name || names.has(name)) {
+      Message.error('请逐表填写源表名，同一张表只能配置一次分布方式')
+      return false
+    }
+    names.add(name)
+    if (row.mode !== 'hash') continue
+    const keys = row.columns.map(c => c.trim().toLowerCase())
+    if (!keys.length || keys.includes('') || keys.length !== new Set(keys).size) {
+      Message.error(`请为表 ${name} 指定不重复的哈希分布列，输入列名后按回车确认`)
+      return false
+    }
+  }
+  return true
+}
 const isMongoTarget = computed(() => selectedDst.value?.db_type === 'mongodb')
 const mongoCheck = ref<MongoPreflight | null>(null)
 watch([() => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId, () => selectedDst.value?.database], () => {
@@ -1370,7 +1442,7 @@ function isOscarMySQL(source?: Connection, destination?: Connection): boolean {
   return source?.db_type === 'oscar' && destination?.db_type === 'mysql'
 }
 function omitsOwnerAndDistribution(source?: Connection, destination?: Connection): boolean {
-  return isMySQLNativePair(source, destination) || destination?.db_type === 'xugu' || source?.db_type === 'oscar' && (destination?.db_type === 'mysql' || destination?.db_type === 'dameng')
+  return isMySQLNativePair(source, destination) || destination?.db_type === 'gbase8a' || destination?.db_type === 'xugu' || source?.db_type === 'oscar' && (destination?.db_type === 'mysql' || destination?.db_type === 'dameng')
 }
 const dataOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(selectedSrc.value, selectedDst.value))
 const canSelectMySQLReadStrategy = computed(() => selectedSrc.value?.db_type === 'mysql' && (selectedDst.value?.db_type === 'gaussdb' || isMySQLNative.value) && dataMigrate.content !== 'schema_only')
@@ -1447,7 +1519,7 @@ watch([() => selectedSrc.value?.db_type, () => selectedDst.value?.db_type, dataS
 watch([isPGFamilyData, () => dataMigrate.content], ([family, content], [previous, oldContent]) => {
   if (!family || content === 'data_only') {
     dataMigrate.migrateRoutines = false
-    if (family || isMySQLNative.value) dataMigrate.overwriteExisting = false
+    if (family || isMySQLNative.value || isGBase8a.value) dataMigrate.overwriteExisting = false
   } else if (!previous || oldContent === 'data_only') {
     dataMigrate.migrateRoutines = true
   }
@@ -1464,7 +1536,7 @@ watch([() => dataMigrate.dstConnId, isPGFamilyData, isMySQLNative], ([newId, fam
   const dst = connections.value.find((c) => c.id === newId)
   applyPairDefaults(dataMigrate, dst?.db_type, family || mysql)
   dataMigrate.overwriteExisting = false
-  if (dst?.db_type === 'xugu') dataMigrate.validateData = false
+  if (dst?.db_type === 'xugu' || isGBase8a.value) dataMigrate.validateData = false
   dataMigrate.charInLength = dst?.db_type === 'dameng' || dst?.db_type === 'oracle'
 })
 
@@ -1476,7 +1548,7 @@ const canStartMigration = computed(() =>
   dataMigrate.dstConnId !== undefined &&
   dataMigrate.srcDatabase !== '' &&
   (!isMongoTarget.value || (!!selectedDst.value?.database?.trim() && !pgBusy.data)) &&
-  (!isMySQLNative.value || !!dataMigrate.dstSchema && !pgBusy.data) &&
+  (!(isMySQLNative.value || isGBase8a.value) || !!dataMigrate.dstSchema && !pgBusy.data) &&
   !databaseSelectionBlocked('data') &&
   !dataMigrate.unsupportedMsg &&
   !dataMigrate.running &&
@@ -1518,6 +1590,7 @@ function getLogClass(line: string): string {
 function validDataMigrationSettings(): boolean {
   if (charScaleOptions.value === null) return false
   if (!validateTableFilter()) return false
+  if (configureDistribution.value && !validDistributions()) return false
   if (isMongoTarget.value) {
     if (!selectedDst.value?.database?.trim()) {
       Message.error('请先设置并保存 MongoDB 目标数据库')
@@ -1825,9 +1898,10 @@ const viewMigrate = reactive({
 
 const vmSelectedSrc = computed(() => connections.value.find((c) => c.id === viewMigrate.srcConnId))
 const viewPGXugu = computed(() => vmSelectedDst.value?.db_type === 'xugu' && isPostgresDatabase(vmSelectedSrc.value?.db_type ?? ''))
-const viewOmitsOwner = computed(() => isMySQLNativeViews.value || vmSelectedDst.value?.db_type === 'xugu' || isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
+const viewOmitsOwner = computed(() => isMySQLNativeViews.value || isGBase8aViews.value || vmSelectedDst.value?.db_type === 'xugu' || isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
 const vmSelectedDst = computed(() => connections.value.find((c) => c.id === viewMigrate.dstConnId))
 
+const isGBase8aViews = computed(() => vmSelectedDst.value?.db_type === 'gbase8a')
 const isMySQLNativeViews = computed(() => isMySQLNativePair(vmSelectedSrc.value, vmSelectedDst.value))
 const isPGFamilyViews = computed(() => isPGFamilyPair(vmSelectedSrc.value, vmSelectedDst.value))
 const vmFilteredRows = computed(() => {
@@ -1844,8 +1918,8 @@ const vmCanMigrate = computed(() =>
   viewMigrate.srcConnId !== undefined &&
   viewMigrate.dstConnId !== undefined &&
   viewMigrate.selected.length > 0 &&
-  (!(isPGFamilyViews.value || isMySQLNativeViews.value) || !!viewMigrate.srcDatabase && !!viewMigrate.dstSchema) &&
-  (!isMySQLNativeViews.value || !pgBusy.views) &&
+  (!(isPGFamilyViews.value || isMySQLNativeViews.value || isGBase8aViews.value) || !!viewMigrate.srcDatabase && !!viewMigrate.dstSchema) &&
+  (!(isMySQLNativeViews.value || isGBase8aViews.value) || !pgBusy.views) &&
   !viewMigrate.unsupportedMsg &&
   !databaseSelectionBlocked('views') &&
   !viewMigrate.running
@@ -1943,7 +2017,7 @@ async function handleMigrateViews() {
       target_schema: viewMigrate.dstSchema || undefined,
       lower_case_names: viewMigrate.lowerCaseNames,
       change_owner: !viewOmitsOwner.value && viewMigrate.changeOwner,
-      strip_view_schemas: viewPGXugu.value || isPGFamilyViews.value ? undefined : viewMigrate.stripViewSchemas || undefined,
+      strip_view_schemas: viewPGXugu.value || isPGFamilyViews.value || isGBase8aViews.value ? undefined : viewMigrate.stripViewSchemas || undefined,
     })
     viewMigrate.jobId = res.data.job_id ?? ''
     viewMigrate.results = res.data.results ?? []
@@ -2012,13 +2086,14 @@ const objLogContainer = ref<HTMLElement | null>(null)
 
 const omSelectedSrc = computed(() => connections.value.find((c) => c.id === objMigrate.srcConnId))
 const omSelectedDst = computed(() => connections.value.find((c) => c.id === objMigrate.dstConnId))
+const isGBase8aObjects = computed(() => omSelectedDst.value?.db_type === 'gbase8a')
 const isMySQLNativeObjects = computed(() => isMySQLNativePair(omSelectedSrc.value, omSelectedDst.value))
 const isPGFamilyObjects = computed(() => isPGFamilyPair(omSelectedSrc.value, omSelectedDst.value))
 const objectOmitsOwnerAndDistribution = computed(() => omitsOwnerAndDistribution(omSelectedSrc.value, omSelectedDst.value))
 
 const objectSupportsTriggers = computed(() => supportedPairs.value.some(pair => pair.source === omSelectedSrc.value?.db_type && pair.target === omSelectedDst.value?.db_type && pair.supports_triggers))
 const objectSupportsChecks = computed(() => supportedPairs.value.some(pair => pair.source === omSelectedSrc.value?.db_type && pair.target === omSelectedDst.value?.db_type && pair.supports_check_constraints))
-const objectSupportsRoutines = computed(() => isPGFamilyObjects.value && supportedPairs.value.some(pair =>
+const objectSupportsRoutines = computed(() => (isPGFamilyObjects.value || isGBase8aObjects.value) && supportedPairs.value.some(pair =>
   pair.source === omSelectedSrc.value?.db_type && pair.target === omSelectedDst.value?.db_type && pair.supports_routines))
 const isRoutineKind = (kind: string) => kind === 'functions' || kind === 'procedures'
 const omRoutineKinds = computed(() => objectSupportsRoutines.value ? objMigrate.objects.filter(isRoutineKind) : [])
@@ -2027,12 +2102,14 @@ watch(objectSupportsRoutines, supported => {
   if (!supported) objMigrate.objects = objMigrate.objects.filter(kind => !isRoutineKind(kind))
 })
 const objectTypeOptions = computed(() => OBJECT_TYPE_OPTIONS.filter(option =>
+  (!isGBase8aObjects.value || ['indexes', 'comments', 'functions', 'procedures'].includes(option.value)) &&
   (!isRoutineKind(option.value) || objectSupportsRoutines.value) &&
   (option.value !== 'sequences' || omSelectedDst.value?.db_type !== 'xugu') &&
   (option.value !== 'triggers' || objectSupportsTriggers.value) &&
   (option.value !== 'check_constraints' || objectSupportsChecks.value)
 ).map(option => option.value === 'sequences' && omSelectedDst.value?.db_type === 'oracle' ? { ...option, label: '序列与自动编号' } : option))
 watch(() => omSelectedDst.value?.db_type, target => {
+  if (target === 'gbase8a') objMigrate.objects = objMigrate.objects.filter(kind => objectTypeOptions.value.some(o => o.value === kind))
   if (target === 'xugu') objMigrate.objects = objMigrate.objects.filter(kind => kind !== 'sequences')
 })
 watch(objectSupportsChecks, supported => { if (!supported) objMigrate.objects = objMigrate.objects.filter(kind => kind !== 'check_constraints') })
@@ -2059,8 +2136,8 @@ const omRoutineSelection = computed(() => omRoutineKinds.value.length ? { routin
 const omCanMigrate = computed(() =>
   objMigrate.srcConnId !== undefined &&
   objMigrate.dstConnId !== undefined &&
-  (!(isPGFamilyObjects.value || isMySQLNativeObjects.value) || !!objMigrate.srcDatabase && !!objMigrate.dstSchema) &&
-  (!isMySQLNativeObjects.value || !pgBusy.objects) &&
+  (!(isPGFamilyObjects.value || isMySQLNativeObjects.value || isGBase8aObjects.value) || !!objMigrate.srcDatabase && !!objMigrate.dstSchema) &&
+  (!(isMySQLNativeObjects.value || isGBase8aObjects.value) || !pgBusy.objects) &&
   (!omNeedsTables.value || omFinalTables.value.length > 0) &&
   (!omRoutineKinds.value.length || objMigrate.routineNames.length > 0 && !objMigrate.loadingRoutines) &&
   objMigrate.objects.length > 0 &&
@@ -2132,7 +2209,7 @@ async function startObjectMigration() {
     return
   }
   if (omRoutineKinds.value.length && !objMigrate.routineNames.length) {
-    Message.error('请至少选择一个函数或存储过程签名')
+    Message.error(isGBase8aObjects.value ? '请至少选择一个函数或存储过程名称' : '请至少选择一个函数或存储过程签名')
     return
   }
   if (omNeedsTables.value && omFinalTables.value.length === 0) {
@@ -2254,7 +2331,7 @@ function captureConfig(kind: PGCheckKind) {
   const srcDB = sourceUsesSchema(src) ? src.database : state.srcDatabase
   const srcSchema = sourceUsesSchema(src) ? state.srcDatabase : ''
   const dstDB = targetDatabaseName(dst, state.dstSchema)
-  const dstSchema = dst.db_type === 'mysql' ? '' : state.dstSchema || (dst.db_type === 'oracle' ? dst.username : '')
+  const dstSchema = dst.db_type === 'mysql' || dst.db_type === 'gbase8a' ? '' : state.dstSchema || (dst.db_type === 'oracle' ? dst.username : '')
   const describe = (connection: Connection, database: string, schema: string) => [
     connection.name, `${connection.host}:${connection.port}`, database, schema && `Schema ${schema}`,
   ].filter(Boolean).join(' · ')
@@ -2274,7 +2351,7 @@ function captureConfig(kind: PGCheckKind) {
     const signatures = omRoutineSelection.value.routine_names ?? []
     return {
       ...route,
-      scope: [tables.length && `${tables.length} 张表`, signatures.length && `${signatures.length} 个签名`].filter(Boolean).join(' · '),
+      scope: [tables.length && `${tables.length} 张表`, signatures.length && `${signatures.length} ${isGBase8aObjects.value ? '个例程名' : '个签名'}`].filter(Boolean).join(' · '),
       scopeDetail: [...tables, ...signatures].join('\n'),
       content: OBJECT_TYPE_OPTIONS.filter(option => objMigrate.objects.includes(option.value)).map(option => option.label).join('、'),
     }
@@ -2386,7 +2463,7 @@ async function loadSchemas(kind: PGCheckKind, side: SchemaSide, connId: number, 
   }
   if (!conn) return false
   if (conn.db_type === 'mongodb') return kind === 'data' && !isSource
-  if (isSource ? !sourceUsesSchema(conn) : conn.db_type === 'mysql') {
+  if (isSource ? !sourceUsesSchema(conn) : conn.db_type === 'mysql' || conn.db_type === 'gbase8a') {
     if (!refresh) state[selection] = conn.database
     return true
   }
@@ -2554,28 +2631,29 @@ return {
       src_conn_id: dataMigrate.srcConnId!,
       dst_conn_id: dataMigrate.dstConnId!,
       migrate_mode: isDamengNative.value ? 'all' : dataMigrate.mode,
-      overwrite_existing: (isDamengNative.value || (isPGFamilyData.value || isMySQLNative.value) && dataMigrate.content !== 'data_only') && dataMigrate.overwriteExisting,
+      ...(configureDistribution.value && distributions.value.length ? { gbase8a_distributions: distributionRequest() } : {}),
+      overwrite_existing: (isDamengNative.value || (isPGFamilyData.value || isMySQLNative.value || isGBase8a.value) && dataMigrate.content !== 'data_only') && dataMigrate.overwriteExisting,
       ...(canRestrictTableDrop.value ? { restrict_table_drop: dataMigrate.restrictTableDrop } : {}),
       ...(isPGFamilyData.value ? { migrate_routines: dataMigrate.content !== 'data_only' && dataMigrate.migrateRoutines } : {}),
       table_filter: isDamengNative.value ? '' : dataMigrate.filter,
       migrate_content: isDamengNative.value ? 'both' : dataMigrate.content,
-      migrate_triggers: isDamengNative.value || dataMigrate.content !== 'data_only' && dataMigrate.migrateTriggers,
-      validate_data: dataMigrate.validateData,
+      migrate_triggers: isDamengNative.value || !isGBase8a.value && dataMigrate.content !== 'data_only' && dataMigrate.migrateTriggers,
+      validate_data: !isGBase8a.value && dataMigrate.validateData,
       page_size: dataMigrate.pageSize,
       max_parallel: dataMigrate.maxParallel,
-      intra_table_parallel: isOscarDameng.value || isPGXugu.value || isPGFamilyData.value ? 1 : dataMigrate.intraTableParallel,
+      intra_table_parallel: isOscarDameng.value || isPGXugu.value || isPGFamilyData.value || isGBase8a.value ? 1 : dataMigrate.intraTableParallel,
       ...(canSelectMySQLReadStrategy.value && (isMySQLNative.value || useMySQLStream.value) ? { mysql_read_strategy: dataMigrate.mysqlReadStrategy } : {}),
       ...(useOracleStream.value ? { oracle_read_strategy: dataMigrate.oracleReadStrategy } : {}),
       ...(canSelectDamengWriteStrategy.value ? { dameng_write_strategy: dataMigrate.damengWriteStrategy } : {}),
       lower_case_names: !isDamengNative.value && dataMigrate.lowerCaseNames,
-      char_in_length: isOscarDameng.value || !isMySQLNative.value && !isPGFamilyData.value && !isDamengNative.value && dataMigrate.charInLength,
-      use_nvarchar2: !isMySQLNative.value && !isPGFamilyData.value && !isDamengNative.value && !isOscarDameng.value && dataMigrate.useNvarchar2,
+      char_in_length: isOscarDameng.value || !isMySQLNative.value && !isGBase8a.value && !isPGFamilyData.value && !isDamengNative.value && dataMigrate.charInLength,
+      use_nvarchar2: !isMySQLNative.value && !isGBase8a.value && !isPGFamilyData.value && !isDamengNative.value && !isOscarDameng.value && dataMigrate.useNvarchar2,
       ...charScaleOptions.value,
       distributed: !isPGFamilyData.value && !isDamengNative.value && !dataOmitsOwnerAndDistribution.value && dataMigrate.distributed,
       change_owner: (!isPGFamilyData.value || dataMigrate.content !== 'data_only') && !isDamengNative.value && !dataOmitsOwnerAndDistribution.value && dataMigrate.changeOwner,
       src_database: dataMigrate.srcDatabase,
       target_schema: dataMigrate.dstSchema || undefined,
-      strip_view_schemas: isMySQLNative.value || isDamengNative.value || isOscarDameng.value || isPGXugu.value || isPGFamilyData.value ? undefined : dataMigrate.stripViewSchemas || undefined,
+      strip_view_schemas: isMySQLNative.value || isGBase8a.value || isDamengNative.value || isOscarDameng.value || isPGXugu.value || isPGFamilyData.value ? undefined : dataMigrate.stripViewSchemas || undefined,
       src_max_open_conns: dataMigrate.srcMaxOpenConns || undefined,
       src_max_idle_conns: dataMigrate.srcMaxIdleConns || undefined,
       src_conn_max_lifetime: dataMigrate.srcConnMaxLifetime || undefined,
@@ -2590,7 +2668,7 @@ const nativeCheckBusy = ref(false)
 let nativeCheckAbort: AbortController | null = null
 const partitionCheckIssues = computed(() => {
   const result = pgChecks.data?.partition_preflight
-  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
+  return result && (isDamengDataPreflight.value || isPGXugu.value || isPGFamilyData.value && result.tables?.length || isSQLServerMySQL.value || isMySQLNative.value || isGBase8a.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value || result.fatal_error || !result.ready || result.issues?.length || result.tables?.some(table => table.error)) ? result : null
 })
 watch(() => JSON.stringify(dataMigrationRequest()), () => {
   nativeCheckAbort?.abort()
@@ -2626,7 +2704,7 @@ function pgRequest(kind: PGCheckKind): PGPreflightRequest {
     src_database: state.srcDatabase || undefined, target_schema: state.dstSchema || undefined,
     lower_case_names: state.lowerCaseNames, change_owner: state.changeOwner,
     excluded_objects: pgExclusions[kind],
-    ...(kind === 'views' ? { view_names: viewMigrate.selected, strip_view_schemas: viewPGXugu.value || isPGFamilyViews.value ? undefined : viewMigrate.stripViewSchemas || undefined } : { migrate_objects: objMigrate.objects, table_names: omSelectedTables.value, ...omRoutineSelection.value, distributed: !isPGFamilyObjects.value && objMigrate.distributed }),
+    ...(kind === 'views' ? { view_names: viewMigrate.selected, strip_view_schemas: viewPGXugu.value || isPGFamilyViews.value || isGBase8aViews.value ? undefined : viewMigrate.stripViewSchemas || undefined } : { migrate_objects: objMigrate.objects, table_names: omSelectedTables.value, ...omRoutineSelection.value, distributed: !isPGFamilyObjects.value && !objectOmitsOwnerAndDistribution.value && objMigrate.distributed }),
   }
 }
 async function ensurePGCheck(kind: PGCheckKind) {
@@ -2659,9 +2737,9 @@ async function runPGCheck(kind: PGCheckKind) {
       omRoutineKinds.value.length && !objMigrate.routineNames.length)) return
     if (kind === 'data' && !validDataMigrationSettings()) return
   }
-  if (kind === 'views' && isMySQLNativeViews.value && !vmCanMigrate.value) return
-  if (kind === 'objects' && isMySQLNativeObjects.value && !omCanMigrate.value) return
-  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
+  if (kind === 'views' && (isMySQLNativeViews.value || isGBase8aViews.value) && !vmCanMigrate.value) return
+  if (kind === 'objects' && (isMySQLNativeObjects.value || isGBase8aObjects.value) && !omCanMigrate.value) return
+  if (kind === 'data' && (isMongoTarget.value || isMySQLNative.value || isGBase8a.value || isOracleGaussDB.value || canScaleCharLength.value || canRestrictTableDrop.value) && (!canStartMigration.value || !validDataMigrationSettings())) return
   const request = pgRequest(kind)
   const requestKey = JSON.stringify(request)
   const contextKey = databaseContextKey(kind)
@@ -2711,7 +2789,8 @@ for (const kind of ['data', 'views', 'objects'] as PGCheckKind[]) {
     clearPGCheck(kind, true)
     if (kind === 'data') {
       dataMigrationConfirmVisible.value = false
-      if (isPGFamilyData.value || isMySQLNative.value) dataMigrate.overwriteExisting = false
+      distributions.value = []
+      if (isPGFamilyData.value || isMySQLNative.value || isGBase8a.value) dataMigrate.overwriteExisting = false
     }
   }, { flush: 'sync' })
   watch(() => JSON.stringify(pgRequest(kind)), () => {
@@ -2733,7 +2812,7 @@ watch(() => JSON.stringify([sourceObjectsContextKey('objects'), omRoutineKinds.v
     const response = await listConnectionRoutines(objMigrate.srcConnId, objMigrate.srcDatabase, omRoutineKinds.value)
     if (current) objMigrate.routines = response.data ?? []
   } catch (error: any) {
-    if (current) Message.error(`获取例程签名失败：${error?.response?.data?.error ?? error.message}`)
+    if (current) Message.error(`获取例程${isGBase8aObjects.value ? '名称' : '签名'}失败：${error?.response?.data?.error ?? error.message}`)
   } finally {
     if (current) objMigrate.loadingRoutines = false
   }
@@ -2748,6 +2827,13 @@ watch(() => objMigrate.currentJobId, () => { objMigrateResultTab.value = 'logs' 
 </script>
 
 <style scoped>
+.distribution-settings { display: grid; gap: 10px; justify-items: start; width: 100%; }
+.distribution-row { display: grid; grid-template-columns: minmax(120px, 1fr) 112px minmax(150px, 1.5fr) auto; gap: 8px; width: 100%; align-items: start; }
+.distribution-row .arco-btn { grid-column: -2 / -1; }
+@media (max-width: 760px) {
+  .distribution-row { display: flex; flex-wrap: wrap; }
+}
+
 .mongo-mapping { color: var(--color-text-2); font-size: 13px; line-height: 1.7; }
 .mongo-mapping p { margin: 4px 0; }
 /* 全局主题覆盖了所有 primary 按钮，在此保留删除重建的危险状态。 */

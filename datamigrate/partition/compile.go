@@ -390,6 +390,10 @@ func (c *compiler) sameNullRange() bool {
 	if c.opt.SourceType == c.opt.TargetType {
 		return true
 	}
+	if c.opt.SourceType == "mysql" && c.opt.TargetType == "gbase8a" {
+		// The single integer key adapter routes NULL to the first RANGE leaf.
+		return true
+	}
 	if c.opt.SourceType == "sqlserver" && c.opt.TargetType == "mysql" {
 		// Both route NULL to the first leaf. SQL Server's exceptional explicit
 		// NULL boundary remains blocked separately by validateValues.
@@ -407,7 +411,7 @@ func (c *compiler) sameNullRange() bool {
 func (c *compiler) validateName(name string) error {
 	limit := 128
 	switch c.opt.TargetType {
-	case "mysql":
+	case "mysql", "gbase8a":
 		limit = 64
 	case "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase":
 		limit = 63
@@ -529,7 +533,7 @@ func (c *compiler) expression(raw string) (string, error) {
 
 func (c *compiler) quote(s string) string {
 	switch c.opt.TargetType {
-	case "mysql":
+	case "mysql", "gbase8a":
 		return "`" + strings.ReplaceAll(s, "`", "``") + "`"
 	case "sqlserver":
 		return "[" + strings.ReplaceAll(s, "]", "]]") + "]"

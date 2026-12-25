@@ -34,7 +34,7 @@
           <a-button @click="router.push({ path: '/dashboard', query: { job_id: job.job_id } })">
             <template #icon><icon-bar-chart /></template>监控趋势
           </a-button>
-          <a-button v-if="job.status !== 'running' && !job.migrate_objects" @click="router.push({ path: '/data-compare', query: { migration: job.job_id } })">
+          <a-button v-if="job?.dst_db_type !== 'gbase8a' && job.status !== 'running' && !job.migrate_objects" @click="router.push({ path: '/data-compare', query: { migration: job.job_id } })">
             <template #icon><icon-swap /></template>数据比对
           </a-button>
           <MigrationReportExportButton :disabled="!report" :loading="exporting" @export="exportReport" />
@@ -119,7 +119,7 @@
       </section>
 
       <a-alert v-if="report?.xugu_trim_trailing_spaces" type="warning">{{ xuguTrailingSpaceNotice }}</a-alert>
-      <MigrationRepairPanel id="object-repair" ref="repairPanel" :jobID="jobID" :report="report" @show-row-difference="showRowDifference" />
+      <MigrationRepairPanel v-if="job?.dst_db_type !== 'gbase8a'" id="object-repair" ref="repairPanel" :jobID="jobID" :report="report" @show-row-difference="showRowDifference" />
 
       <section class="detail-tabs-surface">
         <DamengNativePreflightPanel v-if="report?.native_schema" :result="report.native_schema.preflight" :inventory="report.native_schema.inventory" :verification="report.native_schema.verification" readonly />
@@ -190,7 +190,7 @@
                         <a-list-item :key="item.key">
                           <div class="overview-failure-heading">
                             <strong class="overview-failure-name">{{ item.name }}</strong>
-                            <a-button type="text" size="mini" @click="focusRepair(item)">去修复</a-button>
+                            <a-button v-if="job?.dst_db_type !== 'gbase8a'" type="text" size="mini" @click="focusRepair(item)">去修复</a-button>
                           </div>
                           <div class="overview-failure-context">
                             <span>{{ item.stageLabel }}</span>
@@ -272,9 +272,9 @@
                 <dl class="info-grid">
                   <div><dt>迁移类型</dt><dd>{{ migrationTypeText }}</dd></div>
                   <div><dt>迁移模式</dt><dd>{{ migrationModeText }}</dd></div>
-                  <div v-if="(pgFamilyJob || job.mysql_native) && job.migrate_content"><dt>迁移内容</dt><dd>{{ job.migrate_objects ? '指定对象' : job.migrate_content === 'data_only' ? '仅迁移数据行' : job.migrate_content === 'schema_only' ? '仅创建表结构' : '表结构 + 数据行' }}</dd></div>
-                  <div v-if="!(pgFamilyJob || job.mysql_native) || !job.migrate_objects || job.table_filter" class="full"><dt>{{ job.mysql_native && job.migrate_objects === 'views' ? '指定视图' : '表过滤条件' }}</dt><dd class="mono-value">{{ job.table_filter || '全部表' }}</dd></div>
-                  <div><dt>目标 Schema</dt><dd>{{ job.dst_schema || '使用连接默认值' }}</dd></div>
+                  <div v-if="(pgFamilyJob || job.mysql_native || job.dst_db_type === 'gbase8a') && job.migrate_content"><dt>迁移内容</dt><dd>{{ job.migrate_objects ? '指定对象' : job.migrate_content === 'data_only' ? '仅迁移数据行' : job.migrate_content === 'schema_only' ? '仅创建表结构' : '表结构 + 数据行' }}</dd></div>
+                  <div v-if="!(pgFamilyJob || job.mysql_native || job.dst_db_type === 'gbase8a') || !job.migrate_objects || job.table_filter" class="full"><dt>{{ (job.mysql_native || job.dst_db_type === 'gbase8a') && job.migrate_objects === 'views' ? '指定视图' : '表过滤条件' }}</dt><dd class="mono-value">{{ job.table_filter || '全部表' }}</dd></div>
+                  <div><dt>{{ job.dst_db_type === 'gbase8a' ? '目标数据库' : '目标 Schema' }}</dt><dd>{{ job.dst_schema || '使用连接默认值' }}</dd></div>
                   <div><dt>所属批次</dt><dd>{{ job.batch_id || '单任务' }}</dd></div>
                 </dl>
               </section>
@@ -284,7 +284,7 @@
                   <div v-if="job.src_db_type === 'mysql' && job.dst_db_type === 'dameng' && !job.migrate_objects && (!job.batch_id || job.dameng_write_strategy)"><dt>达梦普通表写入方式</dt><dd>{{ job.dameng_write_strategy === 'batch' ? '批量写入' : '逐行写入' }}</dd></div>
                   <div v-if="job.src_db_type === 'mysql' && (job.dst_db_type === 'gaussdb' && !job.batch_id || job.dst_db_type === 'mysql' && job.migrate_content !== 'schema_only') && !job.migrate_objects"><dt>MySQL 普通表读取方式</dt><dd>{{ job.mysql_read_strategy === 'stream' ? '单次扫描（静态源库）' : '分页读取（OFFSET）' }}</dd></div>
                   <div v-if="job.src_db_type === 'oracle' && job.dst_db_type === 'gaussdb' && !job.batch_id && !job.migrate_objects && job.migrate_content !== 'schema_only'"><dt>Oracle 普通表读取方式</dt><dd>{{ job.oracle_read_strategy === 'stream' ? '单次扫描（源库已停写）' : '分页读取' }}</dd></div>
-                  <div><dt>{{ job.oracle_read_strategy === 'stream' ? '每次提交行数' : pgFamilyJob || job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
+                  <div><dt>{{ job.oracle_read_strategy === 'stream' ? '每次提交行数' : pgFamilyJob || job.dst_db_type === 'gbase8a' || job.mysql_read_strategy === 'stream' ? '每批行数' : '分页大小' }}</dt><dd>{{ job.page_size || '—' }}</dd></div>
                   <div><dt>最大并行</dt><dd>{{ job.max_parallel || '—' }}</dd></div>
                   <div><dt>{{ job.oracle_read_strategy === 'stream' || job.mysql_native && job.mysql_read_strategy === 'stream' ? '表内写入并发数' : '表内并行' }}</dt><dd>{{ job.intra_table_parallel || '—' }}</dd></div>
                   <div><dt>数据内容校验</dt><dd>{{ yesNo(job.validate_data) }}</dd></div>
@@ -293,18 +293,27 @@
                     <div><dt>函数和存储过程</dt><dd>{{ yesNo(job.migrate_routines) }}</dd></div>
                     <div v-if="job.routine_names?.length"><dt>例程签名</dt><dd>{{ job.routine_names.join('、') }}</dd></div>
                   </template>
-                  <div v-if="(pgFamilyJob || job.mysql_native) && !job.migrate_objects && job.migrate_content !== 'data_only'"><dt>覆盖同名表</dt><dd>{{ yesNo(job.overwrite_existing) }}</dd></div>
+                  <div v-if="(pgFamilyJob || job.mysql_native || job.dst_db_type === 'gbase8a') && !job.migrate_objects && job.migrate_content !== 'data_only'"><dt>覆盖同名表</dt><dd>{{ yesNo(job.overwrite_existing) }}</dd></div>
                   <div v-if="isMySQLToPostgresFamily(job.src_db_type, job.dst_db_type) && !job.migrate_objects && job.migrate_content && job.migrate_content !== 'data_only'">
                     <dt>目标表删除方式</dt><dd>{{ job.migrate_mode === 'include' || job.restrict_table_drop ? '非级联删除（不使用 CASCADE）' : '级联删除（使用 CASCADE）' }}</dd>
                   </div>
+                  <template v-if="job.dst_db_type === 'gbase8a'">
+                    <div v-if="job.routine_names?.length" class="full"><dt>例程名称</dt><dd>{{ job.routine_names.join('、') }}</dd></div>
+                    <div v-if="!job.migrate_objects && job.migrate_content !== 'data_only'" class="full">
+                      <dt>表分布方式</dt>
+                      <dd>默认随机分布
+                        <div v-for="(rule, table) in job.gbase8a_distributions" :key="table">{{ table }} · {{ rule.mode === 'hash' ? '哈希分布（' + rule.columns?.join('、') + '）' : rule.mode === 'replicated' ? '复制表' : '随机分布' }}</div>
+                      </dd>
+                    </div>
+                  </template>
                   <div><dt>名称转小写</dt><dd>{{ yesNo(job.lower_case_names) }}</dd></div>
-                  <div v-if="!pgFamilyJob && !job.mysql_native"><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
-                  <div v-if="!pgFamilyJob && !job.mysql_native"><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
+                  <div v-if="!pgFamilyJob && !job.mysql_native && job.dst_db_type !== 'gbase8a'"><dt>字符按长度映射</dt><dd>{{ yesNo(job.char_in_length) }}</dd></div>
+                  <div v-if="!pgFamilyJob && !job.mysql_native && job.dst_db_type !== 'gbase8a'"><dt>{{ job.src_db_type === 'oracle' && job.dst_db_type === 'dameng' ? '使用 NVARCHAR(n CHAR)' : '使用 NVARCHAR2' }}</dt><dd>{{ yesNo(job.use_nvarchar2) }}</dd></div>
                   <template v-if="isOracleToPostgresFamily(job.src_db_type, job.dst_db_type) && !job.migrate_objects && job.migrate_content !== 'data_only'">
                     <div><dt>字段长度放大倍数</dt><dd>{{ job.char_in_length || job.use_nvarchar2 ? '已停用' : (job.char_length_multiplier || 1) + ' 倍' }}</dd></div>
                     <div v-if="(job.char_length_multiplier ?? 1) > 1"><dt>同时放大定长 CHAR</dt><dd>{{ yesNo(job.scale_fixed_char) }}</dd></div>
                   </template>
-                  <div v-if="!job.mysql_native"><dt>修改对象 Owner</dt><dd>{{ yesNo(job.change_owner) }}</dd></div>
+                  <div v-if="!job.mysql_native && job.dst_db_type !== 'gbase8a'"><dt>修改对象 Owner</dt><dd>{{ yesNo(job.change_owner) }}</dd></div>
                 </dl>
               </section>
               <section class="config-section full-width">
@@ -427,7 +436,7 @@ async function showRowDifference(table?: string) {
 
 const migrationTypeText = computed(() => job.value?.migrate_objects === 'views' ? '视图迁移' : job.value?.migrate_objects ? '仅对象迁移' : job.value?.batch_id ? '批量迁移' : '单次迁移')
 const migrationModeText = computed(() => {
-  if ((pgFamilyJob.value || job.value?.mysql_native) && job.value?.migrate_objects) {
+  if ((pgFamilyJob.value || job.value?.mysql_native || job.value?.dst_db_type === 'gbase8a') && job.value?.migrate_objects) {
     const labels: Record<string, string> = { primary_keys: '主键', indexes: '索引', sequences: '序列', foreign_keys: '外键', check_constraints: 'CHECK 约束', comments: '注释', triggers: '触发器', functions: '函数', procedures: '存储过程', views: '指定视图' }
     return job.value.migrate_objects.split(',').map(kind => labels[kind] || kind).join('、')
   }

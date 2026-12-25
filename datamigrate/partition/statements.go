@@ -112,7 +112,7 @@ func (c *compiler) inlineFlat(s *source.PartitionSpec) (string, error) {
 					}
 					values = append(values, tuple)
 				}
-				if c.profile.Features["inline_mysql"] {
+				if c.profile.Features["inline_mysql"] || c.opt.TargetType == "gbase8a" {
 					def += " VALUES IN (" + strings.Join(values, ",") + ")"
 				} else {
 					def += " VALUES (" + strings.Join(values, ",") + ")"

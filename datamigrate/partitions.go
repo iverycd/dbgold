@@ -118,6 +118,9 @@ func (m *Migrator) PreflightPartitions(ctx context.Context) *PartitionPreflight 
 }
 
 func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress func(PartitionCheckProgress)) *PartitionPreflight {
+	if m.isGBase8a() {
+		return m.planGBase8a(ctx, progress).preview
+	}
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
 	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.scalesOracleCharColumns() {
