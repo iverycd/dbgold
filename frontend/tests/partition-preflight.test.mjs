@@ -344,11 +344,12 @@ async function renderSavedReport(view, report, compactPartitionRecords = false) 
   const panel = nodes.find(node => node.tag === 'PartitionPreflightPanel')
   const warnings = nodes.find(node => node.tag === 'a-tab-pane' && node.loc.source.includes('<MigrationWarningsTable'))
   const render = new Function('Vue', compile(panel.loc.source + warnings.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
-  const app = Vue.createSSRApp({ render: () => render({ report, compactPartitionRecords, jobID: 'saved-job' }, []) })
+  const warningSummary = migrationReportUtils.summarizeMigrationWarnings(report)
+  const app = Vue.createSSRApp({ render: () => render({ report, warningSummary, compactPartitionRecords, jobID: 'saved-job' }, []) })
   const tables = []
   registerShells(app, { tables })
   app.component('PartitionPreflightPanel', partitionPanel)
-  app.component('MigrationWarningsTable', { props: ['warnings'], setup: props => () => Vue.h('div', '迁移告警 ' + props.warnings.length) })
+  app.component('MigrationWarningsTable', { props: ['summary'], setup: props => () => Vue.h('div', '迁移告警 ' + props.summary.detailCount) })
   return { html: await renderToString(app), tables }
 }
 

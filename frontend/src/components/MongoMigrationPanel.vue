@@ -9,8 +9,9 @@
     <p>{{ summary.summary }}</p>
     <p v-if="report && result?.write_mode === 'overwrite'" class="settings">已提交数包含临时集合的写入。预估传输量只统计已发布到正式集合的数据。请以新增文档数和迁移状态核对正式集合。</p>
     <a-alert v-if="report && !result" type="warning">本次任务未记录集合明细，请查看任务日志。</a-alert>
-    <a-alert v-if="summary.warnings.length" type="warning" :title="`迁移告警（${summary.warnings.length}）`">
-      <ul><li v-for="warning in summary.warnings" :key="warning">{{ warning }}</li></ul>
+    <MigrationWarningsTable v-if="report && summary.warningSummary.detailCount" :summary="summary.warningSummary" show-summary />
+    <a-alert v-else-if="!report && summary.warningDetails.length" type="warning" :title="`迁移告警（${summary.warningDetails.length}）`">
+      <ul><li v-for="warning in summary.warningDetails" :key="warning.mongoText">{{ warning.mongoText }}</li></ul>
     </a-alert>
     <a-table v-if="summary.tables.length" :data="summary.tables" row-key="table" size="small"
       :scroll="{ x: report ? 1080 : 750 }" :pagination="{ pageSize: 10, showTotal: true }">
@@ -57,6 +58,7 @@ import type { DataMigrationJob, MigrationReport, MongoPreflight, MongoTableResul
 import { formatEstimatedTransfer, mongoMigrationSummary } from '@/utils/migrationReport'
 import { copyText } from '@/utils/clipboard'
 import MigrationOriginalError from './MigrationOriginalError.vue'
+import MigrationWarningsTable from './MigrationWarningsTable.vue'
 
 const props = defineProps<{ result?: MongoPreflight; report?: MigrationReport; job?: DataMigrationJob | null }>()
 const summary = computed(() => mongoMigrationSummary(props.result, props.report, props.job))

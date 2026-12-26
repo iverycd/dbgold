@@ -39,7 +39,11 @@
         </div>
         <div><span>行数不一致</span><strong :class="{ 'row-count-mismatch': rowSummary.mismatched > 0 }">{{ rowSummary.checked ? rowSummary.mismatched : '—' }}</strong></div>
         <div><span>数据内容校验</span><strong :class="{ 'report-danger': dataValidationNeedsAttention(report.dataValidation) }">{{ dataValidationLabel(report.dataValidation) }}</strong></div>
-        <div><span>迁移告警</span><strong>{{ report.warnings?.length || 0 }}</strong></div>
+        <div v-for="stat in warningSummary.levels" :key="stat.level">
+          <span>{{ stat.label }}</span>
+          <strong :class="stat.groupCount > 0 && 'warning-' + stat.level">{{ stat.groupCount }} 组</strong>
+          <small class="warning-count">{{ stat.detailCount }} 条</small>
+        </div>
       </div>
       <div v-if="!disableRepair" class="report-repair-summary" aria-live="polite">
         <span>原始报告记录失败 {{ failedCount }} 项，</span>
@@ -151,8 +155,8 @@
               </template>
             </MigrationRepairPanel>
           </a-tab-pane>
-          <a-tab-pane v-if="report.warnings?.length" key="warnings" title="迁移告警">
-            <MigrationWarningsTable :warnings="report.warnings" />
+          <a-tab-pane v-if="warningSummary.detailCount" key="warnings" title="迁移告警与提示">
+            <MigrationWarningsTable :summary="warningSummary" />
           </a-tab-pane>
         </a-tabs>
       </div>
@@ -185,7 +189,7 @@ import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrement
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { groupAutoRepairs } from '@/utils/autoRepairs'
-import { formatEstimatedTransfer, reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, preflightStatusLabel, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice, isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
+import { formatEstimatedTransfer, reportCategories, migrationOverviewRows, overviewRowHasDetails, originalFailureDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, preflightStatusLabel, migrationReportPreflightPanel, pgMySQLPreparationFailures, xuguTrailingSpaceNotice, isMigrationWarning, migrationWarningLabel, summarizeMigrationWarnings } from '@/utils/migrationReport'
 import type { RepairFocusTarget, RepairSummary } from '@/utils/migrationRepair'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
@@ -209,6 +213,7 @@ const repairSummary = ref<RepairSummary>({ jobID: props.jobID, state: 'loading',
 const report = ref<MigrationReport | null>(null)
 const savedPGPreflight = computed(() => migrationReportPreflightPanel(report.value))
 const timingJob = ref<DataMigrationJob | null>(null)
+const warningSummary = computed(() => summarizeMigrationWarnings(report.value, timingJob.value))
 const jobStatus = computed(() => {
   const job = timingJob.value
   if (!job) return
@@ -380,7 +385,7 @@ onUnmounted(() => { reportRequest++ })
 .report-muted { color: var(--color-text-4); }
 .report-stats {
   display: grid;
-  grid-template-columns: 1fr 1.25fr 1.4fr repeat(3, 1fr);
+  grid-template-columns: 1fr 1.25fr 1.4fr 1.1fr 1.2fr repeat(3, 1fr);
   gap: 12px 0;
   padding: 14px 0;
   border: 1px solid var(--color-border-2);
@@ -393,6 +398,10 @@ onUnmounted(() => { reportRequest++ })
 .report-failure-stat { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .report-failure-stat :deep(.arco-btn) { padding: 0; color: #15803d; }
 .report-stats strong { font-size: 20px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.warning-count { display: block; margin-top: 2px; color: var(--color-text-2); font-size: 12px; }
+.warning-high { color: rgb(var(--danger-7)); }
+.warning-review { color: rgb(var(--orange-7)); }
+.warning-info { color: rgb(var(--arcoblue-7)); }
 .report-tabs { scroll-margin-bottom: 80px; }
 .report-danger { color: #dc2626; }
 .row-notice { margin-bottom: 12px; }
@@ -409,7 +418,11 @@ onUnmounted(() => { reportRequest++ })
   .report-heading :deep(.migration-timing) { flex-basis: 100%; order: 1; }
   .report-stats > div { padding: 0 10px; }
 }
-@container report (max-width: 800px) {
+@container report (max-width: 960px) {
+  .report-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .report-stats > div:nth-child(4n+1) { border-left: 0; }
+}
+@container report (max-width: 560px) {
   .report-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .report-stats > div:nth-child(odd) { border-left: 0; }
 }

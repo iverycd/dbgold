@@ -2,6 +2,9 @@ import type { DataMigrationJob, MongoWriteMode, MongoPreflight, MongoTableResult
 import { driverErrorForDataResult, formatDriverError, formatRowCountDetail, indexMigrationDataIssues, issueLabels, reportDataIssueLines, rowCountEntries, summarizeRowCounts, type MigrationDataIssueIndex } from './migrationDataIssues'
 import { isPostgresDatabase } from './connectionDatabase'
 import { scaledBytes } from './transferSize'
+import { formatWarningScope, summarizeMongoWarnings, type WarningSummary } from './migrationWarningGroups'
+
+export { formatWarningScope, summarizeMigrationWarnings, type WarningGroup, type WarningSummary } from './migrationWarningGroups'
 
 export function formatEstimatedTransfer(job?: Pick<DataMigrationJob, 'estimated_transfer_bytes'> | null): string {
   return scaledBytes(job?.estimated_transfer_bytes ?? null)
@@ -483,7 +486,7 @@ const mongoStatuses: Record<MongoTableResult['status'], string> = {
 export function mongoMigrationSummary(plan?: MongoPreflight, report?: MigrationReport, job?: DataMigrationJob | null) {
   const mode = plan?.write_mode || job?.mongo_write_mode
   const counts = new Map((report?.rowCounts ?? []).map(row => [row.table, row]))
-  const warnings = new Set<string>()
+  const { warningSummary, warningDetails } = summarizeMongoWarnings(plan, report?.warnings)
   const errors = new Map<string, { table: string; message: string }>()
   function error(table: string, message?: string) {
     if (message) errors.set(JSON.stringify([table, message]), { table, message })
@@ -494,7 +497,6 @@ export function mongoMigrationSummary(plan?: MongoPreflight, report?: MigrationR
     const count = counts.get(row.table)
     const blocked = row.status === 'blocked'
     error(row.table, row.error)
-    for (const warning of row.warnings ?? []) warnings.add(`${row.table} · ${warning}`)
     return {
       ...row,
       state: mongoStatuses[row.status] ?? row.status,
@@ -507,10 +509,6 @@ export function mongoMigrationSummary(plan?: MongoPreflight, report?: MigrationR
       verification: !count ? '未核对' : count.match ? '一致' : count.src === count.dst ? '核对未通过' : `不一致（源 ${count.src} / 新增 ${count.dst}）`,
     }
   })
-  for (const warning of report?.warnings ?? []) {
-    const name = [warning.table, warning.column].filter(Boolean).join('.')
-    warnings.add(`${name ? name + ' · ' : ''}${warning.reason}${warning.count ? '（' + warning.count + '）' : ''}`)
-  }
   for (const category of [report?.tables, report?.data]) {
     for (const item of category?.items ?? []) {
       const table = item.table || item.source_name || item.name
@@ -540,7 +538,7 @@ export function mongoMigrationSummary(plan?: MongoPreflight, report?: MigrationR
     const scope = job.migrate_mode === 'include' ? '仅迁移' : job.migrate_mode === 'exclude' ? '排除' : '全部表'
     settings.push([scope, job.table_filter].filter(Boolean).join(' '), `每批最多 ${job.page_size} 行`, `并行 ${job.max_parallel} 张表`)
   }
-  return { tables, settings, summary, preflight, warnings: [...warnings], errors: [...errors.values()] }
+  return { tables, settings, summary, preflight, warningSummary, warningDetails, errors: [...errors.values()] }
 }
 
 export function formatMongoMigrationReport(report: MigrationReport, job?: DataMigrationJob | null): string[] {
@@ -552,19 +550,39 @@ export function formatMongoMigrationReport(report: MigrationReport, job?: DataMi
     if (row.failed_batch) lines.push(`  失败批次 ${row.failed_batch}`)
     if (row.temporary_collection) lines.push(`  临时集合 ${row.temporary_collection}`)
   }
-  for (const warning of result.warnings) lines.push(`告警 · ${warning}`)
+  for (const line of formatWarningSummary(result.warningSummary)) lines.push(line)
+  for (const warning of result.warningDetails) {
+    lines.push(`告警 · ${warning.mongoText}`)
+    if (warning.source_ddl?.trim()) lines.push('  源端 DDL', warning.source_ddl)
+  }
   for (const failure of result.errors) lines.push(`错误 · ${failure.table}`, failure.message)
   return lines
 }
 
 export const xuguTrailingSpaceNotice = '本次迁移允许移除适用字符值末尾的半角空格。目标字符值可能与源值不同。'
 
+export function formatWarningSummary({ groups, levels, detailCount, tableCount, mongo }: WarningSummary): string[] {
+  if (!detailCount) return []
+  const lines = [
+    '=== 迁移告警汇总 ===',
+    `${groups.length} 组 · ${detailCount} 条明细${formatWarningScope(tableCount, mongo)}`,
+    levels.map(level => `${level.label} ${level.groupCount} 组 / ${level.detailCount} 条`).join(' · '),
+  ]
+  for (const group of groups) {
+    lines.push(`[${group.label}] ${group.title} · ${group.items.length} 条明细${formatWarningScope(group.tableCount, mongo)}`)
+    if (group.impact) lines.push(`  ${group.impact}`)
+  }
+  lines.push('')
+  return lines
+}
+
 export function formatReportWarnings(warnings: MigrationReport['warnings']): string[] {
   if (!warnings?.length) return []
   const lines = ['=== 迁移告警 ===']
   for (const warning of warnings) {
     const name = [warning.table, warning.column].filter(Boolean).join('.')
-    lines.push(`${name ? name + ': ' : ''}${warning.reason}（${warning.count}）`)
+    const count = warning.count == null ? '' : `（${warning.count}）`
+    lines.push(`${name ? name + ': ' : ''}${warning.reason || '未记录告警原因'}${count}`)
     if (warning.source_ddl?.trim()) lines.push('  源端 DDL', warning.source_ddl)
   }
   lines.push('')

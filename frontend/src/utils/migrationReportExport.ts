@@ -3,7 +3,8 @@ import type { HtmlRepairHistory } from './migrationRepair'
 import { formatAutoRepairs } from './autoRepairs'
 import {
   formatDataValidation, formatEstimatedTransfer, formatMigrationTiming, formatMongoMigrationReport, formatReportCategories,
-  formatReportRowCounts, formatReportWarnings, migrationPGPreflight, partitionStatusLabel, skippedRowLines, skippedRowSummary, xuguTrailingSpaceNotice,
+  formatReportRowCounts, formatReportWarnings, formatWarningSummary, migrationPGPreflight, partitionStatusLabel, skippedRowLines, skippedRowSummary,
+  summarizeMigrationWarnings, xuguTrailingSpaceNotice,
 } from './migrationReport'
 import { renderMigrationReportHtml } from './migrationReportHtml'
 
@@ -70,6 +71,7 @@ function renderText(snapshot: ReportSnapshot, origin: ExportOptions['origin'], h
     if (preflight) lines.push('=== 兼容预检与计划 ===', JSON.stringify(preflight, null, 2), '')
     // Keep each entry point's historical TXT section order and validation labels.
     if (origin === 'panel') appendPartition()
+    append(formatWarningSummary(summarizeMigrationWarnings(report, job)))
     append(formatReportWarnings(report.warnings))
     append(formatReportCategories(report))
     if (report.native_schema) lines.push('=== 达梦全对象清单、预检与核对 ===', JSON.stringify(report.native_schema, null, 2), '')

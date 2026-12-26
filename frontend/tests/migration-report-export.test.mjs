@@ -300,8 +300,74 @@ for (const view of views) {
       ]
       const text = await exportedText(h)
       assert.match(text, /本次迁移允许移除适用字符值末尾的半角空格/)
-      assert.match(text, /ORDERS.LABEL: 空字符串转 NULL（3）/)
+      assert.match(text, /=== 迁移告警汇总 ===[\s\S]*=== 迁移告警 ===\nORDERS.LABEL: 空字符串转 NULL（3）\nSOURCE.T: 触发器需手工适配/)
       assert.ok(text.includes(`SOURCE.T: 触发器需手工适配（1）\n  源端 DDL\n${sourceDDL}`))
+    } finally { h.stop() }
+  })
+
+  test(`${view} groups all 409 legacy warnings offline and keeps the original TXT details in source order`, async () => {
+    const h = harness(view)
+    try {
+      const report = h.page.report.value
+      const job = h.page.job ?? h.page.timingJob
+      job.value = { job_id: jobID, src_db_type: 'mysql', dst_db_type: 'gbase8a', status: 'done' }
+      const primary = 'GBase 8a 无法保证主键或唯一性约束，需在写入端防止重复值'
+      const btree = '普通 BTREE 索引改为 HASH 索引，不保留排序能力'
+      const ddl = 'CREATE TABLE T (\n  stamp TIMESTAMP COMMENT \'</pre><script>\'\n)'
+      report.partition_migration = { source_type: 'mysql', target_type: 'gbase8a', ready: true, can_start: true, issues: [], tables: [] }
+      // Reproduce the sample's overlapping groups without any customer data.
+      report.warnings = Array.from({ length: 150 }, (_, i) => {
+        const table = 'orders_' + i
+        const warnings = []
+        function addObject(name, reason, kind = 'index') {
+          report.partition_migration.issues.push({ object: { kind, name, table }, severity: 'warning', reason })
+          warnings.push({ table, column: '', reason: name + ' ' + reason, count: 1, source_ddl: i === 135 && name === 'PRIMARY' ? ddl : undefined })
+        }
+        if (i < 136) addObject('PRIMARY', primary)
+        if (i >= 85 && i < 145) addObject('uk_' + i, primary)
+        if (i < 5) addObject('fk_' + i, 'GBase 8a 无法等价执行此外键，未创建', 'foreign_key')
+        if (i < 11) warnings.push({ table, column: 'id', reason: '自增列 id 已改为普通数值列。后续写入需显式提供 ID。', count: 1 })
+        if (i < 58) {
+          warnings.push({ table, column: 'stamp', reason: '列 stamp 从 timestamp 转为 DATETIME，按 UTC 保存，不自动转换时区', count: 1 })
+          warnings.push({ table, column: 'notes', reason: '列 notes 从 text 转为 LONGTEXT', count: 1 })
+        }
+        if (i >= 109) addObject('ix_' + i, btree)
+        if (i >= 109 && i < 115) addObject('ix_name_' + i, btree)
+        if (i >= 116) addObject('ix_multi_' + i, 'GBase 8a 哈希索引仅支持单个完整列')
+        return warnings
+      }).flat()
+      const text = await exportedText(h)
+      const html = await exportedHtml(h)
+      for (const output of [text, html]) {
+        assert.ok(output.includes('3 组 · 409 条明细 · 涉及 150 张表'))
+        assert.ok(output.includes('2 组 / 328 条'))
+        assert.ok(output.includes('1 组 / 81 条'))
+        assert.ok(output.includes('116 条明细 · 涉及 58 张表'))
+        assert.ok(output.includes('212 条明细 · 涉及 145 张表'))
+        assert.ok(output.includes('81 条明细 · 涉及 41 张表'))
+        assert.equal(output.split('PRIMARY ' + primary).length - 1, 136)
+        assert.ok(output.includes('ix_multi_149'))
+      }
+      assert.ok(text.includes(migrationReportUtils.formatReportWarnings(report.warnings).join('\n')))
+      assert.match(html, /<details class="section" id="warnings">[\s\S]*?<details class="object">/)
+      assert.match(html, /约束与自增变化 · 影响后续写入<\/span>/)
+      assert.match(html, /<td>orders_135<\/td><td>PRIMARY<\/td>/)
+      assert.match(html, /&lt;\/pre&gt;&lt;script&gt;/)
+      assert.doesNotMatch(html, /<script|<link| src=|href="(?!#)/i)
+    } finally { h.stop() }
+  })
+
+  test(`${view} omits an unknown warning scope without inventing an affected row total`, async () => {
+    const h = harness(view)
+    try {
+      h.page.report.value.warnings = [
+        { table: '', column: '', reason: '元数据需核实', count: 11 },
+        { table: '', column: '', reason: '元数据需核实', count: 14 },
+      ]
+      for (const output of [await exportedText(h), await exportedHtml(h)]) {
+        assert.ok(output.includes('1 组 · 2 条明细'))
+        assert.doesNotMatch(output, /涉及 0 张表|25 条明细|25 行/)
+      }
     } finally { h.stop() }
   })
 
@@ -411,6 +477,8 @@ for (const view of views) {
       const text = await exportedText(h)
       const html = await exportedHtml(h)
       for (const output of [text, html]) {
+        assert.ok(output.includes('1 组 · 1 条明细 · 涉及 1 张表'))
+        assert.match(output, /高风险[\s\S]*?1 组 \/ 1 条/)
         for (const detail of ['已完成（有警告）', '1 张表因整数越界跳过 2 行', '1 张表数据不完整', '分区 P1 跳过 2 行', '读取序号 4', '18446744073709551615', 'NDJSON']) {
           assert.ok(output.includes(detail), detail)
         }
@@ -709,7 +777,7 @@ for (const view of views) {
         mongo_preflight: {
           ready: false, write_mode: 'append', database: 'orders', tables: [
             { table: 'Order', collection: 'Order', status: 'failed', primary_key: ['Region', 'Id'], source_rows: 5, baseline: 11,
-              added: 3, committed: 3, failed_batch: 2, error: '写入失败', warnings: ['精度超限时使用文本'] },
+              added: 3, committed: 3, failed_batch: 2, error: '写入失败', warnings: ['精度超限时使用文本', '精度超限时使用文本'] },
             { table: 'Blocked', collection: 'Blocked', status: 'blocked', error: '集合不支持追加' },
           ],
         },
@@ -722,7 +790,16 @@ for (const view of views) {
       job.value = { job_id: jobID, status: 'failed', estimated_transfer_bytes: 555 }
       const text = await exportedText(h)
       assert.match(text, /^预估传输量：555 B$/m)
-      assert.match(await exportedHtml(h), /<dt>预估传输量<\/dt><dd>555 B<\/dd>/)
+      const html = await exportedHtml(h)
+      assert.match(html, /<dt>预估传输量<\/dt><dd>555 B<\/dd>/)
+      for (const output of [text, html]) {
+        assert.ok(output.includes('2 条明细 · 涉及 1 个集合'))
+        assert.ok(output.includes('精度超限时使用文本'))
+        assert.ok(output.includes('嵌套字段'))
+      }
+      assert.match(text, /=== 迁移告警汇总 ===[\s\S]*告警 · Order · 精度超限时使用文本\n告警 · Order.Json · 嵌套字段（3）/)
+      assert.match(html, /精度超限时使用文本<\/td><td>—<\/td>/)
+      assert.match(html, /嵌套字段<\/td><td>3<\/td>/)
       for (const detail of ['orders', '追加文档', 'Order → Order', 'Region、Id', '源行数 5', '追加前 11', '已提交 3', '新增文档 3',
         '失败批次 2', '不一致', '精度超限时使用文本', '集合不支持追加', 'E11000 duplicate key', '嵌套字段']) assert.ok(text.includes(detail), detail)
       assert.equal(text.split('写入失败').length, 2)
@@ -739,6 +816,7 @@ test('MongoDB preview renders partial eligibility, warnings and blocking errors 
     if (id === 'vue') return Vue
     if (id === '@/utils/migrationReport') return migrationReportUtils
     if (id === './MigrationOriginalError.vue') return { default: MigrationOriginalError }
+    if (id === './MigrationWarningsTable.vue') return { default: { render: () => null } }
     return {}
   } }
   vm.runInNewContext(outputText, context)
@@ -809,7 +887,9 @@ for (const view of views) {
       assert.equal((html.match(/<td>表_\d+<\/td>/g) || []).length, 15)
       await h.page.exportReport('txt')
       assert.equal(h.downloads[1].type, 'text/plain;charset=utf-8')
-      assert.match(await h.downloads[1].text(), /^单次迁移报告\n/)
+      const txt = await h.downloads[1].text()
+      assert.match(txt, /^单次迁移报告\n/)
+      assert.doesNotMatch(txt, /=== 迁移告警/)
       await exportedHtml(h)
     } finally { h.stop() }
   })

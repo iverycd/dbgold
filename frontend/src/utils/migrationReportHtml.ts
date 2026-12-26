@@ -4,9 +4,10 @@ import type { ReportSnapshot } from './migrationReportExport'
 import { autoRepairSourceType, autoRepairStatus, autoRepairType, groupAutoRepairs } from './autoRepairs'
 import { indexMigrationDataIssues, reportDataIssueDetails, rowCountEntries, summarizeRowCounts } from './migrationDataIssues'
 import {
-  dataValidationLabel, dataValidationNeedsAttention, dataValidationStatus, formatEstimatedTransfer, formatValidationSamples,
+  dataValidationLabel, dataValidationNeedsAttention, dataValidationStatus, formatEstimatedTransfer, formatValidationSamples, formatWarningScope,
   migrationOverviewRows, migrationTimingSummary, mongoMigrationSummary, pgMySQLPreparationFailures,
-  reportCategories, reportFailureFields, skippedRowSummary, xuguTrailingSpaceNotice,
+  reportCategories, reportFailureFields, skippedRowSummary, summarizeMigrationWarnings, xuguTrailingSpaceNotice,
+  type WarningSummary,
 } from './migrationReport'
 import { reportPlanDetails } from './migrationReportPlanDetails'
 
@@ -27,11 +28,12 @@ small,dt,.muted,.metadata{font-size:12px;color:var(--muted)}
 .timing{gap:6px 20px}
 .timing div{gap:7px}
 .timing dd{color:#334d47;font-weight:500}
-.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin:18px 0}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px;margin:18px 0}
 .metrics a,.metrics div{display:block;border:1px solid var(--line);border-radius:10px;padding:11px 15px;background:#fcfdfd;color:inherit}
 .metrics a:hover{border-color:#80b7a0;background:#f1faf5}
 .metrics a small:after{content:"↘";float:right;color:var(--muted)}
 .metrics strong{display:block;margin-top:4px;font-size:21px;font-weight:650;line-height:1.3}
+.metrics .warning-total{font-size:16px;line-height:1.7}
 .metrics .number{font-size:24px}
 a{color:var(--green);text-decoration:none}
 a:focus-visible,summary:focus-visible,.table:focus-visible{outline:2px solid var(--green);outline-offset:-2px;border-radius:6px}
@@ -69,8 +71,9 @@ tbody tr:hover{background:#f7faf8}
 #overview td{padding-block:5px}
 #overview .table{max-height:max(420px,52vh)}
 .badge{display:inline-block;padding:2px 8px;border-radius:6px;font-weight:550;font-size:12px;color:#50655e;background:#f1f4f3}
-.green{color:#08764e}.orange{color:#a24c00}.red{color:#b93035}
-.badge.green{background:#e6f7ed}.badge.orange{background:#fff2de}.badge.red{background:#ffeded}
+.green{color:#08764e}.orange{color:#a24c00}.red{color:#b93035}.blue{color:#255f9a}
+.badge.green{background:#e6f7ed}.badge.orange{background:#fff2de}.badge.red{background:#ffeded}.badge.blue{background:#ecf5ff}
+#warnings td:nth-child(3){white-space:pre-wrap}
 .notice{background:#fff8ea;color:#894300;border-radius:6px;padding:8px 12px}
 pre,code{font:12.5px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
 pre{background:var(--bg);padding:9px 12px;border-radius:6px;max-height:360px;overflow:auto;text-align:left}
@@ -98,7 +101,7 @@ footer a{flex:none}
   main{max-width:none;padding:0}
   body,small,dt,.metadata,table,th,.badge{font-size:9pt}
   .metrics{gap:5px;margin:10px 0;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}
-  .metrics a,.metrics div{padding:6px}.metrics strong,.metrics .number{font-size:12pt}
+  .metrics a,.metrics div{padding:6px}.metrics strong,.metrics .number{font-size:12pt}.metrics .warning-total{font-size:10pt}
   footer,.metrics a small:after,details:not([open])> :not(summary){display:none}
   .section,.object{border-radius:3px;margin-block:5px}
   .summary,.object .summary{padding:5px 8px;min-height:0}.title{font-size:11pt}
@@ -131,11 +134,11 @@ function number(value: number | string | undefined) {
 }
 
 function badge(label: string, color?: string) {
-  const tone = color === 'red' || color === 'orange' || color === 'green' ? color : ''
+  const tone = color === 'red' || color === 'orange' || color === 'green' || color === 'blue' ? color : ''
   return `<span class="badge ${tone}">${escape(label)}</span>`
 }
 
-type Tone = 'green' | 'red' | 'orange' | ''
+type Tone = 'green' | 'red' | 'orange' | 'blue' | ''
 interface Metric { label: string; value: string | number; tone?: Tone; target?: string }
 interface Section { id: string; title: string; summary: string; tone?: Tone; body: string }
 
@@ -143,7 +146,7 @@ function metric({ label, value, tone, target }: Metric, sections: Section[]) {
   const link = target && sections.some(section => section.id === target)
   const numeric = typeof value === 'number' || /^\d+$/.test(value)
   return `${link ? `<a href="#${target}">` : '<div>'}<small>${escape(label)}</small>
-    <strong class="${tone ?? ''}${numeric ? ' number' : ''}">${number(value)}</strong>${link ? '</a>' : '</div>'}`
+    <strong class="${tone ?? ''}${numeric ? ' number' : target === 'warnings' ? ' warning-total' : ''}">${number(value)}</strong>${link ? '</a>' : '</div>'}`
 }
 
 function table<T>(headers: string[], rows: T[], cells: (row: T) => string) {
@@ -266,19 +269,48 @@ function addRepairs(sections: Section[], repairs?: HtmlRepairHistory) {
   })
 }
 
+const warningTones = { high: 'red', review: 'orange', info: 'blue' } as const
+
+function warningMetrics({ levels }: WarningSummary): Metric[] {
+  return levels.map(level => ({
+    label: level.label, target: 'warnings',
+    value: `${level.groupCount} 组 / ${level.detailCount} 条`,
+    tone: level.detailCount ? warningTones[level.level] : '',
+  }))
+}
+
+function addWarnings(sections: Section[], { groups, detailCount, tableCount, mongo }: WarningSummary) {
+  if (!detailCount) return
+  const details = groups.map(group => {
+    const rows = table([mongo ? '源表 → 集合' : '表或 Schema', '列或对象', '原因', '数量'], group.items, item => {
+      const collection = item.collection ? ` → ${escape(item.collection)}` : ''
+      const ddl = item.source_ddl?.trim() ? objectDetails('源端 DDL', '', code(item.source_ddl)) : ''
+      return `<td>${escape(item.table || '—')}${collection}</td><td>${escape(item.column || '—')}</td>
+        <td>${escape(item.reason)}${ddl}</td><td>${number(item.count)}</td>`
+    })
+    const status = `${group.label} · ${group.items.length} 条明细${formatWarningScope(group.tableCount, mongo)}`
+    return objectDetails(`${group.title} · ${group.impact}`, status, rows, warningTones[group.level])
+  })
+  sections.push({
+    id: 'warnings', title: '迁移告警与提示', tone: warningTones[groups[0].level],
+    summary: `${groups.length} 组 · ${detailCount} 条明细${formatWarningScope(tableCount, mongo)}`,
+    body: details.join('\n'),
+  })
+}
+
 function relationalLayout({ report, job, partitionTitle }: ReportSnapshot, repairs?: HtmlRepairHistory) {
   const categories = reportCategories(report)
   const failed = categories.reduce((sum, row) => sum + (row.isInformational ? 0 : row.failed), 0)
   const index = indexMigrationDataIssues(report)
   const counts = summarizeRowCounts(report, index)
   const validation = validationSection(report.dataValidation, !!job?.validate_data)
-  const warnings = report.warnings ?? []
+  const warnings = summarizeMigrationWarnings(report, job)
   const metrics: Metric[] = [
     { label: '迁移表数', value: categories[0].totalLabel, target: 'overview' },
     { label: '原始报告记录失败', value: failed, tone: failed ? 'red' : 'green', target: 'failures' },
     { label: '行数不一致', value: counts.checked ? counts.mismatched : '—', tone: counts.mismatched ? 'orange' : '', target: 'counts' },
     { label: '数据内容校验', value: validation.summary, tone: validation.tone, target: 'validation' },
-    { label: '迁移告警', value: warnings.length, tone: warnings.length ? 'orange' : '', target: 'warnings' },
+    ...warningMetrics(warnings),
   ]
   const overview = table(['对象类型', '总数', '成功', '失败', '状态'], migrationOverviewRows(categories), row => {
     const status = row.isTrigger && !row.sourceInventoryOnly ? '未迁移' : row.statusLabel
@@ -315,13 +347,7 @@ function relationalLayout({ report, job, partitionTitle }: ReportSnapshot, repai
     body: issues.map(item => objectDetails(item.table, item.label, code(item.line), 'orange')).join('\n'),
   })
   sections.push(validation)
-  if (warnings.length) {
-    const body = table(['表名', '列名', '告警原因', '次数'], warnings, warning =>
-      `<td>${escape(warning.table || '—')}</td><td>${escape(warning.column || '—')}</td>
-      <td>${escape(warning.reason)}${warning.source_ddl ? objectDetails('源端 DDL', '', code(warning.source_ddl)) : ''}</td>
-      <td>${number(warning.count)}</td>`)
-    sections.push({ id: 'warnings', title: '迁移告警', summary: `${number(warnings.length)} 项`, tone: 'orange', body })
-  }
+  addWarnings(sections, warnings)
   if (report.auto_repairs?.length) {
     const groups = groupAutoRepairs(report.auto_repairs)
     const changes = table(['源表 → 目标表', '源字段', '源列类型', '目标结果', '调整类型', '原因', '状态'], report.auto_repairs, item =>
@@ -340,13 +366,13 @@ function relationalLayout({ report, job, partitionTitle }: ReportSnapshot, repai
 
 function mongoLayout({ report, job }: ReportSnapshot) {
   const plan = report.mongo_preflight
-  const { tables, settings, preflight, summary, warnings, errors } = mongoMigrationSummary(plan, report, job)
+  const { tables, settings, preflight, summary, errors, warningSummary: warnings } = mongoMigrationSummary(plan, report, job)
   const blockedOrFailed = tables.filter(row => row.status === 'blocked' || row.status === 'failed').length
   const metrics: Metric[] = [
     { label: '源表数', value: plan ? tables.length : '—', target: 'collections' },
     { label: '已完成', value: plan ? tables.filter(row => row.status === 'done').length : '—', tone: plan ? 'green' : '' },
     { label: '阻止或失败', value: plan ? blockedOrFailed : '—', tone: blockedOrFailed ? 'red' : '', target: 'errors' },
-    { label: '迁移告警', value: warnings.length, tone: warnings.length ? 'orange' : '', target: 'warnings' },
+    ...warningMetrics(warnings),
   ]
   const body = [
     `<p>${escape(settings.join(' · '))}</p>`,
@@ -369,10 +395,7 @@ function mongoLayout({ report, job }: ReportSnapshot) {
     })
     sections.push({ id: 'collections', title: '集合明细', summary: `${number(tables.length)} 张源表`, body: counts })
   }
-  if (warnings.length) sections.push({
-    id: 'warnings', title: '迁移告警', summary: `${number(warnings.length)} 项`, tone: 'orange',
-    body: warnings.map(warning => `<p>${escape(warning)}</p>`).join(''),
-  })
+  addWarnings(sections, warnings)
   if (errors.length) sections.push({
     id: 'errors', title: '错误明细', summary: `${number(errors.length)} 项`, tone: 'red',
     body: errors.map(item => objectDetails(item.table, '错误', code(item.message), 'red')).join('\n'),

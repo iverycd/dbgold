@@ -100,6 +100,13 @@
           <strong>{{ job.max_parallel || 0 }} / {{ job.intra_table_parallel || 0 }}</strong>
           <span class="metric-note">任务 / 表内并行 · {{ job.oracle_read_strategy === 'stream' ? '每次提交' : job.mysql_read_strategy === 'stream' ? '每批' : '每页' }} {{ job.page_size || 0 }}</span>
         </div>
+        <div v-if="warningSummary.detailCount" class="warning-stats" aria-label="迁移告警与提示">
+          <div v-for="stat in warningSummary.levels" :key="stat.level" class="metric-item">
+            <span class="metric-label">{{ stat.label }}</span>
+            <strong :class="stat.groupCount > 0 && 'warning-' + stat.level">{{ stat.groupCount }} 组</strong>
+            <span class="metric-note">{{ stat.detailCount }} 条</span>
+          </div>
+        </div>
       </section>
 
       <section v-if="risks.length" class="risk-section">
@@ -257,9 +264,8 @@
             </div>
           </a-tab-pane>
 
-          <a-tab-pane v-if="report?.warnings?.length" key="warnings">
-            <template #title>迁移告警（{{ report.warnings.length }}）</template>
-            <div class="tab-content"><MigrationWarningsTable :warnings="report.warnings" /></div>
+          <a-tab-pane v-if="warningSummary.detailCount" key="warnings" title="迁移告警与提示">
+            <div class="tab-content"><MigrationWarningsTable :summary="warningSummary" /></div>
           </a-tab-pane>
 
           <a-tab-pane v-if="report" key="validation" title="数据内容校验">
@@ -348,7 +354,7 @@ import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import PGPreflightPanel from './PGMySQLPreflightPanel.vue'
 import CompatibilityFunctionsPanel from '@/components/CompatibilityFunctionsPanel.vue'
 import OracleMySQLAutoIncrementPanel from '@/components/OracleMySQLAutoIncrementPanel.vue'
-import { formatEstimatedTransfer, isPGFamilyJob, isMigrationWarning, migrationWarningLabel, routineWarningSummary, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice } from '@/utils/migrationReport'
+import { formatEstimatedTransfer, isPGFamilyJob, isMigrationWarning, migrationWarningLabel, routineWarningSummary, reportCategories, migrationOverviewRows, overviewRowHasDetails, nativeSchemaNeedsAttention, dataValidationLabel, dataValidationNeedsAttention, migrationTimingSummary, migrationReportPreflightPanel, pgMySQLPreparationFailures, preflightStatusLabel, xuguTrailingSpaceNotice, summarizeMigrationWarnings } from '@/utils/migrationReport'
 import DataValidationPanel from '@/components/DataValidationPanel.vue'
 import AutoRepairPanel from '@/components/AutoRepairPanel.vue'
 import { groupAutoRepairs } from '@/utils/autoRepairs'
@@ -379,6 +385,7 @@ watch(repairPanel, panel => {
 const job = ref<DataMigrationJob | null>(null)
 const report = ref<MigrationReport | null>(null)
 const hasWarning = computed(() => isMigrationWarning(job.value))
+const warningSummary = computed(() => summarizeMigrationWarnings(report.value, job.value))
 const pgFamilyJob = computed(() => isPGFamilyJob(job.value))
 const isMongo = computed(() => job.value?.dst_db_type === 'mongodb' || !!report.value?.mongo_preflight)
 const exporting = ref(false)
@@ -609,6 +616,12 @@ onUnmounted(() => {
 .metric-label { color: var(--fg-muted); font-size: 11px; font-weight: 600; }
 .metric-item strong { margin: 7px 0 4px; color: var(--fg-primary); font-family: var(--font-mono); font-size: 18px; overflow-wrap: anywhere; }
 .metric-note { color: var(--fg-muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.warning-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-column: 1 / -1; gap: 1px; }
+.warning-stats .metric-item { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding-block: 12px; }
+.warning-stats strong { margin: 0; }
+.metric-item .warning-high { color: rgb(var(--danger-7)); }
+.metric-item .warning-review { color: rgb(var(--orange-7)); }
+.metric-item .warning-info { color: rgb(var(--arcoblue-7)); }
 .issue-stage { display: block; font-weight: 600; }
 .risk-section,.detail-tabs-surface { padding: 20px; margin-top: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-sm); }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
@@ -651,10 +664,11 @@ onUnmounted(() => {
 @container job-detail (max-width: 1200px) {
   .metrics-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .metrics-grid.with-transfer { grid-template-columns: repeat(4,minmax(0,1fr)); }
-  .with-transfer .metric-item:last-child { grid-column: span 2; }
+  .with-transfer > .metric-item:nth-child(7) { grid-column: span 2; }
 }
 @container job-detail (max-width: 680px) {
   .metrics-grid, .metrics-grid.with-transfer { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .warning-stats .metric-item { flex-direction: column; align-items: flex-start; padding-inline: 10px; }
 }
 @container job-detail (max-width: 340px) {
   .metric-item { padding: 14px 10px; }

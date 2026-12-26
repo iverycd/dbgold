@@ -17,7 +17,7 @@ const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationReportP
 const script = ts.transpileModule(`${descriptor.scriptSetup.content}
 export {
   report, loading, fetchError, noReport, timingJob, jobStatus, timingLoading, timingUnavailable, failedCount, tableRows, overviewRows, rowEntries, rowIssueCount, rowSummary,
-  showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, exportReport, activeTab,
+  showRowDifference, rowPanel, savedPGPreflight, preflightActiveKeys, preparationFailures, exportReport, activeTab, warningSummary,
   exporting, repairSummary, updateRepairSummary, goToRepair, repairPanel, hasInlineDetails,
   failureCategory, failureRequest, originalFailures, showOriginalFailures,
 };`, {

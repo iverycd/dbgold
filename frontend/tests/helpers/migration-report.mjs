@@ -18,7 +18,9 @@ function loadUtility(name, require, globals = {}) {
 export const failureGroupUtils = loadUtility('migrationFailureGroups')
 export const migrationDataIssueUtils = loadUtility('migrationDataIssues')
 export const transferSizeUtils = loadUtility('transferSize')
+const warningGroupUtils = loadUtility('migrationWarningGroups')
 export const migrationReportUtils = loadUtility('migrationReport', id => {
+  if (id === './migrationWarningGroups') return warningGroupUtils
   if (id === './transferSize') return transferSizeUtils
   if (id === './connectionDatabase') return connectionDatabaseUtils
   if (id === './migrationDataIssues') return migrationDataIssueUtils
