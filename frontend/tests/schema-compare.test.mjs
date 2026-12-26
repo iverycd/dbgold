@@ -1080,6 +1080,7 @@ function component(name, inlineTemplate, api = {}) {
     if (id === './SchemaComparisonRows.vue') return { default: comparisonRows }
     if (id === './SchemaColumnRows.vue') return { default: columnRows }
     if (id === './SchemaObjectRows.vue') return { default: objectRows }
+    if (id === './SchemaDefinitionGrid.vue') return { default: grid }
     if (id === './SchemaReviewIcon.vue') return { default: () => Vue.h('svg') }
     return {}
   } }
@@ -1092,8 +1093,9 @@ function component(name, inlineTemplate, api = {}) {
 const comparisonRows = component('SchemaComparisonRows', true)
 const columnRows = component('SchemaColumnRows', true)
 const objectRows = component('SchemaObjectRows', true)
-const comparison = component('SchemaComparison', false)
 const grid = component('SchemaDefinitionGrid', true)
+const comparison = component('SchemaComparison', false)
+const comparisonView = component('SchemaComparison', true)
 const column = (name, type, attrs = {}) => ({ name, type, nullable: true, default: null, ...attrs })
 const equal = { kind: 'column', status: 'same', source: column('ID', 'int(11)'), expected: column('id', 'int'), target: column('id', 'integer') }
 const price = { kind: 'column', status: 'different', source: column('price', 'decimal(12,2)'),
@@ -1200,6 +1202,18 @@ async function renderGrid(...args) {
   return renderToString(app)
 }
 
+async function renderComparison(table) {
+  const app = Vue.createSSRApp(comparisonView, {
+    tables: [table], sourceLabel: '达梦', targetLabel: 'Vastbase', totalChanges: 1, selectedCount: 0,
+  })
+  for (const name of ['icon-layers', 'icon-list', 'icon-storage', 'icon-search', 'icon-arrow-right', 'icon-expand',
+    'icon-shrink', 'icon-right', 'a-select', 'a-option', 'a-input', 'a-pagination', 'a-button', 'a-empty', 'a-spin']) {
+    app.component(name, () => null)
+  }
+  app.component('a-alert', (_, { slots }) => Vue.h('aside', slots.default()))
+  return renderToString(app)
+}
+
 function highlights(html, field) {
   return Array.from(html.matchAll(/<\w+ ([^>]+)>([^<]+)/g))
     .filter(([, attrs]) => attrs.includes('data-field="' + field + '"') && /\bhighlight\b/.test(attrs))
@@ -1265,9 +1279,11 @@ test('confirmed missing columns, missing tables and target-only columns keep the
   assert.match(html, /目标缺列/)
   assert.match(html, /目标独有/)
   assert.doesNotMatch(html, /未匹配|需人工核查/)
-  const missing = await renderGrid([orders.columns[2]], 'columns', new Set(), { table: { ...orders, status: 'missing' } })
-  assert.match(missing, /目标缺表/)
-  assert.doesNotMatch(missing, /目标缺列/)
+  // Older reports lack target_missing, but the table status can still confirm absence.
+  const missing = await renderComparison({ ...orders, target_name: undefined, status: 'missing', columns: [orders.columns[2]] })
+  assert.equal(missing.match(/目标表不存在/g)?.length, 1)
+  assert.match(missing, /class="absent"[^>]*>—</)
+  assert.doesNotMatch(missing, /未匹配|目标缺列|无此表|class="warning"/)
 })
 
 test('the folded comparison explains target defaults and changes hidden by identical raw types', async () => {
@@ -1289,6 +1305,56 @@ const reviewLength = {
   target: column('row_guid', 'varchar(50)', { nullable: false }),
   reason: '达梦按字节计长，PG 系按字符计长，需要人工核查',
 }
+
+test('missing target with manual CREATE review shows one header, eight placeholders and only relevant warnings', async t => {
+  const columns = [
+    column('ROWGUID', 'VARCHAR(200)'), column('CATEGORYNAME', 'VARCHAR(200)'), column('CATEGORYSIGN', 'VARCHAR(200)'),
+    column('ORDERNUMBER', 'INT'), column('PARENTGUID', 'VARCHAR(200)'), column('SERVERGUID', 'VARCHAR(200)'),
+    column('CANEDIT', 'INT'), column('OPERATEDATE', 'TIMESTAMP(6)'),
+  ].map(source => ({ kind: 'column', status: 'review', source, reason: source.name === 'ROWGUID' ? reviewLength.reason : undefined }))
+  const table = {
+    source_name: 'ACT_FLOW_CATEGORY', expected_name: 'act_flow_category', target_missing: true, status: 'review',
+    reason: 'rowguid：' + reviewLength.reason, columns, change_ids: ['create'],
+    keys: [{ kind: 'primary', status: 'review', source: { kind: 'primary', name: 'pk', columns: ['ROWGUID'] } }],
+    properties: [{ kind: 'comment', status: 'review', source: '' }],
+  }
+  const html = await renderComparison(table)
+  assert.equal(html.match(/目标表不存在/g)?.length, 1)
+  assert.match(html, /源库 8 列.*目标表不存在.*reason-content.*rowguid：达梦按字节计长/)
+  assert.equal(html.match(/class="absent"[^>]*>—</g)?.length, 8)
+  assert.equal(html.match(/class="warning"/g)?.length, 1)
+  assert.match(html, /展开 ROWGUID 的核查原因/)
+  assert.doesNotMatch(html, /未匹配|目标缺列|无此表/)
+  const expanded = await renderGrid(columns, 'columns', new Set(columns), { table })
+  assert.match(expanded, /核查原因.*达梦按字节计长/)
+  assert.doesNotMatch(expanded, /未匹配|目标表不存在|表级提示/)
+
+  const panel = directory(t, [table, { ...table, source_name: 'Other', target_missing: undefined, reason: '目标名称冲突' }])
+  assert.equal(panel.counts.value.find(item => item.status === 'review').count, 2)
+  assert.equal(panel.counts.value.find(item => item.status === 'missing').count, 1)
+  panel.filter.value = 'review'
+  assert.equal(panel.visibleTables.value.length, 2)
+  panel.filter.value = 'missing'
+  assert.deepEqual(Array.from(panel.visibleTables.value, item => item.name), ['ACT_FLOW_CATEGORY'])
+  for (const tab of ['keys', 'properties']) {
+    panel.chooseTab(tab)
+    assert.equal(panel.targetMissing.value, true)
+    assert.equal(panel.showReviewLegend.value, false)
+    const rows = await renderGrid(table[tab], tab, new Set(), { table })
+    assert.match(rows, /class="absent"[^>]*>—</)
+    assert.doesNotMatch(rows, /未匹配|class="warning"/)
+  }
+})
+
+test('unresolved table matches and old review reports do not imply a missing target', async () => {
+  const row = { kind: 'column', status: 'review', source: column('id', 'INT') }
+  for (const reason of ['多个目标表仅大小写不同', reviewLength.reason]) {
+    const html = await renderComparison({ ...orders, target_name: undefined, status: 'review', reason, columns: [row] })
+    assert.match(html, /目标库 未匹配/)
+    assert.match(html, /class="unmatched">未匹配/)
+    assert.doesNotMatch(html, /目标表不存在/)
+  }
+})
 
 test('mapped length differences highlight both parameters and keep the review reason behind expansion', async () => {
   const row = reviewLength

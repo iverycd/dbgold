@@ -17,6 +17,7 @@ type tableProjection struct {
 	source      *Table
 	name        string
 	target      *Table
+	missing     bool
 	columns     map[string]string
 	definitions []projectedColumn
 	reason      string
@@ -343,7 +344,7 @@ func (p *planner) preflight(ctx context.Context) error {
 			mapped = strings.ToLower(mapped)
 		}
 		key := p.tableKey(mapped)
-		t := &tableProjection{source: table, name: mapped, target: targetTables[key], reason: table.Unsupported}
+		t := &tableProjection{source: table, name: mapped, target: targetTables[key]}
 		p.tables[name] = t
 		if p.ambiguousTargets[key] {
 			t.reason, t.target = ambiguousTargetTables, nil
@@ -364,11 +365,18 @@ func (p *planner) preflight(ctx context.Context) error {
 		if prior := p.byTarget[key]; prior != nil {
 			t.reason = "多个源表映射到同一目标名称"
 			prior.reason = t.reason
+			prior.missing = false
 		}
 		if p.src.Names != nil && p.src.Names.Collisions[key] {
 			t.reason = "多个源表映射到同一目标名称"
 		}
 		p.byTarget[key] = t
+		// Record table name resolution before checking whether its definition
+		// can be created. A blocked CREATE does not make the match ambiguous.
+		if t.reason == "" {
+			t.missing = t.target == nil
+			t.reason = table.Unsupported
+		}
 		p.projectColumns(t)
 		if p.toMySQL && p.hasKeyNameCollision(t.source) {
 			t.reason = "多个源键或索引映射到同一 MySQL 名称"

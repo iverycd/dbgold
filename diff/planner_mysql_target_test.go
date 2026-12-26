@@ -96,31 +96,34 @@ func TestSchemaCompareToMySQLCaseConflicts(t *testing.T) {
 	src := testCatalog("postgres", "src", &Table{Name: "Orders", Columns: []Column{col}})
 	dst := mysqlColumnDestination()
 	dst.Tables["orders"] = &Table{Name: "orders"}
-	assertBlocked := func(opts Options) {
+	assertBlocked := func(opts Options, targetMissing bool) {
 		t.Helper()
 		changes, views := BuildComparison(src, dst, opts)
 		require.NotEmpty(t, changes)
 		require.Equal(t, comparisonReview, views[0].Status)
+		for _, view := range views {
+			require.Equal(t, targetMissing, view.TargetMissing)
+		}
 		for _, c := range changes {
 			require.Equal(t, Manual, c.Status)
 			require.Empty(t, c.SQL)
 		}
 	}
-	assertBlocked(Options{PreserveCase: true})
+	assertBlocked(Options{PreserveCase: true}, false)
 	dst.Occupied["Orders"] = "BASE TABLE" // Scoped detail omitted a different spelling.
-	assertBlocked(Options{Tables: []string{"Orders"}})
+	assertBlocked(Options{Tables: []string{"Orders"}}, false)
 	dst.Tables["Orders"] = &Table{Name: "Orders"}
-	assertBlocked(Options{})
+	assertBlocked(Options{}, false)
 	changes := Build(src, dst, Options{PreserveCase: true, Tables: []string{"Orders"}})
 	require.Len(t, changes, 1)
 	require.Equal(t, "ALTER TABLE `app`.`Orders` ADD COLUMN `X` int NULL", changes[0].SQL[0])
 	dst = mysqlColumnDestination()
 	src.Tables["orders"] = &Table{Name: "orders", Columns: []Column{col}}
-	assertBlocked(Options{})
-	assertBlocked(Options{Tables: []string{"Orders"}})
+	assertBlocked(Options{}, false)
+	assertBlocked(Options{Tables: []string{"Orders"}}, false)
 	delete(src.Tables, "orders")
 	src.Tables["Orders"].Columns = append(src.Tables["Orders"].Columns, testColumn("x", "int", "", true))
-	assertBlocked(Options{PreserveCase: true})
+	assertBlocked(Options{PreserveCase: true}, true) // Only the column names collide.
 }
 
 func TestSchemaCompareToMySQLForeignKeys(t *testing.T) {

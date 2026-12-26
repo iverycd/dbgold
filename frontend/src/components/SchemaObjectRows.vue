@@ -12,7 +12,7 @@ import { computed } from 'vue'
 import type { SchemaTableComparison } from '@/api/schema'
 import { schemaKeyDefinition, schemaKeyLines } from '@/utils/schemaKeyDiff'
 import { schemaTextDiff } from '@/utils/schemaTextDiff'
-import { objectReviewReason } from '@/utils/schemaObjectReview'
+import { isTargetTableMissing, objectReviewReason } from '@/utils/schemaObjectReview'
 import SchemaComparisonRows from './SchemaComparisonRows.vue'
 
 type KeyRow = SchemaTableComparison['keys'][number]
@@ -68,7 +68,7 @@ const lines = computed(() => {
     ? schemaKeyLines(props.item as KeyRow, props.table.columns)
     : [propertyLine(props.item as PropertyRow)]
   switch (props.item.status) {
-    case 'missing': rows[0].label = props.table.status === 'missing' ? '目标缺表' : '目标缺少'; break
+    case 'missing': rows[0].label = isTargetTableMissing(props.table) ? '' : '目标缺少'; break
     case 'extra': rows[0].label = '目标独有'; break
     case 'same': rows[0].label = '一致'; break
   }

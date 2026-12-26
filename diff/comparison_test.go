@@ -158,6 +158,7 @@ func TestSchemaCompareSingleSidedAndUnknownTables(t *testing.T) {
 	require.Len(t, changes, 3)
 	require.Len(t, views, 3)
 	require.Equal(t, "missing", views[0].Status)
+	require.True(t, views[0].TargetMissing)
 	require.Equal(t, "ORDERS", views[0].ExpectedName)
 	require.Equal(t, "ROW_ID_2", views[0].Columns[0].Expected.Name)
 	require.Nil(t, views[0].Columns[0].Target)
@@ -166,16 +167,63 @@ func TestSchemaCompareSingleSidedAndUnknownTables(t *testing.T) {
 	require.Len(t, views[0].ChangeIDs, 1)
 	require.Equal(t, changeID("ORDERS", "table_missing", ""), views[0].ChangeIDs[0])
 	require.Equal(t, "extra", views[1].Status)
+	require.False(t, views[1].TargetMissing)
 	require.Equal(t, "分区表需要手工处理", views[1].Reason)
 	require.Equal(t, "ARCHIVE", views[1].TargetName)
 	require.Equal(t, "Row_ID", views[1].Columns[0].Target.Name)
 	require.Nil(t, views[1].Columns[0].Source)
 	require.Equal(t, "idx", views[1].Keys[0].Target.Name)
 	require.Equal(t, "review", views[2].Status)
+	require.False(t, views[2].TargetMissing)
 	require.Equal(t, "unknown", views[2].ExpectedName)
 	require.Contains(t, views[2].Reason, "未找到")
 	require.Empty(t, views[2].Columns)
 	require.NotNil(t, views[2].Columns)
+}
+
+func TestSchemaCompareMissingTableWithManualReview(t *testing.T) {
+	table := &Table{Name: "ACT_FLOW_CATEGORY", Columns: []Column{
+		testColumn("ROWGUID", "", "VARCHAR(200 BYTE)", false),
+		testColumn("ORDERNUMBER", "INT", "", true),
+	}}
+	src := testCatalog("dameng", "src", table)
+	dst := testCatalog("vastbase", "dst")
+	opts := Options{Tables: []string{table.Name}}
+	changes, views := BuildComparison(src, dst, opts)
+	require.Len(t, views, 1)
+	view := views[0]
+	require.True(t, view.TargetMissing)
+	require.Equal(t, comparisonReview, view.Status)
+	require.Contains(t, view.Reason, "rowguid")
+	require.Contains(t, view.Columns[0].Reason, "字节")
+	require.Empty(t, view.Columns[1].Reason)
+	require.Len(t, changes, 1)
+	require.Equal(t, Manual, changes[0].Status)
+	require.Empty(t, changes[0].SQL)
+	body, err := json.Marshal(view)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"target_missing":true`)
+
+	table.Unsupported = "分区表需要手工处理"
+	_, views = BuildComparison(src, dst, opts)
+	require.True(t, views[0].TargetMissing)
+	require.Equal(t, table.Unsupported, views[0].Reason)
+
+	dst.Occupied["act_flow_category"] = "VIEW"
+	_, views = BuildComparison(src, dst, opts)
+	require.False(t, views[0].TargetMissing)
+	require.Contains(t, views[0].Reason, "占用")
+	body, err = json.Marshal(views[0])
+	require.NoError(t, err)
+	require.NotContains(t, string(body), `"target_missing"`)
+
+	table.Unsupported = ""
+	delete(dst.Occupied, "act_flow_category")
+	dst.Tables["act_flow_category"] = &Table{Name: "act_flow_category", Columns: []Column{testColumn("ordernumber", "int4", "integer", true)}}
+	changes, views = BuildComparison(src, dst, opts)
+	require.False(t, views[0].TargetMissing)
+	require.Equal(t, comparisonReview, views[0].Status)
+	require.Equal(t, "column_missing", changes[0].Kind)
 }
 
 func TestSchemaCompareBlockedAndUnverifiableRows(t *testing.T) {

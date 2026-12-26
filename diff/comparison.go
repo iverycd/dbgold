@@ -11,15 +11,16 @@ const (
 // TableComparison describes a selected pair, including unchanged objects.
 // ChangeIDs refer to the original plan. A single CREATE may cover many rows.
 type TableComparison struct {
-	SourceName   string                      `json:"source_name,omitempty"`
-	ExpectedName string                      `json:"expected_name,omitempty"`
-	TargetName   string                      `json:"target_name,omitempty"`
-	Status       string                      `json:"status"`
-	Reason       string                      `json:"reason,omitempty"`
-	ChangeIDs    []string                    `json:"change_ids"`
-	Columns      []ComparisonRow[ColumnView] `json:"columns"`
-	Keys         []ComparisonRow[KeyView]    `json:"keys"`
-	Properties   []ComparisonRow[string]     `json:"properties"`
+	SourceName    string                      `json:"source_name,omitempty"`
+	ExpectedName  string                      `json:"expected_name,omitempty"`
+	TargetName    string                      `json:"target_name,omitempty"`
+	TargetMissing bool                        `json:"target_missing,omitempty"`
+	Status        string                      `json:"status"`
+	Reason        string                      `json:"reason,omitempty"`
+	ChangeIDs     []string                    `json:"change_ids"`
+	Columns       []ComparisonRow[ColumnView] `json:"columns"`
+	Keys          []ComparisonRow[KeyView]    `json:"keys"`
+	Properties    []ComparisonRow[string]     `json:"properties"`
 }
 
 // ComparisonRow keeps an absent side distinct from an empty property or default.
@@ -70,6 +71,7 @@ func (t *tableProjection) initComparison() {
 	if t.source != nil {
 		v.SourceName = t.source.Name
 		v.ExpectedName = t.name
+		v.TargetMissing = t.missing
 	}
 	if t.target != nil {
 		v.TargetName = t.target.Name

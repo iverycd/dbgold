@@ -87,6 +87,7 @@ export interface SchemaTableComparison {
   source_name?: string
   expected_name?: string
   target_name?: string
+  target_missing?: boolean
   status: SchemaComparisonStatus
   reason?: string
   change_ids: string[]

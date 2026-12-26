@@ -7,6 +7,7 @@
         </button>
         <button
           v-for="item in counts" :key="item.status" type="button"
+          :title="item.status === 'missing' ? '包含需人工核查的缺表' : undefined"
           :aria-pressed="filter === item.status" :disabled="!item.count"
           @click="filter = filter === item.status ? 'changes' : item.status"
         >
@@ -64,8 +65,12 @@
           <span v-if="showTableStatus" class="state" :class="active.table.status">
             <i class="dot" />{{ statusNames[active.table.status] }}
           </span>
-          <span v-if="tab === 'columns'" class="column-counts">源库 {{ columnCounts.source }} <icon-arrow-right /> 目标库 {{ columnCounts.target }}</span>
-          <span v-else-if="showReviewLegend" class="review-legend"><SchemaReviewIcon />展开标记项查看核查原因</span>
+          <span v-if="tab === 'columns' || targetMissing" class="column-counts">
+            <template v-if="tab === 'columns'">源库 {{ columnCounts.source }} <icon-arrow-right /></template>
+            <span v-if="targetMissing" class="state missing"><i class="dot" />目标表不存在</span>
+            <template v-else>目标库 {{ columnCounts.target }}</template>
+          </span>
+          <span v-if="tab !== 'columns' && showReviewLegend" class="review-legend"><SchemaReviewIcon />展开标记项查看核查原因</span>
         </div>
         <a-alert v-if="tableNotice || (tab === 'columns' && showReviewLegend)" class="reason" type="warning" :show-icon="!!tableNotice">
           <div class="reason-content">
@@ -118,7 +123,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { getSchemaTable, type SchemaComparisonStatus, type SchemaTableComparison } from '@/api/schema'
-import { objectReviewReason } from '@/utils/schemaObjectReview'
+import { isTargetTableMissing, needsRowReview, objectReviewReason } from '@/utils/schemaObjectReview'
 import SchemaDefinitionGrid from './SchemaDefinitionGrid.vue'
 import SchemaReviewIcon from './SchemaReviewIcon.vue'
 
@@ -154,8 +159,11 @@ const needle = computed(() => search.value.trim().toLocaleLowerCase())
 const selectedIndex = ref<number>()
 const tab = ref<Tab>('columns')
 const mode = ref<'changes' | 'all' | 'type'>('changes')
+function matchesStatus(table: SchemaTableComparison, status: SchemaComparisonStatus) {
+  return status === 'missing' ? isTargetTableMissing(table) : table.status === status
+}
 const counts = computed(() => (Object.keys(statusNames) as SchemaComparisonStatus[]).map(status => ({
-  status, label: statusNames[status], count: props.tables.filter(table => table.status === status).length,
+  status, label: statusNames[status], count: props.tables.filter(table => matchesStatus(table, status)).length,
 })))
 
 // Keep source identities distinct even when two names map to the same target.
@@ -171,7 +179,7 @@ function matchesObject(row: SchemaTableComparison['columns' | 'keys'][number]) {
   return matches(row.source?.name) || matches(row.expected?.name) || matches(row.target?.name)
 }
 const visibleTables = computed(() => directory.value.filter(({ table }) => {
-  if (filter.value === 'changes' ? table.status === 'same' : filter.value !== 'all' && filter.value !== table.status) return false
+  if (filter.value === 'changes' ? table.status === 'same' : filter.value !== 'all' && !matchesStatus(table, filter.value)) return false
   return !needle.value || matchesTable(table) || (table.search_names?.some(matches)
     ?? (table.columns.some(matchesObject) || table.keys.some(matchesObject)))
 }))
@@ -213,6 +221,7 @@ watch([active, () => props.jobId, retry], async ([item, jobId], _, onCleanup) =>
   }
 }, { immediate: true })
 
+const targetMissing = computed(() => isTargetTableMissing(detail.value))
 const columnCounts = computed(() => {
   const table = detail.value
   function count(side: 'source' | 'target', name?: string) {
@@ -236,10 +245,14 @@ const visibleRows = computed(() => currentRows.value.filter(row => {
   if (mode.value === 'type') return row.changed_fields?.includes('type')
   return mode.value === 'all' || row.status !== 'same'
 }))
-const showReviewLegend = computed(() => visibleRows.value.some(row =>
-  row.status === 'review' || (tab.value !== 'columns' && objectReviewReason(row, props.manualReasons)),
-))
+const showReviewLegend = computed(() => {
+  const table = detail.value
+  return !!table && visibleRows.value.some(row =>
+    needsRowReview(row, table, tab.value === 'columns' ? undefined : objectReviewReason(row, props.manualReasons)),
+  )
+})
 const showTableStatus = computed(() => {
+  if (targetMissing.value) return false
   const status = active.value?.table.status
   if (status === 'review') return !showReviewLegend.value && (tab.value === 'columns' || !!tableNotice.value)
   return tab.value === 'columns' || status !== 'different'

@@ -1,6 +1,16 @@
-import type { SchemaTableComparison } from '@/api/schema'
+import type { SchemaComparisonRow, SchemaTableComparison } from '@/api/schema'
 
 type Row = SchemaTableComparison['columns' | 'keys' | 'properties'][number]
+
+// Older reports only confirm absence through the table's missing status.
+export function isTargetTableMissing(table?: SchemaTableComparison) {
+  return table?.target_missing ?? table?.status === 'missing'
+}
+
+// A blocked CREATE can give every row the table's review status.
+export function needsRowReview(row: SchemaComparisonRow<unknown>, table: SchemaTableComparison, reason?: string) {
+  return !!reason || (isTargetTableMissing(table) ? !!row.reason : row.status === 'review')
+}
 
 // Table properties share a plan change. Only use reasons linked to this row,
 // never a fallback change ID from the whole table.

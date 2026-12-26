@@ -53,6 +53,7 @@
                 <span class="caption">{{ attr.label }}</span> <span class="value">{{ attr.value }}</span>
               </div>
             </template>
+            <span v-else-if="targetMissing" class="absent" aria-label="不存在">—</span>
             <span v-else :class="{ unmatched }">{{ unmatched ? '未匹配' : '不存在' }}</span>
           </div>
         </div>
@@ -72,6 +73,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import type { SchemaComparisonRow, SchemaTableComparison } from '@/api/schema'
+import { isTargetTableMissing, needsRowReview } from '@/utils/schemaObjectReview'
 import SchemaReviewIcon from './SchemaReviewIcon.vue'
 
 interface ValuePart { text: string, changed?: boolean }
@@ -114,9 +116,9 @@ async function toggle() {
 
 const sides = ['source', 'target'] as const
 const action = computed(() => props.expanded ? '收起 ' : '展开 ')
-// A confirmed missing object can also require manual intervention.
-const unmatched = computed(() => props.item.status === 'review')
-const review = computed(() => unmatched.value || !!props.reviewReason)
+const targetMissing = computed(() => isTargetTableMissing(props.table))
+const unmatched = computed(() => !targetMissing.value && props.item.status === 'review')
+const review = computed(() => needsRowReview(props.item, props.table, props.reviewReason))
 const reason = computed(() => props.reviewReason || props.item.reason)
 const ids = computed(() => {
   const { change_ids, status } = props.item

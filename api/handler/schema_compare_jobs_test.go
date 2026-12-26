@@ -120,6 +120,8 @@ func TestSchemaCompareJobsHistoryAndLazyDetails(t *testing.T) {
 		for i := range tables {
 			tables[i] = diff.TableComparison{SourceName: fmt.Sprintf("Table%d", i), Status: "same"}
 		}
+		tables[0] = diff.TableComparison{SourceName: "ACT_FLOW_CATEGORY", ExpectedName: "act_flow_category",
+			TargetMissing: true, Status: "review", Reason: "rowguid：长度单位需要人工核查"}
 		raw := `{"source_name":"Orders","status":"different","change_ids":["id1"],"columns":[{"kind":"column","source":{"name":"Price","comment":"hidden detail"},"expected":{"name":"price"},"target":{"name":"PRICE"}}],"keys":[{"kind":"index","source":{"name":"IDX"},"expected":{"name":"idx"},"target":{"name":"iDx"}}]}`
 		if err := json.Unmarshal([]byte(raw), &tables[2000]); err != nil {
 			return nil, err
@@ -168,6 +170,12 @@ func TestSchemaCompareJobsHistoryAndLazyDetails(t *testing.T) {
 	require.True(t, out.Report.CanApply)
 	require.NotEmpty(t, out.Report.PlanID)
 	require.Len(t, out.Report.Tables, 2001)
+	require.True(t, out.Report.Tables[0].TargetMissing)
+	var detail diff.TableComparison
+	require.NoError(t, json.Unmarshal(f.request("GET", path+"/tables/0", "owner", nil).Body.Bytes(), &detail))
+	require.True(t, detail.TargetMissing)
+	require.Equal(t, "review", detail.Status)
+	require.Equal(t, out.Report.Tables[0].Reason, detail.Reason)
 	require.Equal(t, []string{"COMMENT ON ..."}, out.Report.Changes[0].SQL)
 	last := out.Report.Tables[2000]
 	require.Equal(t, 2000, last.TableIndex)

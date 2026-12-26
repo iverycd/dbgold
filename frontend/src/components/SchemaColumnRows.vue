@@ -9,6 +9,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { SchemaColumn, SchemaTableComparison } from '@/api/schema'
+import { isTargetTableMissing } from '@/utils/schemaObjectReview'
 import { schemaTypeDiff } from '@/utils/schemaTypeDiff'
 import SchemaComparisonRows from './SchemaComparisonRows.vue'
 
@@ -44,7 +45,7 @@ function format(column: SchemaColumn, field: string) {
 
 function statusLabel() {
   switch (props.item.status) {
-    case 'missing': return props.table.status === 'missing' ? '目标缺表' : '目标缺列'
+    case 'missing': return isTargetTableMissing(props.table) ? '' : '目标缺列'
     case 'extra': return '目标独有'
     case 'same': return '一致'
     case 'different': return '定义不同'
