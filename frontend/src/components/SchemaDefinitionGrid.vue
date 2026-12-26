@@ -51,31 +51,49 @@ const objectRows = computed(() => props.rows as ObjectRow[])
 </script>
 
 <style scoped>
-.grid-scroll { min-height: 0; overflow: auto; scroll-padding-top: 42px; }
+.grid-scroll {
+  --cell-pad: 14px;
+  --grid-line: #e9eef3;
+  min-height: 0;
+  overflow: auto;
+  scroll-padding-top: 40px;
+}
+.grid-scroll:focus-visible { outline: 2px solid var(--accent-indigo); outline-offset: -2px; }
 table { table-layout: fixed; width: 100%; border-collapse: separate; border-spacing: 0; color: var(--fg-secondary); font-size: 13px; }
-th { box-sizing: border-box; text-align: left; vertical-align: middle; padding: 0 16px; overflow-wrap: anywhere; line-height: 1.5;
-  position: sticky; top: 0; z-index: 1; background: #f6f8fb; border-block: 1px solid var(--border); height: 39px; font-weight: 600; }
-thead span { margin-left: 6px; font-size: 12px; color: var(--fg-muted); font-weight: 400; }
+th {
+  box-sizing: border-box;
+  text-align: left;
+  vertical-align: middle;
+  padding: 5px var(--cell-pad);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-surface2);
+  border-block: 1px solid var(--grid-line);
+  height: 35px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+thead span { margin-left: 4px; color: var(--fg-muted); font-weight: 400; }
 .object-col { width: 29%; }
 .properties .object-col { width: 20%; }
-.diff-col { width: 20%; }
-.target { border-left: 1px solid var(--border); }
+.diff-col { width: clamp(146px, 19cqi, 230px); text-align: right; }
 @container (max-width: 820px) {
-  th { padding-inline: 10px; }
+  .grid-scroll { --cell-pad: 10px; }
   .object-col { width: 28%; }
-  .columns .object-col { width: 30%; }
-  .diff-col { width: 22%; }
-}
-@container (min-width: 621px) and (max-width: 820px) {
-  .columns .target { width: 27%; }
-  thead span { font-size: 11px; margin-left: 3px; }
+  thead span { font-size: 11px; margin-left: 2px; }
 }
 @container (max-width: 620px) {
+  .grid-scroll { scroll-padding-top: 58px; }
   table, thead { display: block; }
-  thead { position: sticky; top: 0; z-index: 1; }
+  thead { position: sticky; top: 0; z-index: 2; }
   thead tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .object-col, .diff-col { display: none; }
-  th { display: flex; flex-wrap: wrap; align-content: center; height: auto; min-height: 38px; padding-block: 6px; column-gap: 4px; }
-  thead span { align-self: center; font-size: 11px; margin-inline: 0; }
+  th { position: static; display: flex; flex-wrap: wrap; align-content: center; height: auto; min-height: 36px; column-gap: 4px; }
+  .target { border-left: 1px solid var(--grid-line); }
+  thead span { align-self: center; margin-inline: 0; }
 }
 </style>

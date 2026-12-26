@@ -16,7 +16,7 @@ const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
     loadCatalogs, hasDatabase, schemaListReady, selectedNamespace, sideConnections, sqlText,
     preserveCaseAllowed, damengPG, damengMapping, caseModeHint, caseModeLabel, selectedTableCount,
     openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock, manualReasons,
-    job, running, elapsed, refresh, cancelJob, cancelling, recheck, canRecheck, readOnly, readOnlyMessage, restoreJob, editScope,
+    job, running, elapsed, showJobDetails, previewNotice, refresh, cancelJob, cancelling, recheck, canRecheck, readOnly, readOnlyMessage, restoreJob, editScope,
     openDetails, activeChange, detailVisible, changeError, definitions, loadingChange };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 })
@@ -984,6 +984,34 @@ test('a completion racing cancellation uses the server result; recheck creates a
   assert.equal(view.selectedKeys.value.length, 0)
 })
 
+test('task details stay open during polling and collapse for a new comparison', async t => {
+  const options = { job: { status: 'running', total: 0, report: undefined } }
+  const { view } = setup(t, options)
+  await compare(view)
+  assert.equal(view.showJobDetails.value, false)
+  view.showJobDetails.value = true
+  await view.refresh()
+  assert.equal(view.showJobDetails.value, true)
+  options.job = { status: 'done' }
+  await view.refresh()
+  assert.equal(view.showJobDetails.value, true)
+  await view.recheck()
+  assert.equal(view.showJobDetails.value, false)
+})
+
+test('preview notices follow the retained report independently of the task details', async t => {
+  const { view } = setup(t)
+  await compare(view)
+  assert.equal(view.previewNotice.value, '')
+  view.clock.value = Date.parse(view.plan.value.expires_at)
+  assert.match(view.previewNotice.value, /已过期/)
+  await editScope(view)
+  assert.match(view.previewNotice.value, /已过期/)
+  view.form.tables = []
+  assert.equal(view.plan.value, null)
+  assert.equal(view.previewNotice.value, '')
+})
+
 test('failed and interrupted jobs retain stage errors but never expose a partial plan', async t => {
   for (const status of ['failed', 'interrupted']) {
     const { view, timers } = setup(t, { job: { status, summary: '读取列定义时中断' } })
@@ -1202,9 +1230,9 @@ async function renderGrid(...args) {
   return renderToString(app)
 }
 
-async function renderComparison(table) {
+async function renderComparison(table, props = {}) {
   const app = Vue.createSSRApp(comparisonView, {
-    tables: [table], sourceLabel: '达梦', targetLabel: 'Vastbase', totalChanges: 1, selectedCount: 0,
+    tables: [table], sourceLabel: '达梦', targetLabel: 'Vastbase', totalChanges: 1, selectedCount: 0, ...props,
   })
   for (const name of ['icon-layers', 'icon-list', 'icon-storage', 'icon-search', 'icon-arrow-right', 'icon-expand',
     'icon-shrink', 'icon-right', 'a-select', 'a-option', 'a-input', 'a-pagination', 'a-button', 'a-empty', 'a-spin']) {
@@ -1213,6 +1241,13 @@ async function renderComparison(table) {
   app.component('a-alert', (_, { slots }) => Vue.h('aside', slots.default()))
   return renderToString(app)
 }
+
+test('the change list shows the full count alongside selections, including a zero-difference result', async () => {
+  const selected = await renderComparison(orders, { totalChanges: 37761, selectedCount: 2 })
+  assert.match(selected, /变更清单.*37,761.*已选 2/)
+  const empty = await renderComparison(account, { totalChanges: 0 })
+  assert.match(empty, /class="changes-button"[^>]*disabled[^>]*>.*变更清单.*>0</)
+})
 
 function highlights(html, field) {
   return Array.from(html.matchAll(/<\w+ ([^>]+)>([^<]+)/g))
