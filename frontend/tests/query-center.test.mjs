@@ -84,7 +84,7 @@ test('risk confirmation uses original SQL, cursor, context and request identifie
   await run.executeInput(a, ctx, sql)
   assert.equal(a.execution, '')
   assert.equal(a.confirmation.required.connection_name, '生产')
-  await run.executeInput(a, ctx, { ...a.confirmation.input, confirmed: true, confirmation_text: '生产' })
+  await run.confirmSubmission(a, '生产')
   assert.equal(a.report.status, 'success')
   assert.deepEqual(calls.map(([s, p]) => [s, p.sql, p.request_id, p.cursor]), [
     ['s1', sql.sql, 'r', 15], ['s1', sql.sql, 'r', 15],
@@ -159,20 +159,383 @@ test('expired sessions clear cached rows and require another explicit execute', 
   assert.match(a.error, /过期/)
 })
 
-test('ambiguous submission can only be recovered using its original request; no automatic replay', async () => {
-  const calls = [], { run } = work({ startQueryExecution: async (_s, payload) => {
-    calls.push(payload.request_id)
-    if (calls.length === 1) throw Error('network error')
-    return data({ id: 'accepted' })
-  } })
+test('starting B immediately invalidates A pages and polls, even before B returns its id', async () => {
+  for (const timing of ['early 404', 'late 404', 'old rows']) {
+    const oldPage = deferred(), oldStatus = deferred(), next = deferred(), starts = [], cancels = []
+    const { run, api } = work({
+      startQueryExecution: async (_, p) => { starts.push(p.request_id); return starts.length === 1 ? data({ id: 'A' }) : next.promise },
+      getQueryExecution: async (_, id) => data(report(id, 'success', [rows(id, 101)])),
+      getQueryPage: async (_, __, result, offset) => offset ? oldPage.promise : data({ rows: [[result]], row_count: 101 }),
+      cancelQueryExecution: async (_, id) => cancels.push(id),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    await tick()
+    api.getQueryExecution = async (_, id) => id === 'A' ? oldStatus.promise : data(report('B', 'running', [rows('B', 101)]))
+    run.switchPage(a, 2)
+    const poll = run.refreshExecution(a)
+    const submitting = run.executeInput(a, ctx, { ...input, request_id: 'b' })
+    const late = async () => {
+      if (timing === 'old rows') oldPage.resolve(data({ rows: [['STALE']], row_count: 101 }))
+      else oldPage.reject({ response: { status: 404 } })
+      await tick()
+      oldStatus.reject({ response: { status: 404 } })
+      await poll
+      await tick()
+    }
+    if (timing !== 'late 404') {
+      await late()
+      assert.equal(a.rows.length, 0)
+      assert.equal(a.pageError, '')
+    }
+    next.resolve(data({ id: 'B' }))
+    await submitting
+    if (timing === 'late 404') await late()
+    await tick()
+    assert.deepEqual(starts, ['r', 'b'])
+    assert.equal(a.execution, 'B', timing)
+    assert.equal(a.rows[0][0], 'B')
+    assert.equal(a.error + a.pageError + a.statusError, '')
+    await run.requestCancel(a)
+    assert.deepEqual(cancels, ['B'])
+    await run.closeRun(a)
+  }
+})
+
+test('a refusal or dismissed confirmation never credits the old rows to the new submission', async () => {
+  const { run } = work({
+    startQueryExecution: async (_, p) => {
+      if (p.request_id === 'B') return reject(400, '语句解析失败')
+      if (p.request_id === 'confirm') return reject(409, 'confirm', { code: 'confirmation_required' })
+      return data({ id: p.request_id })
+    },
+    getQueryExecution: async (_, id) => {
+      const result = report(id, 'success', [rows(id, 1)])
+      if (id === 'C') {
+        result.status = 'failed'
+        result.steps.push({ status: 'failed', error: 'missing table', results: [] })
+      }
+      return data(result)
+    },
+    getQueryPage: async (_, id) => data({ rows: [[id]], row_count: 1 }),
+  })
   const a = run.newQueryRun()
-  await run.executeInput(a, ctx, input)
-  assert.equal(a.uncertainInput.request_id, 'r')
-  assert.deepEqual(calls, ['r'])
-  await run.executeInput(a, ctx, a.uncertainInput)
-  assert.deepEqual(calls, ['r', 'r'])
-  assert.equal(a.execution, 'accepted')
+  await run.executeInput(a, ctx, { ...input, request_id: 'A' })
+  await tick()
+  a.selectedRows.add(0)
+  await run.executeInput(a, ctx, { ...input, request_id: 'B' })
+  assert.equal(a.error, '语句解析失败')
+  a.error = ''
+  assert.equal(a.selectedRows.size, 0)
+  assert.equal(a.previousResult, true)
+  assert.equal(a.submissionState, 'rejected')
+  assert.equal(a.rows[0][0], 'A')
+  await run.executeInput(a, ctx, { ...input, request_id: 'confirm' })
+  assert.equal(a.submissionState, 'confirmation')
+  run.dismissConfirmation(a)
+  assert.equal(a.confirmation, null)
+  assert.equal(a.previousResult, true)
+  assert.equal(a.rows[0][0], 'A')
+  await run.executeInput(a, ctx, { ...input, request_id: 'C' })
+  await tick()
+  assert.equal(a.submissionState, 'accepted')
+  assert.equal(a.report.status, 'failed')
+  assert.equal(a.previousResult, false)
+  assert.equal(a.rows[0][0], 'C')
+  await run.executeInput(a, ctx, { ...input, request_id: 'D' })
+  await tick()
+  assert.equal(a.report.status, 'success')
+  assert.equal(a.previousResult, false)
+  assert.equal(a.rows[0][0], 'D')
   await run.closeRun(a)
+})
+
+test('an ambiguous submission needs a read-only check and an explicit retry of the original request', async () => {
+  const calls = [], checks = []
+  const { run } = work({
+    startQueryExecution: async (s, p) => {
+      calls.push([s, p.sql, p.mode, p.cursor, p.request_id])
+      if (calls.length === 1) throw Error('network error')
+      return data({ id: 'accepted' })
+    },
+    lookupQueryRequest: async (s, id) => { checks.push([s, id]); return data({ state: 'not_found' }) },
+  })
+  const a = run.newQueryRun()
+  const original = { ...input, mode: 'current', cursor: 4 }
+  const context = { ...ctx }
+  await run.executeInput(a, context, original)
+  original.sql = 'changed'
+  context.catalog = 'other'
+  assert.equal(a.uncertainInput.request_id, 'r')
+  assert.equal(a.uncertainContext.catalog, 'db')
+  assert.equal(run.needsLeaveWarning(a), true)
+  await run.retrySubmission(a)
+  await run.executeInput(a, ctx, a.uncertainInput)
+  assert.equal(calls.length, 1)
+  await run.checkSubmission(a)
+  assert.equal(a.lookupState, 'not_found')
+  assert.deepEqual(checks, [['s1', 'r']])
+  assert.equal(calls.length, 1)
+  await Promise.all([run.retrySubmission(a), run.retrySubmission(a)])
+  assert.deepEqual(calls, Array(2).fill(['s1', 'SELECT 1', 'current', 4, 'r']))
+  assert.equal(a.execution, 'accepted')
+  assert.equal(a.uncertainInput, null)
+  assert.equal(run.needsLeaveWarning(a), false)
+  await run.closeRun(a)
+})
+
+test('successful checks resume polling and incomplete results without repeating the submission', async () => {
+  let submits = 0, polls = 0, checks = 0
+  const { run } = work({
+    startQueryExecution: async () => { submits++; return reject(502, 'lost response') },
+    lookupQueryRequest: async () => {
+      checks++
+      if (checks === 1) throw Error('offline')
+      return data({ state: 'accepted', execution_id: 'original' })
+    },
+    getQueryExecution: async (s, e) => {
+      assert.deepEqual([s, e], ['s1', 'original'])
+      if (++polls === 1) return data(report(e, 'running'))
+      return data({ ...report(e, 'unknown', [rows('result', 1, false)]), session_lost: true, transaction: 'unknown' })
+    },
+    getQueryPage: async () => data({ rows: [['partial']], row_count: 1, complete: false }),
+  })
+  const a = run.newQueryRun()
+  await run.executeInput(a, ctx, { ...input, mode: 'selection', lineOffset: 53 })
+  await run.checkSubmission(a)
+  assert.equal(a.lookupState, 'failed')
+  assert.match(a.lookupMessage, /offline/)
+  await run.retrySubmission(a)
+  assert.equal(submits, 1)
+  assert.equal(run.needsLeaveWarning(a), true)
+  await run.checkSubmission(a)
+  assert.equal(a.uncertainInput, null)
+  assert.equal(a.execution, 'original')
+  assert.equal(a.lineOffset, 53)
+  assert.equal(run.isRunning(a), true)
+  await run.refreshExecution(a)
+  await tick()
+  assert.equal(a.rows[0][0], 'partial')
+  assert.equal(a.report.session_lost, true)
+  assert.equal(run.isRunning(a), false)
+  assert.equal(run.needsLeaveWarning(a), true)
+  await run.retrySubmission(a)
+  assert.equal(submits, 1)
+  await run.closeRun(a)
+})
+
+test('replaced, unavailable, expired and invalid checks cannot enable a retry or release the leave warning', async () => {
+  for (const state of ['replaced', 'unavailable', 'expired', 'accepted']) {
+    let submits = 0
+    const { run } = work({
+      startQueryExecution: async () => { submits++; throw Error('offline') },
+      lookupQueryRequest: async () => state === 'expired' ? reject(404, 'expired') : data({ state }),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    await run.checkSubmission(a)
+    assert.equal(a.lookupState, state === 'expired' ? 'unavailable' : state === 'accepted' ? 'failed' : state)
+    assert.ok(a.lookupMessage)
+    assert.equal(run.needsLeaveWarning(a), true)
+    await run.retrySubmission(a)
+    await run.executeInput(a, ctx, { ...input, request_id: 'another' })
+    assert.equal(submits, 1)
+    await run.closeRun(a)
+    assert.equal(run.needsLeaveWarning(a), false)
+  }
+})
+
+test('a retry drops the original risk confirmation; dismissing a new challenge preserves the pending request', async () => {
+  const attempts = []
+  const { run } = work({
+    startQueryExecution: async (s, p) => {
+      attempts.push([s, p])
+      if (!p.confirmed) return reject(409, 'confirm', {
+        code: 'confirmation_required', confirmation_mode: 'type_connection_name', connection_name: '生产',
+      })
+      if (attempts.length === 2) throw Error('lost first confirmation')
+      return data({ id: 'accepted' })
+    },
+    lookupQueryRequest: async () => data({ state: 'not_found' }),
+  })
+  const a = run.newQueryRun()
+  await run.executeInput(a, ctx, { ...input, sql: 'DROP TABLE t;', mode: 'selection', lineOffset: 7 })
+  await run.confirmSubmission(a, '生产')
+  assert.equal(a.uncertainInput.confirmed, undefined)
+  assert.equal(a.uncertainInput.confirmation_text, undefined)
+  await run.checkSubmission(a)
+  await run.retrySubmission(a)
+  assert.equal(a.submissionState, 'confirmation')
+  assert.equal(attempts[2][1].confirmed, undefined)
+  assert.equal(attempts[2][1].confirmation_text, undefined)
+  run.dismissConfirmation(a)
+  assert.equal(a.submissionState, 'uncertain')
+  assert.equal(run.needsLeaveWarning(a), true)
+  await run.checkSubmission(a)
+  await run.retrySubmission(a)
+  await run.confirmSubmission(a, '测试')
+  assert.equal(attempts.length, 4)
+  await run.confirmSubmission(a, '生产')
+  assert.equal(attempts.length, 5)
+  assert.ok(attempts.every(([s, p]) => s === 's1' && p.request_id === 'r' && p.sql === 'DROP TABLE t;' && p.mode === 'selection'))
+  assert.equal(a.lineOffset, 7)
+  assert.equal(a.uncertainInput, null)
+  await run.closeRun(a)
+})
+
+test('a refused retry cannot resume in another session or clear the original unknown outcome', async () => {
+  for (const status of [409, 410, 503]) {
+    const sessions = []
+    const { run } = work({
+      startQueryExecution: async s => {
+        sessions.push(s)
+        if (sessions.length === 1) throw Error('lost')
+        return reject(status, 'retry refused')
+      },
+      lookupQueryRequest: async () => data({ state: 'not_found' }),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    await run.checkSubmission(a)
+    await run.retrySubmission(a)
+    assert.equal(a.submissionState, 'uncertain')
+    assert.equal(a.uncertainInput.request_id, input.request_id)
+    assert.equal(run.needsLeaveWarning(a), true)
+    await run.retrySubmission(a)
+    assert.deepEqual(sessions, ['s1', 's1'])
+    await run.closeRun(a)
+    await run.retrySubmission(a)
+    assert.equal(sessions.length, 2)
+  }
+})
+
+test('late checks cannot restore a closed tab or change selection in another tab', async () => {
+  const late = deferred()
+  let checks = 0, submits = 0, polls = 0
+  const { run } = work({
+    startQueryExecution: async s => {
+      submits++
+      if (s === 's1') throw Error('unreachable')
+      return data({ id: 'B' })
+    },
+    lookupQueryRequest: async () => { checks++; return late.promise },
+    getQueryExecution: async (_, id) => { polls++; return data(report(id, 'success', [rows('B', 125), rows('B2', 10)])) },
+    getQueryPage: async (_, __, result) => data({ rows: [[result]], row_count: 125 }),
+  })
+  const a = run.newQueryRun(), b = run.newQueryRun()
+  await run.executeInput(a, ctx, input)
+  const pending = run.checkSubmission(a)
+  await run.checkSubmission(a)
+  await run.executeInput(b, ctx, input)
+  await tick()
+  b.selectedRows.add(0)
+  await run.closeRun(a)
+  late.resolve(data({ state: 'accepted', execution_id: 'A' }))
+  await pending
+  assert.deepEqual([checks, submits, polls], [1, 2, 1])
+  assert.equal(a.execution, '')
+  assert.equal(a.lookupMessage, '')
+  assert.equal(b.rows[0][0], 'B')
+  assert.equal(b.error + b.statusError + b.pageError, '')
+  assert.equal(b.selectedRows.size, 1)
+  for (const change of [() => run.switchPage(b, 2), () => run.switchPage(b, 1, 10), () => run.switchResult(b, 'B2')]) {
+    change()
+    await tick()
+    assert.equal(b.selectedRows.size, 0)
+    b.selectedRows.add(0)
+  }
+  await run.closeRun(b)
+  assert.equal(b.selectedRows.size, 0)
+})
+
+test('active and unknown transactions retain leave protection when the next submission loses its receipt', async () => {
+  for (const transaction of ['active', 'unknown']) {
+    const { run } = work({
+      startQueryExecution: async (_, p) => p.request_id === 'r' ? data({ id: 'first' }) : reject(408, 'timeout'),
+      getQueryExecution: async (_, id) => data({ ...report(id), transaction }),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    assert.equal(run.needsLeaveWarning(a), true)
+    await run.executeInput(a, ctx, { ...input, request_id: 'next' })
+    assert.equal(run.needsLeaveWarning(a), true)
+    assert.equal(a.submissionState, 'uncertain')
+    await run.closeRun(a)
+    assert.equal(run.needsLeaveWarning(a), false)
+  }
+})
+
+const targetConflicts = [[409, 'target_changed'], [404, 'target_unavailable'], [400, 'target_unavailable']]
+
+test('changed or inaccessible targets reach the view without opening a session or submitting SQL', async () => {
+  for (const [status, code] of targetConflicts) {
+    let submits = 0
+    const { run } = work({
+      createQuerySession: async () => reject(status, '请核对目标', { code }),
+      startQueryExecution: async () => { submits++ },
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    assert.equal(a.targetChanged, true)
+    assert.equal(a.submissionState, 'rejected')
+    assert.equal(a.session, '')
+    assert.equal(submits, 0)
+  }
+})
+
+test('losing access to the connection does not discard the old transaction or its close action', async () => {
+  for (const [status, code] of targetConflicts) {
+    const closed = []
+    const { run } = work({
+      startQueryExecution: async (_, p) => p.request_id === 'r' ? data({ id: 'A' }) : reject(status, '目标不可用', { code }),
+      getQueryExecution: async (_, id) => data({ ...report(id, 'success', [rows('R', 1)]), transaction: 'active' }),
+      getQueryPage: async () => data({ rows: [['A']], row_count: 1 }),
+      closeQuerySession: async id => closed.push(id),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    await tick()
+    await run.executeInput(a, ctx, { ...input, request_id: 'B' })
+    assert.equal(a.targetChanged, true)
+    assert.equal(a.error, '目标不可用')
+    assert.equal(a.previousResult, true)
+    assert.equal(a.rows[0][0], 'A')
+    assert.equal(a.report.transaction, 'active')
+    assert.equal(run.needsLeaveWarning(a), true)
+    await run.closeRun(a)
+    assert.deepEqual(closed, ['s1'])
+    assert.equal(a.targetChanged, false)
+  }
+})
+
+test('a target change between lookup and retry blocks further submissions but allows read-only recovery', async () => {
+  for (const [status, code] of targetConflicts) {
+    let checks = 0, submits = 0
+    const { run } = work({
+      startQueryExecution: async () => {
+        if (++submits === 1) throw Error('offline')
+        return reject(status, '目标已变化', { code })
+      },
+      lookupQueryRequest: async () => ++checks <= 2 ? data({ state: 'not_found' }) : data({ state: 'accepted', execution_id: 'A' }),
+    })
+    const a = run.newQueryRun()
+    await run.executeInput(a, ctx, input)
+    await run.checkSubmission(a)
+    await run.retrySubmission(a)
+    assert.equal(a.targetChanged, true)
+    assert.equal(a.submissionState, 'uncertain')
+    assert.equal(a.uncertainInput.request_id, 'r')
+    assert.equal(run.needsLeaveWarning(a), true)
+    await run.checkSubmission(a)
+    await run.retrySubmission(a)
+    await run.checkSubmission(a)
+    assert.equal(submits, 2)
+    assert.equal(a.session, 's1')
+    assert.equal(a.execution, 'A')
+    assert.equal(a.uncertainInput, null)
+    assert.equal(a.targetChanged, true)
+    await run.closeRun(a)
+  }
 })
 
 function browser(t, overrides = {}, cap = { catalog_mode: 'list', namespace_mode: 'schema', object_types: ['table', 'view', 'trigger'] }) {

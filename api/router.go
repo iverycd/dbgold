@@ -88,6 +88,7 @@ func NewRouterWithOptions(options RouterOptions) (*gin.Engine, error) {
 		authed.GET("/query/connections/:id/definition", handler.GetQueryDefinition)
 		authed.POST("/query/sessions", handler.CreateQueryWorksheet)
 		authed.DELETE("/query/sessions/:sid", handler.DeleteQueryWorksheet)
+		authed.GET("/query/sessions/:sid/requests", handler.GetWorksheetRequest)
 		authed.POST("/query/sessions/:sid/executions", handler.StartWorksheetExecution)
 		authed.GET("/query/sessions/:sid/executions/:eid", handler.GetWorksheetExecution)
 		authed.POST("/query/sessions/:sid/executions/:eid/cancel", handler.CancelWorksheetExecution)

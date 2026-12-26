@@ -201,7 +201,7 @@ func (r *damengRow) delete(ctx context.Context, tx damengDMLExecutor, before []a
 	if full || requireMatch {
 		return requireOneFullRow(r.table, "delete", before, result)
 	}
-	return nil
+	return checkKeyedDelete(r.table, before, result)
 }
 func (r *damengRow) update(ctx context.Context, tx damengDMLExecutor, before, after []any, full, moveLocator bool) (int64, error) {
 	identity := map[int]bool{}
@@ -269,8 +269,8 @@ func (r *damengRow) upsert(ctx context.Context, tx damengDMLExecutor, row []any,
 	if n == 1 {
 		return nil
 	}
-	if n > 1 {
-		return fmt.Errorf("表 %s 唯一键定位影响 %d 行", r.table.Name, n)
+	if n != 0 {
+		return requireOneFullRow(r.table, "upsert", row, damengRowsAffected(n))
 	}
 	// A matching locator with a different identity cannot be updated in DM.
 	if len(r.identity) > 0 {

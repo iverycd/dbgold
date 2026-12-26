@@ -182,3 +182,99 @@ func TestSchemaCompareJobsPostgresLive(t *testing.T) {
 	require.Len(t, missing.Changes, 1)
 	require.Contains(t, missing.Changes[0].Reason, "均未找到")
 }
+
+// Exercise the persisted option and the physical target spelling together.
+// Run on both normal and lower_case_table_names=1 MySQL installations.
+func TestSchemaCompareJobsMySQLLive(t *testing.T) {
+	if os.Getenv("DBGOLD_SCHEMA_COMPARE_TEST_DDL") != "1" || os.Getenv("DBGOLD_SCHEMA_COMPARE_MYSQL_PORT") == "" || os.Getenv("DBGOLD_SCHEMA_COMPARE_POSTGRES_PORT") == "" {
+		t.Skip("requires dedicated PostgreSQL and MySQL fixtures")
+	}
+	f := newSchemaJobsFixture(t, buildSchemaComparison)
+	f.r.POST("/api/schema/compare/apply", ApplyTableSchemaChanges)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	name := "jobs_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	scope := func(product, user, statement, cleanup string) (schemaCompareEndpoint, int) {
+		t.Helper()
+		port, err := strconv.Atoi(os.Getenv("DBGOLD_SCHEMA_COMPARE_" + strings.ToUpper(product) + "_PORT"))
+		require.NoError(t, err)
+		conn := &store.Connection{OwnerID: 3, Name: name + product, DBType: product, Host: "127.0.0.1", Port: port, Database: product, Username: user, Password: os.Getenv("DBGOLD_SCHEMA_COMPARE_TEST_PASSWORD")}
+		require.NoError(t, store.CreateConnection(conn))
+		db, err := openQueryDB(conn)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		_, err = db.ExecContext(ctx, statement)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			c, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, err := db.ExecContext(c, cleanup)
+			require.NoError(t, err)
+		})
+		ep := schemaCompareEndpoint{ConnectionID: conn.ID, Catalog: conn.Database, Namespace: name}
+		mode := 0
+		if product == "mysql" {
+			ep.Catalog = name
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&mode))
+			t.Logf("MySQL lower_case_table_names=%d", mode)
+		} else {
+			_, err = db.ExecContext(ctx, `CREATE TABLE `+name+`."SalesOrders" ("OrderID" INT PRIMARY KEY)`)
+			require.NoError(t, err)
+		}
+		return ep, mode
+	}
+	src, _ := scope("postgres", "postgres", "CREATE SCHEMA "+name, "DROP SCHEMA "+name+" CASCADE")
+	dst, mode := scope("mysql", "root", "CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "DROP DATABASE "+name)
+	f.req = schemaCompareRequest{Source: src, Target: dst, Tables: []string{"SalesOrders"}}
+	read := func(path string, preserve bool) schemaJobReport {
+		t.Helper()
+		state := f.wait(path)
+		require.Equal(t, "done", state.Status, state.Summary)
+		var result struct {
+			Config schemaCompareRequest
+			Report schemaJobReport
+		}
+		response := f.request("GET", path, "owner", nil)
+		require.Equal(t, 200, response.Code)
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+		require.Equal(t, preserve, result.Config.PreserveCase)
+		require.Equal(t, []string{"SalesOrders"}, result.Config.Tables)
+		require.Len(t, result.Report.Tables, 1)
+		return result.Report
+	}
+	initial := read(f.submit(""), false)
+	require.Equal(t, "salesorders", initial.Tables[0].ExpectedName)
+	require.Contains(t, initial.Changes[0].SQL[0], "`orderid` int")
+	f.req.PreserveCase = true
+	path := f.submit("")
+	saved := read(path, true)
+	table := "SalesOrders"
+	if mode == 1 {
+		table = "salesorders"
+	}
+	require.Equal(t, table, saved.Tables[0].ExpectedName)
+	require.Len(t, saved.Changes, 1)
+	require.Contains(t, saved.Changes[0].SQL[0], "`OrderID` int")
+	// Recheck must use the saved configuration, independent of current form state.
+	f.req.PreserveCase = false
+	next := f.submit(path + "/recheck")
+	rechecked := read(next, true)
+	require.Equal(t, saved.Changes, rechecked.Changes)
+	body, err := json.Marshal(schemaApplyRequest{PlanID: rechecked.PlanID, ChangeIDs: []string{rechecked.Changes[0].ID}})
+	require.NoError(t, err)
+	request := httptest.NewRequestWithContext(ctx, "POST", "/api/schema/compare/apply", bytes.NewReader(body))
+	request.Header.Set("role", "owner")
+	res := httptest.NewRecorder()
+	f.r.ServeHTTP(res, request)
+	require.Equal(t, 200, res.Code, res.Body.String())
+	require.Contains(t, res.Body.String(), `"status":"applied"`)
+	after := f.submit(next + "/recheck")
+	verified := read(after, true)
+	require.Empty(t, verified.Changes)
+	require.Equal(t, table, verified.Tables[0].TargetName)
+	var detail diff.TableComparison
+	result := f.request("GET", after+"/tables/0", "owner", nil)
+	require.Equal(t, 200, result.Code)
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &detail))
+	require.Equal(t, "OrderID", detail.Columns[0].Target.Name)
+}

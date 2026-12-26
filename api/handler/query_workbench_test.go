@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ type worksheetFixture struct {
 type executionReply struct {
 	Status, Transaction string
 	SessionLost         bool `json:"session_lost"`
+	TargetUncertain     bool `json:"target_uncertain"`
 	Steps               []worksheetStep
 }
 
@@ -55,8 +57,11 @@ func newWorksheetFixture(t *testing.T, conn *store.Connection, opener func(conte
 		c.Next()
 	})
 	r.POST("/legacy", ExecuteQuery)
+	r.GET("/connections", GetConnections)
+	r.GET("/history", ListQueryHistory)
 	r.POST("/s", CreateQueryWorksheet)
 	r.DELETE("/s/:sid", DeleteQueryWorksheet)
+	r.GET("/s/:sid/requests", GetWorksheetRequest)
 	r.POST("/s/:sid/e", StartWorksheetExecution)
 	r.GET("/s/:sid/e/:eid", GetWorksheetExecution)
 	r.POST("/s/:sid/e/:eid/cancel", CancelWorksheetExecution)
@@ -179,6 +184,104 @@ func TestWorksheetHTTPPagingIsolationAndScriptFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, items)
 }
+
+type countingWorksheet struct {
+	calls   atomic.Int32
+	unblock <-chan struct{}
+}
+
+func (w *countingWorksheet) transaction() string { return "idle" }
+func (w *countingWorksheet) close()              {}
+func (w *countingWorksheet) execute(ctx context.Context, _ queryBatch, out worksheetOutput) error {
+	w.calls.Add(1)
+	if w.unblock != nil {
+		select {
+		case <-w.unblock:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return out.command(1)
+}
+
+func TestWorksheetRequestLookupAndConcurrentRetry(t *testing.T) {
+	unblock := make(chan struct{})
+	backend := &countingWorksheet{unblock: unblock}
+	f := newWorksheetFixture(t,
+		&store.Connection{Name: "prod", Env: "production", DBType: "postgres", OwnerID: 1},
+		func(context.Context, *store.Connection, string) (worksheetBackend, error) { return backend, nil })
+	s := f.session()
+	lookup := s + "/requests?request_id=original"
+	f.req("GET", s+"/requests", nil, 1, 400)
+	f.req("GET", s+"/requests?request_id="+strings.Repeat("a", 129), nil, 1, 400)
+	f.req("GET", lookup, nil, 2, 404)
+	req := gin.H{"request_id": "original", "sql": "CREATE TABLE demo(id INT)", "mode": "script"}
+	f.req("POST", s+"/e", req, 1, 409)
+	req["confirmed"] = true
+	req["confirmation_text"] = "different"
+	f.req("POST", s+"/e", req, 1, 409)
+	require.JSONEq(t, `{"state":"not_found"}`, string(f.req("GET", lookup, nil, 1, 200)))
+	require.Zero(t, backend.calls.Load())
+
+	// Both the original submission and the explicitly confirmed retry arrive
+	// after the miss. Hold the execution open while both HTTP requests finish.
+	req["confirmation_text"] = "prod"
+	payload, err := json.Marshal(req)
+	require.NoError(t, err)
+	start := make(chan struct{})
+	replies := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() {
+			r := httptest.NewRequest("POST", s+"/e", bytes.NewReader(payload))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-User", "1")
+			w := httptest.NewRecorder()
+			<-start
+			f.r.ServeHTTP(w, r)
+			replies <- w
+		}()
+	}
+	close(start)
+	a, b := <-replies, <-replies
+	require.Equal(t, 202, a.Code, a.Body.String())
+	require.Equal(t, 202, b.Code, b.Body.String())
+	id := responseID(t, a.Body.Bytes())
+	require.Equal(t, id, responseID(t, b.Body.Bytes()))
+	accepted := fmt.Sprintf(`{"state":"accepted","execution_id":%q}`, id)
+	require.JSONEq(t, accepted, string(f.req("GET", lookup, nil, 1, 200)))
+	require.JSONEq(t, `{"state":"unavailable"}`, string(f.req("GET", s+"/requests?request_id=busy", nil, 1, 200)))
+	req["sql"] = "SELECT 2"
+	f.req("POST", s+"/e", req, 1, 409)
+	close(unblock)
+	path := s + "/e/" + id
+	require.Equal(t, "success", f.wait(path).Status)
+	expiresAt := func() string {
+		var result struct {
+			Expiry string `json:"expires_at"`
+		}
+		require.NoError(t, json.Unmarshal(f.req("GET", path, nil, 1, 200), &result))
+		require.NotEmpty(t, result.Expiry)
+		return result.Expiry
+	}
+	before := expiresAt()
+	for range 3 {
+		require.JSONEq(t, accepted, string(f.req("GET", lookup, nil, 1, 200)))
+	}
+	require.Equal(t, before, expiresAt())
+	require.Equal(t, int32(1), backend.calls.Load())
+	audits, err := store.ListQueryAudits(store.QueryAuditFilter{OwnerID: 1})
+	require.NoError(t, err)
+	require.Len(t, audits, 1)
+	require.JSONEq(t, `{"state":"not_found"}`, string(f.req("GET", f.session()+"/requests?request_id=original", nil, 1, 200)))
+	f.req("GET", lookup, nil, 2, 404)
+	f.run(s, "SELECT 2")
+	require.JSONEq(t, `{"state":"replaced"}`, string(f.req("GET", lookup, nil, 1, 200)))
+	f.req("POST", s+"/e", req, 1, 409)
+	queryWorkbench.expire(time.Now().Add(time.Hour))
+	f.req("GET", lookup, nil, 1, 404)
+	require.Equal(t, int32(2), backend.calls.Load())
+}
+
 func TestWorksheetSpoolRetainsPartialRows(t *testing.T) {
 	s, e, step := new(queryWorksheet), &worksheetExecution{dir: t.TempDir()}, new(worksheetStep)
 	out := &stepOutput{session: s, execution: e, step: step}
@@ -252,6 +355,9 @@ func TestWorksheetInterruptionsDoNotReplay(t *testing.T) {
 	r = f.wait(s + "/e/" + id)
 	require.Equal(t, "unknown", r.Status)
 	require.True(t, r.SessionLost)
+	require.JSONEq(t, fmt.Sprintf(`{"state":"accepted","execution_id":%q}`, id),
+		string(f.req("GET", s+"/requests?request_id=lost-write", nil, 1, 200)))
+	require.JSONEq(t, `{"state":"unavailable"}`, string(f.req("GET", s+"/requests?request_id=again", nil, 1, 200)))
 	require.Equal(t, id, responseID(t, f.req("POST", s+"/e", req, 1, 202)))
 	req["request_id"] = "again"
 	f.req("POST", s+"/e", req, 1, 410)

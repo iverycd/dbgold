@@ -14,7 +14,7 @@ const loadTargetTablesSQL = `SELECT table_name
 	WHERE table_schema=$1 AND table_type='BASE TABLE'
 	ORDER BY table_name`
 
-const loadTargetColumnsSQL = `SELECT table_name, column_name, is_nullable, column_default, is_identity
+const loadTargetColumnsSQL = `SELECT table_name, column_name, is_nullable, column_default, is_identity, data_type, numeric_precision, numeric_scale, datetime_precision
 	FROM information_schema.columns
 	WHERE table_schema=$1
 	ORDER BY table_name, ordinal_position`
@@ -34,11 +34,12 @@ const loadTargetUniqueIndexesSQL = `SELECT target_table.relname, i.indexrelid, i
 	ORDER BY target_table.relname, i.indexrelid, a.attnum`
 
 type targetColumnMetadata struct {
-	Name         string
-	Nullable     string
-	DefaultValue sql.NullString
-	Identity     string
-	DataType     string
+	Name                                string
+	Nullable                            string
+	DefaultValue                        sql.NullString
+	Identity                            string
+	DataType                            string
+	Precision, Scale, TemporalPrecision sql.NullInt64
 }
 
 type targetTableMetadata struct {
@@ -57,13 +58,17 @@ type targetUniqueIndexBuilder struct {
 	Columns  map[int]string
 }
 
-func loadTargetSchemaMetadata(ctx context.Context, db *sql.DB, schema string) (targetSchemaMetadata, error) {
+func loadTargetSchemaMetadata(ctx context.Context, db targetMetadataReader, schema string) (targetSchemaMetadata, error) {
+	return loadPostgresMetadata(ctx, db, schema, true)
+}
+
+func loadPostgresMetadata(ctx context.Context, db targetMetadataReader, schema string, loadIndexes bool) (targetSchemaMetadata, error) {
 	metadata := targetSchemaMetadata{Tables: map[string]*targetTableMetadata{}}
 	tableRows, err := db.QueryContext(ctx, loadTargetTablesSQL, schema)
 	if err != nil {
 		return metadata, fmt.Errorf("读取目标表清单失败: %w", err)
 	}
-	for tableRows.Next() {
+	for nextTargetCatalogRow(ctx, tableRows) {
 		var name string
 		if err = tableRows.Scan(&name); err != nil {
 			tableRows.Close()
@@ -79,10 +84,10 @@ func loadTargetSchemaMetadata(ctx context.Context, db *sql.DB, schema string) (t
 	if err != nil {
 		return metadata, fmt.Errorf("读取目标列失败: %w", err)
 	}
-	for columnRows.Next() {
+	for nextTargetCatalogRow(ctx, columnRows) {
 		var table string
 		var column targetColumnMetadata
-		if err = columnRows.Scan(&table, &column.Name, &column.Nullable, &column.DefaultValue, &column.Identity); err != nil {
+		if err = columnRows.Scan(&table, &column.Name, &column.Nullable, &column.DefaultValue, &column.Identity, &column.DataType, &column.Precision, &column.Scale, &column.TemporalPrecision); err != nil {
 			columnRows.Close()
 			return metadata, fmt.Errorf("读取目标列失败: %w", err)
 		}
@@ -95,13 +100,16 @@ func loadTargetSchemaMetadata(ctx context.Context, db *sql.DB, schema string) (t
 		return metadata, fmt.Errorf("读取目标列失败: %w", err)
 	}
 
+	if !loadIndexes {
+		return metadata, nil
+	}
 	indexRows, err := db.QueryContext(ctx, loadTargetUniqueIndexesSQL, schema)
 	if err != nil {
 		return metadata, fmt.Errorf("读取目标唯一索引失败: %w", err)
 	}
 	builders := map[string]*targetUniqueIndexBuilder{}
 	var builderKeys []string
-	for indexRows.Next() {
+	for nextTargetCatalogRow(ctx, indexRows) {
 		var table, indkey, column string
 		var indexOID int64
 		var attributeNumber int
@@ -133,9 +141,11 @@ func loadTargetSchemaMetadata(ctx context.Context, db *sql.DB, schema string) (t
 		builder := builders[key]
 		columns := make([]string, 0, len(builder.KeyOrder))
 		for _, attributeNumber := range builder.KeyOrder {
-			if column := builder.Columns[attributeNumber]; column != "" {
-				columns = append(columns, column)
+			column := builder.Columns[attributeNumber]
+			if column == "" {
+				return metadata, fmt.Errorf("目标表 %s 唯一索引列元数据不完整", builder.Table)
 			}
+			columns = append(columns, column)
 		}
 		if len(columns) > 0 {
 			metadata.Tables[builder.Table].UniqueSets = append(metadata.Tables[builder.Table].UniqueSets, columns)
@@ -161,7 +171,15 @@ func closeRows(rows *sql.Rows) error {
 }
 
 func parseIndexKeyOrder(indkey string) ([]int, error) {
-	fields := strings.Fields(indkey)
+	raw, count, hasCount := strings.Cut(indkey, ":")
+	fields := strings.Fields(raw)
+	if hasCount {
+		n, err := strconv.Atoi(count)
+		if err != nil || n <= 0 || n > len(fields) {
+			return nil, fmt.Errorf("无效的 pg_index.indkey 键列数量 %q", indkey)
+		}
+		fields = fields[:n]
+	}
 	result := make([]int, 0, len(fields))
 	for _, field := range fields {
 		attributeNumber, err := strconv.Atoi(field)

@@ -186,7 +186,7 @@
           <!-- 迁移范围 -->
           <a-form-item v-if="!isDamengNative" label="迁移范围" class="migration-scope">
             <a-radio-group v-model="dataMigrate.mode" :disabled="isMongoTarget && dataMigrate.running">
-              <a-radio value="all">{{ isPGFamilyData ? '源 Schema 内全部表' : '全库迁移' }}</a-radio>
+              <a-radio value="all">{{ schemaTableScope ? '源 Schema 内全部表' : '全库迁移' }}</a-radio>
               <a-radio value="exclude">排除指定表</a-radio>
               <a-radio value="include">仅迁移指定表</a-radio>
             </a-radio-group>
@@ -263,7 +263,9 @@
               <template v-if="dataMigrate.content === 'data_only'">向已有表追加数据，按新增行数校验。重复执行可能导致数据重复。</template>
               <template v-else-if="dataMigrate.overwriteExisting">将删除并重建迁移范围内的目标同名表，已有数据会丢失。请先备份。</template>
               <template v-else>保留目标同名表并跳过冲突表。分区不能等价转换时将跳过该表。</template>
-              请暂停两端写入及结构变更，直至迁移和校验结束。触发器仅支持导出原文。
+              请暂停两端写入及结构变更，直至迁移和校验结束。
+              <template v-if="selectedSrc?.db_type === 'mysql'">触发器仅支持导出原文。</template>
+              <template v-else-if="dataMigrate.content !== 'data_only'">无法保留自增行为时，迁移报告会说明原因。</template>
             </a-alert>
           </template>
 
@@ -748,7 +750,10 @@
 
           </section>
 
-          <a-alert v-if="viewMigrate.configExpanded && isGBase8aViews" type="info">仅迁移所选视图。请先迁移依赖表，并同时选择尚未迁移的依赖视图。</a-alert>
+          <a-alert v-if="viewMigrate.configExpanded && isGBase8aViews" type="info">
+            仅迁移所选视图。请先迁移依赖表，并同时选择尚未迁移的依赖视图。
+            <template v-if="vmSelectedSrc?.db_type !== 'mysql'">仅支持基础查询视图，请在预检中查看无法转换的 SQL。</template>
+          </a-alert>
           <a-alert v-if="viewMigrate.configExpanded && isMySQLNativeViews" type="info">仅迁移所选视图，保留目标同名对象。请先迁移依赖表，并同时选择尚未迁移的依赖视图。视图的 DEFINER 使用目标连接账号。</a-alert>
           <PartitionPreflightPanel v-if="viewMigrate.configExpanded && (isMySQLNativeViews || isGBase8aViews) && pgChecks.views?.partition_preflight" :result="pgChecks.views.partition_preflight" />
           <PGPreflightPanel v-if="viewMigrate.configExpanded && isPGPreflightSelection('views')" :target-type="pgTargetType('views')" :result="pgChecks.views" :excluded="pgExclusions.views" :busy="pgBusy.views" :disabled="viewMigrate.running || databaseSelectionBlocked('views') || (isPGFamilyViews && !vmCanMigrate)"
@@ -1310,7 +1315,7 @@ const dataMigrationContentLabel = computed(() => isMongoTarget.value ? '表数�
 }[dataMigrate.content]))
 const dataMigrationScopeLabel = computed(() => {
   if (isDamengNative.value) return `整个 Schema：${dataMigrate.srcDatabase}`
-  if (dataMigrate.mode === 'all') return isPGFamilyData.value ? `源 Schema ${dataMigrate.srcDatabase} 内全部表` : '全库迁移'
+  if (dataMigrate.mode === 'all') return schemaTableScope.value ? `源 Schema ${dataMigrate.srcDatabase} 内全部表` : '全库迁移'
   const label = dataMigrate.mode === 'include' ? '仅迁移指定表' : '排除指定表'
   return `${label}：${dataMigrate.filter || '未指定表名'}`
 })
@@ -1492,6 +1497,7 @@ function isPGFamilyPair(src?: Connection, dst?: Connection) {
   return !!src && !!dst && isPostgresDatabase(src.db_type) && isPostgresDatabase(dst.db_type)
 }
 const isPGFamilyData = computed(() => isPGFamilyPair(selectedSrc.value, selectedDst.value))
+const schemaTableScope = computed(() => isPGFamilyData.value || isGBase8a.value && usesGBase8aCatalog(selectedSrc.value))
 
 function applyPairDefaults(state: { lowerCaseNames: boolean; changeOwner: boolean; distributed?: boolean }, target: string | undefined, preserveNames: boolean) {
   applyTargetMigrationDefaults(state, target)
@@ -1929,10 +1935,10 @@ const vmCanMigrate = computed(() =>
   !viewMigrate.running
 )
 
-watch([() => viewMigrate.dstConnId, isPGFamilyViews, isMySQLNativeViews], ([newId, family, mysql]) => {
+watch([() => viewMigrate.dstConnId, isPGFamilyViews, isMySQLNativeViews, isGBase8aViews], ([newId, family, mysql, gbase], prev) => {
   const dst = connections.value.find((c) => c.id === newId)
   applyPairDefaults(viewMigrate, dst?.db_type, family || mysql)
-  if (vmSelectedSrc.value?.db_type === 'sqlserver') void vmLoadViews()
+  if (vmSelectedSrc.value?.db_type === 'sqlserver' || usesGBase8aCatalog(vmSelectedSrc.value) && gbase !== prev[3]) void vmLoadViews()
 })
 
 function vmCheckPairSupport() {
@@ -2150,10 +2156,10 @@ const omCanMigrate = computed(() =>
   !objMigrate.running
 )
 
-watch([() => objMigrate.dstConnId, isPGFamilyObjects, isMySQLNativeObjects], ([newId, family, mysql]) => {
+watch([() => objMigrate.dstConnId, isPGFamilyObjects, isMySQLNativeObjects, isGBase8aObjects], ([newId, family, mysql, gbase], prev) => {
   const dst = connections.value.find((c) => c.id === newId)
   applyPairDefaults(objMigrate, dst?.db_type, family || mysql)
-  if (omSelectedSrc.value?.db_type === 'sqlserver') void omLoadTables()
+  if (omSelectedSrc.value?.db_type === 'sqlserver' || usesGBase8aCatalog(omSelectedSrc.value) && gbase !== prev[3]) void omLoadTables()
 })
 
 function omCheckPairSupport() {
@@ -2412,11 +2418,16 @@ function databaseContextKey(kind: PGCheckKind): string {
     connections.value.find(c => c.id === state.srcConnId)?.database,
     connections.value.find(c => c.id === state.dstConnId)?.database])
 }
+function usesGBase8aCatalog(src?: Connection) {
+  return src?.db_type === 'oracle' || src?.db_type === 'postgres'
+}
+
 function sourceObjectsContextKey(kind: PGCheckKind): string {
   const state = migrationState(kind)
   const src = connections.value.find(c => c.id === state.srcConnId)
   const dst = connections.value.find(c => c.id === state.dstConnId)
-  return JSON.stringify([state.srcConnId, src?.database, state.srcDatabase, src?.db_type === 'sqlserver' ? dst?.db_type : undefined])
+  const catalogTarget = src?.db_type === 'sqlserver' ? dst?.db_type : usesGBase8aCatalog(src) && dst?.db_type === 'gbase8a'
+  return JSON.stringify([state.srcConnId, src?.database, state.srcDatabase, catalogTarget])
 }
 type SchemaSide = 'source' | 'target'
 const metadataRequests = reactive(new Map<string, { id: symbol; refresh: boolean }>())

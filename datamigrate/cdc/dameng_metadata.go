@@ -13,7 +13,7 @@ import (
 
 const loadDamengTargetTablesSQL = `SELECT TABLE_NAME FROM ALL_TABLES WHERE OWNER=?`
 const loadDamengTargetColumnsSQL = `SELECT c.TABLE_NAME,c.COLUMN_NAME,c.NULLABLE,c.DATA_DEFAULT,c.DATA_TYPE,
-CASE WHEN sc.INFO2 & 0x01 = 0x01 THEN 'YES' ELSE 'NO' END
+CASE WHEN sc.INFO2 & 0x01 = 0x01 THEN 'YES' ELSE 'NO' END,c.DATA_PRECISION,c.DATA_SCALE
 FROM ALL_TAB_COLUMNS c
 JOIN ALL_OBJECTS o ON o.OWNER=c.OWNER AND o.OBJECT_NAME=c.TABLE_NAME AND o.OBJECT_TYPE='TABLE'
 JOIN SYS.SYSCOLUMNS sc ON sc.ID=o.OBJECT_ID AND sc.NAME=c.COLUMN_NAME
@@ -30,12 +30,16 @@ type targetMetadataReader interface {
 // Read compatibility views separately: joining the expanded DM index views is
 // expensive on schemas with many tables. Never normalize names read from DM.
 func loadDamengTargetSchemaMetadata(ctx context.Context, db targetMetadataReader, schema string) (targetSchemaMetadata, error) {
+	return loadDamengMetadata(ctx, db, schema, true)
+}
+
+func loadDamengMetadata(ctx context.Context, db targetMetadataReader, schema string, loadIndexes bool) (targetSchemaMetadata, error) {
 	metadata := targetSchemaMetadata{Tables: map[string]*targetTableMetadata{}}
 	rows, err := db.QueryContext(ctx, loadDamengTargetTablesSQL, schema)
 	if err != nil {
 		return metadata, fmt.Errorf("读取达梦目标表清单失败: %w", err)
 	}
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var name string
 		if err = rows.Scan(&name); err != nil {
 			rows.Close()
@@ -50,12 +54,16 @@ func loadDamengTargetSchemaMetadata(ctx context.Context, db targetMetadataReader
 	if err != nil {
 		return metadata, fmt.Errorf("读取达梦目标列失败: %w", err)
 	}
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var table string
 		var column targetColumnMetadata
-		if err = rows.Scan(&table, &column.Name, &column.Nullable, &column.DefaultValue, &column.DataType, &column.Identity); err != nil {
+		if err = rows.Scan(&table, &column.Name, &column.Nullable, &column.DefaultValue, &column.DataType, &column.Identity, &column.Precision, &column.Scale); err != nil {
 			rows.Close()
 			return metadata, err
+		}
+		// In ALL_TAB_COLUMNS the fractional-second precision is DATA_SCALE.
+		if strings.HasPrefix(column.DataType, "TIME") {
+			column.TemporalPrecision = column.Scale
 		}
 		if column.Nullable == "Y" {
 			column.Nullable = "YES"
@@ -70,6 +78,9 @@ func loadDamengTargetSchemaMetadata(ctx context.Context, db targetMetadataReader
 	if err = closeRows(rows); err != nil {
 		return metadata, err
 	}
+	if !loadIndexes {
+		return metadata, nil
+	}
 	type indexKey struct{ owner, name, tableOwner, table string }
 	type index struct {
 		valid   bool
@@ -80,7 +91,7 @@ func loadDamengTargetSchemaMetadata(ctx context.Context, db targetMetadataReader
 	if err != nil {
 		return metadata, fmt.Errorf("读取达梦目标索引失败: %w", err)
 	}
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var key indexKey
 		var uniqueness, status, kind string
 		if err = rows.Scan(&key.owner, &key.name, &key.tableOwner, &key.table, &uniqueness, &status, &kind); err != nil {
@@ -100,7 +111,7 @@ func loadDamengTargetSchemaMetadata(ctx context.Context, db targetMetadataReader
 	if err != nil {
 		return metadata, fmt.Errorf("读取达梦目标索引列失败: %w", err)
 	}
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var key indexKey
 		var name sql.NullString
 		var position int

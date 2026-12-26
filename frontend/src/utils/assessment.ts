@@ -1,4 +1,4 @@
-import type { AssessmentConfig, AssessmentFinding, AssessmentStatus } from '@/api/assessment'
+import type { AssessmentConfig, AssessmentFinding, AssessmentReport, AssessmentStatus } from '@/api/assessment'
 
 export const assessmentStates = [
   { key: 'blocked', name: '阻止', color: '#d54941', tag: 'red' },
@@ -6,6 +6,23 @@ export const assessmentStates = [
   { key: 'passed', name: '通过', color: '#15977f', tag: 'green' },
   { key: 'unchecked', name: '未检查', color: '#97a7bd', tag: 'gray' },
 ] as const
+export const assessmentImpacts = { task: '任务', table: '整表', object: '对象' }
+export const coverageStates: Record<string, string> = {
+  checked: '已检查', skipped: '已跳过', failed: '检查失败', unsupported: '不支持',
+  disabled: '未启用', not_applicable: '不适用', unchecked: '未检查',
+}
+const taskImpacts = {
+  blocked: '任务受阻', no_match: '无匹配表', all_blocked: '全部表受阻',
+  partial: '部分表受阻', unknown: '任务影响待确认', clear: '未发现任务级阻止项',
+}
+export function assessmentConclusion(report: AssessmentReport) {
+  if (report.task_impact && taskImpacts[report.task_impact]) return taskImpacts[report.task_impact]
+  const counts = report.counts
+  if (counts.blocked) return '存在阻止项，请先调整范围或处理问题'
+  if (counts.warning) return '存在告警，请复核迁移影响'
+  if (!counts.passed) return '尚无已通过的检查项'
+  return counts.unchecked ? '已检查项通过，仍有待核实项' : '全部检查项通过'
+}
 export const assessmentModes = { all: '全部表', include: '仅迁移指定表', exclude: '排除指定表' }
 export const assessmentContents = { both: '表结构及数据', schema_only: '仅表结构', data_only: '仅数据' }
 export const mongoModes = { protect: '保护已有集合', append: '追加文档', overwrite: '覆盖集合' }

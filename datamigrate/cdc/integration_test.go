@@ -11,14 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"dbgold/datamigrate/cdc/testdata/fixture"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 )
 
-const (
-	integrationSourceAdminDSN = "root:rootpass@tcp(127.0.0.1:13306)/cdc_source?parseTime=true&charset=utf8mb4"
-	integrationSourceCDCDSN   = "cdc:cdcpass@tcp(127.0.0.1:13306)/cdc_source?parseTime=true&charset=utf8mb4"
-	integrationTargetDSN      = "host=127.0.0.1 port=15432 user=postgres password=postgrespass dbname=cdc_target sslmode=disable"
+var (
+	integrationSourceAdminDSN = fixture.MySQLAdmin
+	integrationSourceCDCDSN   = fixture.MySQLCDC
+	integrationTargetDSN      = fixture.Postgres
 )
 
 func TestBootstrapCheckpointIntegration(t *testing.T) {
@@ -62,6 +63,11 @@ func TestBootstrapCheckpointIntegration(t *testing.T) {
 			{Table: "bootstrap_schema_failed", Stage: "schema", Error: "test"},
 		},
 	}
+	objectID, err := TargetObjectID(ctx, cfg, "bootstrap_failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.ExcludedTables[0].ObjectID = objectID
 	record.ManifestHash = HashBootstrapManifest(record)
 	if err := SaveTargetBootstrapRecord(ctx, cfg, record); err != nil {
 		t.Fatal(err)
@@ -79,8 +85,8 @@ func TestBootstrapCheckpointIntegration(t *testing.T) {
 	}
 	var effectiveFKs, unrelatedFKs int
 	if err = dst.QueryRowContext(ctx, `SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
-		JOIN pg_namespace n ON n.oid=t.relnamespace WHERE c.contype='f' AND n.nspname='cdc_test' AND t.relname='bootstrap_effective'`).Scan(&effectiveFKs); err != nil || effectiveFKs != 0 {
-		t.Fatalf("effective table foreign key to excluded table was not removed: count=%d err=%v", effectiveFKs, err)
+		JOIN pg_namespace n ON n.oid=t.relnamespace WHERE c.contype='f' AND n.nspname='cdc_test' AND t.relname='bootstrap_effective'`).Scan(&effectiveFKs); err != nil || effectiveFKs != 1 {
+		t.Fatalf("existing foreign key to a schema-failed table was removed: count=%d err=%v", effectiveFKs, err)
 	}
 	if err = dst.QueryRowContext(ctx, `SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
 		JOIN pg_namespace n ON n.oid=t.relnamespace WHERE c.contype='f' AND n.nspname='cdc_test' AND t.relname='bootstrap_unrelated'`).Scan(&unrelatedFKs); err != nil || unrelatedFKs != 1 {
@@ -124,7 +130,7 @@ func TestCDCIntegration(t *testing.T) {
 		JobID:          fmt.Sprintf("integration-%d", time.Now().UnixNano()),
 		SourceDSN:      integrationSourceCDCDSN,
 		SourceHost:     "127.0.0.1",
-		SourcePort:     13306,
+		SourcePort:     uint16(fixture.MySQLPort),
 		SourceUser:     "cdc",
 		SourcePassword: "cdcpass",
 		SourceDatabase: "cdc_source",
@@ -263,14 +269,22 @@ func TestCDCIntegration(t *testing.T) {
 		pos Position
 	}, 1)
 	runErr = make(chan error, 1)
+	stats = make(chan Stats, 64)
 	go func() {
-		runErr <- NewRunner(cfg, Hooks{DDL: func(query string, pos Position) {
+		runErr <- NewRunner(cfg, Hooks{Stats: func(s Stats) {
+			select {
+			case stats <- s:
+			default:
+			}
+		}, DDL: func(query string, pos Position) {
 			ddlEvents <- struct {
 				sql string
 				pos Position
 			}{query, pos}
 		}}).Run(runCtx)
 	}()
+	// Exercise the live DDL path, after the startup history check has completed.
+	waitCaughtUp(t, stats, 20*time.Second)
 	mustExecIntegration(t, src, `ALTER TABLE cdc_pk ADD COLUMN extra_value BIGINT NULL`)
 	ddl := waitDDLEvent(t, ddlEvents, 20*time.Second)
 	if err = waitRunnerError(t, runErr, 20*time.Second); !errors.Is(err, ErrDDLPause) {
@@ -321,7 +335,7 @@ func TestFullRowConflictPauseAndReplayIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{JobID: fmt.Sprintf("conflict-%d", time.Now().UnixNano()), SourceDSN: integrationSourceCDCDSN,
-		SourceHost: "127.0.0.1", SourcePort: 13306, SourceUser: "cdc", SourcePassword: "cdcpass",
+		SourceHost: "127.0.0.1", SourcePort: uint16(fixture.MySQLPort), SourceUser: "cdc", SourcePassword: "cdcpass",
 		SourceDatabase: "cdc_source", TargetDSN: integrationTargetDSN, TargetSchema: "cdc_test", Mode: "all",
 		LowerCaseNames: true, ServerID: uint32(1000000000 + time.Now().UnixNano()%1000000000), Start: start}
 	tables, err := LoadTables(ctx, src, cfg.SourceDatabase, cfg.Mode, cfg.Filter)

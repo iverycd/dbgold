@@ -193,7 +193,7 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 		"source_database", srcConn.Database, "target_database", dstConn.Database,
 		"source_namespace", sourceCatalog.Namespace, "target_namespace", targetCatalog.Namespace, "change_ids", req.ChangeIDs)
 	results := executeSchemaChanges(ctx, dst, targetCatalog, changes, &schemaExecutionOptions{
-		foldNames: diff.IsDamengVastbasePair(srcConn.DBType, dstConn.DBType) && !plan.request.PreserveCase,
+		foldNames: (diff.IsDamengPGPair(srcConn.DBType, dstConn.DBType) || diff.IsCrossMySQLTarget(srcConn.DBType, dstConn.DBType)) && !plan.request.PreserveCase,
 		observe:   func(result schemaApplyResult) { logSchemaCompareResult(plan, result) },
 	})
 	for i := range results {
@@ -319,7 +319,7 @@ func executeSchemaChanges(ctx context.Context, db *sql.DB, catalog diff.Catalog,
 			continue
 		}
 		if catalog.TransactionalDDL && source.IsPGFamily(catalog.Product) {
-			for _, result := range executeSchemaPGGroup(ctx, db, &catalog, group, statuses) {
+			for _, result := range executeSchemaPGGroup(ctx, db, &catalog, group, statuses, opts.foldNames) {
 				save(result)
 			}
 			continue
@@ -390,7 +390,7 @@ func schemaGroupCandidates(group schemaApplyGroup, statuses map[string]string) (
 	return selected, skipped
 }
 
-func executeSchemaPGGroup(ctx context.Context, db *sql.DB, catalog *diff.Catalog, group schemaApplyGroup, statuses map[string]string) []schemaApplyResult {
+func executeSchemaPGGroup(ctx context.Context, db *sql.DB, catalog *diff.Catalog, group schemaApplyGroup, statuses map[string]string, foldNames bool) []schemaApplyResult {
 	selected, skipped := schemaGroupCandidates(group, statuses)
 	if len(selected) == 0 {
 		return skipped
@@ -413,7 +413,7 @@ func executeSchemaPGGroup(ctx context.Context, db *sql.DB, catalog *diff.Catalog
 	if err = ensureSchemaPGStringMode(ctx, tx, "SET LOCAL standard_conforming_strings = on"); err != nil {
 		return failedAll(err)
 	}
-	if err := guardSchemaPGGroup(ctx, tx, catalog, group.table, selected); err != nil {
+	if err := guardSchemaPGGroup(ctx, tx, catalog, group.table, selected, foldNames); err != nil {
 		return failedAll(err)
 	}
 	for i, change := range selected {
@@ -471,7 +471,7 @@ func schemaGuardTableNames(catalog diff.Catalog, table string, changes []diff.Ch
 	return slices.Compact(names)
 }
 
-func guardSchemaPGGroup(ctx context.Context, tx *sql.Tx, catalog *diff.Catalog, table string, changes []diff.Change) error {
+func guardSchemaPGGroup(ctx context.Context, tx *sql.Tx, catalog *diff.Catalog, table string, changes []diff.Change, foldNames bool) error {
 	names := schemaGuardTableNames(*catalog, table, changes)
 	dia := dialect.NewPostgres(catalog.Product)
 	for _, name := range names {
@@ -489,7 +489,7 @@ func guardSchemaPGGroup(ctx context.Context, tx *sql.Tx, catalog *diff.Catalog, 
 			return err
 		}
 	}
-	return guardSchemaTargetCatalog(ctx, tx, *catalog, names, false, false)
+	return guardSchemaTargetCatalog(ctx, tx, *catalog, names, false, foldNames)
 }
 
 func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.Catalog, names []string, checkSessionMode, foldNames bool) error {
@@ -500,7 +500,7 @@ func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.
 	if current.Identity != catalog.Identity {
 		return errors.New("目标数据库身份已变化，请重新比对")
 	}
-	if current.CaseMode != catalog.CaseMode || current.IdentifierLimit != catalog.IdentifierLimit ||
+	if current.CaseMode != catalog.CaseMode || current.IdentifierLimit != catalog.IdentifierLimit || current.MySQLPageSize != catalog.MySQLPageSize ||
 		checkSessionMode && current.Mode != catalog.Mode {
 		return errors.New("目标库兼容模式已变化，请重新比对")
 	}
@@ -519,7 +519,7 @@ func guardSchemaTargetCatalog(ctx context.Context, q diff.Queryer, catalog diff.
 // includes tables created under a different spelling since the full recheck.
 func guardSchemaCaseConflicts(current diff.Catalog, names []string) error {
 	for candidate, kind := range current.Occupied {
-		if kind != "TABLE" && kind != "r" && kind != "p" && kind != "f" {
+		if current.Product != "mysql" && kind != "TABLE" && kind != "BASE TABLE" && kind != "r" && kind != "p" && kind != "f" {
 			continue
 		}
 		for _, name := range names {

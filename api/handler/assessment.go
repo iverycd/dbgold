@@ -121,6 +121,9 @@ func (cfg *assessmentConfig) migrationPreview(src, dst *store.Connection) (start
 	return req, nil
 }
 
+// GBase 8a exposes its checks through table migration only.
+func supportsIndependentAssessment(target string) bool { return target != "gbase8a" }
+
 func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *store.AnalysisJob) (analysisWork, error) {
 	var cfg assessmentConfig
 	var w analysisWork
@@ -140,7 +143,7 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 	if err != nil {
 		return w, errors.New("目标库连接不存在或无权访问")
 	}
-	if dst.DBType == "gbase8a" {
+	if !supportsIndependentAssessment(dst.DBType) {
 		return w, errors.New("GBase 8a 暂不支持独立迁移评估，请在表迁移中使用预检")
 	}
 	req, err := cfg.migrationPreview(src, dst)
@@ -165,13 +168,13 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 		if ctx.Err() != nil {
 			return analysisResult{}, ctx.Err()
 		}
-		for i := range report.Items {
-			f := &report.Items[i]
-			if f.Status != "passed" {
-				f.Reason = analysisError(errors.New(f.Reason), w)
-				f.Suggestion = analysisError(errors.New(f.Suggestion), w)
+		if report.Scope != nil {
+			if report.Scope.SourceSchema == "" {
+				report.Scope.SourceSchema = cfg.SrcDatabase
 			}
+			report.Scope.Mode, report.Scope.Content = cfg.MigrateMode, cfg.MigrateContent
 		}
+		redactAssessmentReport(&report, w)
 		count := report.Counts
 		progress("汇总检查结果", count.Total, count.Total)
 		outcome := "passed"
@@ -185,8 +188,57 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 		}
 		return analysisResult{
 			Report: report, Outcome: outcome,
-			Summary: fmt.Sprintf("共 %d 项，通过 %d，告警 %d，阻止 %d，未检查 %d", count.Total, count.Passed, count.Warning, count.Blocked, count.Unchecked),
+			Summary: assessmentHistorySummary(report),
 		}, nil
 	}
 	return w, nil
+}
+
+func assessmentHistorySummary(report datamigrate.AssessmentReport) string {
+	c := report.Counts
+	items := fmt.Sprintf("共 %d 项，通过 %d，告警 %d，阻止 %d，未检查 %d", c.Total, c.Passed, c.Warning, c.Blocked, c.Unchecked)
+	var tables string
+	if t := report.TableSummary; t != nil {
+		tables = fmt.Sprintf("共 %d 张表，涉及风险或未核实 %d 张，受阻 %d 张。", t.Total, t.Affected, t.Blocked)
+	}
+	switch report.TaskImpact {
+	case "no_match":
+		tables = "没有匹配的源表。"
+	case "unknown":
+		tables = "表级检查未完成。"
+	case "blocked":
+		tables = "任务受阻。" + tables
+	case "all_blocked":
+		tables = "全部表受阻。" + tables
+	case "partial":
+		tables = "部分表受阻。" + tables
+	}
+	return tables + items
+}
+
+func redactAssessmentReport(report *datamigrate.AssessmentReport, w analysisWork) {
+	redact := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return analysisError(errors.New(s), w)
+	}
+	for i := range report.Items {
+		f := &report.Items[i]
+		if f.Status != "passed" {
+			f.Reason, f.Suggestion = redact(f.Reason), redact(f.Suggestion)
+		}
+		for j := range f.Details {
+			d := &f.Details[j]
+			d.Reason, d.Suggestion = redact(d.Reason), redact(d.Suggestion)
+		}
+	}
+	for i := range report.Evidence {
+		e := &report.Evidence[i]
+		e.Reason = redact(e.Reason)
+	}
+	for i := range report.Coverage {
+		c := &report.Coverage[i]
+		c.Reason = redact(c.Reason)
+	}
 }

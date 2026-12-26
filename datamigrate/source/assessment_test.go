@@ -95,6 +95,8 @@ func TestAssessmentSpecialValueFlagsReadOnlyAndScoped(t *testing.T) {
 	require.True(t, checks[0].Found)
 	require.False(t, checks[1].Found)
 	require.Equal(t, "issued", checks[1].Column)
+	require.Equal(t, "values.nonfinite_number", checks[0].RuleID)
+	require.Equal(t, "values.infinite_date", checks[1].RuleID)
 
 	mysql := &MySQLReader{db: db, dbName: "orders"}
 	mock.ExpectQuery("^SELECT COALESCE.+YEAR" + regexp.QuoteMeta("(`issued`)=0") + ".+ FROM `orders`.`a\"b`$").
@@ -102,6 +104,7 @@ func TestAssessmentSpecialValueFlagsReadOnlyAndScoped(t *testing.T) {
 	checks, err = SpecialValueChecks(context.Background(), mysql, info)
 	require.NoError(t, err)
 	require.Len(t, checks, 1)
+	require.Equal(t, "values.zero_date", checks[0].RuleID)
 	require.True(t, checks[0].Found)
 	require.Equal(t, "issued", checks[0].Column)
 	require.NoError(t, mock.ExpectationsWereMet())

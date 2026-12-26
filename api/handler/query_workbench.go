@@ -38,6 +38,7 @@ type queryWorksheet struct {
 	mu           sync.Mutex
 	owner        uint
 	connection   store.Connection
+	targetToken  *string
 	catalog      string
 	namespace    string
 	backend      worksheetBackend
@@ -137,12 +138,16 @@ func StartQueryWorkspaces(sqlitePath, address string, maxBytes int64, timeout ti
 	return m.shutdown, nil
 }
 
+func (s *queryWorksheet) expired(now time.Time) bool {
+	return (s.current == nil || s.current.status != "running") && now.Sub(s.lastUse) >= worksheetIdle
+}
+
 func (m *queryWorkspaces) expire(now time.Time) {
 	m.mu.Lock()
 	var expired []*queryWorksheet
 	for id, s := range m.sessions {
 		s.mu.Lock()
-		if (s.current == nil || s.current.status != "running") && now.Sub(s.lastUse) >= worksheetIdle {
+		if s.expired(now) {
 			delete(m.sessions, id)
 			s.closed = true
 			expired = append(expired, s)
@@ -326,9 +331,12 @@ func (m *queryWorkspaces) run(ctx context.Context, s *queryWorksheet, e *workshe
 		if err != nil {
 			step.Error = err.Error()
 		}
+		if changesQueryTarget(b.words) {
+			s.targetToken = nil
+		}
 		a := &store.QueryAudit{
 			OwnerID: s.owner, ConnectionID: s.connection.ID, ConnectionName: s.connection.Name,
-			DBType: s.connection.DBType, Catalog: s.catalog, Namespace: s.namespace, SQLText: b.text,
+			DBType: s.connection.DBType, TargetToken: s.targetToken, Catalog: s.catalog, Namespace: s.namespace, SQLText: b.text,
 			StatementType: b.StatementType, RiskLevel: b.RiskLevel, Confirmed: confirmed,
 			Status: status, DurationMS: step.DurationMS, CreatedAt: started,
 			ClientIP: ip, ErrorText: truncateQueryError(step.Error),

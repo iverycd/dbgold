@@ -13,6 +13,7 @@ import (
 
 	"dbgold/config"
 	"dbgold/datamigrate/cdc"
+	"dbgold/datamigrate/cdc/testdata/fixture"
 	"dbgold/store"
 	"github.com/stretchr/testify/require"
 )
@@ -46,8 +47,8 @@ func TestIncrementalCutoverContentWaiverIntegration(t *testing.T) {
 	require.NoError(t, execJournalIntegration(pg, "INSERT INTO "+schema+"."+keyed+" VALUES (1,'target')"))
 	require.NoError(t, execJournalIntegration(pg, "INSERT INTO "+schema+"."+keyless+" VALUES ('a'),('b')"))
 	store.Init(&config.Config{SQLitePath: filepath.Join(t.TempDir(), "dbgold.sqlite")})
-	src := &store.Connection{OwnerID: 1, Name: "cdc-cutover-source", DBType: "mysql", Host: "127.0.0.1", Port: 13306, Database: "cdc_source", Username: "root", Password: "rootpass"}
-	dst := &store.Connection{OwnerID: 1, Name: "cdc-cutover-target", DBType: "postgres", Host: "127.0.0.1", Port: 15432, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
+	src := &store.Connection{OwnerID: 1, Name: "cdc-cutover-source", DBType: "mysql", Host: "127.0.0.1", Port: fixture.MySQLPort, Database: "cdc_source", Username: "root", Password: "rootpass"}
+	dst := &store.Connection{OwnerID: 1, Name: "cdc-cutover-target", DBType: "postgres", Host: "127.0.0.1", Port: fixture.PostgresPort, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
 	require.NoError(t, store.CreateConnection(src))
 	require.NoError(t, store.CreateConnection(dst))
 	start, err := cdc.CurrentPosition(ctx, my)
@@ -104,11 +105,12 @@ func TestIncrementalCutoverContentWaiverIntegration(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	job = waitIncrementalDamengStatus(t, job.JobID, "ready_with_warnings")
 	require.Equal(t, contentValidationNeedsAcknowledgment, job.ContentValidationState)
-	resp = incrementalDamengHandler(t, ctx, StopIncremental, job.JobID, completeCutoverRequest{AcknowledgeContentValidation: true})
+	resp = incrementalDamengHandler(t, ctx, StopIncremental, job.JobID, completeCutoverRequest{AcknowledgeContentValidation: true, WaiverReason: "  已核对历史差异  "})
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	finished := waitIncrementalDamengStatus(t, job.JobID, "stopped")
 	require.Equal(t, contentValidationWaived, finished.ContentValidationState)
 	require.EqualValues(t, 1, finished.ContentValidationWaivedBy)
 	require.NotNil(t, finished.ContentValidationWaivedAt)
+	require.Equal(t, "已核对历史差异", finished.ContentValidationWaiverReason)
 	require.Equal(t, job.ValidationJSON, finished.ValidationJSON)
 }

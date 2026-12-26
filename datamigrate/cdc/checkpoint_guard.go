@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 )
 
 var ErrTargetOwnershipConflict = errors.New("目标 Schema 已被其他增量任务占用")
@@ -131,7 +132,11 @@ func ClaimTargetSchema(ctx context.Context, cfg Config, legacyJobs []string, ter
 		return tx.Commit()
 	}
 	statement := fmt.Sprintf("INSERT INTO %s (job_id,binlog_file,bootstrap_state) VALUES (%s,%s,'schema_owner')", s.table, s.bind(1), s.bind(2))
-	if _, err = tx.ExecContext(ctx, statement, schemaOwnerKey, s.jobID); err != nil {
+	if cfg.TargetDBType == "gaussdb" {
+		statement = "INSERT INTO " + s.table + " (job_id,binlog_file,bootstrap_state,gtid,manifest_hash,source_schema,source_schema_hash,ack_ddl_file,ack_ddl_gtid) VALUES ($1,$2,'schema_owner',' ',' ',' ',' ',' ',' ')"
+	}
+	claim, err := tx.ExecContext(ctx, statement, schemaOwnerKey, s.jobID)
+	if err != nil {
 		// A competing claim on a previously empty schema can win the unique
 		// key only after we issued our lookup. Read again outside this transaction.
 		_ = tx.Rollback()
@@ -141,6 +146,9 @@ func ClaimTargetSchema(ctx context.Context, cfg Config, legacyJobs []string, ter
 			}
 			return ErrTargetOwnershipConflict
 		}
+		return err
+	}
+	if err = requireCheckpointWrite(claim); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -188,10 +196,10 @@ type targetCheckpointGuard struct {
 	sourceSchemaHash string
 }
 
-func lockTargetCheckpoint(ctx context.Context, tx *sql.Tx, a targetApplier, expected targetCheckpointGuard) error {
+func readLockedCheckpoint(ctx context.Context, tx *sql.Tx, a targetApplier, expectedHash string) (Position, error) {
 	s := checkpointStoreFor(a)
 	if err := s.requireOwner(ctx, tx, true); err != nil {
-		return err
+		return Position{}, err
 	}
 	var file, gtid, schemaHash sql.NullString
 	var offset uint32
@@ -199,16 +207,71 @@ func lockTargetCheckpoint(ctx context.Context, tx *sql.Tx, a targetApplier, expe
 	statement := "SELECT binlog_file,binlog_position,gtid,bootstrap_state,source_schema_hash FROM " + s.table + " WHERE job_id=" + s.bind(1) + " FOR UPDATE"
 	err := tx.QueryRowContext(ctx, statement, s.jobID).Scan(&file, &offset, &gtid, &state, &schemaHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrCheckpointMissing
+		return Position{}, ErrCheckpointMissing
 	}
+	if err != nil {
+		return Position{}, err
+	}
+	actual := Position{File: file.String, Pos: offset, GTID: gtid.String}
+	if pg, ok := a.(*PostgresApplier); ok {
+		pg.decodePosition(&actual)
+		schemaHash.String = pg.checkpointValue(schemaHash.String)
+	}
+	if state != "completed" || schemaHash.String != expectedHash {
+		return Position{}, fmt.Errorf("目标检查点在同步期间发生变化")
+	}
+	return actual, nil
+}
+
+// PositionEquivalent can match an observed source head using only one
+// available coordinate. Durable compare-and-swap must also reject loss or
+// replacement of either stored coordinate, even at the same file offset.
+func sameStoredPosition(a, b Position) bool {
+	return a.File == b.File && a.Pos == b.Pos && (a.GTID == "") == (b.GTID == "") && PositionEquivalent(a, b)
+}
+
+func lockTargetCheckpoint(ctx context.Context, tx *sql.Tx, a targetApplier, expected targetCheckpointGuard) error {
+	actual, err := readLockedCheckpoint(ctx, tx, a, expected.sourceSchemaHash)
 	if err != nil {
 		return err
 	}
-	actual := Position{File: file.String, Pos: offset, GTID: gtid.String}
-	if state != "completed" || !PositionEquivalent(actual, expected.position) || schemaHash.String != expected.sourceSchemaHash {
+	if !sameStoredPosition(actual, expected.position) {
 		return fmt.Errorf("目标检查点在同步期间发生变化")
 	}
 	return nil
+}
+
+// Only a Commit failure is ambiguous. DML, preparation or checkpoint errors
+// propagate directly; no transaction is replayed on a generic database error.
+var ErrUnresolvedTargetCommit = errors.New("目标提交核验未通过，请暂停并核对目标检查点")
+
+type uncertainCommit struct {
+	cause error
+	stats Stats
+}
+
+func (e *uncertainCommit) Error() string {
+	return fmt.Sprintf("目标事务提交结果待核实: %v", e.cause)
+}
+func (e *uncertainCommit) Unwrap() error { return e.cause }
+
+func commitApplied(tx *sql.Tx, stats Stats, p Position) (Stats, error) {
+	stats.Position, stats.LastEventAt = p, time.Now()
+	if err := tx.Commit(); err != nil {
+		return Stats{}, &uncertainCommit{cause: err, stats: stats}
+	}
+	return stats, nil
+}
+
+func resolveCommit(ctx context.Context, a targetApplier, schemaHash string) (Position, error) {
+	// The same owner and checkpoint locks serialize this verification with
+	// an in-flight COMMIT, including the case where its reply was lost.
+	tx, err := checkpointStoreFor(a).db.BeginTx(ctx, nil)
+	if err != nil {
+		return Position{}, err
+	}
+	defer tx.Rollback()
+	return readLockedCheckpoint(ctx, tx, a, schemaHash)
 }
 
 func applyExistingCheckpoint(ctx context.Context, a targetApplier, changes []Change, previous, next Position, schemaHash string) (Stats, error) {
@@ -219,7 +282,27 @@ func applyExistingCheckpoint(ctx context.Context, a targetApplier, changes []Cha
 	case *DamengApplier:
 		a.checkpointGuard = &guard
 	}
-	return a.Apply(ctx, changes, next)
+	for attempt := 0; ; attempt++ {
+		stats, err := a.Apply(ctx, changes, next)
+		var uncertain *uncertainCommit
+		if !errors.As(err, &uncertain) {
+			return stats, err
+		}
+		actual, checkErr := resolveCommit(ctx, a, schemaHash)
+		if checkErr != nil {
+			return Stats{}, errors.Join(ErrUnresolvedTargetCommit, err, fmt.Errorf("读取提交后的目标检查点失败: %w", checkErr))
+		}
+		switch {
+		case sameStoredPosition(actual, next) && !PositionEquivalent(previous, next):
+			return uncertain.stats, nil
+		case !sameStoredPosition(actual, previous):
+			return Stats{}, errors.Join(ErrUnresolvedTargetCommit, err, fmt.Errorf("提交结果核验发现其他目标检查点，拒绝重复写入"))
+		case attempt > 0 || PositionEquivalent(previous, next):
+			return Stats{}, errors.Join(ErrUnresolvedTargetCommit, err)
+		}
+		// Exactly the old checkpoint survived. Replay the complete source
+		// transaction once, with the same owner/position/hash guard.
+	}
 }
 
 func InitializeTargetBootstrapRecord(ctx context.Context, cfg Config, record BootstrapRecord) error {

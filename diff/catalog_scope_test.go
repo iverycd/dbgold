@@ -58,11 +58,11 @@ func comparisonFixture(t *testing.T, pair Pair, target, scoped bool) CatalogEndp
 	}
 	switch product {
 	case "mysql":
-		expect("SELECT @@hostname", rows(8).AddRow("localhost", 3306, 1, "8", 0, "", "utf8mb4", "utf8mb4_bin"), namespace)
+		expect("SELECT @@hostname", rows(9).AddRow("localhost", 3306, 1, "8.0.36", 0, "", "utf8mb4", "utf8mb4_bin", 16384), namespace)
 		expect("SELECT TABLE_NAME,TABLE_TYPE", rows(2).AddRow(names[0], "BASE TABLE").AddRow(names[1], "BASE TABLE"), namespace, namespace)
-		props, cols := rows(7), rows(16)
+		props, cols := rows(8), rows(16)
 		for _, name := range selected {
-			props.AddRow(name, "InnoDB", "date", "", "", "utf8mb4_bin", "utf8mb4")
+			props.AddRow(name, "InnoDB", "date", "", "", "utf8mb4_bin", "utf8mb4", "Dynamic")
 		}
 		forColumns(func(name string, _ int, col string, pos int) {
 			cols.AddRow(name, col, "int", "int", pos, nil, 10, 0, nil, "YES", nil, "", "", "", nil, nil)
@@ -94,7 +94,7 @@ func comparisonFixture(t *testing.T, pair Pair, target, scoped bool) CatalogEndp
 		for _, query := range []string{"SELECT TVNAME,COMMENT", "SELECT TVNAME,COLNAME", "SELECT k.TABLE_NAME", "SELECT i.ID,i.NAME", "SELECT TABLE_NAME,INDEX_NAME,OWNER"} {
 			expect(query, rows(1), args...)
 		}
-		if scoped && target && pair.Source == "vastbase" {
+		if scoped && target && pair.Source != "mysql" {
 			expect("SELECT TABLE_NAME,CONSTRAINT_NAME FROM ALL_CONSTRAINTS", rows(2), namespace)
 		}
 	default:
@@ -121,7 +121,16 @@ func comparisonFixture(t *testing.T, pair Pair, target, scoped bool) CatalogEndp
 }
 
 func TestSchemaCompareAllSupportedPairs(t *testing.T) {
-	for _, pair := range SupportedPairs() {
+	// Do not derive the expected matrix from the feature under test.
+	products := strings.Fields("mysql dameng postgres gaussdb highgo vastbase gbase seabox kingbase")
+	var want []Pair
+	for _, src := range products {
+		for _, dst := range products {
+			want = append(want, Pair{src, dst})
+		}
+	}
+	require.ElementsMatch(t, want, SupportedPairs())
+	for _, pair := range want {
 		t.Run(pair.Source+"_to_"+pair.Target, func(t *testing.T) {
 			read := func(t *testing.T, opts Options) (Catalog, Catalog) {
 				scoped := len(opts.Tables) > 0
@@ -133,14 +142,27 @@ func TestSchemaCompareAllSupportedPairs(t *testing.T) {
 			t.Run("full", func(t *testing.T) {
 				changes, views := BuildComparison(fullSrc, fullDst, Options{})
 				require.Len(t, views, 3)
-				seen := map[string]bool{}
+				seen := map[string]string{}
 				for _, change := range changes {
-					seen[strings.ToLower(change.Table)] = true
+					seen[strings.ToLower(change.Table)] = change.Kind
+					if change.Kind == "table_extra" {
+						require.Equal(t, Manual, change.Status)
+						require.Empty(t, change.SQL)
+					} else {
+						require.Equal(t, Applicable, change.Status, "%+v", change)
+						require.Len(t, change.SQL, 1)
+						require.NotContains(t, strings.ToUpper(change.SQL[0]), "DROP ")
+					}
 				}
-				require.Equal(t, map[string]bool{"orders": true, "audit": true, "logs": true}, seen)
+				require.Len(t, changes, 3)
+				require.Equal(t, map[string]string{"orders": "column_missing", "audit": "table_missing", "logs": "table_extra"}, seen)
 			})
 			t.Run("selected", func(t *testing.T) {
-				opts := Options{Tables: []string{"orders"}}
+				name := "orders"
+				if pair.Source == "dameng" {
+					name = "ORDERS"
+				}
+				opts := Options{Tables: []string{name}}
 				src, dst := read(t, opts)
 				require.Len(t, src.Tables, 1)
 				require.Len(t, dst.Tables, 1)
@@ -148,7 +170,10 @@ func TestSchemaCompareAllSupportedPairs(t *testing.T) {
 				wantChanges, wantViews := BuildComparison(fullSrc, fullDst, opts)
 				changes, views := BuildComparison(src, dst, opts)
 				require.Len(t, views, 1)
-				require.NotEmpty(t, changes)
+				require.Len(t, changes, 1)
+				require.Equal(t, "column_missing", changes[0].Kind)
+				require.Equal(t, Applicable, changes[0].Status, "%+v", changes)
+				require.NotEmpty(t, changes[0].SQL)
 				require.Equal(t, wantChanges, changes)
 				require.Equal(t, wantViews, views)
 			})

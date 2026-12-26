@@ -57,7 +57,11 @@ func validateObjectMigrationOptions(src, dst string, objects []string) error {
 	if isGBase8aPair(src, dst) {
 		for _, name := range objects {
 			switch name {
-			case "indexes", "comments", "functions", "procedures":
+			case "indexes", "comments":
+			case "functions", "procedures":
+				if src != "mysql" {
+					return fmt.Errorf("迁往 GBase 8a 时仅 MySQL 源库支持迁移函数和存储过程")
+				}
 			default:
 				return fmt.Errorf("GBase 8a 暂不支持单独迁移此对象类型 %s", name)
 			}

@@ -126,6 +126,11 @@ func migrationSourceLocation(j *store.DataMigrationJob, c *store.Connection, ove
 		j.SourceSchema = override
 	} else if c.DBType == "oracle" && j.DstDBType == "sqlserver" {
 		j.SourceSchema = override
+	} else if c.DBType == "oracle" && j.DstDBType == "gbase8a" {
+		j.SourceSchema = override
+		if override == "" {
+			j.SourceSchema = strings.ToUpper(c.Username)
+		}
 	} else if c.DBType == "oracle" || c.DBType == "dameng" {
 		j.SourceSchema = c.Database
 		if override != "" {

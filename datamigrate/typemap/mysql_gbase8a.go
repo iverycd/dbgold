@@ -8,10 +8,16 @@ import (
 )
 
 func init() {
-	Register("mysql", "gbase8a", func(c source.ColumnInfo, _, _ bool) string {
-		t, _ := MySQLToGBase8a(c)
-		return t
-	})
+	for _, product := range []string{"mysql", "oracle", "postgres"} {
+		Register(product, "gbase8a", func(c source.ColumnInfo, _, _ bool) string {
+			column, err := source.GBase8aStaticColumn(product, c)
+			if err != nil {
+				return ""
+			}
+			t, _ := MySQLToGBase8a(column)
+			return t
+		})
+	}
 }
 
 // GBase8aIntegerLimit returns the maximum absolute value GNode can store.

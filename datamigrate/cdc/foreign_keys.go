@@ -92,7 +92,27 @@ func LoadSourceInboundForeignKeys(ctx context.Context, db SourceMetadataReader, 
 }
 
 func readSourceInboundForeignKeyRules(ctx context.Context, db SourceMetadataReader, database string, selected map[string]bool) (map[sourceForeignKeyIdentity]sourceForeignKeyActions, error) {
-	rows, err := db.QueryContext(ctx, sourceInboundForeignKeyRulesSQL, database)
+	rules := make(map[sourceForeignKeyIdentity]sourceForeignKeyActions)
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(selected)), maxSourceInboundForeignKeyTableFilters) {
+		args := []any{database}
+		for _, name := range batch {
+			args = append(args, name)
+		}
+		if len(batch) == 1 {
+			args = append(args, "")
+		}
+		query := sourceInboundForeignKeyRulesSQL + " AND REFERENCED_TABLE_NAME IN (" + strings.Repeat("?,", len(args)-2) + "?)"
+		found, err := readInboundRulesBatch(ctx, db, query, args, database, selected)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(rules, found)
+	}
+	return rules, nil
+}
+
+func readInboundRulesBatch(ctx context.Context, db SourceMetadataReader, query string, args []any, database string, selected map[string]bool) (map[sourceForeignKeyIdentity]sourceForeignKeyActions, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("读取 MySQL 入向外键规则失败: %w", err)
 	}
@@ -108,6 +128,9 @@ func readSourceInboundForeignKeyRules(ctx context.Context, db SourceMetadataRead
 		// The catalog's equality can be case-insensitive. Keep raw names and
 		// match them byte for byte, as the original SQL did with BINARY.
 		if parentSchema == database && selected[parent] {
+			if !knownFKRule(actions.update) || !knownFKRule(actions.delete) {
+				return nil, fmt.Errorf("源入向外键 %s.%s (%s) 动作不明", id.schema, id.table, id.name)
+			}
 			rules[id] = actions
 		}
 	}
@@ -145,7 +168,44 @@ func sourceInboundForeignKeyColumnsQuery(database string, rules map[sourceForeig
 }
 
 func readSourceInboundForeignKeyColumns(ctx context.Context, db SourceMetadataReader, database string, selected map[string]bool, rules map[sourceForeignKeyIdentity]sourceForeignKeyActions) (map[string][]foreignKey, error) {
+	// A wide fan-out must never cause the column lookup to fall back to an
+	// unfiltered catalog scan. Group names across schemas, and restore the
+	// original binary snapshot ordering after combining the batches.
+	byTable := make(map[string][]sourceForeignKeyIdentity)
+	for id := range rules {
+		byTable[id.table] = append(byTable[id.table], id)
+	}
+	result := make(map[string][]foreignKey)
+	for tables := range slices.Chunk(slices.Sorted(maps.Keys(byTable)), maxSourceInboundForeignKeyTableFilters) {
+		batch := make(map[sourceForeignKeyIdentity]sourceForeignKeyActions)
+		for _, table := range tables {
+			for _, id := range byTable[table] {
+				batch[id] = rules[id]
+			}
+		}
+		found, err := readInboundColumnBatch(ctx, db, database, selected, batch)
+		if err != nil {
+			return nil, err
+		}
+		for parent, keys := range found {
+			result[parent] = append(result[parent], keys...)
+		}
+	}
+	if len(byTable) > maxSourceInboundForeignKeyTableFilters {
+		for _, keys := range result {
+			slices.SortFunc(keys, func(a, b foreignKey) int {
+				return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Table, b.Table), cmp.Compare(a.Name, b.Name))
+			})
+		}
+	}
+	return result, nil
+}
+
+func readInboundColumnBatch(ctx context.Context, db SourceMetadataReader, database string, selected map[string]bool, rules map[sourceForeignKeyIdentity]sourceForeignKeyActions) (map[string][]foreignKey, error) {
 	query, args := sourceInboundForeignKeyColumnsQuery(database, rules)
+	if len(args) <= 1 {
+		return nil, fmt.Errorf("无效的 MySQL 入向外键列查询范围")
+	}
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("读取 MySQL 入向外键列失败: %w", err)
@@ -196,8 +256,22 @@ func readSourceInboundForeignKeyColumns(ctx context.Context, db SourceMetadataRe
 			current = &keys[len(keys)-1]
 			currentParent = column.parent
 		}
+		if column.ordinal != len(current.Columns)+1 || column.name == "" || column.refName == "" {
+			return nil, fmt.Errorf("源入向外键 %s.%s (%s) 缺少完整的列信息", column.childSchema, column.id.table, column.id.name)
+		}
 		current.Columns = append(current.Columns, column.name)
 		current.RefColumns = append(current.RefColumns, column.refName)
+	}
+	seen := map[sourceForeignKeyIdentity]bool{}
+	for _, keys := range keysByParent {
+		for _, fk := range keys {
+			seen[sourceForeignKeyIdentity{schema: fk.Schema, table: fk.Table, name: fk.Name}] = true
+		}
+	}
+	for id := range rules {
+		if !seen[id] {
+			return nil, fmt.Errorf("源入向外键 %s.%s (%s) 列元数据不可见", id.schema, id.table, id.name)
+		}
 	}
 	return keysByParent, nil
 }
@@ -299,6 +373,7 @@ func postgresFKAction(action string) string {
 }
 
 func readPostgresInboundForeignKeys(ctx context.Context, tx *sql.Tx, schema, table string) ([]postgresForeignKey, error) {
+	traceTargetQuery(ctx)
 	rows, err := tx.QueryContext(ctx, postgresInboundForeignKeysSQL, schema, table)
 	if err != nil {
 		return nil, fmt.Errorf("核对目标表 %s.%s 的入向外键失败: %w", schema, table, err)
@@ -312,7 +387,7 @@ func readPostgresInboundForeignKeys(ctx context.Context, tx *sql.Tx, schema, tab
 	var constraints []*constraint
 	var previousID int64 = -1
 	var current *constraint
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var id, childOrdinal, parentOrdinal int64
 		var fk postgresForeignKey
 		var childName, parentName string
@@ -381,6 +456,7 @@ func setApplierForeignKeyScope(applier targetApplier, tables []TableInfo) {
 		a.foreignKeyTables = tableMap(tables)
 	case *DamengApplier:
 		a.cfg.TableNames = tableNames(tables)
+		a.foreignKeyTables = tableMap(tables)
 	}
 }
 
@@ -388,13 +464,18 @@ type pgForeignKeyVisit struct {
 	table, action, columns string
 }
 type pgForeignKeyChecks struct {
+	extraUnique    map[string]bool
+	lockedForProbe map[string]bool
 	rules          map[string][]postgresForeignKey
 	lockedChildren map[string]bool
 	visited        map[pgForeignKeyVisit]bool
 }
 
 func (a *PostgresApplier) checkForeignKeyActions(ctx context.Context, tx *sql.Tx, ch Change, checks *pgForeignKeyChecks) error {
-	if !ch.Table.ForeignKeysKnown || (ch.Action != "update" && ch.Action != "delete") {
+	if !ch.Table.ForeignKeysKnown && a.cfg.ManagedCheckpoint && (ch.Action == "delete" || ch.Action == "update" && canReferenceChangedKey(ch.Table, ch.Before, ch.After)) {
+		return fmt.Errorf("表 %s 旧检查点缺少可信的入向外键信息，无法核实级联", ch.Table.Name)
+	}
+	if ch.Action != "update" && ch.Action != "delete" && (ch.Action != "insert" || !checks.extraUnique[ch.Table.Name]) {
 		return nil
 	}
 	changed := make(map[string]bool)
@@ -404,9 +485,14 @@ func (a *PostgresApplier) checkForeignKeyActions(ctx context.Context, tx *sql.Tx
 				changed[name] = true
 			}
 		}
-		if len(changed) == 0 {
-			return nil
+	}
+	if checks.extraUnique[ch.Table.Name] && ch.Action != "delete" {
+		if err := a.guardImplicitCascade(ctx, tx, ch, changed, checks); err != nil {
+			return err
 		}
+	}
+	if !ch.Table.ForeignKeysKnown || ch.Action == "insert" || ch.Action == "update" && len(changed) == 0 {
+		return nil
 	}
 	return a.checkCascade(ctx, tx, ch.Table, ch.Action, changed, checks)
 }
@@ -465,10 +551,14 @@ func (a *PostgresApplier) checkCascade(ctx context.Context, tx *sql.Tx, table *T
 		if !exists || !rule.enabled {
 			return fmt.Errorf("目标表 %s 的入向外键 %s.%s (%s) 级联动作 %s 与源端不一致或未启用", table.Name, rule.rule.Schema, rule.rule.Table, rule.rule.Name, action)
 		}
+		child := a.foreignKeyTables[sourceRule.Table]
+		if a.cfg.ManagedCheckpoint && (child == nil || !child.ForeignKeysKnown) {
+			return fmt.Errorf("目标级联子表 %s 缺少可信的结构信息", sourceRule.Table)
+		}
 		if err := a.lockCascadeChild(ctx, tx, sourceRule.Table, checks); err != nil {
 			return err
 		}
-		if child := a.foreignKeyTables[sourceRule.Table]; child != nil {
+		if child != nil {
 			childOperation := "update"
 			if operation == "delete" && action == "CASCADE" {
 				childOperation = "delete"
@@ -495,7 +585,7 @@ func (a *PostgresApplier) lockCascadeChild(ctx context.Context, tx *sql.Tx, chil
 	if checks.lockedChildren[child] {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+a.qualified(child)+" IN ROW EXCLUSIVE MODE"); err != nil {
+	if err := lockTargetTables(ctx, tx, "LOCK TABLE "+a.qualified(child)+" IN ROW EXCLUSIVE MODE"); err != nil {
 		return fmt.Errorf("锁定目标级联子表 %s: %w", child, err)
 	}
 	if err := checkTargetBusinessTriggers(ctx, tx, a.cfg, []TableInfo{{Name: child}}); err != nil {
@@ -515,10 +605,11 @@ func (r *damengRow) guardIdentityReplacement(ctx context.Context, tx damengDMLEx
 	}
 	// ALL_CONSTRAINTS can hide child tables owned by other schemas. A row
 	// replacement needs authoritative evidence, including such references.
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+r.qualified()+" IN EXCLUSIVE MODE"); err != nil {
+	if err := lockTargetTables(ctx, tx, "LOCK TABLE "+r.qualified()+" IN EXCLUSIVE MODE"); err != nil {
 		return fmt.Errorf("锁定达梦 IDENTITY 替换目标表 %s: %w", r.qualified(), err)
 	}
 	var owner, table, name string
+	traceTargetQuery(ctx)
 	err := tx.QueryRowContext(ctx, damengInboundConstraintSQL, r.applier.schema, r.applier.name(r.table.Name)).Scan(&owner, &table, &name)
 	if err == sql.ErrNoRows {
 		r.identityReplacementChecked = true
@@ -541,6 +632,125 @@ func (r *damengRow) checkForeignKeyUpdate(ch Change) error {
 		if sourceChildInScope(r.applier.cfg, rule) && fkMutatesChild(rule.OnUpdate) && changesReferencedColumns(r.table, rule, ch) {
 			return fmt.Errorf("达梦不支持表 %s 的源入向外键 %s.%s (%s) 所需的 ON UPDATE %s，已保留检查点", r.table.Name, rule.Schema, rule.Table, rule.Name, rule.OnUpdate)
 		}
+	}
+	return nil
+}
+
+// ALL_CONSTRAINTS can hide an incoming reference from another owner.
+// Deliberately require the authoritative catalog when replaying a deletion.
+const damengDeleteRulesSQL = `SELECT c.OWNER,c.TABLE_NAME,c.CONSTRAINT_NAME,c.DELETE_RULE,c.STATUS,cc.COLUMN_NAME,pc.COLUMN_NAME,cc.POSITION
+	FROM DBA_CONSTRAINTS c JOIN DBA_CONSTRAINTS p ON p.OWNER=c.R_OWNER AND p.CONSTRAINT_NAME=c.R_CONSTRAINT_NAME
+	LEFT JOIN DBA_CONS_COLUMNS cc ON cc.OWNER=c.OWNER AND cc.CONSTRAINT_NAME=c.CONSTRAINT_NAME
+	LEFT JOIN DBA_CONS_COLUMNS pc ON pc.OWNER=p.OWNER AND pc.CONSTRAINT_NAME=p.CONSTRAINT_NAME AND pc.POSITION=cc.POSITION
+	WHERE p.OWNER=? AND p.TABLE_NAME=? AND c.CONSTRAINT_TYPE='R'
+	ORDER BY c.OWNER,c.TABLE_NAME,c.CONSTRAINT_NAME,cc.POSITION`
+
+func readDamengDeleteRules(ctx context.Context, tx targetMetadataReader, schema, table string) ([]postgresForeignKey, error) {
+	traceTargetQuery(ctx)
+	rows, err := tx.QueryContext(ctx, damengDeleteRulesSQL, schema, table)
+	if err != nil {
+		return nil, fmt.Errorf("核对达梦目标表 %s.%s 删除级联规则失败: %w", schema, table, err)
+	}
+	defer rows.Close()
+	var rules []postgresForeignKey
+	for nextTargetCatalogRow(ctx, rows) {
+		var rule foreignKey
+		var status, column, parent string
+		var ordinal int
+		if err = rows.Scan(&rule.Schema, &rule.Table, &rule.Name, &rule.OnDelete, &status, &column, &parent, &ordinal); err != nil {
+			return nil, fmt.Errorf("达梦目标表 %s.%s 的入向外键元数据不完整: %w", schema, table, err)
+		}
+		if !fkMutatesChild(rule.OnDelete) {
+			continue
+		}
+		if rule.OnDelete != "SET NULL" && rule.OnDelete != "CASCADE" {
+			return nil, fmt.Errorf("达梦目标表 %s.%s 的外键 %s 删除规则 %s 未知", schema, table, rule.Name, rule.OnDelete)
+		}
+		if ordinal == 1 {
+			rules = append(rules, postgresForeignKey{rule: rule, enabled: status == "ENABLED"})
+		}
+		if len(rules) == 0 {
+			return nil, fmt.Errorf("达梦外键 %s 列序号异常", rule.Name)
+		}
+		fk := &rules[len(rules)-1].rule
+		if fk.Schema != rule.Schema || fk.Table != rule.Table || fk.Name != rule.Name || ordinal != len(fk.Columns)+1 || parent == "" || column == "" {
+			return nil, fmt.Errorf("达梦外键 %s 列配对异常", rule.Name)
+		}
+		fk.Columns = append(fk.Columns, column)
+		fk.RefColumns = append(fk.RefColumns, parent)
+	}
+	return rules, rows.Err()
+}
+
+// The cache lasts exactly one source transaction. Each visited table is
+// locked until the transaction ends, including indirect cascade children.
+type damengCascadeGuard struct {
+	tx      *sql.Tx
+	mode    string
+	visited map[string]bool
+	tables  map[string]*TableInfo
+	applier *DamengApplier
+}
+
+func (g *damengCascadeGuard) checkDelete(ctx context.Context, table *TableInfo) error {
+	a := g.applier
+	if g.visited[table.Name] {
+		return nil
+	}
+	if !table.ForeignKeysKnown {
+		if a.cfg.ManagedCheckpoint {
+			return fmt.Errorf("达梦表 %s 缺少可信的入向外键信息，无法核实删除级联", table.Name)
+		}
+		return nil
+	}
+	g.visited[table.Name] = true
+	expected := map[string]foreignKey{}
+	for _, rule := range table.InboundForeignKeys {
+		if sourceChildInScope(a.cfg, rule) && fkMutatesChild(rule.OnDelete) {
+			expected[fkSignature(mappedForeignKey(a.cfg, rule), rule.OnDelete)] = rule
+		}
+	}
+	rules, err := readDamengDeleteRules(ctx, g.tx, a.schema, a.name(table.Name))
+	if err != nil {
+		return err
+	}
+	for _, actual := range rules {
+		key := fkSignature(actual.rule, actual.rule.OnDelete)
+		src, ok := expected[key]
+		if !ok || !actual.enabled {
+			return fmt.Errorf("达梦目标表 %s 的外键 %s.%s (%s) 删除级联 %s 未启用、与源不一致或越出任务范围", table.Name, actual.rule.Schema, actual.rule.Table, actual.rule.Name, actual.rule.OnDelete)
+		}
+		child := g.tables[src.Table]
+		if child == nil || !child.ForeignKeysKnown {
+			return fmt.Errorf("达梦删除级联子表 %s 缺少可信的结构信息", src.Table)
+		}
+		if err = lockTargetTables(ctx, g.tx, "LOCK TABLE "+a.qualified(child.Name)+" IN "+g.mode+" MODE"); err != nil {
+			return fmt.Errorf("锁定达梦级联子表 %s 失败: %w", child.Name, err)
+		}
+		scoped := scopedDamengMetadata{db: g.tx, names: []string{a.name(child.Name)}}
+		if err = checkDamengEnabledTriggers(ctx, scoped, a.cfg, []TableInfo{*child}); err != nil {
+			return err
+		}
+		if src.OnDelete == "CASCADE" {
+			if err = g.checkDelete(ctx, child); err != nil {
+				return err
+			}
+		} else {
+			for _, rule := range child.InboundForeignKeys {
+				if !sourceChildInScope(a.cfg, rule) || !fkMutatesChild(rule.OnUpdate) {
+					continue
+				}
+				for _, column := range src.Columns {
+					if slices.Contains(rule.RefColumns, column) {
+						return fmt.Errorf("达梦表 %s 删除置空会触发子表 %s 不支持的 ON UPDATE %s", table.Name, rule.Table, rule.OnUpdate)
+					}
+				}
+			}
+		}
+		delete(expected, key)
+	}
+	for _, rule := range expected {
+		return fmt.Errorf("达梦目标表 %s 缺少子表 %s 的 ON DELETE %s 规则", table.Name, rule.Table, rule.OnDelete)
 	}
 	return nil
 }

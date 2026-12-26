@@ -59,7 +59,7 @@ func (m *Migrator) assessOrdinaryTables(ctx context.Context, b *assessmentBuilde
 			}
 			info, err := m.assessTable(ctx, b, name)
 			if err != nil {
-				b.put(AssessmentFinding{Kind: "table", Name: name, Target: m.assessmentTableName(name), Status: "blocked", Reason: err.Error(), Suggestion: "核对源列类型、默认值及目标数据库能力"})
+				b.put(AssessmentFinding{RuleID: "table.definition", Kind: "table", Name: name, Target: m.assessmentTableName(name), Status: "blocked", Reason: err.Error(), Suggestion: "核对源列类型、默认值及目标数据库能力"})
 				continue
 			}
 			ready = append(ready, name)
@@ -97,7 +97,7 @@ func (m *Migrator) assessTable(ctx context.Context, b *assessmentBuilder, name s
 		if t == nil {
 			return nil, fmt.Errorf("MySQL 原生计划未返回表定义")
 		}
-		b.put(AssessmentFinding{Kind: "table", Name: name, Target: t.Target, Status: "passed", Reason: "已核对原生表结构与目标环境"})
+		b.put(AssessmentFinding{RuleID: "table.definition", Kind: "table", Name: name, Target: t.Target, Status: "passed", Reason: "已核对原生表结构与目标环境"})
 		if !b.appendOnly {
 			b.targets[name] = assessmentTarget{exists: t.oldDDL != ""}
 		} else if t.Source == nil {
@@ -171,7 +171,7 @@ func (m *Migrator) assessTable(ctx context.Context, b *assessmentBuilder, name s
 			reason += fmt.Sprintf("。%d 个字符列按 %g 倍放大，%s", changed, opt.CharLengthMultiplier, example)
 		}
 	}
-	b.put(AssessmentFinding{Kind: "table", Name: name, Target: to, Status: "passed", Reason: reason})
+	b.put(AssessmentFinding{RuleID: "table.definition", Kind: "table", Name: name, Target: to, Status: "passed", Reason: reason})
 	return info, nil
 }
 
@@ -181,13 +181,23 @@ func (m *Migrator) assessValues(ctx context.Context, b *assessmentBuilder, info 
 	}
 	values, err := source.SpecialValueChecks(ctx, m.reader, info)
 	if err != nil {
+		b.scan.failed++
 		b.put(AssessmentFinding{Kind: "values", Table: info.TableName, Name: info.TableName, Status: "unchecked", Reason: "无法完成特殊值扫描", Suggestion: "请核对源表读取权限和数据库函数支持情况"})
 		return
 	}
+	if len(values) == 0 {
+		b.scan.empty++
+	}
 	for _, v := range values {
-		if v.Found {
-			b.put(AssessmentFinding{Kind: "values", Table: info.TableName, Column: v.Column, Name: v.Column, Status: "warning", Reason: "检测到" + v.Risk, Suggestion: "请核对目标类型是否可表示该值，确认转换或清洗规则"})
+		b.scan.columns++
+		f := AssessmentFinding{RuleID: v.RuleID, Kind: "values", Table: info.TableName, Column: v.Column, Name: v.Column, Target: m.targetColumn(info.TableName, v.Column)}
+		if !v.Found {
+			b.pass(f)
+			continue
 		}
+		b.scan.matched++
+		f.Status, f.Reason, f.Suggestion = "warning", "检测到"+v.Risk, "请核对目标类型是否可表示该值，确认转换或清洗规则"
+		b.put(f)
 	}
 }
 
@@ -205,11 +215,16 @@ func (m *Migrator) assessExisting(ctx context.Context, b *assessmentBuilder, nam
 			return
 		}
 	}
+	sameName := AssessmentFinding{RuleID: "target.same_name", Kind: "existing", Name: name, Table: name, Target: to}
 	if !state.exists {
+		b.pass(sameName)
 		if b.appendOnly {
-			b.add("table", name, "blocked", "追加目标表不存在或不可见", "请先创建对应的目标表并检查权限")
+			b.put(AssessmentFinding{RuleID: "target.exists", Kind: "table", Name: name, Target: to, Status: "blocked", Reason: "追加目标表不存在或不可见", Suggestion: "请先核对目标 Schema、名称映射和目录权限，确认对应表已存在后再复评"})
 		}
 		return
+	}
+	if b.appendOnly {
+		b.pass(AssessmentFinding{RuleID: "target.exists", Kind: "table", Table: name, Name: name, Target: to})
 	}
 	if info != nil && b.appendOnly {
 		m.assessAppendColumns(ctx, b, name, to, info)
@@ -219,13 +234,18 @@ func (m *Migrator) assessExisting(ctx context.Context, b *assessmentBuilder, nam
 	}
 	// Do not confuse a same-name object with evidence of existing rows.
 	if state.rows != nil && *state.rows > 0 {
-		b.put(AssessmentFinding{Kind: "existing", Name: name, Table: name, Target: to, Status: "warning", Reason: fmt.Sprintf("目标表已有 %d 行数据", *state.rows), Suggestion: "请确认追加范围，避免重复写入"})
+		b.put(AssessmentFinding{RuleID: "target.rows", Kind: "existing", Name: name, Table: name, Target: to, Status: "warning", Reason: fmt.Sprintf("目标表已有 %d 行数据", *state.rows), Suggestion: "请确认追加范围，避免重复写入"})
 		return
 	}
 	note := "目标表为空"
 	if state.rows == nil {
 		b.sameName++
+		b.affect(name)
 		note = "存在同名目标表"
+		sameName.Status, sameName.Reason = "warning", "存在同名目标表，未探测是否有数据"
+		b.recordEvidence(sameName)
+	} else {
+		b.pass(AssessmentFinding{RuleID: "target.rows", Kind: "existing", Name: name, Table: name, Target: to})
 	}
 	if i, ok := b.index[assessmentKey{ObjectRef: ObjectRef{Kind: "table", Name: name, Table: name}}]; ok {
 		b.Items[i].Reason += "，" + note
@@ -259,65 +279,48 @@ func (m *Migrator) assessAppendColumns(ctx context.Context, b *assessmentBuilder
 	m.compareAssessmentColumns(b, name, info.Columns, cols)
 }
 
-func (m *Migrator) compareAssessmentColumns(b *assessmentBuilder, name string, sourceColumns, targetColumns []source.ColumnInfo) {
-	dest := map[string]source.ColumnInfo{}
-	for _, c := range targetColumns {
-		dest[m.migrationTargetNameKey(c.Name)] = c
-	}
-	for _, c := range sourceColumns {
-		column := m.targetColumn(name, c.Name)
-		t, ok := dest[m.migrationTargetNameKey(column)]
-		if !ok {
-			b.put(AssessmentFinding{Kind: "table", Name: name, Column: c.Name, Status: "blocked", Reason: "找不到目标列 " + column, Suggestion: "请核对名称转换与目标表结构"})
-			return
-		}
-		if narrowerAssessmentType(c, t) {
-			b.put(AssessmentFinding{Kind: "column", Name: c.Name, Column: c.Name, Table: name, Target: t.Name, Status: "warning",
-				Reason: "目标列声明的长度或数值范围小于源列", Suggestion: "请根据实际最大长度、整数位数和小数位数调整目标容量"})
-		}
-		if !m.cfg.skipTargetConstraintChecks() && c.IsNullable && !t.IsNullable {
-			b.put(AssessmentFinding{Kind: "constraint", Table: name, Name: c.Name, Column: c.Name, Target: t.Name,
-				Status: "warning", Reason: "源列允许空值，目标列要求非空", Suggestion: "请检查源列是否含 NULL，并确认处理策略"})
-		}
-	}
-}
-
-func narrowerAssessmentType(src, dst source.ColumnInfo) bool {
-	isText := func(c source.ColumnInfo) bool { return strings.Contains(strings.ToUpper(c.DataType), "CHAR") }
-	if isText(src) && isText(dst) {
-		return dst.Length > 0 && src.Length > dst.Length
-	}
-	isFixed := func(c source.ColumnInfo) bool {
-		t := strings.ToUpper(c.DataType)
-		return strings.HasPrefix(t, "NUMERIC") || strings.HasPrefix(t, "DECIMAL") || strings.HasPrefix(t, "NUMBER")
-	}
-	return isFixed(src) && isFixed(dst) && src.Precision > 0 && dst.Precision > 0 && (dst.Scale < src.Scale || dst.Precision-dst.Scale < src.Precision-src.Scale)
+func (m *Migrator) usesGaussDBAssessmentIndexes() bool {
+	return m.writer.DBType() == "gaussdb" && (m.reader.DBType() == "oracle" || m.reader.DBType() == "sqlserver")
 }
 
 func (m *Migrator) assessRelated(ctx context.Context, b *assessmentBuilder, eligible map[string]bool, whole bool) {
-	schema := m.cfg.TargetSchema
-	d := m.writer.Dialect()
-	unchecked := func(kind, name string, err error) {
-		b.add(kind, name, "unchecked", err.Error(), "请核对源库目录访问权限或单独复核对象")
+	if ctx.Err() != nil || len(eligible) == 0 {
+		return
 	}
-	add := func(kind, table, name, reason string, generated bool) {
-		if !eligible[table] || reason == "" && generated {
-			return
-		}
-		f := AssessmentFinding{Kind: kind, Table: table, Name: name}
-		if reason != "" {
-			f.Status, f.Reason = "blocked", reason
-		} else {
-			f.Status, f.Reason = "unchecked", "此对象由迁移阶段结合目标表定义处理，未单独生成 DDL"
-		}
-		b.put(f)
+	if m.isPGXugu() {
+		m.assessPGXuguRelated(ctx, b, eligible)
+		return
 	}
-	if !whole {
-		b.add("metadata", "关联对象", "unchecked", "主键、索引、外键和序列的通用检查需要读取全库目录，已跳过", "请核对所选表的关联对象")
-		if m.cfg.MigrateTriggers {
-			b.add("trigger", "触发器", "unchecked", "未读取迁移范围外的触发器依赖", "请在迁移时核对转换结果")
+	sqlMySQL := m.isSQLServerMySQL()
+	gauss := m.usesGaussDBAssessmentIndexes()
+	if sqlMySQL && !m.restrictAssessmentSQLServerScope(eligible) {
+		for _, kind := range []string{"primary_key", "index", "foreign_key", "sequence"} {
+			b.uncheckedCatalog(kind, "unsupported", "无法确认所选 SQL Server 表的对象编号，未读取全库目录")
 		}
 		return
+	}
+	// Schema-wide readers are safe only if every source table remains in scope.
+	if s := m.partitionState; s != nil && len(s.all) > 0 && len(s.all) != len(eligible) {
+		whole = false
+	}
+	if !whole {
+		if sqlMySQL {
+			b.cover("sequence", "skipped", "仅随表结构核对 IDENTITY 定义，未单独检查自增值校准")
+		} else {
+			var skipped []string
+			for _, kind := range []string{"primary_key", "index", "foreign_key", "sequence"} {
+				if gauss && kind == "index" {
+					continue
+				}
+				b.cover(kind, "unsupported", "当前读取方式需要全库目录，未查询范围外或已受阻表")
+				skipped = append(skipped, assessmentCatalogLabels[kind])
+			}
+			b.put(AssessmentFinding{RuleID: "source.objects.scope", Kind: "metadata", Name: "关联对象", Status: "unchecked",
+				Reason: strings.Join(skipped, "、") + "需读取全库目录，已跳过", Suggestion: "请单独核对所选表的关联对象"})
+		}
+		if m.cfg.MigrateTriggers {
+			b.uncheckedCatalog("trigger", "skipped", "未读取迁移范围外的触发器依赖")
+		}
 	}
 	for _, kind := range []string{"primary_key", "index"} {
 		if ctx.Err() != nil {
@@ -325,82 +328,89 @@ func (m *Migrator) assessRelated(ctx context.Context, b *assessmentBuilder, elig
 		}
 		var idxs []source.IndexInfo
 		var err error
-		if kind == "primary_key" {
-			idxs, err = m.sourcePrimaryKeys(ctx)
-		} else {
-			idxs, err = m.sourceIndexes(ctx)
-		}
-		if err != nil {
-			unchecked(kind, "源对象目录", err)
-			continue
-		}
-		for _, idx := range idxs {
-			if !eligible[idx.TableName] {
+		switch {
+		case gauss && kind == "index":
+			// sourceIndexesForTables falls back to a schema read on other readers.
+			if m.scopedIndexReader() == nil {
+				b.uncheckedCatalog(kind, "unsupported", "当前驱动不支持按表读取源非主键索引")
 				continue
 			}
-			x := m.targetPostIndex(ctx, idx)
-			add(kind, idx.TableName, idx.IndexName, x.Unsupported, x.Unsupported == "" && len(d.IndexStatements(schema, x)) > 0)
+			idxs, err = m.sourceIndexesForTables(ctx, eligible, eligible)
+		case !whole && !sqlMySQL:
+			continue
+		case kind == "primary_key":
+			idxs, err = m.sourcePrimaryKeys(ctx)
+		default:
+			idxs, err = m.sourceIndexes(ctx)
 		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	keys, e := m.sourceForeignKeys(ctx)
-	if e != nil {
-		unchecked("foreign_key", "外键目录", e)
-	}
-	for _, k := range keys {
-		if !eligible[k.TableName] {
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			b.uncheckedCatalog(kind, "failed", catalogAssessmentError(err))
+			if sqlMySQL && kind == "primary_key" {
+				// This reader loads both sets in a single batch.
+				b.uncheckedCatalog("index", "failed", catalogAssessmentError(err))
+				break
+			}
 			continue
 		}
-		x := m.mappedMigrationForeignKey(k)
-		add("foreign_key", k.TableName, k.ConstraintName, k.Unsupported, k.Unsupported == "" && len(m.migrationForeignKeyStatements(x)) > 0)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	seqs, e := m.reader.GetSequences(ctx)
-	if e != nil {
-		unchecked("sequence", "序列目录", e)
-	}
-	for _, seq := range m.selectedSequences(seqs, eligible) {
-		name := seq.ColumnName
-		if seq.Native != nil {
-			name = seq.Native.Name
-		}
-		add("sequence", seq.TableName, name, seq.Unsupported, seq.Unsupported == "" && len(d.SequenceStatements(schema, m.targetSequence(seq), "")) > 0)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if m.cfg.MigrateTriggers && m.reader.DBType() == "mysql" {
-		addTrigger := func(t source.TriggerInfo, e error) {
-			if !eligible[t.TableName] {
+		n := 0
+		for _, idx := range idxs {
+			if ctx.Err() != nil {
 				return
 			}
-			reason := ""
-			if e != nil {
-				reason = e.Error()
-			}
-			add("trigger", t.TableName, t.Name, reason, e == nil)
-		}
-		if m.isMySQLDameng() {
-			m.prepareMySQLDamengTriggers(ctx)
-			if m.mysqlDMTriggerError != nil {
-				unchecked("trigger", "触发器目录", m.mysqlDMTriggerError)
-			}
-			for _, tr := range m.mysqlDMTriggers {
-				addTrigger(tr.source, tr.err)
-			}
-		} else if source.IsPGFamily(m.writer.DBType()) {
-			m.prepareMySQLPGTriggers(ctx)
-			if m.mysqlPGTriggerError != nil {
-				unchecked("trigger", "触发器目录", m.mysqlPGTriggerError)
-			}
-			for _, tr := range m.mysqlPGTriggers {
-				addTrigger(tr.source, tr.err)
+			if eligible[idx.TableName] {
+				m.assessSourceIndex(ctx, b, kind, idx)
+				n++
 			}
 		}
+		b.relatedCoverage(kind, len(eligible), n)
+	}
+	if ctx.Err() != nil || !whole && !sqlMySQL {
+		return
+	}
+	keys, err := m.sourceForeignKeys(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		b.uncheckedCatalog("foreign_key", "failed", catalogAssessmentError(err))
+	} else {
+		n := 0
+		for _, k := range keys {
+			if ctx.Err() != nil {
+				return
+			}
+			// The SQL Server reader also returns inbound dependencies.
+			if eligible[k.TableName] {
+				m.assessSourceForeignKey(b, k, eligible)
+				n++
+			}
+		}
+		b.relatedCoverage("foreign_key", len(eligible), n)
+	}
+	if ctx.Err() != nil || !whole {
+		return
+	}
+	seqs, err := m.reader.GetSequences(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		b.uncheckedCatalog("sequence", "failed", catalogAssessmentError(err))
+	} else {
+		selected := m.selectedSequences(seqs, eligible)
+		for _, seq := range selected {
+			if ctx.Err() != nil {
+				return
+			}
+			m.assessSourceSequence(ctx, b, seq)
+		}
+		b.relatedCoverage("sequence", len(eligible), len(selected))
+	}
+	if ctx.Err() == nil && m.cfg.MigrateTriggers {
+		m.assessSourceTriggers(ctx, b, eligible)
 	}
 }
 

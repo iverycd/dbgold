@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"dbgold/datamigrate/failure"
 )
 
 // OracleSQLServerReader shares the raw Oracle catalog and exact-value cursor
@@ -29,17 +27,9 @@ func NewOracleForSQLServer(dsn, owner string, pool ConnPoolConfig) (*OracleSQLSe
 			return nil, fmt.Errorf("读取 Oracle 当前 schema: %w", err)
 		}
 	}
-	if r.version < 12 {
-		// Catalog access can be sufficient for identities when V$INSTANCE is
-		// unavailable to the migration account.
-		var count int
-		err = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_TAB_IDENTITY_COLS WHERE 1=0`).Scan(&count)
-		if err == nil {
-			r.version = 12
-		} else if failure.IsTaskError(err) {
-			r.Close()
-			return nil, err
-		}
+	if err = r.probeIdentityCatalog(ctx); err != nil {
+		r.Close()
+		return nil, err
 	}
 	return WrapOracleForSQLServer(r), nil
 }

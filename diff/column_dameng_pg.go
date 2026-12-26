@@ -12,10 +12,10 @@ import (
 
 const implicitDamengLength = "达梦目标列的长度单位未确认为字符，请选择 CHAR 单位或核查目标定义"
 
-func projectDamengVastbaseColumn(c Column, name string, from, to Catalog, options Options) projectedColumn {
-	d, issue := damengVastbaseDefinition(c, from)
+func projectDamengPGColumn(c Column, name string, from, to Catalog, options Options) projectedColumn {
+	d, issue := damengPGDefinition(c, from)
 	d.Name = name
-	mapped, mappingIssue := damengVastbaseType(d.Type, to, options)
+	mapped, mappingIssue := damengPGType(d.Type, to, options)
 	d.Type = mapped
 	out := projectedColumn{definition: d, reason: firstReason(issue, mappingIssue)}
 	if !validIdentifier(to, name) {
@@ -39,8 +39,8 @@ func projectDamengVastbaseColumn(c Column, name string, from, to Catalog, option
 
 // Compare against a copy. The displayed target must retain the catalog's
 // spelling, including any casts on its default.
-func compareDamengVastbaseColumn(expected projectedColumn, current Column, dst Catalog) (projectedColumn, columnDefinition, string) {
-	actual, reason := damengVastbaseDefinition(current, dst)
+func compareDamengPGColumn(expected projectedColumn, current Column, dst Catalog) (projectedColumn, columnDefinition, string) {
+	actual, reason := damengPGDefinition(current, dst)
 	// For an existing column the catalog, not the CREATE option, determines
 	// whether an unspecified length is measured in characters.
 	if expected.reason == implicitDamengLength && reason == "" && strings.HasSuffix(actual.Type, " char)") {
@@ -52,7 +52,7 @@ func compareDamengVastbaseColumn(expected projectedColumn, current Column, dst C
 
 // Use the same checks on both ends. For example TEXT -> jsonb needs review
 // even though converting the source TEXT by itself is unambiguous.
-func damengVastbaseDefinition(c Column, db Catalog) (columnDefinition, string) {
+func damengPGDefinition(c Column, db Catalog) (columnDefinition, string) {
 	d := displayColumn(c)
 	raw := strings.ToLower(strings.TrimSpace(source.FormatColumnType(c.ColumnInfo)))
 	d.Type = canonicalType(db.Product, raw)
@@ -94,12 +94,12 @@ func damengVastbaseDefinition(c Column, db Catalog) (columnDefinition, string) {
 				return d, "达梦浮点列的存储精度需要人工核查"
 			}
 		case strings.HasPrefix(d.Type, "nvarchar") && c.CharUsed == "B":
-			return d, "达梦按字节计长，Vastbase 按字符计长，需要人工核查"
+			return d, "达梦按字节计长，PG 系按字符计长，需要人工核查"
 		case strings.HasPrefix(d.Type, "nvarchar("):
 			d.Type = strings.Replace(d.Type, "nvarchar(", "nvarchar2(", 1)
 		case strings.HasPrefix(d.Type, "varchar2(") || strings.HasPrefix(d.Type, "char("):
 			if c.CharUsed == "B" || strings.HasSuffix(raw, " byte)") {
-				return d, "达梦按字节计长，Vastbase 按字符计长，需要人工核查"
+				return d, "达梦按字节计长，PG 系按字符计长，需要人工核查"
 			}
 			if !strings.HasSuffix(d.Type, " char)") {
 				if c.CharUsed != "C" && !db.hasDamengSetting("LENGTH_IN_CHAR=1") {
@@ -143,7 +143,7 @@ func damengVastbaseDefinition(c Column, db Catalog) (columnDefinition, string) {
 		return d, "跨库转换可能改变取值范围，需要人工核查"
 	}
 	if d.Default != nil {
-		def, ok := damengVastbaseDefault(db.Product, d)
+		def, ok := damengPGDefault(db.Product, d)
 		if !ok {
 			return d, "默认表达式需要人工核查"
 		}
@@ -157,7 +157,7 @@ func damengVastbaseDefinition(c Column, db Catalog) (columnDefinition, string) {
 
 // Only map explicitly supported types. The migration mappers intentionally
 // accept lossy fallbacks such as an arbitrary PG type -> TEXT.
-func damengVastbaseType(native string, to Catalog, options Options) (string, string) {
+func damengPGType(native string, to Catalog, options Options) (string, string) {
 	base, _, _ := strings.Cut(native, "(")
 	info := source.ColumnInfo{DataType: base}
 	if m := typeArgs.FindStringSubmatch(native); m != nil {
@@ -213,11 +213,11 @@ func damengVastbaseType(native string, to Catalog, options Options) (string, str
 	}
 }
 
-var damengVastbaseScalarCast = regexp.MustCompile(`(?i)^(NULL|[+0-9.e-]+)\s*::\s*([a-z][a-z0-9_ (),]*)$`)
+var damengPGScalarCast = regexp.MustCompile(`(?i)^(NULL|[+0-9.e-]+)\s*::\s*([a-z][a-z0-9_ (),]*)$`)
 
 // Accept a small grammar of scalar defaults. Rebuild literals and recognized
 // keywords, never use an unverified catalog expression as target SQL.
-func damengVastbaseDefault(product string, d columnDefinition) (string, bool) {
+func damengPGDefault(product string, d columnDefinition) (string, bool) {
 	expr := strings.TrimSpace(*d.Default)
 	for len(expr) >= 2 && expr[0] == '(' && expr[len(expr)-1] == ')' {
 		expr = strings.TrimSpace(expr[1 : len(expr)-1])
@@ -229,8 +229,8 @@ func damengVastbaseDefault(product string, d columnDefinition) (string, bool) {
 		typ := canonicalType(product, cast)
 		return typ == d.Type || typ == base
 	}
-	if m := damengVastbaseScalarCast.FindStringSubmatch(expr); m != nil {
-		if product != "vastbase" || !validCast(m[2]) {
+	if m := damengPGScalarCast.FindStringSubmatch(expr); m != nil {
+		if !source.IsPGFamily(product) || !validCast(m[2]) {
 			return "", false
 		}
 		expr = m[1]
@@ -239,7 +239,7 @@ func damengVastbaseDefault(product string, d columnDefinition) (string, bool) {
 		return "", true
 	}
 	if m := stringDefault.FindStringSubmatch(expr); m != nil {
-		if m[2] != "" && (product != "vastbase" || !validCast(m[2])) {
+		if m[2] != "" && (!source.IsPGFamily(product) || !validCast(m[2])) {
 			return "", false
 		}
 		expr = strings.ReplaceAll(m[1], "''", "'")

@@ -18,9 +18,9 @@ import (
 func TestExportDataMigrationSkippedRows(t *testing.T) {
 	migrationHandlerTestDB(t)
 	require.NoError(t, store.DB.AutoMigrate(&store.DataMigrationSkippedRow{}))
-	for _, id := range []string{"job", "other", "empty"} {
+	for id, src := range map[string]string{"job": "mysql", "other": "mysql", "empty": "mysql", "oracle": "oracle", "postgres": "postgres"} {
 		require.NoError(t, store.CreateDataMigrationJob(&store.DataMigrationJob{
-			JobID: id, OwnerID: 7, SrcDBType: "mysql", DstDBType: "gbase8a", Status: "done",
+			JobID: id, OwnerID: 7, SrcDBType: src, DstDBType: "gbase8a", Status: "done",
 		}))
 	}
 	ctx := t.Context()
@@ -63,6 +63,12 @@ func TestExportDataMigrationSkippedRows(t *testing.T) {
 	admin := download("job", 9, "admin")
 	require.Equal(t, http.StatusOK, admin.Code)
 	require.Equal(t, owner.Body.String(), admin.Body.String())
+	for _, id := range []string{"oracle", "postgres"} {
+		require.NoError(t, gbase8aSkippedRowsSaver(id)(ctx, rows[:1]))
+		require.Equal(t, lines[0]+"\n", download(id, 7, "user").Body.String())
+		require.Equal(t, http.StatusOK, download(id, 9, "admin").Code)
+		require.Equal(t, http.StatusNotFound, download(id, 8, "user").Code)
+	}
 	for _, denied := range []*httptest.ResponseRecorder{
 		download("job", 8, "user"), download("missing", 7, "user"), download("empty", 7, "user"),
 	} {

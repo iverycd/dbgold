@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"strings"
-	"time"
 
 	"dbgold/datamigrate/target"
 	"dbgold/datamigrate/valueconv"
@@ -27,7 +27,7 @@ type RowConflictError struct {
 }
 
 func (e *RowConflictError) Error() string {
-	return fmt.Sprintf("表 %s %s 整行定位冲突: %s", e.Table, e.Action, e.Reason)
+	return fmt.Sprintf("表 %s %s 行定位冲突: %s", e.Table, e.Action, e.Reason)
 }
 func (e *RowConflictError) Unwrap() error { return ErrRowConflict }
 
@@ -42,6 +42,7 @@ type PostgresApplier struct {
 	spatialTables    map[string]bool
 	checkpointGuard  *targetCheckpointGuard
 	foreignKeyTables map[string]*TableInfo
+	checkEmptyText   func(string, string) error
 }
 
 func NewPostgresApplier(ctx context.Context, dsn, schema, jobID string, lower bool) (*PostgresApplier, error) {
@@ -85,7 +86,7 @@ func (a *PostgresApplier) checkpointTable() string {
 }
 
 func (a *PostgresApplier) ensureCheckpoint(ctx context.Context) error {
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+	if _, err := a.db.ExecContext(ctx, a.checkpointDDL(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			job_id text PRIMARY KEY, binlog_file text NOT NULL DEFAULT '', binlog_position bigint NOT NULL DEFAULT 4,
 			gtid text NOT NULL DEFAULT '', bootstrap_state text NOT NULL DEFAULT 'completed',
 			effective_tables text NOT NULL DEFAULT '[]', excluded_tables text NOT NULL DEFAULT '[]',
@@ -94,7 +95,7 @@ func (a *PostgresApplier) ensureCheckpoint(ctx context.Context) error {
 			locator_strategies text NOT NULL DEFAULT '[]',
             source_schema_version integer NOT NULL DEFAULT 0, source_schema text NOT NULL DEFAULT '', source_schema_hash text NOT NULL DEFAULT '',
             ack_ddl_file text NOT NULL DEFAULT '', ack_ddl_position bigint NOT NULL DEFAULT 0, ack_ddl_gtid text NOT NULL DEFAULT '',
-            updated_at timestamptz NOT NULL DEFAULT now())`, a.checkpointTable())); err != nil {
+            updated_at timestamptz NOT NULL DEFAULT now())`, a.checkpointTable()))); err != nil {
 		return err
 	}
 	for _, statement := range []string{
@@ -113,7 +114,7 @@ func (a *PostgresApplier) ensureCheckpoint(ctx context.Context) error {
 		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS ack_ddl_position bigint NOT NULL DEFAULT 0`, a.checkpointTable()),
 		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS ack_ddl_gtid text NOT NULL DEFAULT ''`, a.checkpointTable()),
 	} {
-		if _, err := a.db.ExecContext(ctx, statement); err != nil {
+		if _, err := a.db.ExecContext(ctx, a.checkpointDDL(statement)); err != nil {
 			return err
 		}
 	}
@@ -152,6 +153,10 @@ func (a *PostgresApplier) LoadBootstrapRecord(ctx context.Context) (BootstrapRec
 		return record, false, fmt.Errorf("无效的 PG 系列检查点 binlog position: %d", n)
 	}
 	record.Position.Pos = uint32(n)
+	a.decodePosition(&record.Position)
+	record.ManifestHash = a.checkpointValue(record.ManifestHash)
+	schemaHash = a.checkpointValue(schemaHash)
+	schemaJSON = a.checkpointValue(schemaJSON)
 	if schemaJSON != "" {
 		if err = json.Unmarshal([]byte(schemaJSON), &record.SourceSchema); err != nil {
 			return record, false, fmt.Errorf("解析 checkpoint 源结构快照: %w", err)
@@ -176,11 +181,28 @@ func (a *PostgresApplier) LoadBootstrapRecord(ctx context.Context) (BootstrapRec
 }
 
 func (a *PostgresApplier) SaveBootstrapRecord(ctx context.Context, record BootstrapRecord) error {
+	if a.cfg.ManagedCheckpoint {
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err = checkpointStoreFor(a).requireOwner(ctx, tx, true); err != nil {
+			return err
+		}
+		if err = a.writeBootstrapRecord(ctx, tx, record, false); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if a.cfg.TargetDBType == "gaussdb" {
+		return a.saveGaussBootstrap(ctx, record)
+	}
 	return a.writeBootstrapRecord(ctx, a.db, record, false)
 }
 
 func (a *PostgresApplier) writeBootstrapRecord(ctx context.Context, exec checkpointExecutor, record BootstrapRecord, insertOnly bool) error {
-	values := []any{a.jobID, record.Position.File, record.Position.Pos, record.Position.GTID, record.State}
+	values := []any{a.jobID, a.checkpointText(record.Position.File), record.Position.Pos, a.checkpointText(record.Position.GTID), record.State}
 	for _, metadata := range []any{record.EffectiveTables, record.ExcludedTables, record.FailedObjects, record.LocatorStrategies, record.SourceSchema} {
 		payload, err := json.Marshal(metadata)
 		if err != nil {
@@ -188,16 +210,21 @@ func (a *PostgresApplier) writeBootstrapRecord(ctx context.Context, exec checkpo
 		}
 		values = append(values, string(payload))
 	}
-	values = append(values, record.ManifestHash, record.FailureReportVersion, record.LocatorStrategyVersion, record.SourceSchema.Version, record.SourceSchema.Hash)
+	values = append(values, a.checkpointText(record.ManifestHash), record.FailureReportVersion, record.LocatorStrategyVersion, record.SourceSchema.Version, a.checkpointText(record.SourceSchema.Hash))
 	statement := fmt.Sprintf(`INSERT INTO %s AS cp(job_id,binlog_file,binlog_position,gtid,bootstrap_state,effective_tables,excluded_tables,failed_objects,
         locator_strategies,source_schema,manifest_hash,failure_report_version,locator_strategy_version,source_schema_version,source_schema_hash,updated_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())`, a.checkpointTable())
-	if !insertOnly && a.cfg.ManagedCheckpoint {
+	if a.cfg.TargetDBType == "gaussdb" {
+		// Supply explicit acknowledgement defaults for tables created by older versions.
+		statement = strings.Replace(statement, "source_schema_hash,updated_at)", "source_schema_hash,ack_ddl_file,ack_ddl_gtid,updated_at)", 1)
+		statement = strings.Replace(statement, "$15,now())", "$15,' ',' ',now())", 1)
+	}
+	if !insertOnly && (a.cfg.ManagedCheckpoint || a.cfg.TargetDBType == "gaussdb") {
 		statement = fmt.Sprintf(`UPDATE %s SET bootstrap_state=$5,effective_tables=$6,excluded_tables=$7,failed_objects=$8,
             locator_strategies=$9,source_schema=$10,manifest_hash=$11,failure_report_version=$12,
             locator_strategy_version=$13,source_schema_version=$14,source_schema_hash=$15,updated_at=now()
             WHERE job_id=$1 AND binlog_file=$2 AND binlog_position=$3 AND gtid=$4
-              AND bootstrap_state IN ('snapshot_in_progress','review_pending')`, a.checkpointTable())
+              AND (bootstrap_state='snapshot_in_progress' OR (bootstrap_state='review_pending' AND manifest_hash=$11))`, a.checkpointTable())
 	} else if !insertOnly {
 		statement += ` ON CONFLICT(job_id) DO UPDATE SET
             bootstrap_state=EXCLUDED.bootstrap_state,effective_tables=EXCLUDED.effective_tables,excluded_tables=EXCLUDED.excluded_tables,
@@ -220,40 +247,30 @@ func (a *PostgresApplier) FinalizeBootstrap(ctx context.Context, record Bootstra
 		return err
 	}
 	defer tx.Rollback()
-	var state string
+	if a.cfg.ManagedCheckpoint {
+		if err = checkpointStoreFor(a).requireOwner(ctx, tx, true); err != nil {
+			return err
+		}
+	}
+	var state, manifest string
 	var storedPosition Position
-	err = tx.QueryRowContext(ctx, `SELECT bootstrap_state,binlog_file,binlog_position,gtid FROM `+a.checkpointTable()+` WHERE job_id=$1 FOR UPDATE`, a.jobID).
-		Scan(&state, &storedPosition.File, &storedPosition.Pos, &storedPosition.GTID)
+	err = tx.QueryRowContext(ctx, `SELECT bootstrap_state,binlog_file,binlog_position,gtid,manifest_hash FROM `+a.checkpointTable()+` WHERE job_id=$1 FOR UPDATE`, a.jobID).
+		Scan(&state, &storedPosition.File, &storedPosition.Pos, &storedPosition.GTID, &manifest)
 	if err != nil {
 		return err
 	}
-	if state == "completed" {
+	a.decodePosition(&storedPosition)
+	if state == "completed" && a.checkpointValue(manifest) == record.ManifestHash {
 		return nil
 	}
-	if (state != "snapshot_in_progress" && state != "review_pending") || !PositionEquivalent(storedPosition, record.Position) {
+	if record.ManifestHash != HashBootstrapManifest(record) || (state != "snapshot_in_progress" && a.checkpointValue(manifest) != record.ManifestHash) || (state == "snapshot_in_progress" && len(record.ExcludedTables) > 0) {
+		return fmt.Errorf("bootstrap 审阅清单已变化或未冻结，拒绝清理目标对象")
+	}
+	if (state != "snapshot_in_progress" && state != "review_pending") || !sameStoredPosition(storedPosition, record.Position) {
 		return fmt.Errorf("bootstrap checkpoint 已变化或状态不可确认")
 	}
-	dropped := map[string]bool{}
-	effective := make(map[string]bool, len(record.EffectiveTables))
-	for _, table := range record.EffectiveTables {
-		effective[a.name(table)] = true
-	}
-	for _, issue := range record.ExcludedTables {
-		if dropped[issue.Table] {
-			continue
-		}
-		dropped[issue.Table] = true
-		if err = a.dropForeignKeysReferencing(ctx, tx, issue.Table, effective); err != nil {
-			return err
-		}
-		// PostgreSQL 在同一次 Exec 中执行 DROP + CREATE 时具有事务性；建表
-		// 失败意味着原有目标表仍然存在，不能把它当作任务残留删除。
-		if issue.Stage == "schema" {
-			continue
-		}
-		if _, err = tx.ExecContext(ctx, "DROP TABLE IF EXISTS "+a.qualified(issue.Table)+" CASCADE"); err != nil {
-			return fmt.Errorf("清理被排除表 %s 失败: %w", issue.Table, err)
-		}
+	if err = a.cleanupBootstrap(ctx, tx, record); err != nil {
+		return err
 	}
 	effectiveJSON, err := json.Marshal(record.EffectiveTables)
 	if err != nil {
@@ -280,48 +297,59 @@ func (a *PostgresApplier) FinalizeBootstrap(ctx context.Context, record Bootstra
 		locator_strategy_version=$7,locator_strategies=$8,source_schema_version=$9,source_schema=$10,source_schema_hash=$11,updated_at=now()
 		WHERE job_id=$1 AND bootstrap_state IN ('snapshot_in_progress','review_pending','completed')`, a.checkpointTable()),
 		a.jobID, string(effectiveJSON), string(excludedJSON), record.ManifestHash, string(failedObjectsJSON), record.FailureReportVersion,
-		record.LocatorStrategyVersion, string(locatorStrategiesJSON), record.SourceSchema.Version, string(schemaJSON), record.SourceSchema.Hash)
+		record.LocatorStrategyVersion, string(locatorStrategiesJSON), record.SourceSchema.Version, string(schemaJSON), a.checkpointText(record.SourceSchema.Hash))
 	if err != nil {
 		return err
 	}
-	if affected, _ := result.RowsAffected(); affected != 1 {
-		return fmt.Errorf("bootstrap checkpoint 不存在或状态不可确认")
+	if err = requireCheckpointWrite(result); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
 
-func (a *PostgresApplier) dropForeignKeysReferencing(ctx context.Context, tx *sql.Tx, excludedTable string, effective map[string]bool) error {
-	rows, err := tx.QueryContext(ctx, `SELECT source.relname, constraint_row.conname
-		FROM pg_constraint constraint_row
-		JOIN pg_class source ON source.oid=constraint_row.conrelid
-		JOIN pg_namespace source_ns ON source_ns.oid=source.relnamespace
-		JOIN pg_class referenced ON referenced.oid=constraint_row.confrelid
-		JOIN pg_namespace referenced_ns ON referenced_ns.oid=referenced.relnamespace
-		WHERE constraint_row.contype='f' AND source_ns.nspname=$1 AND referenced_ns.nspname=$1
-		AND referenced.relname=$2`, a.schema, a.name(excludedTable))
-	if err != nil {
-		return fmt.Errorf("读取被排除表 %s 的引用外键失败: %w", excludedTable, err)
+// Only the post-CREATE identity recorded by this snapshot can authorize
+// removal. Never drop referencing constraints: they may predate this task or
+// have been added while the operator was reviewing the failed tables.
+func (a *PostgresApplier) cleanupBootstrap(ctx context.Context, tx *sql.Tx, record BootstrapRecord) error {
+	effective := map[string]bool{CheckpointTableName: true}
+	for _, t := range record.EffectiveTables {
+		effective[a.name(t)] = true
 	}
-	type foreignKey struct{ table, constraint string }
-	var constraints []foreignKey
-	for rows.Next() {
-		var item foreignKey
-		if err = rows.Scan(&item.table, &item.constraint); err != nil {
-			rows.Close()
-			return err
+	seen := map[string]int64{}
+	var candidates []string
+	for _, issue := range record.ExcludedTables {
+		name := a.name(issue.Table)
+		if effective[name] {
+			return fmt.Errorf("排除表 %s 与有效表或检查点冲突", name)
 		}
-		constraints = append(constraints, item)
-	}
-	if err = rows.Close(); err != nil {
-		return err
-	}
-	for _, item := range constraints {
-		if !effective[item.table] {
+		if !ownsBootstrapTable(issue) || issue.ObjectID <= 0 {
 			continue
 		}
-		statement := "ALTER TABLE " + quoteIdent(a.schema) + "." + quoteIdent(item.table) + " DROP CONSTRAINT " + quoteIdent(item.constraint)
-		if _, err = tx.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("移除引用被排除表 %s 的外键 %s.%s 失败: %w", excludedTable, item.table, item.constraint, err)
+		if id, exists := seen[name]; exists {
+			if id != issue.ObjectID {
+				return fmt.Errorf("排除表 %s 的对象身份不一致", name)
+			}
+			continue
+		}
+		seen[name] = issue.ObjectID
+		// Lock first; a concurrently replaced relation must be re-identified
+		// under the same transaction lock used for the non-cascading DROP.
+		q := a.qualified(issue.Table)
+		if _, err := tx.ExecContext(ctx, "LOCK TABLE ONLY "+q+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+			return fmt.Errorf("锁定排除表 %s 失败: %w", issue.Table, err)
+		}
+		var actual int64
+		if err := tx.QueryRowContext(ctx, postgresObjectIDSQL, a.schema, name).Scan(&actual); err != nil {
+			return fmt.Errorf("核实排除表 %s 身份失败: %w", issue.Table, err)
+		}
+		if actual != issue.ObjectID {
+			return fmt.Errorf("清理对象 %s 已被替换，拒绝删除", q)
+		}
+		candidates = append(candidates, q)
+	}
+	if len(candidates) > 0 {
+		if _, err := tx.ExecContext(ctx, "DROP TABLE "+strings.Join(candidates, ",")); err != nil {
+			return fmt.Errorf("清理被排除表 %s 失败: %w", strings.Join(candidates, ","), err)
 		}
 	}
 	return nil
@@ -352,13 +380,37 @@ func (a *PostgresApplier) SaveCheckpoint(ctx context.Context, p Position) error 
 }
 
 func (a *PostgresApplier) saveCheckpointTx(ctx context.Context, tx *sql.Tx, p Position) error {
-	_, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(job_id,binlog_file,binlog_position,gtid,updated_at)
+	// Initialization is separate. A managed replay may never recreate a
+	// missing checkpoint or advance an unfinished review.
+	if a.cfg.ManagedCheckpoint || a.checkpointGuard != nil || a.cfg.TargetDBType == "gaussdb" {
+		result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET binlog_file=$1,binlog_position=$2,gtid=$3,updated_at=now() WHERE job_id=$4 AND bootstrap_state='completed'`, a.checkpointText(p.File), p.Pos, a.checkpointText(p.GTID), a.jobID)
+		if err != nil {
+			return err
+		}
+		if a.cfg.ManagedCheckpoint || a.checkpointGuard != nil {
+			return requireCheckpointWrite(result)
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 0 {
+			return requireCheckpointWrite(result)
+		}
+		result, err = tx.ExecContext(ctx, `INSERT INTO `+a.checkpointTable()+` (job_id,binlog_file,binlog_position,gtid) VALUES ($1,$2,$3,$4)`, a.jobID, a.checkpointText(p.File), p.Pos, a.checkpointText(p.GTID))
+		if err != nil {
+			return err
+		}
+		return requireCheckpointWrite(result)
+	}
+	result, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s AS cp(job_id,binlog_file,binlog_position,gtid,updated_at)
 		VALUES($1,$2,$3,$4,now()) ON CONFLICT(job_id) DO UPDATE SET binlog_file=EXCLUDED.binlog_file,
-		binlog_position=EXCLUDED.binlog_position,gtid=EXCLUDED.gtid,updated_at=now()`, a.checkpointTable()), a.jobID, p.File, p.Pos, p.GTID)
-	return err
+		binlog_position=EXCLUDED.binlog_position,gtid=EXCLUDED.gtid,updated_at=now() WHERE cp.bootstrap_state='completed'`, a.checkpointTable()), a.jobID, p.File, p.Pos, p.GTID)
+	if err != nil {
+		return err
+	}
+	return requireCheckpointWrite(result)
 }
 
 func (a *PostgresApplier) Apply(ctx context.Context, changes []Change, p Position) (Stats, error) {
+	ctx, finishTrace := traceTargetApply(ctx, a.cfg.TargetDBType, len(changes))
+	defer finishTrace()
 	if err := a.prepareSpatialChanges(ctx, changes); err != nil {
 		return Stats{}, err
 	}
@@ -372,44 +424,80 @@ func (a *PostgresApplier) Apply(ctx context.Context, changes []Change, p Positio
 			return Stats{}, err
 		}
 	}
-	if err = a.checkTransactionTriggers(ctx, tx, changes); err != nil {
+	foreignKeys := pgForeignKeyChecks{
+		rules: make(map[string][]postgresForeignKey), lockedChildren: make(map[string]bool), visited: make(map[pgForeignKeyVisit]bool),
+	}
+	var batchTables map[string]bool
+	if a.cfg.ManagedCheckpoint && a.cfg.TargetDBType == "postgres" && len(changes) > 1 && os.Getenv("DBGOLD_CDC_PG_BATCH") == "1" {
+		batchTables = make(map[string]bool)
+	}
+	if err = a.checkTransactionTriggers(ctx, tx, changes, batchTables, &foreignKeys); err != nil {
 		return Stats{}, err
 	}
 	if err = a.checkTransactionSpatialColumns(ctx, tx, changes); err != nil {
 		return Stats{}, err
 	}
-	var stats Stats
-	foreignKeys := pgForeignKeyChecks{
-		rules: make(map[string][]postgresForeignKey), lockedChildren: make(map[string]bool), visited: make(map[pgForeignKeyVisit]bool),
+	if a.cfg.TargetDBType == "gaussdb" {
+		// The probe and its result are valid only for this transaction.
+		local := *a
+		a = &local
+		a.checkEmptyText = func(table, column string) error {
+			a.checkEmptyText = nil
+			return target.CheckGaussMySQLEmptyText(ctx, tx, table, column)
+		}
 	}
-	for _, ch := range changes {
+	var stats Stats
+	var dml checkpointExecutor = tx
+	var prepared *transactionStatements
+	if len(changes) > 1 && os.Getenv("DBGOLD_CDC_PG_PREPARE") == "1" {
+		prepared = newTransactionStatements(tx)
+		defer prepared.Close()
+		dml = prepared
+	}
+	for i := 0; i < len(changes); {
+		ch := changes[i]
 		if ch.Table == nil {
 			return Stats{}, fmt.Errorf("CDC 变更缺少表元数据")
 		}
+		if batchTables != nil && batchTables[ch.Table.Name] && ch.Action == "insert" {
+			if n := postgresInsertPrefix(changes[i:]); n > 1 {
+				if err = a.insertBatch(ctx, dml, changes[i:i+n]); err != nil {
+					return Stats{}, fmt.Errorf("apply insert %s 第 %d–%d 条变更: %w", ch.Table.Name, i+1, i+n, pgWriteValueError(ch.Table, err))
+				}
+				stats.Inserts += int64(n)
+				i += n
+				continue
+			}
+		}
+		i++
 		if err = a.checkForeignKeyActions(ctx, tx, ch, &foreignKeys); err != nil {
 			return Stats{}, err
 		}
 		switch ch.Action {
 		case "insert":
-			if err = a.insert(ctx, tx, ch.Table, ch.After); err == nil {
+			if err = a.insert(ctx, dml, ch.Table, ch.After); err == nil {
 				stats.Inserts++
 			}
 		case "update":
 			if ch.Table.LocatorStrategy == LocatorFullRow {
-				err = a.updateFullRow(ctx, tx, ch.Table, ch.Before, ch.After)
+				err = a.updateFullRow(ctx, dml, ch.Table, ch.Before, ch.After)
 			} else if locatorChanged(ch.Table, ch.Before, ch.After) {
-				err = a.updateByLocator(ctx, tx, ch.Table, ch.Before, ch.After)
+				err = a.updateByLocator(ctx, dml, ch.Table, ch.Before, ch.After)
 			} else {
-				err = a.insert(ctx, tx, ch.Table, ch.After)
+				err = a.insert(ctx, dml, ch.Table, ch.After)
 			}
 			if err == nil {
 				stats.Updates++
 			}
 		case "delete":
 			if ch.Table.LocatorStrategy == LocatorFullRow {
-				err = a.deleteFullRow(ctx, tx, ch.Table, ch.Before)
+				err = a.deleteFullRow(ctx, dml, ch.Table, ch.Before)
 			} else {
-				err = a.deleteByLocator(ctx, tx, ch.Table, ch.Before)
+				err = a.deleteByLocator(ctx, dml, ch.Table, ch.Before)
+				if errors.Is(err, errDeletedAlready) {
+					stats.Warnings++
+					err = nil
+				}
 			}
 			if err == nil {
 				stats.Deletes++
@@ -421,14 +509,15 @@ func (a *PostgresApplier) Apply(ctx context.Context, changes []Change, p Positio
 			return Stats{}, fmt.Errorf("apply %s %s: %w", ch.Action, ch.Table.Name, pgWriteValueError(ch.Table, err))
 		}
 	}
+	if prepared != nil {
+		if err = prepared.Close(); err != nil {
+			return Stats{}, err
+		}
+	}
 	if err = a.saveCheckpointTx(ctx, tx, p); err != nil {
 		return Stats{}, err
 	}
-	if err = tx.Commit(); err != nil {
-		return Stats{}, err
-	}
-	stats.Position, stats.LastEventAt = p, time.Now()
-	return stats, nil
+	return commitApplied(tx, stats, p)
 }
 
 func pgWriteValueError(table *TableInfo, err error) error {
@@ -444,7 +533,7 @@ func pgWriteValueError(table *TableInfo, err error) error {
 	return err
 }
 
-func (a *PostgresApplier) updateByLocator(ctx context.Context, tx *sql.Tx, t *TableInfo, before, after []any) error {
+func (a *PostgresApplier) updateByLocator(ctx context.Context, tx checkpointExecutor, t *TableInfo, before, after []any) error {
 	if len(before) != len(t.Columns) || len(after) != len(t.Columns) {
 		return fmt.Errorf("列数不匹配: before=%d after=%d metadata=%d", len(before), len(after), len(t.Columns))
 	}
@@ -487,7 +576,7 @@ func locatorChanged(t *TableInfo, before, after []any) bool {
 	return false
 }
 
-func (a *PostgresApplier) insert(ctx context.Context, tx *sql.Tx, t *TableInfo, row []any) error {
+func (a *PostgresApplier) insert(ctx context.Context, tx checkpointExecutor, t *TableInfo, row []any) error {
 	if len(row) != len(t.Columns) {
 		return fmt.Errorf("列数不匹配: event=%d metadata=%d", len(row), len(t.Columns))
 	}
@@ -508,6 +597,9 @@ func (a *PostgresApplier) insert(ctx context.Context, tx *sql.Tx, t *TableInfo, 
 		locatorIndexes, err := locatorColumnIndexes(t)
 		if err != nil {
 			return err
+		}
+		if a.cfg.TargetDBType == "gaussdb" {
+			return a.gaussUpsert(ctx, tx, t, sqlText, cols, vals, locatorIndexes)
 		}
 		pk := make([]string, len(locatorIndexes))
 		set := make([]string, 0, len(t.Columns))
@@ -532,7 +624,7 @@ func (a *PostgresApplier) insert(ctx context.Context, tx *sql.Tx, t *TableInfo, 
 	return err
 }
 
-func (a *PostgresApplier) deleteByLocator(ctx context.Context, tx *sql.Tx, t *TableInfo, row []any) error {
+func (a *PostgresApplier) deleteByLocator(ctx context.Context, tx checkpointExecutor, t *TableInfo, row []any) error {
 	indexes, err := locatorColumnIndexes(t)
 	if err != nil {
 		return err
@@ -549,8 +641,11 @@ func (a *PostgresApplier) deleteByLocator(ctx context.Context, tx *sql.Tx, t *Ta
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM "+a.qualified(t.Name)+" WHERE "+strings.Join(where, " AND "), vals...)
-	return err
+	result, err := tx.ExecContext(ctx, "DELETE FROM "+a.qualified(t.Name)+" WHERE "+strings.Join(where, " AND "), vals...)
+	if err != nil {
+		return err
+	}
+	return checkKeyedDelete(t, row, result)
 }
 
 func locatorColumnIndexes(t *TableInfo) ([]int, error) {
@@ -577,7 +672,7 @@ func columnIndex(t *TableInfo, column string) int {
 	return -1
 }
 
-func (a *PostgresApplier) updateFullRow(ctx context.Context, tx *sql.Tx, t *TableInfo, before, after []any) error {
+func (a *PostgresApplier) updateFullRow(ctx context.Context, tx checkpointExecutor, t *TableInfo, before, after []any) error {
 	if len(before) != len(t.Columns) || len(after) != len(t.Columns) {
 		return fmt.Errorf("列数不匹配: before=%d after=%d metadata=%d", len(before), len(after), len(t.Columns))
 	}
@@ -605,7 +700,7 @@ func (a *PostgresApplier) updateFullRow(ctx context.Context, tx *sql.Tx, t *Tabl
 		}
 		values = append(values, value)
 	}
-	statement := fmt.Sprintf("UPDATE %s SET %s WHERE ctid=(SELECT ctid FROM %s WHERE %s LIMIT 1)",
+	statement := fmt.Sprintf("UPDATE %s SET %s WHERE (tableoid,ctid)=(SELECT tableoid,ctid FROM %s WHERE %s LIMIT 1 FOR UPDATE)",
 		a.qualified(t.Name), strings.Join(set, ","), a.qualified(t.Name), strings.Join(where, " AND "))
 	result, err := tx.ExecContext(ctx, statement, values...)
 	if err != nil {
@@ -614,7 +709,7 @@ func (a *PostgresApplier) updateFullRow(ctx context.Context, tx *sql.Tx, t *Tabl
 	return requireOneFullRow(t, "update", before, result)
 }
 
-func (a *PostgresApplier) deleteFullRow(ctx context.Context, tx *sql.Tx, t *TableInfo, before []any) error {
+func (a *PostgresApplier) deleteFullRow(ctx context.Context, tx checkpointExecutor, t *TableInfo, before []any) error {
 	if len(before) != len(t.Columns) {
 		return fmt.Errorf("列数不匹配: before=%d metadata=%d", len(before), len(t.Columns))
 	}
@@ -631,13 +726,28 @@ func (a *PostgresApplier) deleteFullRow(ctx context.Context, tx *sql.Tx, t *Tabl
 			return err
 		}
 	}
-	statement := fmt.Sprintf("DELETE FROM %s WHERE ctid=(SELECT ctid FROM %s WHERE %s LIMIT 1)",
+	statement := fmt.Sprintf("DELETE FROM %s WHERE (tableoid,ctid)=(SELECT tableoid,ctid FROM %s WHERE %s LIMIT 1 FOR UPDATE)",
 		a.qualified(t.Name), a.qualified(t.Name), strings.Join(where, " AND "))
 	result, err := tx.ExecContext(ctx, statement, values...)
 	if err != nil {
 		return err
 	}
 	return requireOneFullRow(t, "delete", before, result)
+}
+
+// A missing keyed delete is idempotent, but it can also signal drift. The
+// enclosing Apply counts the warning only if the transaction commits.
+var errDeletedAlready = errors.New("按键删除未命中目标行")
+
+func checkKeyedDelete(t *TableInfo, before []any, result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("核实按键删除影响行数失败: %w", err)
+	}
+	if affected == 0 {
+		return errDeletedAlready
+	}
+	return requireOneFullRow(t, "delete", before, damengRowsAffected(affected))
 }
 
 func requireOneFullRow(t *TableInfo, action string, before []any, result sql.Result) error {

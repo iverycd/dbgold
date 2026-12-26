@@ -46,7 +46,7 @@ const categories = [
 ] as const satisfies readonly WarningCategory[]
 type CategoryKey = typeof categories[number]['key']
 
-// Match the complete messages produced by the MySQL → GBase 8a planner.
+// Match the complete messages produced by the GBase 8a planner.
 // Other database pairs can have similarly worded *unique* index changes.
 const indexMessages = [
   '普通 BTREE 索引改为 HASH 索引，不保留排序能力',
@@ -61,6 +61,7 @@ function gbaseCategory(reason: string): CategoryKey | undefined {
   if (indexMessages.includes(reason)) return 'indexes'
   if (reason === uniqueMessage || reason === foreignKeyMessage
     || reason === '目标库无法等价执行 MySQL CHECK 约束，未创建'
+    || reason === '目标库无法等价执行源表 CHECK 约束，未创建'
     || reason === '仅结构迁移不导入历史 ID，目标自增列从初始值编号'
     || /^自增列 .+ 已改为普通数值列。/.test(reason)
     || /^无法确认自增列 .+ 的范围和下一值。/.test(reason)) return 'constraints'
@@ -127,7 +128,8 @@ export function summarizeMigrationWarnings(report?: MigrationReport | null, job?
     return summarizeMongoWarnings(report?.mongo_preflight, report?.warnings).warningSummary
   }
   const plan = report?.partition_migration
-  const gbase = (plan?.source_type || job?.src_db_type) === 'mysql'
+  const source = plan?.source_type || job?.src_db_type
+  const gbase = (source === 'mysql' || source === 'postgres' || source === 'oracle')
     && (plan?.target_type || job?.dst_db_type) === 'gbase8a'
   const details = report?.warnings ?? []
   return groupWarnings(details, false, gbase && details.length ? gbaseObjects(report) : undefined)

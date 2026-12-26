@@ -22,6 +22,9 @@ func (t *Table) allKeys() iter.Seq[Key] {
 }
 
 func (p *planner) projectedKeyName(t *tableProjection, raw Key) string {
+	if p.toMySQL && raw.Kind == "primary" {
+		return "PRIMARY"
+	}
 	name := p.mappedName(raw.Name)
 	if raw.Kind != "primary" && p.src.Product == "mysql" && p.dst.Product != "mysql" {
 		return p.mysqlKeyName(t.name, name)
@@ -33,7 +36,10 @@ func (p *planner) projectKey(t *tableProjection, raw Key) Key {
 	key := raw
 	key.Name = p.projectedKeyName(t, raw)
 	key.Columns = mappedColumns(t, raw.Columns)
-	if p.dmVastbase && key.Kind == "check" {
+	if p.toMySQL {
+		key.Unsupported = firstReason(key.Unsupported, p.mySQLKeyIssue(t, key))
+	}
+	if (p.dmNames && !p.dmNative || p.toMySQL) && key.Kind == "check" {
 		key.Unsupported = firstReason(key.Unsupported, "跨库 CHECK 表达式需要人工核查")
 	}
 	if key.Kind == "foreign" {
@@ -46,10 +52,10 @@ func (p *planner) projectKey(t *tableProjection, raw Key) Key {
 		if ref := p.tables[raw.RefTable]; ref != nil {
 			key.RefTable = ref.name
 			key.RefColumns = mappedColumns(ref, raw.RefColumns)
-			if p.dmVastbase && ref.reason != "" {
+			if (p.dmNames || p.toMySQL) && ref.reason != "" {
 				key.Unsupported = firstReason(key.Unsupported, "外键引用表需要先核查："+ref.reason)
 			}
-		} else if p.dmVastbase {
+		} else if p.dmNames || p.toMySQL {
 			key.Unsupported = firstReason(key.Unsupported, "未找到外键的源引用表")
 		}
 	}
@@ -144,19 +150,24 @@ func (p *planner) keyClause(k Key) (string, string) {
 	}
 	product := p.dst.Product
 	columns := quotedColumns(product, k.Columns, nil)
+	prefix := ""
+	// DM8 system constraint identifiers belong to the source catalog and
+	// cannot be replayed in another schema. Let DM assign a fresh name.
+	if !(p.dmNative && k.GeneratedName) && validIdentifier(p.dst, k.Name) {
+		prefix = "CONSTRAINT " + quote(product, k.Name) + " "
+	}
 	switch k.Kind {
 	case "primary":
 		// Primary names are engine-generated in MySQL. A cross-engine key
 		// uses the target's primary-key convention.
-		prefix := ""
-		if p.src.Product != "mysql" && product != "mysql" && validIdentifier(p.dst, k.Name) {
-			prefix = "CONSTRAINT " + quote(product, k.Name) + " "
+		if p.src.Product == "mysql" || product == "mysql" {
+			prefix = ""
 		}
 		return prefix + "PRIMARY KEY (" + columns + ")", ""
 	case "unique":
-		return "CONSTRAINT " + quote(product, k.Name) + " UNIQUE (" + columns + ")", ""
+		return prefix + "UNIQUE (" + columns + ")", ""
 	case "foreign":
-		out := "CONSTRAINT " + quote(product, k.Name) + " FOREIGN KEY (" + columns + ") REFERENCES " +
+		out := prefix + "FOREIGN KEY (" + columns + ") REFERENCES " +
 			p.qualified(k.RefTable) + " (" + quotedColumns(product, k.RefColumns, nil) + ")"
 		if action := normalizeAction(product, k.OnDelete); action != "NO ACTION" {
 			out += " ON DELETE " + action
@@ -189,6 +200,9 @@ func normalizeAction(product, action string) string {
 func (p *planner) keyDifferences(a, b Key) []string {
 	sameColumn := func(a, b string) bool { return p.columnKey(a) == p.columnKey(b) }
 	var fields []string
+	if p.dmNative && (a.GeneratedName != b.GeneratedName || !a.GeneratedName && p.matchName(a.Name) != p.matchName(b.Name)) {
+		fields = append(fields, "name")
+	}
 	if !slices.EqualFunc(a.Columns, b.Columns, sameColumn) {
 		fields = append(fields, "columns")
 	}
@@ -241,7 +255,7 @@ func (p *planner) keyNameMatches(a, b Key) bool {
 	if a.Kind == "primary" && b.Kind == "primary" {
 		return true
 	}
-	if p.dmVastbase {
+	if p.dmNames {
 		return a.Name != "" && p.matchName(a.Name) == p.matchName(b.Name)
 	}
 	return a.Name != "" && p.columnKey(a.Name) == p.columnKey(b.Name)
@@ -258,6 +272,16 @@ func (p *planner) hasKeyNameCollision(table *Table) bool {
 				continue
 			}
 			name := p.creationKey(k.Name)
+			if p.toMySQL {
+				if k.Kind == "primary" || k.Kind == "check" {
+					continue // Neither source name is used to create an index.
+				}
+				// An FK and its supporting index may have the same name.
+				name = "index:" + strings.ToLower(k.Name)
+				if k.Kind == "foreign" {
+					name = foreignScope(k.Name)
+				}
+			}
 			if seen[name] {
 				return true
 			}
@@ -277,6 +301,10 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 		expected = append(slices.Clone(t.source.Keys), t.source.Indexes...)
 	}
 	consumed := make([]bool, len(actual))
+	var sameForeign []bool
+	if p.toMySQL {
+		sameForeign = make([]bool, len(actual))
+	}
 	// Match exact identifiers first, so an equivalent renamed key cannot hide
 	// a same-name key whose definition changed.
 	found := make([]int, len(expected))
@@ -289,6 +317,9 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 		if projected {
 			mapped[i] = p.projectKey(t, raw)
 		}
+		if p.dmNative && raw.GeneratedName && projected && t.reason == "" && raw.Kind != "primary" {
+			continue // Independent servers may assign the same IDs in a different order.
+		}
 		for j, current := range actual {
 			if !consumed[j] && current.Kind == raw.Kind && p.keyNameMatches(mapped[i], current) {
 				found[i], consumed[j] = j, true
@@ -296,13 +327,28 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 			}
 		}
 	}
-	if projected && t.reason == "" && p.src.Product != p.dst.Product {
+	if projected && t.reason == "" && (p.src.Product != p.dst.Product || p.dmNative) {
 		for i, wanted := range mapped {
 			if found[i] >= 0 {
 				continue
 			}
 			for j, current := range actual {
-				if !consumed[j] && p.sameKey(wanted, current) {
+				if !consumed[j] && (!p.dmNative || wanted.GeneratedName && current.GeneratedName) && p.sameKey(wanted, current) {
+					found[i], consumed[j] = j, true
+					break
+				}
+			}
+		}
+	}
+	if p.dmNative {
+		// After matching system-named constraints by definition, align any
+		// remaining same-name conflicts for review rather than duplicating IDs.
+		for i, wanted := range mapped {
+			if found[i] >= 0 || !wanted.GeneratedName {
+				continue
+			}
+			for j, current := range actual {
+				if !consumed[j] && current.Kind == wanted.Kind && p.keyNameMatches(wanted, current) {
 					found[i], consumed[j] = j, true
 					break
 				}
@@ -315,6 +361,9 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 		view := ComparisonRow[KeyView]{Kind: key.Kind, Source: displayKey(raw), Status: comparisonSame}
 		if projected {
 			view.Expected = displayKey(key)
+			if p.dmNative && key.GeneratedName {
+				view.Expected.Name = "由达梦分配"
+			}
 		}
 		match := found[i]
 		if match >= 0 {
@@ -345,13 +394,15 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 					t.review(view.Reason)
 				} else if len(view.ChangedFields) > 0 {
 					view.Status = comparisonDifferent
+				} else if p.toMySQL && key.Kind == "foreign" {
+					sameForeign[match] = true
 				}
 				row.Target = current
 				row.Reason = firstReason(view.Reason, "同名键或索引的定义不同")
 			} else {
 				p.planMissingKey(t, &row, key, available)
 				view.Status, view.Reason = comparisonMissing, row.Reason
-				if p.dmVastbase && key.Unsupported != "" {
+				if (p.dmNames || p.toMySQL) && key.Unsupported != "" {
 					view.Status = comparisonReview
 					t.review(view.Reason)
 				}
@@ -367,7 +418,10 @@ func (p *planner) compareKeys(t *tableProjection, available map[string]columnAva
 			continue
 		}
 		view := ComparisonRow[KeyView]{Kind: key.Kind, Status: t.view.Status, Target: displayKey(key)}
-		if t.canPlanObjects() {
+		if p.toMySQL && t.canPlanObjects() && supportingForeignIndex(key, actual, sameForeign) {
+			view.Status = comparisonSame
+			view.Reason = "与已匹配外键同名且列一致的支持索引"
+		} else if t.canPlanObjects() {
 			id := p.add(Change{Table: t.name, Object: key.Name, Kind: key.Kind, Target: key, Reason: "键或索引仅存在于目标库"})
 			view.Status, view.ChangeIDs = comparisonExtra, []string{id}
 		}
@@ -429,7 +483,7 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 			row.Reason = "目标引用列缺少兼容的主键或唯一约束"
 			return
 		}
-		if p.dmVastbase && ref.target != nil && !p.compatibleReferenceColumns(ref, key.RefColumns) {
+		if (p.dmNames || p.toMySQL) && !p.compatibleReferenceColumns(t, ref, key) {
 			row.Reason = "外键引用列的类型或定义需要先核查"
 			return
 		}
@@ -441,7 +495,7 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 			row.Reason = reason
 			return
 		}
-		if p.dst.Product == "dameng" {
+		if p.dst.Product == "dameng" && !(p.dmNative && key.GeneratedName) {
 			name := p.creationKey(key.Name)
 			if p.reserved[name] {
 				row.Reason = "目标外键名称已被占用"
@@ -458,23 +512,47 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 
 // A parent may be outside the requested scope. Check the actual referenced
 // columns rather than relying on a comparison row or a matching key name.
-func (p *planner) compatibleReferenceColumns(ref *tableProjection, names []string) bool {
-	for _, name := range names {
-		i := slices.IndexFunc(ref.definitions, func(c projectedColumn) bool { return c.definition.Name == name })
-		j := slices.IndexFunc(ref.target.Columns, func(c Column) bool { return c.Name == name })
-		if i < 0 || j < 0 {
+func (p *planner) compatibleReferenceColumns(child, ref *tableProjection, key Key) bool {
+	for i, name := range key.RefColumns {
+		parent, ok := ref.projectedDefinition(name)
+		if !ok || ref.target == nil && parent.reason != "" {
 			return false
 		}
-		expected, actual, issue := compareDamengVastbaseColumn(ref.definitions[i], ref.target.Columns[j], p.dst)
-		if issue != "" || expected.reason != "" || expected.definition.Type != actual.Type {
-			return false
+		if ref.target != nil {
+			j := slices.IndexFunc(ref.target.Columns, func(c Column) bool { return c.Name == name })
+			if j < 0 {
+				return false
+			}
+			expected, actual, issue := p.normalizedColumns(parent, ref.target.Columns[j])
+			if issue != "" || expected.reason != "" || canonicalType(p.dst.Product, expected.definition.Type) != canonicalType(p.dst.Product, actual.Type) {
+				return false
+			}
+			parent.definition = actual
+		}
+		if p.toMySQL {
+			col, found := child.projectedDefinition(key.Columns[i])
+			a, b := col.definition, parent.definition
+			if !found || col.reason != "" || canonicalType("mysql", a.Type) != canonicalType("mysql", b.Type) ||
+				a.Charset != b.Charset || a.Collation != b.Collation ||
+				!a.Nullable && (referentialAction(key.OnDelete) == "SET NULL" || referentialAction(key.OnUpdate) == "SET NULL") {
+				return false
+			}
 		}
 	}
 	return true
 }
 
+func (t *tableProjection) projectedDefinition(name string) (projectedColumn, bool) {
+	for _, col := range t.definitions {
+		if col.definition.Name == name {
+			return col, true
+		}
+	}
+	return projectedColumn{}, false
+}
+
 func (p *planner) indexScope(table, index string) string {
-	return p.tableKey(table) + "\x00" + strings.ToLower(index)
+	return "index\x00" + p.tableKey(table) + "\x00" + strings.ToLower(index)
 }
 
 func foreignScope(name string) string { return "foreign\x00" + strings.ToLower(name) }

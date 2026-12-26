@@ -48,7 +48,7 @@ func convertDamengBinlogRow(table *TableInfo, row []any) ([]any, error) {
 			}
 		}
 		value = converter.Convert(value, "mysql", dt)
-		if dt == "DATE" || dt == "DATETIME" || dt == "TIMESTAMP" {
+		if dt == "TIME" || dt == "DATE" || dt == "DATETIME" || dt == "TIMESTAMP" {
 			value, err = valueconv.MySQLDamengDate(value, dt)
 			if err != nil {
 				return nil, fmt.Errorf("%s.%s: %w", table.Name, table.Columns[i], err)

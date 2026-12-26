@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"dbgold/datamigrate/source"
 )
 
 func (c Catalog) hasDamengSetting(setting string) bool {
@@ -35,7 +37,7 @@ func readDamengInventory(ctx context.Context, q Queryer, c *Catalog) error {
 	c.Identity = id + "\n" + databaseID
 	c.Mode = "CHARSET=" + charset + "\nCASE_SENSITIVE=" + caseSensitive
 	c.IdentifierLimit = 128
-	const settings = `SELECT PARA_NAME,PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('COMPATIBLE_MODE','LENGTH_IN_CHAR','CHARACTER_LENGTH_IN_CHAR','NUMBER_MODE') ORDER BY PARA_NAME`
+	const settings = `SELECT PARA_NAME,PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('COMPATIBLE_MODE','LENGTH_IN_CHAR','CHARACTER_LENGTH_IN_CHAR','NVARCHAR_LENGTH_IN_CHAR','NUMBER_MODE') ORDER BY PARA_NAME`
 	var profile strings.Builder
 	if err := catalogRows(ctx, q, "读取达梦兼容设置", settings, func(rows *sql.Rows) error {
 		var name, value string
@@ -93,14 +95,17 @@ func readDamengDetails(ctx context.Context, q Queryer, c *Catalog, filtered bool
 	if err := readDamengColumns(ctx, q, c, scope); err != nil {
 		return err
 	}
+	if err := readDamengIdentities(ctx, q, c); err != nil {
+		return err
+	}
 	if err := readDamengComments(ctx, q, c, scope); err != nil {
 		return err
 	}
-	constraintIndexes, err := readDamengConstraints(ctx, q, c, scope)
+	managedIndexes, err := readDamengConstraints(ctx, q, c, scope)
 	if err != nil {
 		return err
 	}
-	return readDamengIndexes(ctx, q, c, constraintIndexes, scope)
+	return readDamengIndexes(ctx, q, c, managedIndexes, scope)
 }
 
 func readDamengColumns(ctx context.Context, q Queryer, c *Catalog, scope catalogFilter) error {
@@ -206,6 +211,69 @@ FROM SYS.SYSCOLUMNS sc LEFT JOIN SYS.SYSCOLINFOS ci ON ci.ID=sc.ID AND ci.COLID=
 	return nil
 }
 
+// IDENT_SEED and IDENT_INCR describe the declaration. The current counter is
+// data, so it must never enter the catalog or invalidate a cached DDL preview.
+func readDamengIdentities(ctx context.Context, q Queryer, c *Catalog) error {
+	type identityColumn struct {
+		name string
+		col  *Column
+	}
+	var columns []identityColumn
+	for _, name := range sortedNames(c.Tables) {
+		t := c.Tables[name]
+		if t.Unsupported != "" {
+			continue
+		}
+		var identity *Column
+		for i := range t.Columns {
+			if t.Columns[i].Extra != "auto_increment" {
+				continue
+			}
+			if identity != nil {
+				// Table-level functions cannot distinguish multiple candidates.
+				identity = nil
+				break
+			}
+			identity = &t.Columns[i]
+		}
+		if identity != nil {
+			qualified := quote("dameng", c.Namespace) + "." + quote("dameng", name)
+			columns = append(columns, identityColumn{qualified, identity})
+		}
+	}
+	// Retrieve pairs in one row per batch. Keep catalog names bound and
+	// quoted, even if the exact table spelling contains a dot or a quote.
+	const pair = `CAST(IDENT_SEED(?) AS VARCHAR(80)),CAST(IDENT_INCR(?) AS VARCHAR(80))`
+	for batch := range slices.Chunk(columns, 100) {
+		query := "SELECT " + strings.Repeat(pair+",", len(batch)-1) + pair
+		args := make([]any, 0, 2*len(batch))
+		values := make([]sql.NullString, 2*len(batch))
+		targets := make([]any, 0, len(values))
+		for i, v := range batch {
+			args = append(args, v.name, v.name)
+			targets = append(targets, &values[2*i], &values[2*i+1])
+		}
+		err := catalogRows(ctx, q, "读取达梦自增起点和步长", query, func(rows *sql.Rows) error {
+			return rows.Scan(targets...)
+		}, args...)
+		if err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			// Without visible definitions, native identity DDL needs review.
+			continue
+		}
+		for i, v := range batch {
+			seed, e1 := strconv.ParseInt(strings.TrimSpace(values[2*i].String), 10, 64)
+			step, e2 := strconv.ParseInt(strings.TrimSpace(values[2*i+1].String), 10, 64)
+			if e1 == nil && e2 == nil && step != 0 {
+				v.col.IdentityInfo = &source.IdentityInfo{Seed: seed, Increment: step}
+			}
+		}
+	}
+	return nil
+}
+
 func damengFormattedType(c *Column) string {
 	typ := c.DataType
 	if strings.Contains(typ, "(") {
@@ -286,7 +354,7 @@ LEFT JOIN ALL_CONS_COLUMNS kc ON kc.OWNER=k.OWNER AND kc.TABLE_NAME=k.TABLE_NAME
 LEFT JOIN ALL_CONSTRAINTS r ON r.OWNER=k.R_OWNER AND r.CONSTRAINT_NAME=k.R_CONSTRAINT_NAME
 LEFT JOIN ALL_CONS_COLUMNS rc ON rc.OWNER=r.OWNER AND rc.CONSTRAINT_NAME=r.CONSTRAINT_NAME AND rc.POSITION=kc.POSITION
 WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C')`
-	constraintIndexes := make(map[dmObjectID]bool)
+	managedIndexes := make(map[dmObjectID]bool)
 	keys := make(map[dmObjectID]*Key)
 	var order []dmObjectID
 	err := scope.rows(ctx, q, "读取达梦约束", query, "k.TABLE_NAME", "k.TABLE_NAME,k.CONSTRAINT_NAME,kc.POSITION", func(rows *sql.Rows) error {
@@ -309,7 +377,7 @@ WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C')`
 					key.Kind = "unique"
 				}
 				if indexName.Valid {
-					constraintIndexes[dmObjectID{id.table, indexName.String}] = true
+					managedIndexes[dmObjectID{id.table, indexName.String}] = true
 				}
 			case "R":
 				key.Kind, key.OnUpdate, key.OnDelete = "foreign", "NO ACTION", onDelete.String
@@ -336,6 +404,9 @@ WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C')`
 	if err != nil {
 		return nil, err
 	}
+	if err = readDamengGeneratedNames(ctx, q, c.Namespace, scope, keys, managedIndexes); err != nil {
+		return nil, err
+	}
 	for _, id := range order {
 		key := keys[id]
 		t := c.Tables[id.table]
@@ -347,7 +418,7 @@ WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C')`
 		}
 		catalogAppendKey(t, *key)
 	}
-	return constraintIndexes, nil
+	return managedIndexes, nil
 }
 
 func dmIntrinsicNotNull(t *Table, key *Key) bool {
@@ -369,11 +440,7 @@ func dmIntrinsicNotNull(t *Table, key *Key) bool {
 	return false
 }
 
-func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintIndexes map[dmObjectID]bool, scope catalogFilter) error {
-	generated, err := readDamengGeneratedIndexes(ctx, q, c.Namespace, scope)
-	if err != nil {
-		return err
-	}
+func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, managedIndexes map[dmObjectID]bool, scope catalogFilter) error {
 	const headers = `SELECT TABLE_NAME,INDEX_NAME,OWNER,UNIQUENESS,STATUS,INDEX_TYPE FROM ALL_INDEXES WHERE TABLE_OWNER=?`
 	type indexID struct{ owner, table, name string }
 	indexes := make(map[indexID]*Key)
@@ -385,7 +452,7 @@ func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintInd
 			return err
 		}
 		object := dmObjectID{id.table, id.name}
-		if c.Tables[id.table] == nil || id.owner == c.Namespace && (constraintIndexes[object] || generated[object]) {
+		if c.Tables[id.table] == nil || id.owner == c.Namespace && managedIndexes[object] {
 			return nil
 		}
 		index := &Key{Name: id.name, Kind: "index", Method: "btree"}
@@ -434,23 +501,27 @@ func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintInd
 	return nil
 }
 
-func readDamengGeneratedIndexes(ctx context.Context, q Queryer, namespace string, scope catalogFilter) (map[dmObjectID]bool, error) {
-	const query = `SELECT i.ID,i.NAME,t.NAME FROM SYS.SYSINDEXES x JOIN SYS.SYSOBJECTS i ON i.ID=x.ID
+func readDamengGeneratedNames(ctx context.Context, q Queryer, namespace string, scope catalogFilter, keys map[dmObjectID]*Key, managedIndexes map[dmObjectID]bool) error {
+	const query = `SELECT i.ID,i.NAME,t.NAME FROM SYS.SYSOBJECTS i
 JOIN SYS.SYSOBJECTS t ON t.ID=i.PID JOIN SYS.SYSOBJECTS s ON s.ID=t.SCHID
-WHERE s.NAME=? AND i.SUBTYPE$='INDEX' AND i.ID BETWEEN 33554432 AND 50331647`
-	generated := make(map[dmObjectID]bool)
-	err := scope.rows(ctx, q, "确认达梦系统索引和所属表", query, "t.NAME", "", func(rows *sql.Rows) error {
+WHERE s.TYPE$='SCH' AND s.NAME=? AND ((i.SUBTYPE$='INDEX' AND i.ID BETWEEN 33554432 AND 50331647)
+OR (i.SUBTYPE$='CONS' AND i.ID BETWEEN 134217728 AND 150994943))`
+	return scope.rows(ctx, q, "确认达梦系统索引和约束名称", query, "t.NAME", "", func(rows *sql.Rows) error {
 		var identifier int64
 		var id dmObjectID
 		if err := rows.Scan(&identifier, &id.name, &id.table); err != nil {
 			return err
 		}
-		// DM-generated indexes receive their exact dictionary ID in the name.
-		// A user-defined INDEX... prefix is not sufficient to omit an index.
-		if id.name == "INDEX"+strconv.FormatInt(identifier, 10) {
-			generated[id] = true
+		// Both the native object range and the exact dictionary-assigned
+		// spelling must agree. Never discard a name on its prefix alone.
+		switch {
+		case identifier >= 33554432 && identifier <= 50331647 && id.name == "INDEX"+strconv.FormatInt(identifier, 10):
+			managedIndexes[id] = true
+		case identifier >= 134217728 && identifier <= 150994943 && id.name == "CONS"+strconv.FormatInt(identifier, 10):
+			if key := keys[id]; key != nil {
+				key.GeneratedName = true
+			}
 		}
 		return nil
 	}, namespace)
-	return generated, err
 }

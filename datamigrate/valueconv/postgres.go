@@ -1,8 +1,9 @@
 package valueconv
 
 import (
-	"encoding/hex"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,19 +55,58 @@ func convertMySQL(val interface{}, dt string) (interface{}, error) {
 		}
 		return MySQLSpatialHEXEWKB(b, dt)
 	}
-	b, ok := val.([]byte)
-	if !ok {
-		return val, nil
-	}
 	switch dt {
-	case "BIT":
-		if len(b) == 0 {
-			return nil, fmt.Errorf("MySQL BIT 值为空二进制数据")
+	case "TIME":
+		return mysqlClockTime(val)
+	case "DATE", "DATETIME", "TIMESTAMP":
+		// PostgreSQL cannot represent a MySQL partial or complete zero date.
+		// Reject it explicitly even where a compatible server would coerce it.
+		switch v := val.(type) {
+		case string:
+			if MySQLDamengZeroDate(v) {
+				return nil, fmt.Errorf("目标日期类型无法精确表示 MySQL %s 零日期", dt)
+			}
+		case []byte:
+			if MySQLDamengZeroDate(string(v)) {
+				return nil, fmt.Errorf("目标日期类型无法精确表示 MySQL %s 零日期", dt)
+			}
 		}
-		return hex.EncodeToString(b)[1:], nil
-	default:
-		return val, nil
 	}
+	if dt == "BIT" || strings.HasPrefix(dt, "BIT(") {
+		width := 1
+		if dt != "BIT" {
+			n, err := strconv.Atoi(strings.TrimSuffix(dt[4:], ")"))
+			if err != nil || !strings.HasSuffix(dt, ")") || n < 1 || n > 64 {
+				return nil, fmt.Errorf("MySQL BIT 位宽无效: %s", dt)
+			}
+			width = n
+		}
+		var bits uint64
+		switch raw := val.(type) {
+		case []byte:
+			if len(raw) == 0 || len(raw) > 8 {
+				return nil, fmt.Errorf("MySQL BIT 二进制长度无效: %d", len(raw))
+			}
+			for _, b := range raw {
+				bits = bits<<8 | uint64(b)
+			}
+		case int64:
+			bits = uint64(raw)
+		case uint64:
+			bits = raw
+		default:
+			return nil, fmt.Errorf("MySQL BIT 值类型不支持: %T", val)
+		}
+		if bits>>width != 0 {
+			return nil, fmt.Errorf("MySQL BIT 值超出 %d 位，无法精确写入", width)
+		}
+		return fmt.Sprintf("%0*b", width, bits), nil
+	}
+	if n, ok := val.(uint64); ok && n > math.MaxInt64 {
+		// MySQL snapshot BIGINT UNSIGNED can exceed database/sql's signed range.
+		return strconv.FormatUint(n, 10), nil
+	}
+	return val, nil
 }
 
 // convertSQLServer 复刻 sqlserver.go ReadPage(L239-269)的 PG 定制部分。

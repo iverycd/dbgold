@@ -24,9 +24,9 @@ func TestLoadTargetSchemaMetadataBuildsCaseSensitiveCompositeIndex(t *testing.T)
 		sqlmock.NewRows([]string{"table_name"}).AddRow("MixedCase"),
 	)
 	mock.ExpectQuery(loadTargetColumnsSQL).WithArgs("TargetSchema").WillReturnRows(
-		sqlmock.NewRows([]string{"table_name", "column_name", "is_nullable", "column_default", "is_identity"}).
-			AddRow("MixedCase", "part_a", "NO", nil, "NO").
-			AddRow("MixedCase", "part_b", "NO", nil, "NO"),
+		sqlmock.NewRows([]string{"table_name", "column_name", "is_nullable", "column_default", "is_identity", "data_type", "numeric_precision", "numeric_scale", "datetime_precision"}).
+			AddRow("MixedCase", "part_a", "NO", nil, "NO", "integer", 32, 0, nil).
+			AddRow("MixedCase", "part_b", "NO", nil, "NO", "integer", 32, 0, nil),
 	)
 	// Catalog rows are deliberately returned in attnum order. indkey carries
 	// the actual index-key order, which must remain part_b, part_a.
@@ -49,11 +49,11 @@ func TestLoadTargetSchemaMetadataQueryCountIsConstantFor3000Tables(t *testing.T)
 		t.Run(fmt.Sprintf("tables_%d", tableCount), func(t *testing.T) {
 			db, mock := newTargetMetadataMock(t)
 			tableRows := sqlmock.NewRows([]string{"table_name"})
-			columnRows := sqlmock.NewRows([]string{"table_name", "column_name", "is_nullable", "column_default", "is_identity"})
+			columnRows := sqlmock.NewRows([]string{"table_name", "column_name", "is_nullable", "column_default", "is_identity", "data_type", "numeric_precision", "numeric_scale", "datetime_precision"})
 			for i := 0; i < tableCount; i++ {
 				name := fmt.Sprintf("table_%04d", i)
 				tableRows.AddRow(name)
-				columnRows.AddRow(name, "id", "NO", nil, "NO")
+				columnRows.AddRow(name, "id", "NO", nil, "NO", "integer", 32, 0, nil)
 			}
 			mock.ExpectQuery(loadTargetTablesSQL).WithArgs("public").WillReturnRows(tableRows)
 			mock.ExpectQuery(loadTargetColumnsSQL).WithArgs("public").WillReturnRows(columnRows)

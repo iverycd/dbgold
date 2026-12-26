@@ -82,3 +82,34 @@ func TestGBase8aOnlyEmitSupportedIndexes(t *testing.T) {
 		require.NotEmpty(t, GBase8aIndexWarning(idx))
 	}
 }
+
+func TestGBase8aCrossSourceStaticDDL(t *testing.T) {
+	d := NewGBase8a()
+	for _, tc := range []struct {
+		product string
+		col     source.ColumnInfo
+		want    string
+	}{
+		{"oracle", source.ColumnInfo{DataType: "DATE"}, "DATETIME"},
+		{"oracle", source.ColumnInfo{DataType: "NUMBER", Precision: 25, Scale: 5}, "DECIMAL(25,5)"},
+		{"postgres", source.ColumnInfo{DataType: "uuid"}, "VARCHAR(36)"},
+		{"postgres", source.ColumnInfo{DataType: "timestamptz"}, "DATETIME"},
+		{"postgres", source.ColumnInfo{DataType: "jsonb"}, "LONGTEXT"},
+		{"postgres", source.ColumnInfo{DataType: "bytea"}, "LONGBLOB"},
+		{"postgres", source.ColumnInfo{DataType: "numeric"}, ""},
+		{"oracle", source.ColumnInfo{DataType: "NUMBER"}, ""},
+		{"gbase", source.ColumnInfo{DataType: "int4"}, ""},
+	} {
+		tc.col.Name = "value_col"
+		require.Equal(t, tc.want, d.MapType(tc.col, tc.product, TypeOpt{}))
+		table := &source.TableDDLInfo{TableName: "demo", Columns: []source.ColumnInfo{tc.col}}
+		statements, err := d.CreateTableStatements("wh", table, tc.product, TypeOpt{}, nil)
+		if tc.want == "" {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		require.Contains(t, JoinSQL(statements), "`value_col` "+tc.want)
+		require.Equal(t, tc.col, table.Columns[0])
+	}
+}

@@ -30,8 +30,17 @@ func TestWorksheetDatabaseSessions(t *testing.T) {
 			}
 			port, err := strconv.Atoi(value)
 			require.NoError(t, err)
-			f := newWorksheetFixture(t, &store.Connection{Name: "fixture", OwnerID: 1, DBType: engine, Host: "127.0.0.1", Port: port, Database: "fixture", Username: user, Password: "dbgold_fixture"}, nil)
-			a, b := f.session(), f.session()
+			conn := &store.Connection{Name: "fixture", OwnerID: 1, DBType: engine, Host: "127.0.0.1", Port: port, Database: "fixture", Username: user, Password: "dbgold_fixture"}
+			f := newWorksheetFixture(t, conn, nil)
+			target := gin.H{"connection_id": f.id, "target_token": queryTargetToken(conn), "catalog": "fixture", "namespace": "fixture"}
+			if engine == "postgres" {
+				target["namespace"] = "missing_" + uuid.NewString()
+				require.Contains(t, string(f.req("POST", "/s", target, 1, 409)), "target_changed")
+				target["namespace"] = "public"
+			}
+			a := "/s/" + responseID(t, f.req("POST", "/s", target, 1, 201))
+			b := f.session() // Older clients need not supply a target.
+			checkWorksheetReceipt(t, f, a, target)
 			f.run(a, "CREATE TEMPORARY TABLE worksheet_tx(id int PRIMARY KEY);")
 			_, open := f.run(a, "BEGIN; INSERT INTO worksheet_tx VALUES(1); SAVEPOINT a; INSERT INTO worksheet_tx VALUES(2); ROLLBACK TO SAVEPOINT a;")
 			require.Equal(t, "active", open.Transaction)
@@ -86,4 +95,35 @@ func TestWorksheetDatabaseSessions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkWorksheetReceipt(t *testing.T, f *worksheetFixture, session string, target gin.H) {
+	t.Helper()
+	f.run(session, "CREATE TEMPORARY TABLE worksheet_receipt(n int)")
+	id := uuid.NewString()
+	lookup := session + "/requests?request_id=" + id
+	require.JSONEq(t, `{"state":"not_found"}`, string(f.req("GET", lookup, nil, 1, 200)))
+	input := gin.H{"sql": "INSERT INTO worksheet_receipt VALUES (1)", "request_id": id, "mode": "script", "confirmed": true}
+	// Discard the receipt just as a client disconnecting after acceptance would.
+	f.req("POST", session+"/e", input, 1, 202)
+	var receipt struct {
+		State string
+		ID    string `json:"execution_id"`
+	}
+	require.NoError(t, json.Unmarshal(f.req("GET", lookup, nil, 1, 200), &receipt))
+	require.Equal(t, "accepted", receipt.State)
+	require.NotEmpty(t, receipt.ID)
+	require.Equal(t, "success", f.wait(session+"/e/"+receipt.ID).Status)
+	require.Equal(t, receipt.ID, responseID(t, f.req("POST", session+"/e", input, 1, 202)))
+	path, result := f.run(session, "SELECT COUNT(*) FROM worksheet_receipt")
+	require.EqualValues(t, 1, f.first(path, result, 0))
+	require.JSONEq(t, `{"state":"replaced"}`, string(f.req("GET", lookup, nil, 1, 200)))
+	var audits []store.QueryAudit
+	require.NoError(t, json.Unmarshal(f.req("GET", "/history", nil, 1, 200), &audits))
+	require.Len(t, audits, 3)
+	require.Equal(t, input["sql"], audits[1].SQLText)
+	require.NotNil(t, audits[1].TargetToken)
+	require.Equal(t, target["target_token"], *audits[1].TargetToken)
+	require.Equal(t, target["catalog"], audits[1].Catalog)
+	require.Equal(t, target["namespace"], audits[1].Namespace)
 }

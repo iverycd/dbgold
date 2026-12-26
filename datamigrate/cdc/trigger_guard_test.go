@@ -13,7 +13,7 @@ func TestCDCTargetTriggerGuard(t *testing.T) {
 	for _, mode := range []string{"none", "unrelated", "selected", "catalog_error"} {
 		t.Run(mode, func(t *testing.T) {
 			db, m := newTargetMetadataMock(t)
-			expect := m.ExpectQuery(targetBusinessTriggersSQL).WithArgs("Target")
+			expect := m.ExpectQuery(singleTriggerQuery(t)).WithArgs("Target", "orders")
 			if mode == "catalog_error" {
 				expect.WillReturnError(errors.New("catalog denied"))
 			} else {
@@ -42,9 +42,17 @@ func TestCDCApplyRejectsNewTriggerBeforeWritingOrCheckpointing(t *testing.T) {
 	a := &PostgresApplier{db: db, schema: "Target", lower: true}
 	m.ExpectBegin()
 	m.ExpectExec(`LOCK TABLE "Target"."orders" IN ROW EXCLUSIVE MODE`).WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectQuery(targetBusinessTriggersSQL).WithArgs("Target").WillReturnRows(sqlmock.NewRows([]string{"table", "trigger"}).AddRow("orders", "audit_orders"))
+	m.ExpectQuery(singleTriggerQuery(t)).WithArgs("Target", "orders").WillReturnRows(sqlmock.NewRows([]string{"table", "trigger"}).AddRow("orders", "audit_orders"))
 	m.ExpectRollback()
 	_, err := a.Apply(context.Background(), []Change{{Action: "insert", Table: &TableInfo{Name: "Orders"}}}, Position{File: "mysql-bin.000001", Pos: 99})
 	require.ErrorContains(t, err, "audit_orders")
 	require.NoError(t, m.ExpectationsWereMet())
+}
+
+func singleTriggerQuery(t *testing.T) string {
+	t.Helper()
+	q, err := scopedPostgresQuery(targetBusinessTriggersSQL, 1, "postgres")
+	require.NoError(t, err)
+	require.Contains(t, q, "t.relname IN ($2)")
+	return q
 }

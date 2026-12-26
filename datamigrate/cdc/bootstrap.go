@@ -3,6 +3,7 @@ package cdc
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -205,7 +206,7 @@ func ValidateTargetTableCompatibility(ctx context.Context, cfg Config, tables []
 	if err = db.PingContext(ctx); err != nil {
 		return nil, err
 	}
-	metadata, err := loadConfiguredTargetSchemaMetadata(ctx, db, cfg)
+	metadata, err := loadScopedTargetMetadata(ctx, db, cfg, tables, true)
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +220,10 @@ func validateTargetTableCompatibilityFromMetadata(cfg Config, tables []TableInfo
 		target := metadata.Tables[targetName]
 		if target == nil {
 			failures[table.Name] = "目标表不存在"
+			continue
+		}
+		if err := checkTargetPrecision(cfg, table, target); err != nil {
+			failures[table.Name] = err.Error()
 			continue
 		}
 		sourceColumns := map[string]bool{}
@@ -261,11 +266,14 @@ func validateTargetTableCompatibilityFromMetadata(cfg Config, tables []TableInfo
 }
 
 func ValidatePositionAvailable(ctx context.Context, cfg Config, position Position) error {
-	db, err := OpenSource(cfg.SourceDSN)
+	db, err := sql.Open("mysql", cfg.SourceDSN)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	if err = CheckSourceIdentity(ctx, db, cfg.SourceUUID); err != nil {
+		return err
+	}
 	if position.GTID != "" {
 		startSet, err := gomysql.ParseGTIDSet(gomysql.MySQLFlavor, position.GTID)
 		if err != nil {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"log/slog"
 	"strings"
 	"time"
 
@@ -16,13 +17,34 @@ type IncrementalMigrationJobWithConn struct {
 }
 
 type IncrementalMigrationJob struct {
+	BinlogRetentionSecs *int64     `json:"binlog_retention_seconds,omitempty"`
+	BinlogDoDB          string     `json:"binlog_do_db,omitempty"`
+	BinlogIgnoreDB      string     `json:"binlog_ignore_db,omitempty"`
+	LogCheckedAt        *time.Time `json:"log_checked_at,omitempty"`
+	SourceUUID          string     `gorm:"column:source_uuid" json:"source_uuid,omitempty"`
+	LastProbeAt         *time.Time `json:"last_probe_at,omitempty"`
+	LastCommitAt        *time.Time `json:"last_commit_at,omitempty"`
+	ReconnectCount      int64      `gorm:"not null;default:0" json:"reconnect_count"`
+	BufferedBytes       int64      `json:"buffered_bytes"`
+	PeakBufferedBytes   int64      `json:"peak_buffered_bytes"`
+	LogAvailability     string     `json:"log_availability,omitempty"`
+	CutoverScope        string     `gorm:"not null;default:instance" json:"cutover_scope"`
+	CutoverRound        string     `gorm:"not null;default:''" json:"cutover_round"`
+	CutoverSchemaHash   string     `json:"-"`
+	CutoverDependencies string     `json:"cutover_dependencies,omitempty"`
+	VerifiedFile        string     `json:"verified_file,omitempty"`
+	VerifiedPos         uint32     `gorm:"column:verified_position" json:"verified_position,omitempty"`
+	VerifiedAt          *time.Time `json:"verified_at,omitempty"`
+	HistoryProgress     string     `json:"history_progress,omitempty"`
+
 	SourceSchemaVersion int    `gorm:"not null;default:0" json:"source_schema_version"`
 	SourceSchemaJSON    string `json:"-"`
 	CheckpointManaged   bool   `gorm:"not null;default:false" json:"-"`
 
-	ContentValidationState    string     `json:"content_validation_state"`
-	ContentValidationWaivedBy uint       `json:"content_validation_waived_by,omitempty"`
-	ContentValidationWaivedAt *time.Time `json:"content_validation_waived_at,omitempty"`
+	ContentValidationState        string     `json:"content_validation_state"`
+	ContentValidationWaivedBy     uint       `json:"content_validation_waived_by,omitempty"`
+	ContentValidationWaivedAt     *time.Time `json:"content_validation_waived_at,omitempty"`
+	ContentValidationWaiverReason string     `json:"content_validation_waiver_reason,omitempty"`
 
 	ID                     uint       `gorm:"primaryKey" json:"id"`
 	OwnerID                uint       `gorm:"index;not null" json:"owner_id"`
@@ -311,7 +333,7 @@ func decorateIncrementalJobs(jobs []IncrementalMigrationJob) ([]IncrementalMigra
 func HasOpenIncrementalTarget(dstConnID uint, targetSchema string) (bool, error) {
 	var count int64
 	err := DB.Model(&IncrementalMigrationJob{}).
-		Where("dst_conn_id = ? AND target_schema = ? AND status NOT IN ?", dstConnID, targetSchema, []string{"stopped", "aborted"}).
+		Where("COALESCE(bootstrap_state, '') <> 'history_failed'").Where("dst_conn_id = ? AND target_schema = ? AND status NOT IN ?", dstConnID, targetSchema, []string{"stopped", "aborted"}).
 		Count(&count).Error
 	return count > 0, err
 }
@@ -325,8 +347,18 @@ func LegacyIncrementalTargetJobs(schema string) ([]string, error) {
 	return jobs, err
 }
 
+// Runner callbacks have no HTTP response to carry persistence errors. Log
+// the operation and job only, without serializing DDL, payloads or arguments.
+func incrementalUpdateError(jobID string, err error) error {
+	if err != nil {
+		slog.Error("保存增量任务状态失败", "job_id", jobID, "error", err)
+	}
+	return err
+}
+
 func UpdateIncrementalJob(jobID string, fields map[string]any) error {
-	return DB.Model(&IncrementalMigrationJob{}).Where("job_id = ?", jobID).Updates(fields).Error
+	result := DB.Model(&IncrementalMigrationJob{}).Where("job_id = ?", jobID).Updates(fields)
+	return incrementalUpdateError(jobID, result.Error)
 }
 
 // UpdateIncrementalJobIfStatus performs a compare-and-set state transition.
@@ -335,21 +367,40 @@ func UpdateIncrementalJobIfStatus(jobID string, statuses []string, fields map[st
 	result := DB.Model(&IncrementalMigrationJob{}).
 		Where("job_id = ? AND status IN ?", jobID, statuses).
 		Updates(fields)
-	return result.RowsAffected == 1, result.Error
+	return result.RowsAffected == 1, incrementalUpdateError(jobID, result.Error)
+}
+
+// A completion, validation result or cancellation belongs to exactly one round.
+func UpdateCutoverRound(j *IncrementalMigrationJob, statuses []string, fields map[string]any) (bool, error) {
+	result := DB.Model(&IncrementalMigrationJob{}).Where("job_id = ? AND status IN ? AND cutover_round = ?", j.JobID, statuses, j.CutoverRound).Updates(fields)
+	return result.RowsAffected == 1, incrementalUpdateError(j.JobID, result.Error)
 }
 
 // CompleteIncrementalCutover binds an operator's decision to the same
 // validation attempt and boundary the completion request reviewed.
 func CompleteIncrementalCutover(job *IncrementalMigrationJob, fields map[string]any) (bool, error) {
 	result := DB.Model(&IncrementalMigrationJob{}).
-		Where("job_id = ? AND status = ? AND updated_at = ?", job.JobID, job.Status, job.UpdatedAt).
+		Where("job_id = ? AND status = ? AND updated_at = ? AND cutover_round = ?", job.JobID, job.Status, job.UpdatedAt, job.CutoverRound).
 		Updates(fields)
-	return result.RowsAffected == 1, result.Error
+	return result.RowsAffected == 1, incrementalUpdateError(job.JobID, result.Error)
 }
 
 // PauseInterruptedIncrementalJobs enforces manual resume after process restart.
 func PauseInterruptedIncrementalJobs() error {
+	// Invalidate outstanding confirmations when live verification stops.
+	// Roundless legacy instance jobs still require a final head comparison.
+	if err := DB.Model(&IncrementalMigrationJob{}).Where("(cutover_scope = ? OR cutover_round <> '') AND status IN ?", "tables", []string{"ready_to_cutover", "ready_with_warnings", "validating", "cutting_over"}).
+		Updates(map[string]any{"status": "cutover_blocked", "phase": "validation_failed", "validation_state": "interrupted", "caught_up": false, "summary": "服务已重启，原核验结果失效，请取消后重新准备切换"}).Error; err != nil {
+		return err
+	}
 	interruptedStatuses := []string{"initializing", "snapshot", "catching_up", "running", "reconnecting", "pausing", "cutting_over", "validating"}
+	// History verification is read-only. A restart before it completes
+	// cannot be resumed without a target checkpoint.
+	if err := DB.Model(&IncrementalMigrationJob{}).Where("status = ? AND phase = ?", "initializing", "checking_history").Updates(map[string]any{
+		"status": "failed", "phase": "failed", "bootstrap_state": "history_failed", "summary": "服务重启中断了历史核验，请核对起点后重新提交", "caught_up": false,
+	}).Error; err != nil {
+		return err
+	}
 	var interruptedSnapshots []IncrementalMigrationJob
 	if err := DB.Select("job_id").
 		Where("status IN ? AND start_mode = ? AND bootstrap_completed = ? AND locator_strategy_version = ?", interruptedStatuses, "full_then_cdc", false, 1).
@@ -360,7 +411,7 @@ func PauseInterruptedIncrementalJobs() error {
 		Where("status IN ? AND locator_strategy_version = ?", interruptedStatuses, 1).
 		Updates(map[string]any{
 			"status": "paused_restart", "phase": "paused",
-			"summary": "服务已重启，请手工恢复任务",
+			"summary": "服务已重启，请手工恢复任务", "caught_up": false, "buffered_bytes": 0,
 		}).Error; err != nil {
 		return err
 	}
@@ -415,3 +466,11 @@ func DiscardLegacyIncrementalJobs() error {
 }
 
 func IsNotFound(err error) bool { return err == gorm.ErrRecordNotFound }
+
+// Monitoring never needs payloads, row data, or failed DDL reports.
+func IncrementalLogProbes() ([]IncrementalMigrationJob, error) {
+	var jobs []IncrementalMigrationJob
+	err := DB.Select("job_id", "src_conn_id", "src_database", "source_uuid", "status", "pending_file", "pending_position", "pending_gtid", "checkpoint_file", "checkpoint_position", "checkpoint_gtid", "log_availability", "created_at", "last_event_at", "binlog_retention_secs").
+		Where("status IN ?", []string{"snapshot", "paused_bootstrap_review", "catching_up", "reconnecting"}).Find(&jobs).Error
+	return jobs, err
+}

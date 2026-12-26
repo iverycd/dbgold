@@ -56,6 +56,8 @@ func TestSchemaCompareDamengScopedCatalog(t *testing.T) {
 		AddRow(table, "Id", "INT", 1, nil, 4, 10, 0, nil, "N", nil))
 	mock.ExpectQuery(regexp.QuoteMeta("WHERE sc.ID IN (?)")).WithArgs(42).
 		WillReturnRows(dmFlagRows().AddRow(42, "Title", 0, 0).AddRow(42, "Id", 1, 0).AddRow(42, "Derived", 0, 3))
+	mock.ExpectQuery("SELECT CAST\\(IDENT_SEED").WithArgs(`"APP"."MiX'ed"`, `"APP"."MiX'ed"`).
+		WillReturnRows(sqlmock.NewRows([]string{"seed", "step"}).AddRow("10", "3"))
 	expect("FROM SYS.SYSTABLECOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL AND TVNAME IN (?)",
 		sqlmock.NewRows([]string{"TABLE", "COMMENT"}).AddRow(table, "Table comment"))
 	expect("FROM SYS.SYSCOLUMNCOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL AND TVNAME IN (?)",
@@ -63,8 +65,10 @@ func TestSchemaCompareDamengScopedCatalog(t *testing.T) {
 	expect("AND k.TABLE_NAME IN (?) ORDER BY k.TABLE_NAME,k.CONSTRAINT_NAME,kc.POSITION",
 		sqlmock.NewRows([]string{"TABLE", "NAME", "KIND", "INDEX", "STATUS", "VALIDATED", "DEF", "COL", "REFOWNER", "REFTABLE", "REFCOL", "RULE"}).
 			AddRow(table, "FK", "R", nil, "ENABLED", "VALIDATED", nil, "Id", "APP", "PARENT", "ID", "CASCADE").
-			AddRow(table, "PK", "P", "PK_IX", "ENABLED", "VALIDATED", nil, "Id", nil, nil, nil, nil))
-	expect("AND t.NAME IN (?)", sqlmock.NewRows([]string{"ID", "NAME", "TABLE"}).AddRow(33554432, "INDEX33554432", table))
+			AddRow(table, "CONS134218813", "P", "PK_IX", "ENABLED", "VALIDATED", nil, "Id", nil, nil, nil, nil))
+	expect("AND t.NAME IN (?)", sqlmock.NewRows([]string{"ID", "NAME", "TABLE"}).
+		AddRow(33554432, "INDEX33554432", table).
+		AddRow(134218813, "CONS134218813", table))
 	expect("FROM ALL_INDEXES WHERE TABLE_OWNER=? AND TABLE_NAME IN (?)",
 		sqlmock.NewRows([]string{"TABLE", "NAME", "OWNER", "UNIQUE", "STATUS", "TYPE"}).
 			AddRow(table, "INDEX33554432", "APP", "UNIQUE", "VALID", "NORMAL").
@@ -83,6 +87,10 @@ func TestSchemaCompareDamengScopedCatalog(t *testing.T) {
 	require.Equal(t, "Table comment", got.Comment)
 	require.Len(t, got.Columns, 3)
 	require.Equal(t, "auto_increment", got.Columns[0].Extra)
+	require.NotNil(t, got.Columns[0].IdentityInfo)
+	require.Equal(t, int64(10), got.Columns[0].IdentityInfo.Seed)
+	require.Equal(t, int64(3), got.Columns[0].IdentityInfo.Increment)
+	require.Nil(t, got.Columns[0].IdentityInfo.Last)
 	require.Equal(t, "VARCHAR2(40 CHAR)", got.Columns[1].FormattedType)
 	require.Equal(t, "Column comment", got.Columns[1].Comment)
 	require.Equal(t, "'Name'", *got.Columns[1].Default)
@@ -90,8 +98,35 @@ func TestSchemaCompareDamengScopedCatalog(t *testing.T) {
 	require.Nil(t, got.Columns[2].Default)
 	require.Equal(t, "PARENT", got.Keys[0].RefTable)
 	require.Equal(t, []string{"ID"}, got.Keys[0].RefColumns)
+	require.False(t, got.Keys[0].GeneratedName)
+	require.True(t, got.Keys[1].GeneratedName)
 	require.Len(t, got.Indexes, 1)
 	require.Equal(t, []bool{true}, got.Indexes[0].Descending)
+}
+
+func TestSchemaCompareDamengGeneratedNamesRequireNativeProof(t *testing.T) {
+	db, mock := catalogFilterFixture(t)
+	keys := map[dmObjectID]*Key{
+		{"T", "CONS134217728"}: {},
+		{"T", "CONS134217729"}: {},
+		{"T", "CONS134217730"}: {},
+		{"T", "CONS150994944"}: {},
+		{"T", "cons134217731"}: {},
+	}
+	mock.ExpectQuery(`i.SUBTYPE\$='CONS' AND i.ID BETWEEN 134217728 AND 150994943.*AND t.NAME IN \(\?\)`).
+		WithArgs("APP", "T").WillReturnRows(sqlmock.NewRows([]string{"ID", "NAME", "TABLE"}).
+		AddRow(134217728, "CONS134217728", "T").
+		AddRow(134217732, "CONS134217729", "T").
+		AddRow(134217730, "CONS134217730", "Another").
+		AddRow(150994944, "CONS150994944", "T").
+		AddRow(134217731, "cons134217731", "T").
+		AddRow(33554433, "INDEX33554434", "T"))
+	indexes := map[dmObjectID]bool{}
+	require.NoError(t, readDamengGeneratedNames(t.Context(), db, "APP", catalogFilter{"T"}, keys, indexes))
+	for id, key := range keys {
+		require.Equal(t, id.name == "CONS134217728", key.GeneratedName, id.name)
+	}
+	require.Empty(t, indexes)
 }
 
 func TestSchemaCompareDamengUnverifiedGeneratedColumn(t *testing.T) {
@@ -115,16 +150,16 @@ func TestSchemaCompareMySQLScopedCatalog(t *testing.T) {
 	db, mock := catalogFilterFixture(t)
 	const schema = "Sales"
 	mock.ExpectQuery("FROM information_schema.SCHEMATA").WithArgs(schema).
-		WillReturnRows(sqlmock.NewRows([]string{"host", "port", "server", "version", "case", "mode", "charset", "collation"}).
-			AddRow("localhost", 3306, 9, "8", 0, "", "utf8mb4", "utf8mb4_bin"))
+		WillReturnRows(sqlmock.NewRows([]string{"host", "port", "server", "version", "case", "mode", "charset", "collation", "page_size"}).
+			AddRow("localhost", 3306, 9, "8.0.36", 0, "", "utf8mb4", "utf8mb4_bin", 16384))
 	mock.ExpectQuery("SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES").WithArgs(schema, schema).
 		WillReturnRows(sqlmock.NewRows([]string{"name", "kind"}).AddRow("Child", "BASE TABLE").AddRow("child", "BASE TABLE"))
 	expect := func(query string, rows *sqlmock.Rows) {
 		mock.ExpectQuery(query).WithArgs(schema, schema, "Child").WillReturnRows(rows).RowsWillBeClosed()
 	}
 	expect(`FROM information_schema.TABLES t .* AND BINARY t.TABLE_NAME IN \(\?\)`,
-		sqlmock.NewRows([]string{"table", "engine", "created", "options", "comment", "collation", "charset"}).
-			AddRow("Child", "InnoDB", "now", "", "Prices", "utf8mb4_bin", "utf8mb4"))
+		sqlmock.NewRows([]string{"table", "engine", "created", "options", "comment", "collation", "charset", "row_format"}).
+			AddRow("Child", "InnoDB", "now", "", "Prices", "utf8mb4_bin", "utf8mb4", "Dynamic"))
 	expect(`FROM information_schema.COLUMNS .* AND BINARY TABLE_NAME IN \(\?\) ORDER BY`,
 		sqlmock.NewRows([]string{"table", "col", "type", "fulltype", "pos", "len", "prec", "scale", "timeprec", "null", "default", "extra", "generated", "comment", "charset", "collation"}).
 			AddRow("Child", "Id", "int", "int", 1, nil, 10, nil, nil, "NO", nil, "auto_increment", nil, "code", nil, nil))
@@ -141,6 +176,8 @@ func TestSchemaCompareMySQLScopedCatalog(t *testing.T) {
 		WillReturnRows(mysqlCheckRows().AddRow("Duplicate", "Id>0"))
 	c, err := ReadCatalog(t.Context(), db, "mysql", schema, []string{"Child"})
 	require.NoError(t, err)
+	require.Equal(t, 16384, c.MySQLPageSize)
+	require.Equal(t, "Dynamic", c.Tables["Child"].MySQLRowFormat)
 	require.Len(t, c.Tables, 1)
 	require.Equal(t, "BASE TABLE", c.Occupied["child"])
 	child := c.Tables["Child"]

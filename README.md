@@ -6,7 +6,7 @@
 
 同为 MySQL 时，请查看 [MySQL → MySQL 迁移](docs/mysql-mysql.md)，了解目标保护、批量复制、校验和补迁。
 
-目标为 GBase 8a 9.5.3.28 时，请查看 [MySQL → GBase 8a 迁移与实库验证](docs/mysql-gbase8a.md)，了解自增续号、分布、分区及对象迁移范围。
+目标为 GBase 8a 9.5.3.28 时，请查看 [Oracle 和 PostgreSQL 迁移指南](docs/oracle-postgres-gbase8a.md) 或 [MySQL 迁移指南](docs/mysql-gbase8a.md)，了解自增续号、分布、分区及对象迁移范围。
 
 迁移前可做兼容性评估，运行中可查看实时监控，完成后可独立比对两端数据。操作和统计口径见[数据比对、兼容性评估和实时监控](docs/analysis-monitoring.md)。
 

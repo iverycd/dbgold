@@ -194,6 +194,21 @@ func TestIncrementalDamengRejectsHistoricalDDLStartIntegration(t *testing.T) {
 	insertHead, err := cdc.CurrentPosition(ctx, source)
 	require.NoError(t, err)
 	mustIncrementalDamengExec(t, ctx, source, "ALTER TABLE Items MODIFY B INT AFTER Id")
+	assertRejected := func(req incrementalRequest) {
+		t.Helper()
+		response := incrementalDamengHandler(t, ctx, StartIncremental, "", req)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var created struct {
+			JobID string `json:"job_id"`
+		}
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &created))
+		require.NotEmpty(t, created.JobID)
+		failed := waitIncrementalDamengStatus(t, created.JobID, "failed")
+		require.Contains(t, failed.LastError, "源 DDL")
+		_, exists, e := cdc.LoadTargetCheckpoint(ctx, configFromIncremental(failed, src, dst))
+		require.NoError(t, e)
+		require.False(t, exists)
+	}
 	for _, mode := range []string{"gtid", "file"} {
 		req := incrementalRequest{SrcConnID: src.ID, DstConnID: dst.ID, SrcDatabase: src.Database, TargetSchema: schema, StartMode: "incremental_only", MigrateMode: "all"}
 		if mode == "gtid" {
@@ -201,9 +216,7 @@ func TestIncrementalDamengRejectsHistoricalDDLStartIntegration(t *testing.T) {
 		} else {
 			req.StartFile, req.StartPosition = start.File, start.Pos
 		}
-		response := incrementalDamengHandler(t, ctx, StartIncremental, "", req)
-		require.Equal(t, 400, response.Code, response.Body.String())
-		require.Contains(t, response.Body.String(), "源 DDL")
+		assertRejected(req)
 	}
 	// A GTID hole must not hide a DDL claimed as already executed while older
 	// rows (encoded with the pre-DDL column order) are still missing.
@@ -217,9 +230,7 @@ func TestIncrementalDamengRejectsHistoricalDDLStartIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, missing.(*gomysql.MysqlGTIDSet).Minus(*prior.(*gomysql.MysqlGTIDSet)))
 	require.NoError(t, provided.(*gomysql.MysqlGTIDSet).Minus(*missing.(*gomysql.MysqlGTIDSet)))
-	response := incrementalDamengHandler(t, ctx, StartIncremental, "", incrementalRequest{SrcConnID: src.ID, DstConnID: dst.ID, SrcDatabase: src.Database, TargetSchema: schema, StartMode: "incremental_only", MigrateMode: "all", StartGTID: provided.String()})
-	require.Equal(t, 400, response.Code, response.Body.String())
-	require.Contains(t, response.Body.String(), "源 DDL")
+	assertRejected(incrementalRequest{SrcConnID: src.ID, DstConnID: dst.ID, SrcDatabase: src.Database, TargetSchema: schema, StartMode: "incremental_only", MigrateMode: "all", StartGTID: provided.String()})
 	var count int
 	require.NoError(t, target.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM "%s"."ITEMS"`, schema)).Scan(&count))
 	require.Zero(t, count)

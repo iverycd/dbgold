@@ -14,17 +14,21 @@ import (
 
 	"dbgold/config"
 	"dbgold/datamigrate/cdc"
+	"dbgold/datamigrate/cdc/testdata/fixture"
 	"dbgold/store"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
+var (
+	journalIntegrationMySQLDSN = fixture.MySQLAdmin
+	journalIntegrationPGDSN    = fixture.Postgres
+)
+
 const (
-	journalIntegrationMySQLDSN = "root:rootpass@tcp(127.0.0.1:13306)/cdc_source?parseTime=true&charset=utf8mb4"
-	journalIntegrationPGDSN    = "host=127.0.0.1 port=15432 user=postgres password=postgrespass dbname=cdc_target sslmode=disable"
-	journalIntegrationPrefix   = "log_journal_it_"
-	journalIntegrationSchema   = "log_journal_it"
+	journalIntegrationPrefix = "log_journal_it_"
+	journalIntegrationSchema = "log_journal_it"
 )
 
 // TestIncrementalBootstrapJournalIntegration exercises the real full snapshot
@@ -79,8 +83,8 @@ func TestIncrementalBootstrapJournalIntegration(t *testing.T) {
 		BootstrapPolicy: "review_and_exclude", BootstrapState: "pending", Status: "initializing", Phase: "initializing",
 	}
 	require.NoError(t, store.CreateIncrementalJob(job))
-	sourceConnection := &store.Connection{DBType: "mysql", Host: "127.0.0.1", Port: 13306, Database: "cdc_source", Username: "root", Password: "rootpass"}
-	targetConnection := &store.Connection{DBType: "postgres", Host: "127.0.0.1", Port: 15432, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
+	sourceConnection := &store.Connection{DBType: "mysql", Host: "127.0.0.1", Port: fixture.MySQLPort, Database: "cdc_source", Username: "root", Password: "rootpass"}
+	targetConnection := &store.Connection{DBType: "postgres", Host: "127.0.0.1", Port: fixture.PostgresPort, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
 
 	err := runIncrementalBootstrap(ctx, job, sourceConnection, targetConnection)
 	require.ErrorIs(t, err, cdc.ErrBootstrapReview)

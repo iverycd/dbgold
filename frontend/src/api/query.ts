@@ -48,6 +48,7 @@ export interface QueryExecution {
   status: 'running' | 'success' | 'failed' | 'cancelled' | 'unknown'
   transaction: 'idle' | 'active' | 'unknown'
   session_lost: boolean
+  target_uncertain?: boolean
   expires_at?: string
   steps: QueryStep[]
 }
@@ -76,6 +77,27 @@ export interface QueryContext {
   connection_id: number
   catalog: string
   namespace: string
+  target_token?: string
+}
+
+export interface QueryHistoryEntry extends Omit<QueryContext, 'catalog'> {
+  id: number
+  connection_name: string
+  db_type: string
+  catalog?: string
+  sql: string
+  status: QueryExecution['status']
+  duration_ms: number
+  row_count: number
+  affected_rows: number
+  truncated: boolean
+  created_at: string
+  error?: string
+}
+
+export interface QueryRequestStatus {
+  state: 'accepted' | 'replaced' | 'not_found' | 'unavailable'
+  execution_id?: string
 }
 
 function sessionPath(session: string) {
@@ -86,6 +108,8 @@ function executionPath(session: string, execution: string) {
 }
 
 export const listQueryCapabilities = () => api.get<QueryCapability[]>('/query/capabilities')
+export const listQueryHistory = (params: { connection_id?: number; status?: string; before_id?: number; limit: number }) =>
+  api.get<QueryHistoryEntry[]>('/query/history', { params })
 export const listQueryCatalogs = (id: number) => api.get<string[]>(`/query/connections/${id}/catalogs`)
 export const listQueryNamespaces = (id: number, catalog: string, scope?: 'schema_compare') =>
   api.get<string[]>(`/query/connections/${id}/namespaces`, { params: { catalog, scope } })
@@ -100,6 +124,8 @@ export const getQueryDefinition = (ctx: QueryContext, obj: QueryObject) =>
 
 export const createQuerySession = (context: QueryContext) => api.post<{ id: string }>('/query/sessions', context)
 export const closeQuerySession = (session: string) => api.delete(sessionPath(session))
+export const lookupQueryRequest = (session: string, requestId: string) =>
+  api.get<QueryRequestStatus>(sessionPath(session) + '/requests', { params: { request_id: requestId } })
 export const startQueryExecution = (session: string, input: QueryInput) =>
   api.post<{ id: string }>(sessionPath(session) + '/executions', input)
 export const getQueryExecution = (session: string, id: string) => api.get<QueryExecution>(executionPath(session, id))

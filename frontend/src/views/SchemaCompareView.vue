@@ -25,11 +25,11 @@
         <a-button v-if="running" status="danger" :disabled="cancelling" :loading="busy" @click="cancelJob">
           {{ cancelling ? '正在取消' : '取消比对' }}
         </a-button>
-        <a-button v-if="!running" :disabled="busy" @click="editScope">
+        <a-button v-if="!running" :disabled="busy || initializing" @click="editScope">
           <template #icon><icon-settings /></template>
           调整范围
         </a-button>
-        <a-button v-if="!running" type="primary" :disabled="busy" :loading="submitting" @click="recheck">
+        <a-button v-if="!running" type="primary" :disabled="!canRecheck" :loading="submitting" @click="recheck">
           <template #icon><icon-refresh /></template>
           重新比对
         </a-button>
@@ -47,7 +47,7 @@
         </template>
         <span>耗时 {{ elapsed }}</span>
         <span class="muted">{{ form.tables.length ? '指定 ' + selectedTableCount + ' 张表' : '全部表' }}</span>
-        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
+        <span v-if="caseModeLabel" class="muted">{{ caseModeLabel }}</span>
         <span v-if="running" class="muted">可离开页面，稍后从比对历史查看进度。</span>
         <span v-else-if="job.summary" :class="{ failure: job.status === 'failed' }">{{ job.summary }}</span>
       </div>
@@ -96,14 +96,23 @@
               </a-form-item>
               <a-form-item v-if="!isMySQL(side.key)" label="Schema" required>
                 <a-select
-                  :model-value="form[side.key].namespace || undefined"
+                  v-model:popup-visible="lists[side.key].schemas.open"
+                  :model-value="selectedNamespace(side.key)"
                   :options="lists[side.key].schemas.names"
                   :loading="lists[side.key].schemas.loading"
-                  :disabled="!hasDatabase(side.key)"
-                  :placeholder="hasDatabase(side.key) ? '选择或输入 Schema' : '请先选择数据库'"
-                  allow-search allow-clear allow-create
+                  :disabled="!schemaListReady(side.key)"
+                  :placeholder="hasDatabase(side.key) ? '搜索并选择 Schema' : '请先选择数据库'"
+                  :fallback-option="false"
+                  allow-search allow-clear
+                  @blur="lists[side.key].schemas.open = false"
+                  @keydown.enter="!$event.isComposing && $event.preventDefault()"
                   @change="form[side.key].namespace = String($event || '')"
-                />
+                >
+                  <template #empty>暂无匹配的 Schema</template>
+                </a-select>
+                <template v-if="schemaListReady(side.key) && form[side.key].namespace && !selectedNamespace(side.key)" #extra>
+                  原 Schema 不在当前列表中，请重新选择
+                </template>
               </a-form-item>
             </div>
             <p v-if="chosenConnections[side.key]" class="connection-meta">
@@ -128,11 +137,11 @@
             v-model:input-value="form.tableInput"
             :options="tableList.names"
             :loading="tableList.loading"
-            :disabled="!form.source.namespace"
+            :disabled="!selectedNamespace('source')"
             :allow-search="{ retainInputValue: true }"
             :max-tag-count="8"
             :virtual-list-props="tableList.names.length > 100 ? { height: 220 } : undefined"
-            :placeholder="form.source.namespace ? '留空比对全部表，搜索或输入表名后按回车添加' : '请先选择源库范围'"
+            :placeholder="selectedNamespace('source') ? '留空比对全部表，搜索或输入表名后按回车添加' : '请先选择源库范围'"
             multiple allow-clear allow-create
             @change="form.tableInput = ''"
             @blur="commitTableInput"
@@ -142,18 +151,18 @@
             <a-button type="text" size="small" @click="loadTables">重试</a-button>
           </template>
         </a-form-item>
-        <a-form-item v-if="preserveCaseAllowed || damengTarget" label="结构映射">
+        <a-form-item v-if="preserveCaseAllowed || damengMapping" label="结构映射">
           <a-space wrap>
             <a-checkbox v-if="preserveCaseAllowed" v-model="form.preserveCase">
-              {{ damengVastbase ? '严格区分大小写' : '保留源对象名称大小写' }}
+              {{ damengPG ? '严格区分大小写' : '保留源对象名称大小写' }}
             </a-checkbox>
-            <template v-if="damengTarget">
+            <template v-if="damengMapping">
               <a-checkbox v-model="form.charInLength">字符长度使用 CHAR 单位</a-checkbox>
               <a-checkbox v-model="form.useNvarchar2">使用 NVARCHAR</a-checkbox>
-              <span v-if="!damengVastbase" class="muted">达梦对象名称按大写比对。</span>
+              <span v-if="!damengPG" class="muted">达梦对象名称按大写比对。</span>
             </template>
           </a-space>
-          <template v-if="damengVastbase" #extra>{{ caseModeHint }}</template>
+          <template v-if="caseModeHint" #extra>{{ caseModeHint }}</template>
         </a-form-item>
 
         <div class="schema-actions scope-actions">
@@ -174,7 +183,7 @@
     </a-alert>
 
     <a-alert v-if="planUsed" type="info">本次预览已提交。下方为应用前的结构，重新比对可查看目标库的最新结构。</a-alert>
-    <a-alert v-else-if="readOnly" type="warning">{{ readOnlyMessage }}</a-alert>
+    <a-alert v-else-if="readOnly || connectionTypeChanged" type="warning">{{ readOnlyMessage }}</a-alert>
     <a-alert v-if="applyError" type="error">{{ applyError }}</a-alert>
 
     <section v-if="applyResults.length" class="schema-surface" aria-label="应用结果">
@@ -216,6 +225,7 @@
       :source-label="getDbTypeLabel(job.source_type)"
       :target-label="getDbTypeLabel(job.target_type)"
       :total-changes="rows.length"
+      :manual-reasons="manualReasons"
       :selected-count="selectedChanges.length"
       @changes="openChangeList"
       @unavailable="clearJob"
@@ -365,7 +375,7 @@
         </div>
         <code>{{ targetConnection.host }}:{{ targetConnection.port }}</code>
         <code>{{ scopeName('target') }}</code>
-        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
+        <span v-if="caseModeLabel" class="muted">{{ toMySQL ? caseModeHint : caseModeLabel }}</span>
       </div>
       <p class="notice-detail">将按下列顺序执行 <strong>{{ selectedChanges.length }} 项差异</strong>。请核对目标库及 DDL。</p>
       <a-alert v-if="readOnly" type="warning" class="schema-notice">{{ readOnlyMessage }}</a-alert>
@@ -422,7 +432,8 @@ const form = reactive({
   useNvarchar2: false,
 })
 const nameList = () => ({ names: [] as string[], loading: false, error: '' })
-const scopeLists = () => ({ catalogs: nameList(), schemas: nameList() })
+const schemaList = () => ({ ...nameList(), open: false })
+const scopeLists = () => ({ catalogs: nameList(), schemas: schemaList() })
 const lists = reactive({ source: scopeLists(), target: scopeLists() })
 const tableList = ref(nameList())
 const connections = ref<Connection[]>([])
@@ -431,7 +442,7 @@ const initializing = ref(false)
 const setupError = ref('')
 const route = useRoute()
 const jobId = computed(() => String(route.params.jobId || ''))
-const { job, loading, busy: submitting, error: compareError, start, cancel, recheck, refresh, clearJob } =
+const { job, loading, busy: submitting, error: compareError, start, cancel, recheck: recheckJob, refresh, clearJob } =
   useAnalysis<SchemaComparePlan, SchemaCompareRequest>('schema-compare')
 const jobStatus = { running: '比对中', done: '已完成', failed: '比对失败', cancelled: '已取消', interrupted: '已中断' }
 const running = computed(() => job.value?.status === 'running')
@@ -476,9 +487,34 @@ const sideConnections = computed(() => ({
   source: connections.value.filter(conn => pairs.value.some(pair => pair.source === conn.db_type)),
   target: connections.value.filter(conn => pairs.value.some(pair => pair.source === sourceConnection.value?.db_type && pair.target === conn.db_type)),
 }))
-const isDameng = (side: Side) => chosenConnections.value[side]?.db_type === 'dameng'
-const isMySQL = (side: Side) => chosenConnections.value[side]?.db_type === 'mysql'
+// A saved comparison keeps its original naming rules even if a connection was edited or removed.
+const changedJobConnections = computed(() => sides.filter(({ key }) => {
+  const connection = chosenConnections.value[key]
+  return connection && connection.id === job.value?.config?.[key]?.connection_id && connection.db_type !== jobTypes.value[key]
+}))
+const connectionTypeChanged = computed(() => !editingScope.value && changedJobConnections.value.length > 0)
+const scopeTypes = computed(() => job.value && !editingScope.value ? jobTypes.value : {
+  source: sourceConnection.value?.db_type ?? '',
+  target: targetConnection.value?.db_type ?? '',
+})
+const isDameng = (side: Side) => scopeTypes.value[side] === 'dameng'
+const isMySQL = (side: Side) => scopeTypes.value[side] === 'mysql'
+const isPG = (side: Side) => isPostgresDatabase(scopeTypes.value[side])
 const hasDatabase = (side: Side) => isDameng(side) || !!form[side].catalog
+
+function schemaListReady(side: Side) {
+  const { loading, error } = lists[side].schemas
+  return !!chosenConnections.value[side] && hasDatabase(side) && !loading && !error
+}
+
+// Keep the saved name for retries without offering it as an unverified option.
+function selectedNamespace(side: Side) {
+  const { catalog, namespace } = form[side]
+  if (!namespace) return
+  if (isMySQL(side)) return namespace === catalog ? namespace : undefined
+  if (schemaListReady(side) && lists[side].schemas.names.includes(namespace)) return namespace
+}
+
 function scopeName(side: Side) {
   const { catalog, namespace } = form[side]
   return !catalog || isMySQL(side) || isDameng(side) ? namespace : `${catalog} / ${namespace}`
@@ -487,35 +523,57 @@ function endpoint(side: Side) {
   const { connectionId, catalog, namespace } = form[side]
   return { connection_id: connectionId, catalog: catalog || undefined, namespace }
 }
-const damengTarget = computed(() => isDameng('target'))
-const damengVastbase = computed(() =>
-  (sourceConnection.value?.db_type === 'dameng' && targetConnection.value?.db_type === 'vastbase') ||
-  (sourceConnection.value?.db_type === 'vastbase' && damengTarget.value))
-const preserveCaseAllowed = computed(() => damengVastbase.value ||
-  (sourceConnection.value?.db_type === 'mysql' && isPostgresDatabase(targetConnection.value?.db_type ?? '')))
+const damengMapping = computed(() => isDameng('target') && (isMySQL('source') || isPG('source')))
+const damengPG = computed(() => isDameng('source') && isPG('target') || isPG('source') && isDameng('target'))
+const toMySQL = computed(() => isMySQL('target') && (isDameng('source') || isPG('source')))
+const preserveCaseAllowed = computed(() => damengPG.value || toMySQL.value || isMySQL('source') && isPG('target'))
 const selectedTableCount = computed(() => {
-  if (!damengVastbase.value || form.preserveCase) return form.tables.length
-  return new Set(form.tables.map(name => damengTarget.value ? name.toUpperCase() : name.toLowerCase())).size
+  // MySQL name mapping applies to the destination only. Distinct source names can collide there.
+  if (!damengPG.value || form.preserveCase) return form.tables.length
+  return new Set(form.tables.map(name => isDameng('target') ? name.toUpperCase() : name.toLowerCase())).size
 })
-const caseModeLabel = computed(() => form.preserveCase ? '表名和字段名区分大小写' : '表名和字段名忽略大小写')
+const caseModeLabel = computed(() => {
+  if (damengPG.value) return form.preserveCase ? '表名和字段名区分大小写' : '表名和字段名忽略大小写'
+  if (toMySQL.value) return form.preserveCase ? '新建表和字段保留源库原名' : '新建表和字段使用小写'
+  return ''
+})
 const caseModeHint = computed(() => {
-  const naming = form.preserveCase ? '保留源库原名' : damengTarget.value ? '使用大写' : '使用小写'
+  if (toMySQL.value) {
+    return `${caseModeLabel.value}。如果 MySQL 强制表名小写，建表时仍使用小写表名。已有表和字段使用目标库中的实际名称。`
+  }
+  if (!damengPG.value) return ''
+  const naming = form.preserveCase ? '保留源库原名' : isDameng('target') ? '使用大写' : '使用小写'
   return `${caseModeLabel.value}。新建表和字段${naming}，已有表和字段使用目标库中的实际名称。`
 })
 const sameScope = computed(() => !!form.source.namespace && form.source.connectionId === form.target.connectionId &&
   form.source.catalog === form.target.catalog && form.source.namespace === form.target.namespace)
 const busy = computed(() => submitting.value || applying.value)
+const canRecheck = computed(() => !!job.value && !running.value && !editingScope.value && !busy.value && !initializing.value && !connectionTypeChanged.value)
 const canCompare = computed(() => !!sourceConnection.value && sideConnections.value.target.some(conn => conn.id === form.target.connectionId) &&
-  sides.every(({ key }) => hasDatabase(key) && form[key].namespace) && !sameScope.value && !busy.value && !running.value)
+  sides.every(({ key }) => selectedNamespace(key)) && !sameScope.value && !busy.value && !running.value && !connectionTypeChanged.value)
 const rows = computed(() => (plan.value?.changes ?? []).map(change => ({ ...change, disabled: change.status !== 'applicable' })))
+const manualReasons = computed(() => {
+  const reasons = new Map<string, string>()
+  for (const change of rows.value) {
+    if (change.status === 'manual' && change.reason && (change.kind === 'table_definition' || change.kind === 'table_comment')) {
+      reasons.set(change.id, change.reason)
+    }
+  }
+  return reasons
+})
 const applicableCount = computed(() => rows.value.filter(row => !row.disabled).length)
 const changeById = computed(() => new Map(rows.value.map(row => [row.id, row])))
 const expired = computed(() => !!plan.value?.expires_at && Date.parse(plan.value.expires_at) <= clock.value)
-const readOnly = computed(() => !!plan.value && (planUsed.value || expired.value || !plan.value.can_apply ||
+const readOnly = computed(() => !!plan.value && (planUsed.value || expired.value || connectionTypeChanged.value || !plan.value.can_apply ||
   !plan.value.plan_id || !Number.isFinite(Date.parse(plan.value.expires_at)) || !sourceConnection.value || !targetConnection.value))
-const readOnlyMessage = computed(() => expired.value
-  ? '本次预览已过期，仍可查看历史结果。请重新比对后再应用变更。'
-  : '本次比对结果仅供查看。请重新比对并确认新的预览后再应用变更。')
+const readOnlyMessage = computed(() => {
+  if (connectionTypeChanged.value) {
+    return changedJobConnections.value.map(side => side.title).join('、') + '连接的数据库类型已变更。原任务仅供查看，请在「调整范围」中重新选择连接后再比对。'
+  }
+  return expired.value
+    ? '本次预览已过期，仍可查看历史结果。请重新比对后再应用变更。'
+    : '本次比对结果仅供查看。请重新比对并确认新的预览后再应用变更。'
+})
 const visibleRows = computed(() => {
   const needle = search.value.trim().toLocaleLowerCase()
   const ids = listScope.value === 'current' && listTable.value
@@ -553,9 +611,6 @@ const unknownCount = computed(() => applyResults.value.length - appliedCount.val
 
 watch([search, statusFilter, focusedIDs], () => { page.value = 1 })
 let restoring = false
-watch(damengVastbase, () => {
-  if (!restoring && (!job.value || editingScope.value)) form.preserveCase = false
-}, { flush: 'sync' })
 watch(form, () => {
   if (restoring) return
   invalidatePlan()
@@ -590,6 +645,7 @@ async function loadSetup() {
     const [connectionResponse, pairResponse] = await Promise.all([listConnections(), getSchemaComparePairs()])
     connections.value = connectionResponse.data ?? []
     pairs.value = pairResponse.data ?? []
+    if (editingScope.value) clearChangedConnections()
     if (!sideConnections.value.source.length) setupError.value = '没有可用于结构比对的源库连接，请先在连接管理中添加受支持的连接。'
   } catch (error) {
     setupError.value = messageFor(error, '加载连接或支持的组合失败')
@@ -598,9 +654,16 @@ async function loadSetup() {
   }
 }
 
+function resetMapping() {
+  form.preserveCase = false
+  form.charInLength = false
+  form.useNvarchar2 = false
+}
+
 async function selectConnection(side: Side, id = 0) {
   if (form[side].connectionId === id) return
   const conn = connections.value.find(item => item.id === id)
+  if (conn?.db_type !== chosenConnections.value[side]?.db_type) resetMapping()
   const catalog = conn?.db_type === 'dameng' ? '' : conn?.database || ''
   form[side] = { connectionId: id, catalog, namespace: conn?.db_type === 'mysql' ? catalog : '' }
   lists[side] = scopeLists()
@@ -611,7 +674,10 @@ async function selectConnection(side: Side, id = 0) {
 }
 
 // Each scope owns its lists. Replacing a list detaches any pending response for the old scope.
-async function loadNames(list: ReturnType<typeof nameList>, label: string, fetch: () => Promise<{ data: string[] }>) {
+async function loadNames(
+  list: ReturnType<typeof nameList>, label: string, fetch: () => Promise<{ data: string[] }>,
+  { allowManual = true } = {},
+) {
   if (list.loading) return
   list.loading = true
   list.error = ''
@@ -619,7 +685,7 @@ async function loadNames(list: ReturnType<typeof nameList>, label: string, fetch
     const { data } = await fetch()
     list.names = data ?? []
   } catch (error) {
-    list.error = messageFor(error, `${label}列表加载失败`) + '，可手动输入'
+    list.error = messageFor(error, `${label}列表加载失败`) + (allowManual ? '，可手动输入' : '')
   } finally {
     list.loading = false
   }
@@ -638,7 +704,7 @@ async function loadCatalogs(side: Side) {
 async function selectCatalog(side: Side, catalog: string) {
   if (catalog === form[side].catalog) return
   form[side] = { ...form[side], catalog, namespace: isMySQL(side) ? catalog : '' }
-  lists[side].schemas = nameList()
+  lists[side].schemas = schemaList()
   await loadNamespaces(side)
 }
 
@@ -646,13 +712,18 @@ async function loadNamespaces(side: Side) {
   if (isMySQL(side) || !hasDatabase(side)) return
   const list = lists[side].schemas
   const { connectionId, catalog } = form[side]
-  await loadNames(list, 'Schema', () => listQueryNamespaces(connectionId, catalog, 'schema_compare'))
-  if (lists[side].schemas === list && !form[side].namespace && list.names.length === 1) {
+  await loadNames(list, 'Schema', () => listQueryNamespaces(connectionId, catalog, 'schema_compare'), { allowManual: false })
+  if (lists[side].schemas !== list || list.loading || list.error) return
+  if (!form[side].namespace && list.names.length === 1) {
     form[side].namespace = list.names[0]
+  } else if (side === 'source' && form.source.namespace) {
+    // Restoring a saved selection doesn't trigger the source change watcher.
+    void loadTables()
   }
 }
 
 function loadTables() {
+  if (!selectedNamespace('source')) return
   return loadNames(tableList.value, '表', () => listSchemaCompareTables(endpoint('source')))
 }
 
@@ -726,14 +797,27 @@ watch(job, (next, previous) => {
   restoreJob()
 }, { flush: 'sync' })
 
+function clearChangedConnections() {
+  for (const { key } of changedJobConnections.value) {
+    form[key] = emptyScope()
+    lists[key] = scopeLists()
+    resetMapping()
+  }
+}
+
 function editScope() {
   editingScope.value = true
+  clearChangedConnections()
   for (const { key } of sides) {
     if (!chosenConnections.value[key]) continue
     void loadCatalogs(key)
     if (hasDatabase(key)) void loadNamespaces(key)
   }
-  if (sourceConnection.value && form.source.namespace) void loadTables()
+  if (isMySQL('source')) void loadTables()
+}
+
+function recheck() {
+  if (canRecheck.value) return recheckJob()
 }
 
 async function cancelJob() {
@@ -752,8 +836,8 @@ async function runCompare() {
     target: endpoint('target'),
     tables: form.tables.length ? [...form.tables] : undefined,
     preserve_case: preserveCaseAllowed.value && form.preserveCase,
-    char_in_length: damengTarget.value && form.charInLength,
-    use_nvarchar2: damengTarget.value && form.useNvarchar2,
+    char_in_length: damengMapping.value && form.charInLength,
+    use_nvarchar2: damengMapping.value && form.useNvarchar2,
   }
   invalidatePlan()
   const version = comparisonVersion

@@ -8,13 +8,14 @@ import (
 )
 
 func readMySQLInventory(ctx context.Context, q Queryer, c *Catalog) error {
-	const profile = `SELECT @@hostname,@@port,@@server_id,@@version,@@lower_case_table_names,@@session.sql_mode,DEFAULT_CHARACTER_SET_NAME,DEFAULT_COLLATION_NAME
+	const profile = `SELECT @@hostname,@@port,@@server_id,@@version,@@lower_case_table_names,@@session.sql_mode,DEFAULT_CHARACTER_SET_NAME,DEFAULT_COLLATION_NAME,@@innodb_page_size
 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME=BINARY ?`
 	var host, port, server, version, charset, collation string
-	if err := q.QueryRowContext(ctx, profile, c.Namespace).Scan(&host, &port, &server, &version, &c.CaseMode, &c.Mode, &charset, &collation); err != nil {
+	if err := q.QueryRowContext(ctx, profile, c.Namespace).Scan(&host, &port, &server, &version, &c.CaseMode, &c.Mode, &charset, &collation, &c.MySQLPageSize); err != nil {
 		return &CatalogStageError{"确认数据库及大小写策略", err}
 	}
 	c.Identity = strings.Join([]string{host, port, server, version, charset, collation}, "\n")
+	c.MySQLVersion, c.MySQLCharset, c.MySQLCollation = version, charset, collation
 	c.IdentifierLimit = 64
 	c.mysql = &mySQLConstraintInventory{}
 	const inventory = `SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES
@@ -38,13 +39,13 @@ func readMySQLDetails(ctx context.Context, q Queryer, c *Catalog, filtered bool)
 	}
 	scope := catalogTableFilter(c, filtered)
 	seen := make(map[string]bool, len(c.Tables))
-	const properties = `SELECT t.TABLE_NAME,t.ENGINE,t.CREATE_TIME,t.CREATE_OPTIONS,t.TABLE_COMMENT,t.TABLE_COLLATION,co.CHARACTER_SET_NAME
+	const properties = `SELECT t.TABLE_NAME,t.ENGINE,t.CREATE_TIME,t.CREATE_OPTIONS,t.TABLE_COMMENT,t.TABLE_COLLATION,co.CHARACTER_SET_NAME,t.ROW_FORMAT
 FROM information_schema.TABLES t LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME=t.TABLE_COLLATION
 WHERE t.TABLE_SCHEMA=? AND BINARY t.TABLE_SCHEMA=BINARY ? AND t.TABLE_TYPE='BASE TABLE'`
 	if err := scope.rows(ctx, q, "读取 MySQL 表属性", properties, "BINARY t.TABLE_NAME", "", func(rows *sql.Rows) error {
 		var name string
-		var engine, created, options, comment, collation, charset sql.NullString
-		if err := rows.Scan(&name, &engine, &created, &options, &comment, &collation, &charset); err != nil {
+		var engine, created, options, comment, collation, charset, format sql.NullString
+		if err := rows.Scan(&name, &engine, &created, &options, &comment, &collation, &charset, &format); err != nil {
 			return err
 		}
 		t := c.Tables[name]
@@ -52,6 +53,7 @@ WHERE t.TABLE_SCHEMA=? AND BINARY t.TABLE_SCHEMA=BINARY ? AND t.TABLE_TYPE='BASE
 			return nil
 		}
 		seen[name] = true
+		t.MySQLRowFormat = format.String
 		t.Identity, t.Comment, t.Engine, t.Charset, t.Collation = created.String, comment.String, engine.String, charset.String, collation.String
 		if !strings.EqualFold(engine.String, "InnoDB") {
 			t.Unsupported = "存储引擎暂不支持自动应用"

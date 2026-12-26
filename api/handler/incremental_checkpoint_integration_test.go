@@ -14,15 +14,17 @@ import (
 
 	"dbgold/config"
 	"dbgold/datamigrate/cdc"
+	"dbgold/datamigrate/cdc/testdata/fixture"
 	"dbgold/store"
 	"github.com/stretchr/testify/require"
 )
 
 func TestManagedCDCFullCopyAndSameSecondRecoveryIntegration(t *testing.T) {
-	for _, target := range []string{"postgres", "dameng"} {
+	for _, target := range []string{"postgres", "dameng", "gaussdb"} {
 		t.Run(target, func(t *testing.T) {
 			if (target == "postgres" && os.Getenv("CDC_INTEGRATION") != "1") ||
-				(target == "dameng" && os.Getenv("CDC_DAMENG_INTEGRATION") != "1") {
+				(target == "dameng" && os.Getenv("CDC_DAMENG_INTEGRATION") != "1") ||
+				(target == "gaussdb" && os.Getenv("CDC_GAUSSDB_INTEGRATION") != "1") {
 				t.Skip("requires isolated CDC test databases")
 			}
 			for _, mode := range []string{"gtid", "file"} {
@@ -65,8 +67,9 @@ func exerciseManagedCDCBoundaries(t *testing.T, targetType, mode string) {
 		CheckpointManaged: true, SourceSchemaVersion: cdc.SourceSchemaVersion,
 		StartMode: "full_then_cdc", PositionMode: mode, MigrateMode: "include", TableFilter: table,
 		BootstrapPolicy: "fail_all", BootstrapState: "pending", Status: "initializing", ServerID: 30309322,
-		LowerCaseNames: targetType == "postgres",
+		LowerCaseNames: targetType != "dameng",
 	}
+	require.NoError(t, sourceDB.QueryRowContext(ctx, "SELECT @@GLOBAL.server_uuid").Scan(&job.SourceUUID))
 	require.NoError(t, store.CreateIncrementalJob(job))
 	cfg := configFromIncremental(job, src, dst)
 	require.NoError(t, claimIncrementalTarget(ctx, cfg))
@@ -225,7 +228,8 @@ func managedCDCFixture(t *testing.T, ctx context.Context, target string) (*sql.D
 		return incrementalDamengFixture(t, ctx)
 	}
 	sourceDB := openJournalIntegrationDB(t, "mysql", journalIntegrationMySQLDSN)
-	targetDB := openJournalIntegrationDB(t, "postgres", journalIntegrationPGDSN)
+	dst := matrixPGConnection(t, target)
+	targetDB := openJournalIntegrationDB(t, pgCompatibleDriverName(target), buildDSN(dst))
 	schema := fmt.Sprintf("boundary_%x", time.Now().UnixNano())
 	_, err := targetDB.ExecContext(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
@@ -238,9 +242,23 @@ func managedCDCFixture(t *testing.T, ctx context.Context, target string) (*sql.D
 	stateDB, err := store.DB.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = stateDB.Close() })
-	src := &store.Connection{DBType: "mysql", Name: "boundary source", Host: "127.0.0.1", Port: 13306, Database: "cdc_source", Username: "root", Password: "rootpass"}
-	dst := &store.Connection{DBType: "postgres", Name: "boundary target", Host: "127.0.0.1", Port: 15432, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
+	src := &store.Connection{DBType: "mysql", Name: "boundary source", Host: "127.0.0.1", Port: fixture.MySQLPort, Database: "cdc_source", Username: "root", Password: "rootpass"}
+
 	require.NoError(t, store.CreateConnection(src))
 	require.NoError(t, store.CreateConnection(dst))
 	return sourceDB, targetDB, src, dst, schema
+}
+
+// matrixPGConnection never consults the application's connection list.
+func matrixPGConnection(t *testing.T, target string) *store.Connection {
+	t.Helper()
+	dst := &store.Connection{DBType: "postgres", Name: "boundary target", Host: "127.0.0.1", Port: fixture.PostgresPort, Database: "cdc_target", Username: "postgres", Password: "postgrespass"}
+	if target == "gaussdb" {
+		require.NotEmpty(t, os.Getenv("CDC_GAUSSDB_PORT"))
+		dst.DBType, dst.Port = target, fixture.Port("CDC_GAUSSDB_PORT", 0)
+		dst.Username, dst.Database = "slave", "slave"
+		dst.Password = os.Getenv("CDC_GAUSSDB_PASSWORD")
+		require.NotEmpty(t, dst.Password)
+	}
+	return dst
 }

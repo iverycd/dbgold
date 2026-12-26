@@ -61,10 +61,18 @@
       <div v-else-if="active && detail" class="detail">
         <div class="table-title">
           <h2><icon-storage aria-hidden="true" />{{ active.title }}</h2>
-          <span class="state" :class="active.table.status"><i class="dot" />{{ statusNames[active.table.status] }}</span>
-          <span class="column-counts">源库 {{ columnCounts.source }} <icon-arrow-right /> 目标库 {{ columnCounts.target }}</span>
+          <span v-if="showTableStatus" class="state" :class="active.table.status">
+            <i class="dot" />{{ statusNames[active.table.status] }}
+          </span>
+          <span v-if="tab === 'columns'" class="column-counts">源库 {{ columnCounts.source }} <icon-arrow-right /> 目标库 {{ columnCounts.target }}</span>
+          <span v-else-if="showReviewLegend" class="review-legend"><SchemaReviewIcon />展开标记项查看核查原因</span>
         </div>
-        <a-alert v-if="active.table.reason" class="reason" type="warning">{{ active.table.reason }}</a-alert>
+        <a-alert v-if="tableNotice || (tab === 'columns' && showReviewLegend)" class="reason" type="warning" :show-icon="!!tableNotice">
+          <div class="reason-content">
+            <span v-if="tableNotice">{{ tableNotice }}</span>
+            <span v-if="tab === 'columns' && showReviewLegend" class="review-legend"><SchemaReviewIcon />展开标记字段查看核查原因</span>
+          </div>
+        </a-alert>
         <div class="tools">
           <div class="tabs" role="group" aria-label="结构分类">
             <button
@@ -82,7 +90,7 @@
                 仅类型差异 <b>{{ typeCount }}</b>
               </button>
             </div>
-            <button v-if="tab !== 'properties' && visibleRows.length" type="button" class="toggle-all" @click="toggleAll">
+            <button v-if="visibleRows.length" type="button" class="toggle-all" @click="toggleAll">
               <icon-shrink v-if="allExpanded" /><icon-expand v-else />
               {{ allExpanded ? '全部收起' : '全部展开' }}
             </button>
@@ -90,8 +98,8 @@
         </div>
         <SchemaDefinitionGrid
           v-if="visibleRows.length" :key="[active.index, tab, mode, needle].join(':')"
-          :rows="visibleRows" :tab="tab" :source-label="sourceLabel" :target-label="targetLabel"
-          :expanded="expanded" @toggle="toggleRow"
+          :rows="visibleRows" :tab="tab" :show-all="mode === 'all'" :source-label="sourceLabel" :target-label="targetLabel"
+          :expanded="expanded" :manual-reasons="manualReasons" @toggle="toggleRow"
           :table="detail" @locate="ids => emit('changes', active?.table, ids)"
         />
         <div v-else class="empty">
@@ -110,7 +118,9 @@
 <script setup lang="ts">
 import { computed, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { getSchemaTable, type SchemaComparisonStatus, type SchemaTableComparison } from '@/api/schema'
+import { objectReviewReason } from '@/utils/schemaObjectReview'
 import SchemaDefinitionGrid from './SchemaDefinitionGrid.vue'
+import SchemaReviewIcon from './SchemaReviewIcon.vue'
 
 const props = defineProps<{
   tables: SchemaTableComparison[]
@@ -118,6 +128,7 @@ const props = defineProps<{
   sourceLabel: string
   targetLabel: string
   totalChanges: number
+  manualReasons?: ReadonlyMap<string, string>
   selectedCount: number
 }>()
 const emit = defineEmits<{
@@ -225,6 +236,25 @@ const visibleRows = computed(() => currentRows.value.filter(row => {
   if (mode.value === 'type') return row.changed_fields?.includes('type')
   return mode.value === 'all' || row.status !== 'same'
 }))
+const showReviewLegend = computed(() => visibleRows.value.some(row =>
+  row.status === 'review' || (tab.value !== 'columns' && objectReviewReason(row, props.manualReasons)),
+))
+const showTableStatus = computed(() => {
+  const status = active.value?.table.status
+  if (status === 'review') return !showReviewLegend.value && (tab.value === 'columns' || !!tableNotice.value)
+  return tab.value === 'columns' || status !== 'different'
+})
+const tableNotice = computed(() => {
+  const reason = active.value?.table.reason
+  // A table summary may repeat one object's reason. Keep it with that
+  // object instead of showing it on unrelated tabs, even after filtering.
+  if (!reason || tab.value === 'columns') return reason
+  const table = detail.value
+  if (table?.columns.some(row => row.reason === reason) ||
+      table?.keys.some(row => objectReviewReason(row) === reason) ||
+      table?.properties.some(row => objectReviewReason(row, props.manualReasons) === reason)) return
+  return reason
+})
 // Preserve expansion across local filters, even if the displayed row indices change.
 const expanded = shallowReactive(new Set<Row>())
 const allExpanded = computed(() => visibleRows.value.length > 0 && visibleRows.value.every(row => expanded.has(row)))
@@ -327,7 +357,10 @@ h2 { display: flex; align-items: flex-start; gap: 8px; min-width: 0; margin: 0; 
 h2 :deep(.arco-icon) { flex: none; margin-top: 3px; font-size: 18px; color: var(--green); }
 .table-title .state { gap: 5px; margin-left: 5px; }
 .column-counts { margin-left: auto; color: var(--fg-muted); font-size: 12px; }
-.reason { margin: 4px 16px; width: auto; overflow-wrap: anywhere; }
+.reason { margin: 4px 16px; width: auto; overflow-wrap: anywhere; flex: none; }
+.reason-content { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.review-legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #854d0e; }
+.table-title .review-legend { margin-left: auto; }
 .tools { padding: 0 16px; gap: 0 12px; }
 .tabs { gap: 18px; }
 .tabs button { display: flex; align-items: center; gap: 6px; font-size: 13px; padding: 12px 0; border-bottom: 2px solid transparent; }
@@ -363,6 +396,7 @@ h2 :deep(.arco-icon) { flex: none; margin-top: 3px; font-size: 18px; color: var(
   .compact-selector { grid-column: 1 / -1; }
   .table-title { padding: 10px; }
   .table-title h2 { font-size: 14px; }
+  .reason { margin-inline: 10px; padding-inline: 10px; }
   .tools { padding: 0 10px; }
   .tabs { gap: 12px; }
   .tabs button { gap: 4px; font-size: 12px; padding: 8px 0; }
@@ -380,5 +414,10 @@ h2 :deep(.arco-icon) { flex: none; margin-top: 3px; font-size: 18px; color: var(
 }
 @container (max-width: 320px) {
   .counts .dot, .total :deep(svg) { display: none; }
+  .table-title h2 { font-size: 12px; gap: 4px; }
+  .reason { font-size: 12px; padding: 6px 8px; }
+  .modes button, .toggle-all { font-size: 11px; }
+  .toggle-all { gap: 2px; }
+  .modes button { padding-inline: 3px; }
 }
 </style>

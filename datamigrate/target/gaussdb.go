@@ -65,7 +65,11 @@ func (w *GaussDBWriter) CopyData(ctx context.Context, table string, cols []strin
 	if len(rows) == 0 {
 		return nil
 	}
-	tx, stmt, finish, err := w.beginCopy(ctx, table, cols)
+	var emptyColumn string
+	if w.srcType == "mysql" {
+		emptyColumn = firstEmptyMySQLText(cols, colTypes, rows)
+	}
+	tx, stmt, finish, err := w.beginCopyChecked(ctx, table, cols, emptyColumn)
 	if err != nil {
 		return err
 	}
@@ -92,7 +96,52 @@ func (w *GaussDBWriter) CopyData(ctx context.Context, table string, cols []strin
 	return commitTargetWrite(tx)
 }
 
+// Empty strings can disappear silently in GaussDB A compatibility mode.
+// Probe only when a MySQL text field actually contains an empty string, and
+// on the same connection before entering the COPY protocol.
+func firstEmptyMySQLText(cols, types []string, rows [][]any) string {
+	for _, row := range rows {
+		for i, v := range row {
+			if i >= len(cols) {
+				break
+			}
+			switch value := v.(type) {
+			case string:
+				if value == "" {
+					return cols[i]
+				}
+			case []byte:
+				if len(value) != 0 || i >= len(types) {
+					continue
+				}
+				switch strings.ToUpper(types[i]) {
+				case "CHAR", "VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "ENUM", "SET":
+					return cols[i]
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// CheckGaussMySQLEmptyText is shared by COPY and CDC. NULL is distinct from
+// MySQL's empty text, including in a keyless row's before image.
+func CheckGaussMySQLEmptyText(ctx context.Context, tx *sql.Tx, table, column string) error {
+	var converts bool
+	if err := tx.QueryRowContext(ctx, "SELECT CAST('' AS VARCHAR(1)) IS NULL").Scan(&converts); err != nil {
+		return fmt.Errorf("表 %s 列 %s 无法确认 GaussDB 空串语义: %w", table, column, err)
+	}
+	if converts {
+		return fmt.Errorf("表 %s 列 %s 的 MySQL 空串在当前 GaussDB 兼容模式下会变为 NULL，不能精确写入", table, column)
+	}
+	return nil
+}
+
 func (w *GaussDBWriter) beginCopy(ctx context.Context, table string, cols []string) (*sql.Tx, *sql.Stmt, func(), error) {
+	return w.beginCopyChecked(ctx, table, cols, "")
+}
+
+func (w *GaussDBWriter) beginCopyChecked(ctx context.Context, table string, cols []string, emptyColumn string) (*sql.Tx, *sql.Stmt, func(), error) {
 	// 等待连接时响应取消。开始 COPY 后必须先关闭语句，才能发 ROLLBACK。
 	// 若让 database/sql 自动回滚，驱动会持有连接锁等待 COPY 结束，
 	// 而关闭 COPY 语句也需要同一把锁。
@@ -111,6 +160,14 @@ func (w *GaussDBWriter) beginCopy(ctx context.Context, table string, cols []stri
 		_ = tx.Rollback()
 		cancel()
 		return nil, nil, nil, err
+	}
+
+	if emptyColumn != "" {
+		if err = CheckGaussMySQLEmptyText(ctx, tx, table, emptyColumn); err != nil {
+			_ = tx.Rollback()
+			cancel()
+			return nil, nil, nil, err
+		}
 	}
 
 	// ogpq.CopyIn 直接拼表名进 SQL，必须用带引号的 qualified 形式保证大小写正确

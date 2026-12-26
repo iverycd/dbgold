@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 var queryTimeout = 30 * time.Second
@@ -46,12 +47,17 @@ type queryResultColumn struct {
 
 func ownedQueryConnection(c *gin.Context, id uint) (*store.Connection, bool) {
 	conn, err := store.GetConnectionOwned(id, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// The worksheet itself can still be open and must remain closable.
+		c.JSON(http.StatusNotFound, gin.H{"code": "target_unavailable", "error": "连接不存在或无权使用"})
+		return nil, false
+	}
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "暂时无法读取连接配置，请稍后重试"})
 		return nil, false
 	}
 	if _, supported := queryEngineCapabilities(conn.DBType); !supported {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("查询中心暂不支持 %s", conn.DBType)})
+		c.JSON(http.StatusBadRequest, gin.H{"code": "target_unavailable", "error": fmt.Sprintf("查询中心暂不支持 %s", conn.DBType)})
 		return nil, false
 	}
 	return conn, true
@@ -105,9 +111,11 @@ func ExecuteQuery(c *gin.Context) {
 	}
 
 	started := time.Now()
+	token := queryTargetToken(conn)
+	catalog, namespace := queryAuditContext(conn, req.Namespace)
 	audit := &store.QueryAudit{
 		OwnerID: middleware.GetCurrentUserID(c), ConnectionID: conn.ID, ConnectionName: conn.Name,
-		DBType: conn.DBType, Namespace: req.Namespace, SQLText: req.SQL,
+		DBType: conn.DBType, TargetToken: &token, Catalog: catalog, Namespace: namespace, SQLText: req.SQL,
 		StatementType: analysis.StatementType, RiskLevel: analysis.RiskLevel,
 		Confirmed: req.Confirmed, Status: "failed", ClientIP: c.ClientIP(), CreatedAt: started,
 	}
@@ -282,6 +290,7 @@ func writeQueryGatewayError(c *gin.Context, err error) {
 }
 
 func ListQueryHistory(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	if limit < 1 || limit > 100 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "limit must be between 1 and 100"})

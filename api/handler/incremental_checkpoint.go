@@ -37,7 +37,7 @@ func claimIncrementalTarget(ctx context.Context, cfg cdc.Config) error {
 		if err != nil {
 			return false, err
 		}
-		return job.Status == "stopped" || job.Status == "aborted", nil
+		return job.Status == "stopped" || job.Status == "aborted" || job.BootstrapState == "history_failed", nil
 	})
 	if errors.Is(err, cdc.ErrTargetOwnershipConflict) {
 		return errIncrementalTargetInUse
@@ -84,6 +84,9 @@ func checkIncrementalRecovery(ctx context.Context, j *store.IncrementalMigration
 	}
 	if !exists {
 		return cdc.ErrCheckpointMissing
+	}
+	if j.SourceUUID == "" && record.Position.GTID == "" && j.CheckpointManaged && j.StartMode != "" {
+		return fmt.Errorf("旧任务缺少源实例 UUID，不能仅凭同名文件恢复，请核验基线并重新建立起点")
 	}
 	if err = cdc.ValidatePositionAvailable(ctx, cfg, record.Position); err != nil {
 		return fmt.Errorf("目标检查点无法从源 binlog 继续: %w", err)

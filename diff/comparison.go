@@ -40,6 +40,7 @@ type ColumnView struct {
 }
 
 type KeyView struct {
+	GeneratedName bool     `json:"generated_name,omitempty"`
 	Name          string   `json:"name"`
 	Kind          string   `json:"kind"`
 	Method        string   `json:"method,omitempty"`
@@ -146,6 +147,28 @@ func (p *planner) compareProperties(t *tableProjection) {
 		}
 	}
 	add("comment", func(t *Table) string { return t.Comment }, commentID)
+	if p.toMySQL && t.source != nil {
+		// Source catalogs have no MySQL engine or database defaults. Show
+		// inherited properties as predictions, never as source values.
+		expected := Table{Engine: "InnoDB", Charset: p.dst.MySQLCharset, Collation: p.dst.MySQLCollation}
+		if t.target != nil {
+			expected = *t.target
+		} else if p.src.Product == "dameng" {
+			expected.Charset, expected.Collation = "utf8mb4", "由 MySQL 决定"
+		}
+		for _, prop := range []struct{ kind, value string }{
+			{"engine", expected.Engine}, {"charset", expected.Charset}, {"collation", expected.Collation},
+		} {
+			row := ComparisonRow[string]{Kind: prop.kind, Status: v.Status, Expected: &prop.value}
+			if t.target != nil {
+				row.Target = &prop.value
+			} else if t.createID != "" {
+				row.ChangeIDs = []string{t.createID}
+			}
+			v.Properties = append(v.Properties, row)
+		}
+		return
+	}
 	if (t.source == nil || p.src.Product == "mysql") && (t.target == nil || p.dst.Product == "mysql") {
 		add("engine", func(t *Table) string { return t.Engine }, tableID)
 		add("charset", func(t *Table) string { return t.Charset }, tableID)

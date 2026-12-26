@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"dbgold/datamigrate/cdc/testdata/fixture"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,7 +44,7 @@ func postgresWireFixture(t *testing.T, fileMode bool) (context.Context, *sql.DB,
 	if fileMode {
 		start.GTID = ""
 	}
-	cfg := Config{JobID: table, SourceDSN: integrationSourceCDCDSN, SourceHost: "127.0.0.1", SourcePort: 13306, SourceUser: "cdc", SourcePassword: "cdcpass",
+	cfg := Config{JobID: table, SourceDSN: integrationSourceCDCDSN, SourceHost: "127.0.0.1", SourcePort: uint16(fixture.MySQLPort), SourceUser: "cdc", SourcePassword: "cdcpass",
 		SourceDatabase: "cdc_source", TargetDSN: integrationTargetDSN, TargetDBType: "postgres", TargetSchema: table,
 		TableNames: []string{table}, ServerID: uint32(2000000000 + time.Now().UnixNano()%1000000000), Start: start, LocatorStrategyVersion: LocatorStrategyVersion}
 	cfg.SourceSchema, err = CaptureSourceSchema(ctx, cfg, start)

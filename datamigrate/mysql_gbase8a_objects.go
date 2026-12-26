@@ -58,11 +58,15 @@ func (m *Migrator) planGBase8aObjects(ctx context.Context, run *gbase8aRun) erro
 		add("view", name, nil)
 	}
 	fn, proc := slices.Contains(m.cfg.Objects, "functions"), slices.Contains(m.cfg.Objects, "procedures")
+	mysql, nativeMySQL := run.reader.(*source.MySQLReader)
 	if fn || proc {
+		if !nativeMySQL {
+			return fmt.Errorf("该源库不支持例程迁移")
+		}
 		if len(m.cfg.RoutineNames) == 0 {
 			return fmt.Errorf("必须明确选择函数或存储过程")
 		}
-		catalog, err := run.reader.GBase8aRoutines(ctx, m.cfg.RoutineNames, fn, proc)
+		catalog, err := mysql.GBase8aRoutines(ctx, m.cfg.RoutineNames, fn, proc)
 		if err != nil {
 			return fmt.Errorf("读取源例程: %w", err)
 		}
@@ -83,7 +87,13 @@ func (m *Migrator) planGBase8aObjects(ctx context.Context, run *gbase8aRun) erro
 		if o.err != nil {
 			continue
 		}
-		o.source, o.err = run.reader.GBase8aObjectDDL(ctx, strings.ToUpper(o.ref.Kind), o.ref.Name)
+		var view source.GBase8aView
+		if nativeMySQL {
+			o.source, o.err = mysql.GBase8aObjectDDL(ctx, strings.ToUpper(o.ref.Kind), o.ref.Name)
+		} else {
+			view, o.err = source.ReadGBase8aView(ctx, m.reader, o.ref.Name)
+			o.source = view.SQL
+		}
 		if o.err != nil {
 			continue
 		}
@@ -97,7 +107,11 @@ func (m *Migrator) planGBase8aObjects(ctx context.Context, run *gbase8aRun) erro
 			o.err = fmt.Errorf("目标对象 %s 已存在，保留原定义", targetRef.Name)
 			continue
 		}
-		o.ddl, o.err = compileGBase8aObject(o, run.reader.MigrationSchema(), run.writer.Schema(), targetRef.Name)
+		if nativeMySQL {
+			o.ddl, o.err = compileGBase8aObject(o, run.reader.MigrationSchema(), run.writer.Schema(), targetRef.Name)
+		} else {
+			o.ddl, o.refs, o.err = compileGBase8aView(view, run.reader.DBType(), run.reader.MigrationSchema(), run.writer.Schema(), targetRef.Name, m.objName)
+		}
 		if o.err != nil {
 			continue
 		}
@@ -105,6 +119,9 @@ func (m *Migrator) planGBase8aObjects(ctx context.Context, run *gbase8aRun) erro
 			if dep := lookup[key(ref)]; dep != nil {
 				o.deps = append(o.deps, dep)
 				continue
+			}
+			if !nativeMySQL {
+				ref.Name = m.objName(ref.Name)
 			}
 			ok, err := run.hasObject(ctx, ref)
 			if err != nil {

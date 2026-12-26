@@ -163,7 +163,7 @@ func (p *planner) scopedNames(lctx, rctx context.Context, left, right CatalogEnd
 		if sourceNames[key] {
 			src.Names.Collisions[key] = true
 		}
-		if !p.dmVastbase && keys[key] {
+		if !p.dmNames && keys[key] {
 			src.Names.Reserved[key] = true
 		}
 	}
@@ -187,7 +187,7 @@ func (p *planner) scopedNames(lctx, rctx context.Context, left, right CatalogEnd
 
 func (p *planner) sourceNameKey(name string) string {
 	mapped := p.mappedName(name)
-	if p.dmVastbase {
+	if p.dmNames {
 		return p.creationKey(mapped)
 	}
 	return p.tableKey(mapped)
@@ -199,9 +199,12 @@ func (p *planner) reservedNames(selected []*tableProjection) map[string]bool {
 	keys := map[string]bool{}
 	for _, t := range selected {
 		for k := range t.source.allKeys() {
+			if p.dmNative && k.GeneratedName {
+				continue
+			}
 			if p.dst.Product == "mysql" {
 				if k.Kind == "foreign" {
-					keys[foreignScope(k.Name)] = true
+					keys[foreignScope(p.projectedKeyName(t, k))] = true
 				}
 				continue
 			}
@@ -283,9 +286,9 @@ func (p *planner) otherTargetKeys(ctx context.Context, q Queryer, dst *Catalog, 
 				dst.Names.Reserved[key] = true
 			}
 		})
-	case dst.Product == "dameng" && (len(keys) > 0 || p.dmVastbase && len(tables) > 0):
+	case dst.Product == "dameng" && (len(keys) > 0 || p.dmNames && len(tables) > 0):
 		query = `SELECT TABLE_NAME,CONSTRAINT_NAME FROM ALL_CONSTRAINTS WHERE OWNER=? AND CONSTRAINT_TYPE IN ('P','U','R','C')`
-	case p.dmVastbase && source.IsPGFamily(dst.Product) && len(tables) > 0:
+	case p.dmNames && source.IsPGFamily(dst.Product) && len(tables) > 0:
 		query = dst.pg.sql(`SELECT t.relname,k.conname FROM $catalog.pg_constraint k JOIN $catalog.pg_class t ON t.oid=k.conrelid
 JOIN $catalog.pg_namespace n ON t.relnamespace=n.oid WHERE n.nspname=$1 AND k.contype IN ('p','u')`)
 	default:

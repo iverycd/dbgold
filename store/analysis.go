@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -54,6 +55,22 @@ func GetAnalysisJob(kind, id string, owner uint, admin bool) (*AnalysisJob, erro
 	var j AnalysisJob
 	err := analysisScope(kind, owner, admin).Where("job_id = ?", id).First(&j).Error
 	return &j, err
+}
+
+// AnalysisJobLink keeps the reports and saved configurations out of ancestry
+// lookups. Fetch a selected report through GetAnalysisJob with the same scope.
+type AnalysisJobLink struct {
+	ParentID  string
+	Status    string
+	HasReport bool
+}
+
+func GetAnalysisJobLink(ctx context.Context, kind, id string, owner uint, admin bool) (AnalysisJobLink, error) {
+	var link AnalysisJobLink
+	err := analysisScope(kind, owner, admin).WithContext(ctx).
+		Select("parent_id, status, report_json IS NOT NULL AND report_json <> '' AS has_report").
+		Where("job_id = ?", id).Take(&link).Error
+	return link, err
 }
 
 func QueryAnalysisJobs(kind string, owner uint, admin bool, f JobListFilter) (PageResult[AnalysisJob], error) {

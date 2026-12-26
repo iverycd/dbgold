@@ -3,8 +3,61 @@ package diff
 import (
 	"testing"
 
+	"dbgold/datamigrate/source"
+
 	"github.com/stretchr/testify/require"
 )
+
+func TestSchemaCompareDamengPGColumnDefaults(t *testing.T) {
+	for _, product := range source.PGFamilyProducts() {
+		t.Run(product, func(t *testing.T) {
+			column := func(name, typ, def string) Column {
+				c := testColumn(name, "", typ, false)
+				c.Default = &def
+				return c
+			}
+			dm := testCatalog("dameng", "App", &Table{Name: "ITEMS", Columns: []Column{
+				column("AMOUNT", "NUMBER(12,2)", "0"),
+				column("TITLE", "VARCHAR2(32 CHAR)", "'O''Brien'"),
+			}})
+			pg := testCatalog(product, "public", &Table{Name: "items", Columns: []Column{
+				column("amount", "numeric(12,2)", "0.00::numeric"),
+				column("title", "character varying(32)", "'O''Brien'::character varying"),
+			}})
+			for _, pair := range [][2]Catalog{{dm, pg}, {pg, dm}} {
+				src, dst := pair[0], pair[1]
+				opts := Options{CharInLength: true}
+				changes, views := BuildComparison(src, dst, opts)
+				require.Empty(t, changes)
+				require.Equal(t, comparisonSame, views[0].Columns[0].Status)
+				changes = Build(src, testCatalog(dst.Product, dst.Namespace), opts)
+				require.Len(t, changes, 1)
+				require.Equal(t, Applicable, changes[0].Status)
+				require.Contains(t, changes[0].SQL[0], "DEFAULT 'O''Brien'")
+				require.NotContains(t, changes[0].SQL[0], "::")
+			}
+			for _, tc := range []struct {
+				col int
+				def string
+			}{{0, "0::text"}, {1, "'x'::integer"}, {1, "custom_fn()"}} {
+				key := &pg.Tables["items"].Columns[tc.col]
+				old := key.Default
+				key.Default = &tc.def
+				changes, views := BuildComparison(pg, dm, Options{CharInLength: true})
+				require.Len(t, changes, 1)
+				require.Equal(t, comparisonReview, views[0].Columns[tc.col].Status)
+				require.Empty(t, changes[0].SQL)
+				key.Default = old
+			}
+			dm.Tables["ITEMS"].Columns[1].FormattedType = "VARCHAR2(32 BYTE)"
+			changes, _ := BuildComparison(dm, pg, Options{})
+			require.Len(t, changes, 1)
+			require.Contains(t, changes[0].Reason, "字节")
+			require.NotContains(t, changes[0].Reason, "Vastbase")
+			require.Empty(t, changes[0].SQL)
+		})
+	}
+}
 
 func TestDamengVastbaseColumnEquivalence(t *testing.T) {
 	for _, tc := range []struct {

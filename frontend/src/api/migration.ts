@@ -4,6 +4,7 @@ import api from './index'
 // ===== 数据迁移 =====
 
 export interface SupportedPair {
+  supports_assessment?: boolean
   supports_check_constraints?: boolean
   supports_full_schema?: boolean
   supports_triggers?: boolean
@@ -480,6 +481,10 @@ export interface IncrementalJob {
   src_database: string
   target_schema: string
   start_mode: string
+  source_uuid?: string
+  start_file?: string
+  start_position?: number
+  start_gtid?: string
   bootstrap_completed: boolean
   bootstrap_failure_policy: string
   keyless_change_policy: string
@@ -501,6 +506,9 @@ export interface IncrementalJob {
   summary: string
   last_error: string
   blocking_ddl: string
+  blocking_file: string
+  blocking_position: number
+  blocking_gtid: string
   conflict_table: string
   conflict_action: string
   conflict_file: string
@@ -516,6 +524,20 @@ export interface IncrementalJob {
   source_head_gtid: string
   caught_up: boolean
   lag_seconds: number
+  cutover_scope?: CutoverScope
+  cutover_round?: string
+  cutover_dependencies?: string
+  verified_file?: string
+  verified_position?: number
+  verified_at?: string
+  history_progress?: string
+  last_probe_at?: string
+  last_commit_at?: string
+  reconnect_count?: number
+  buffered_bytes?: number
+  peak_buffered_bytes?: number
+  log_availability?: string
+  log_checked_at?: string
   cutover_file: string
   cutover_position: number
   cutover_gtid: string
@@ -524,6 +546,7 @@ export interface IncrementalJob {
   content_validation_state: string
   content_validation_waived_by?: number
   content_validation_waived_at?: string
+  content_validation_waiver_reason?: string
   insert_count: number
   update_count: number
   delete_count: number
@@ -639,16 +662,32 @@ export const acceptIncrementalBootstrapExclusions = (jobID: string, manifestHash
   api.post(`/migration/incremental/jobs/${jobID}/accept-bootstrap-exclusions`, { manifest_hash: manifestHash, acknowledge: true })
 export const pauseIncrementalJob = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/pause`)
 export const resumeIncrementalJob = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/resume`)
-export const prepareIncrementalCutover = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/prepare-cutover`)
-export const cancelIncrementalCutover = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/cancel-cutover`)
-export const stopIncrementalJob = (jobID: string, acknowledgeWarnings = false, acknowledgeExclusions = false, acknowledgeContentValidation = false) =>
+export type CutoverScope = 'tables' | 'instance'
+export interface CutoverPreview {
+  effective_tables: string[]
+  excluded_tables: string[]
+  dependencies: string[] | null
+  scope_hash: string
+}
+export const previewIncrementalCutover = (jobID: string, cutover_scope: CutoverScope) =>
+  api.post<CutoverPreview>(`/migration/incremental/jobs/${jobID}/prepare-cutover`, { cutover_scope, preview: true })
+export const prepareIncrementalCutover = (jobID: string, cutover_scope: CutoverScope, scope_hash: string) =>
+  api.post(`/migration/incremental/jobs/${jobID}/prepare-cutover`, { cutover_scope, scope_hash })
+export const cancelIncrementalCutover = (jobID: string, cutover_round?: string) =>
+  api.post(`/migration/incremental/jobs/${jobID}/cancel-cutover`, { cutover_round })
+export const stopIncrementalJob = (jobID: string, acknowledgeWarnings = false, acknowledgeExclusions = false, acknowledgeContentValidation = false, cutover_round?: string, content_validation_waiver_reason?: string) =>
   api.post(`/migration/incremental/jobs/${jobID}/stop`, {
+    cutover_round,
     acknowledge_warnings: acknowledgeWarnings,
     acknowledge_exclusions: acknowledgeExclusions,
     acknowledge_content_validation: acknowledgeContentValidation,
-  })
+    content_validation_waiver_reason,
+  }, { timeout: 0 })
 export const abortIncrementalJob = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/abort`)
-export const acknowledgeIncrementalDDL = (jobID: string) => api.post(`/migration/incremental/jobs/${jobID}/ack-ddl`)
+export const acknowledgeIncrementalDDL = (job: IncrementalJob) => api.post(`/migration/incremental/jobs/${job.job_id}/ack-ddl`, {
+  boundary: { file: job.blocking_file, position: job.blocking_position, gtid: job.blocking_gtid },
+  data_reviewed: true,
+})
 
 // ===== 视图迁移 =====
 

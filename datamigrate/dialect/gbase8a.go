@@ -31,17 +31,17 @@ func (*GBase8aDialect) QualifyTable(schema, table string) string {
 	return NewMySQL().QualifyTable(schema, table)
 }
 func (*GBase8aDialect) MapType(c source.ColumnInfo, src string, _ TypeOpt) string {
-	if src != "mysql" {
-		return ""
+	if mapper, ok := typemap.Get(src, "gbase8a"); ok {
+		return mapper(c, false, false)
 	}
-	t, _ := typemap.MySQLToGBase8a(c)
-	return t
+	return ""
 }
 
 var gbase8aReplicaSuffix = regexp.MustCompile(`(?i)_n[0-9]+$`)
 var gbase8aIntegerLiteral = regexp.MustCompile(`^[+-]?[0-9]+$`)
 
-func gbase8aString(s string) string {
+// GBase8aString quotes strings for column definitions and view literals.
+func GBase8aString(s string) string {
 	// Single-quote doubling keeps this a single literal even when backslash
 	// escaping has been disabled on the server.
 	return "'" + strings.NewReplacer("\\", "\\\\", "'", "''").Replace(s) + "'"
@@ -83,7 +83,7 @@ func gbase8aDistributionSQL(table string, dist GBase8aDistribution, types map[st
 			default:
 				return "", fmt.Errorf("HASH 分布列 %s 的目标类型 %s 不支持", n, t)
 			}
-			cols[i] = gbase8aString(n)
+			cols[i] = GBase8aString(n)
 		}
 		return " DISTRIBUTED BY (" + strings.Join(cols, ", ") + ")", nil
 	default:
@@ -92,16 +92,26 @@ func gbase8aDistributionSQL(table string, dist GBase8aDistribution, types map[st
 }
 
 func (d *GBase8aDialect) CreateTableStatements(schema string, info *source.TableDDLInfo, src string, _ TypeOpt, name NameFunc) ([]Statement, error) {
-	if src != "mysql" || info == nil {
-		return nil, fmt.Errorf("GBase 8a 仅支持 MySQL 源表")
+	if info == nil {
+		return nil, fmt.Errorf("GBase 8a 缺少源表定义")
+	}
+	if info.Partition != nil {
+		return nil, fmt.Errorf("分区表需要通过 GBase 8a 迁移预检核对路由")
 	}
 	copyInfo := *info
-	copyInfo.Columns = append([]source.ColumnInfo(nil), info.Columns...)
 	if name != nil {
 		copyInfo.TableName = name(info.TableName)
-		for i := range copyInfo.Columns {
-			copyInfo.Columns[i].Name = name(info.Columns[i].Name)
+	}
+	copyInfo.Columns = make([]source.ColumnInfo, len(info.Columns))
+	for i, raw := range info.Columns {
+		c, err := source.GBase8aStaticColumn(src, raw)
+		if err != nil {
+			return nil, err
 		}
+		if name != nil {
+			c.Name = name(raw.Name)
+		}
+		copyInfo.Columns[i] = c
 	}
 	stmts, _, _, err := d.PlanTable(schema, &copyInfo, GBase8aDistribution{}, "")
 	return stmts, err
@@ -146,7 +156,7 @@ func (d *GBase8aDialect) PlanTable(schema string, info *source.TableDDLInfo, dis
 		} else if c.Default != nil {
 			v, ok := GBase8aDefaultValue(c, t)
 			if ok {
-				def += " DEFAULT " + gbase8aString(v)
+				def += " DEFAULT " + GBase8aString(v)
 			} else {
 				reason := fmt.Sprintf("列 %s 的默认值无法等价转换，未设置目标默认值", c.Name)
 				if typemap.MySQLGBase8aIntegerType(c.DataType) != "" && !strings.Contains(extra, "default_generated") && gbase8aIntegerLiteral.MatchString(*c.Default) {
@@ -162,7 +172,7 @@ func (d *GBase8aDialect) PlanTable(schema string, info *source.TableDDLInfo, dis
 			if !gbase8aComment(c.Comment) {
 				return nil, nil, nil, fmt.Errorf("列 %s 的注释过长或包含无效字符", c.Name)
 			}
-			def += " COMMENT " + gbase8aString(c.Comment)
+			def += " COMMENT " + GBase8aString(c.Comment)
 		}
 		defs = append(defs, def)
 	}
@@ -175,7 +185,7 @@ func (d *GBase8aDialect) PlanTable(schema string, info *source.TableDDLInfo, dis
 		if !gbase8aComment(info.Comment) {
 			return nil, nil, nil, fmt.Errorf("表注释过长或包含无效字符")
 		}
-		q += " COMMENT " + gbase8aString(info.Comment)
+		q += " COMMENT " + GBase8aString(info.Comment)
 	}
 	return []Statement{{SQL: q}}, types, warnings, nil
 }

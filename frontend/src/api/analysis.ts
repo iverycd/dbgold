@@ -36,9 +36,13 @@ export const recheckAnalysis = (kind: AnalysisKind, id: string) =>
   api.post<{job_id: string}>(path(kind, id) + '/recheck')
 export async function downloadAnalysis(kind: AnalysisKind, id: string) {
   const { data } = await api.get<Blob>(path(kind, id) + '/export', { responseType: 'blob', timeout: 120000 })
+  saveAnalysisWorkbook(data, `${kind === 'assessment' ? '兼容性评估' : '数据比对'}-${id}.xlsx`)
+}
+
+export function saveAnalysisWorkbook(data: Blob, filename: string) {
   const link = document.createElement('a')
   link.href = URL.createObjectURL(data)
-  link.download = `${kind === 'assessment' ? '兼容性评估' : '数据比对'}-${id}.xlsx`
+  link.download = filename
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(link.href), 10000)
 }

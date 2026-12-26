@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -15,11 +16,12 @@ import (
 // DamengApplier applies a complete source transaction and its checkpoint on
 // one physical DM session. Schema changes never run inside that transaction.
 type DamengApplier struct {
-	db              *sql.DB
-	cfg             Config
-	schema          string
-	jobID           string
-	checkpointGuard *targetCheckpointGuard
+	db               *sql.DB
+	cfg              Config
+	schema           string
+	jobID            string
+	checkpointGuard  *targetCheckpointGuard
+	foreignKeyTables map[string]*TableInfo
 }
 
 func newDamengApplier(ctx context.Context, cfg Config) (*DamengApplier, error) {
@@ -59,12 +61,13 @@ const damengBusinessTriggersSQL = `SELECT TABLE_NAME,TRIGGER_NAME,STATUS FROM AL
 // DM releases predating TRIG_DML_LOCK need the stronger EXCLUSIVE lock:
 // ROW EXCLUSIVE does not serialize their ENABLE/DISABLE TRIGGER operations.
 func damengCDCWriteLock(ctx context.Context, db triggerMetadataReader) (string, error) {
+	traceTargetQuery(ctx)
 	rows, err := db.QueryContext(ctx, damengTriggerLockSQL)
 	if err != nil {
 		return "", fmt.Errorf("读取达梦 TRIG_DML_LOCK 失败: %w", err)
 	}
 	var lockMode string
-	if !rows.Next() {
+	if !nextTargetCatalogRow(ctx, rows) {
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
@@ -93,7 +96,9 @@ func checkDamengBusinessTriggers(ctx context.Context, db triggerMetadataReader, 
 	if mode == "EXCLUSIVE" {
 		slog.Warn("达梦未提供 TRIG_DML_LOCK，CDC 使用 EXCLUSIVE 表锁隔离业务触发器变更；目标写入和 DDL 将串行等待", "schema", targetSchemaName(cfg))
 	}
-	return checkDamengEnabledTriggers(ctx, db, cfg, tables)
+	return eachTargetBatch(cfg, tables, db, func(scoped targetMetadataReader) error {
+		return checkDamengEnabledTriggers(ctx, scoped, cfg, tables)
+	})
 }
 
 func checkDamengEnabledTriggers(ctx context.Context, db triggerMetadataReader, cfg Config, tables []TableInfo) error {
@@ -106,7 +111,7 @@ func checkDamengEnabledTriggers(ctx context.Context, db triggerMetadataReader, c
 		return fmt.Errorf("检查达梦 CDC 目标触发器失败: %w", err)
 	}
 	defer rows.Close()
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var table, name, status string
 		if err = rows.Scan(&table, &name, &status); err != nil {
 			return err
@@ -124,6 +129,8 @@ func (a *DamengApplier) CheckBusinessTriggers(ctx context.Context, tables []Tabl
 }
 
 func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position) (stats Stats, retErr error) {
+	ctx, finishTrace := traceTargetApply(ctx, a.cfg.TargetDBType, len(changes))
+	defer finishTrace()
 	tableSet := map[string]TableInfo{}
 	for _, change := range changes {
 		if change.Table == nil {
@@ -175,7 +182,7 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 		}
 	}
 	for _, table := range tables {
-		if _, err = tx.ExecContext(ctx, "LOCK TABLE "+a.qualified(table.Name)+" IN "+lockMode+" MODE"); err != nil {
+		if err = lockTargetTables(ctx, tx, "LOCK TABLE "+a.qualified(table.Name)+" IN "+lockMode+" MODE"); err != nil {
 			return Stats{}, fmt.Errorf("锁定达梦 CDC 目标表 %s: %w", table.Name, err)
 		}
 	}
@@ -183,6 +190,11 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 	if len(tables) > 0 {
 		metadata, err = loadDamengTransactionMetadata(ctx, tx, a.cfg, tables)
 		if err != nil {
+			return Stats{}, err
+		}
+	}
+	if a.cfg.ManagedCheckpoint {
+		if err = checkFrozenLocators(a.cfg, tables, metadata); err != nil {
 			return Stats{}, err
 		}
 	}
@@ -205,9 +217,15 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 		}
 		return nil
 	}
-	statements := newDamengStatements(tx)
-	defer statements.Close()
+	var statements damengDMLExecutor = tx
+	var prepared *transactionStatements
+	if os.Getenv("DBGOLD_CDC_DM_PREPARE") != "0" {
+		prepared = newTransactionStatements(tx)
+		defer prepared.Close()
+		statements = prepared
+	}
 	rows := make(map[string]*damengRow, len(tables))
+	cascade := damengCascadeGuard{tx: tx, mode: lockMode, visited: make(map[string]bool), tables: a.foreignKeyTables, applier: a}
 	for _, change := range changes {
 		target := metadata.Tables[a.name(change.Table.Name)]
 		if target == nil {
@@ -222,7 +240,14 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 			}
 			rows[change.Table.Name] = row
 		}
-		if e := row.apply(ctx, statements, change, setIdentity); e != nil {
+		if change.Action == "delete" {
+			if err = cascade.checkDelete(ctx, change.Table); err != nil {
+				return Stats{}, err
+			}
+		}
+		if e := row.apply(ctx, statements, change, setIdentity); errors.Is(e, errDeletedAlready) {
+			stats.Warnings++
+		} else if e != nil {
 			return Stats{}, fmt.Errorf("apply %s %s: %w", change.Action, change.Table.Name, e)
 		}
 		switch change.Action {
@@ -237,23 +262,21 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 	if err = setIdentity(""); err != nil {
 		return Stats{}, err
 	}
-	if err = statements.Close(); err != nil {
-		return Stats{}, err
+	if prepared != nil {
+		if err = prepared.Close(); err != nil {
+			return Stats{}, err
+		}
 	}
 	if err = a.saveCheckpointTx(ctx, tx, p); err != nil {
 		return Stats{}, err
 	}
-	if err = tx.Commit(); err != nil {
-		return Stats{}, err
-	}
-	stats.Position, stats.LastEventAt = p, time.Now()
-	return stats, nil
+	return commitApplied(tx, stats, p)
 }
 
 // DM advances IDENTITY on explicit inserts. Do not rebuild an identity during
 // cutover: DDL commits implicitly and cannot share the checkpoint transaction.
 func (a *DamengApplier) SyncSequences(ctx context.Context, tables []TableInfo) error {
-	metadata, err := loadDamengTargetSchemaMetadata(ctx, a.db, a.schema)
+	metadata, err := loadScopedTargetMetadata(ctx, a.db, a.cfg, tables, false)
 	if err != nil {
 		return err
 	}
@@ -292,6 +315,9 @@ func (a *DamengApplier) SyncSequences(ctx context.Context, tables []TableInfo) e
 				if err = source.QueryRowContext(ctx, mysqlAutoIncrementNextSQL, a.cfg.SourceDatabase, table.Name).Scan(&sourceNext); err != nil {
 					return fmt.Errorf("读取源表 %s 自增水位失败: %w", table.Name, err)
 				}
+			}
+			if source != nil && !sourceNext.Valid && len(table.AutoIncrement) > 0 {
+				return fmt.Errorf("无法核实源表 %s 的自增水位", table.Name)
 			}
 			var seedText, currentText, stepText string
 			if err = a.db.QueryRowContext(ctx, `SELECT IDENT_SEED(?),IDENT_CURRENT(?),IDENT_INCR(?) FROM DUAL`, a.qualified(table.Name), a.qualified(table.Name), a.qualified(table.Name)).Scan(&seedText, &currentText, &stepText); err != nil {

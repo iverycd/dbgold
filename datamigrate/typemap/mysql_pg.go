@@ -31,9 +31,17 @@ func MySQLToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 	}
 	dt := strings.ToLower(strings.TrimSpace(col.DataType))
 	switch dt {
-	case "tinyint", "smallint", "mediumint", "int":
+	case "tinyint", "smallint", "mediumint":
+		return "int"
+	case "int", "integer":
+		if mysqlUnsignedColumn(col) {
+			return "bigint"
+		}
 		return "int"
 	case "bigint":
+		if mysqlUnsignedColumn(col) {
+			return "numeric(20,0)"
+		}
 		return "bigint"
 	case "float":
 		return "real"
@@ -79,8 +87,17 @@ func MySQLToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 	case "year":
 		return "int"
 	case "bit":
-		return "bit"
+		return MySQLToMySQL(col, false, false)
 	default:
 		return dt
 	}
+}
+
+func mysqlUnsignedColumn(col source.ColumnInfo) bool {
+	for _, attribute := range strings.Fields(col.FormattedType) {
+		if strings.EqualFold(attribute, "unsigned") {
+			return true
+		}
+	}
+	return false
 }

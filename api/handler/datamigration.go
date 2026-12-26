@@ -24,6 +24,7 @@ import (
 
 // SupportedPair 表示一个支持的迁移组合
 type SupportedPair struct {
+	SupportsAssessment       bool   `json:"supports_assessment"`
 	SupportsCheckConstraints bool   `json:"supports_check_constraints"`
 	Source                   string `json:"source"`
 	Target                   string `json:"target"`
@@ -102,6 +103,8 @@ var supportedPairs = withPGFamilyPairs([]SupportedPair{
 	{Source: "oracle", Target: "vastbase"},
 	{Source: "mysql", Target: "gbase"},
 	{Source: "mysql", Target: "gbase8a", SupportsRoutines: true},
+	{Source: "oracle", Target: "gbase8a"},
+	{Source: "postgres", Target: "gbase8a"},
 	{Source: "sqlserver", Target: "gbase"},
 	{Source: "dameng", Target: "gbase"},
 	{Source: "oracle", Target: "gbase"},
@@ -140,6 +143,7 @@ var supportedPairs = withPGFamilyPairs([]SupportedPair{
 func GetSupportedPairs(c *gin.Context) {
 	pairs := append([]SupportedPair(nil), supportedPairs...)
 	for i := range pairs {
+		pairs[i].SupportsAssessment = supportsIndependentAssessment(pairs[i].Target)
 		pairs[i].SupportsTriggers = supportsTriggerMigration(pairs[i].Source, pairs[i].Target)
 		pairs[i].SupportsViewMigration = validateViewMigration(pairs[i].Source, pairs[i].Target) == nil
 	}
@@ -316,7 +320,7 @@ func StartDataMigration(c *gin.Context) {
 
 	// 持久化任务记录
 	srcConnDatabase := migrationSourceDisplayDatabase(srcConn, req.SrcDatabase)
-	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) ||
+	if usesSourceSchema(srcConn.DBType, dstConn.DBType) ||
 		dstConn.DBType == "mongodb" && (source.IsPGFamily(srcConn.DBType) || srcConn.DBType == "oracle" || srcConn.DBType == "dameng") {
 		srcConnDatabase = srcConn.Database
 	}
@@ -365,7 +369,7 @@ func StartDataMigration(c *gin.Context) {
 		DstConnDatabase:    dstConn.Database,
 		DstConnUsername:    dstConn.Username,
 	}
-	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || usesSourceSchema(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
@@ -745,7 +749,7 @@ func StartObjectMigration(c *gin.Context) {
 	job := datamigrate.Registry.Register(jobID, cancel)
 
 	srcConnDatabase := migrationSourceDisplayDatabase(srcConn, req.SrcDatabase)
-	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if usesSourceSchema(srcConn.DBType, dstConn.DBType) {
 		srcConnDatabase = srcConn.Database
 	}
 	dbJob := &store.DataMigrationJob{
@@ -781,7 +785,7 @@ func StartObjectMigration(c *gin.Context) {
 	if isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isMySQLNativePair(srcConn.DBType, dstConn.DBType) || dstConn.DBType == "gbase8a" {
 		dbJob.TableFilter = strings.Join(req.TableNames, ",")
 	}
-	if srcConn.DBType == "oscar" || isPGFamilyPair(srcConn.DBType, dstConn.DBType) || isOraclePGSQLServerPair(srcConn.DBType, dstConn.DBType) {
+	if srcConn.DBType == "oscar" || usesSourceSchema(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
@@ -964,6 +968,12 @@ func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatab
 		// Keep zero dates and fractional seconds as source text.
 		return source.NewMySQL(mysqlDSN(conn, db, false), db, pool)
 	}
+	if conn.DBType == "oracle" && len(targetTypes) > 0 && targetTypes[0] == "gbase8a" {
+		return source.NewOracleForGBase8aContext(ctx, dsn, srcDatabase, pool)
+	}
+	if conn.DBType == "postgres" && len(targetTypes) > 0 && targetTypes[0] == "gbase8a" {
+		return source.NewPostgresForGBase8aContext(ctx, dsn, srcDatabase, pool)
+	}
 	if conn.DBType == "mysql" && len(targetTypes) > 0 && targetTypes[0] == "xugu" {
 		return source.NewMySQLForXugu(dsn, db, pool)
 	}
@@ -1080,8 +1090,14 @@ func migrationSourceDisplayDatabase(conn *store.Connection, override string) str
 	return override
 }
 
+// These routes record the connection database and the selected schema
+// separately, including when the source is unavailable during startup.
+func usesSourceSchema(src, dst string) bool {
+	return isPGFamilyPair(src, dst) || isOraclePGSQLServerPair(src, dst) || isGBase8aSchemaPair(src, dst)
+}
+
 func resolvedMigrationSourceScope(reader source.Reader, srcType, dstType, requested string) string {
-	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isPGXuguPair(srcType, dstType) || isPGFamilyPair(srcType, dstType) || isDamengNativePair(srcType, dstType) || isOraclePGSQLServerPair(srcType, dstType) {
+	if dstType == "oracle" && (srcType == "dameng" || srcType == "sqlserver") || srcType == "oscar" || isPGXuguPair(srcType, dstType) || usesSourceSchema(srcType, dstType) || isDamengNativePair(srcType, dstType) {
 		if scoped, ok := reader.(interface{ MigrationSchema() string }); ok {
 			return scoped.MigrationSchema()
 		}
@@ -1150,6 +1166,22 @@ func isSupportedPair(srcType, dstType string) bool {
 	return false
 }
 
+// Keep source selection lists consistent with the migration planner while
+// handing the original readers to NewMigrator for execution.
+func migrationCatalogReader(ctx context.Context, conn *store.Connection, database, targetType string) (source.Reader, error) {
+	reader, err := buildSrcReaderContext(ctx, conn, database, source.ConnPoolConfig{}, targetType)
+	if err != nil || !isGBase8aSchemaPair(conn.DBType, targetType) {
+		return reader, err
+	}
+	switch r := reader.(type) {
+	case *source.OracleReader:
+		return source.NewOracleGBase8aReader(r, false), nil
+	case *source.PostgresReader:
+		return source.NewPGGBase8aReader(r, false), nil
+	}
+	return reader, nil
+}
+
 // ListConnectionViews 列出源连接指定库下的全部视图名(query 参数 database 可选覆盖默认库)
 func ListConnectionViews(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
@@ -1166,7 +1198,7 @@ func ListConnectionViews(c *gin.Context) {
 	if targetType == "" && source.IsPGFamily(conn.DBType) {
 		targetType = conn.DBType
 	}
-	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, targetType)
+	reader, err := migrationCatalogReader(ctx, conn, c.Query("database"), targetType)
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
@@ -1176,7 +1208,7 @@ func ListConnectionViews(c *gin.Context) {
 	var names []string
 	if listing, ok := reader.(interface {
 		ListViewNames(context.Context) ([]string, error)
-	}); ok && (targetType == "mysql" || isPGFamilyPair(conn.DBType, targetType)) {
+	}); ok && (targetType == "mysql" || isPGFamilyPair(conn.DBType, targetType) || isGBase8aSchemaPair(conn.DBType, targetType)) {
 		names, err = listing.ListViewNames(ctx)
 	} else {
 		var views []source.ViewInfo
@@ -1214,7 +1246,7 @@ func ListConnectionTables(c *gin.Context) {
 	if targetType == "" && source.IsPGFamily(conn.DBType) {
 		targetType = conn.DBType
 	}
-	reader, err := buildSrcReaderContext(ctx, conn, c.Query("database"), source.ConnPoolConfig{}, targetType)
+	reader, err := migrationCatalogReader(ctx, conn, c.Query("database"), targetType)
 	if err != nil {
 		c.Error(err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})

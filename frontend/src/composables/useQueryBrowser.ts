@@ -13,6 +13,9 @@ export interface QueryDraft {
   catalog: string
   namespace: string
   sql: string
+  // Persist the last chosen or confirmed target separately from the current
+  // selectors. Refreshing metadata must not acknowledge a changed connection.
+  target?: QueryContext
 }
 
 export const objectLabels: Record<string, string> = {
@@ -28,8 +31,47 @@ export function queryObjectKey(object: QueryObject) {
 export function hasColumns(object: QueryObject) {
   return ['table', 'view', 'materialized_view'].includes(object.type)
 }
-export function draftContext(draft: QueryDraft): QueryContext {
-  return { connection_id: draft.connectionId!, catalog: draft.catalog, namespace: draft.namespace }
+export function draftContext(draft: QueryDraft, conn?: Connection): QueryContext {
+  const ctx: QueryContext = { connection_id: draft.connectionId!, catalog: draft.catalog, namespace: draft.namespace }
+  if (conn?.target_token) ctx.target_token = conn.target_token
+  return ctx
+}
+
+type TargetSource = Partial<QueryContext> & Pick<QueryDraft, 'connectionId' | 'target'>
+
+export function restoreQueryTarget(draft: QueryDraft, source: TargetSource) {
+  const saved = source.target ?? source
+  const id = saved.connection_id ?? source.connectionId
+  draft.connectionId = typeof id === 'number' && id > 0 ? id : undefined
+  draft.catalog = typeof saved.catalog === 'string' ? saved.catalog : ''
+  draft.namespace = typeof saved.namespace === 'string' ? saved.namespace : ''
+  draft.target = draftContext(draft)
+  if (typeof saved.target_token === 'string' && typeof saved.catalog === 'string' && typeof saved.namespace === 'string') {
+    draft.target.target_token = saved.target_token
+  }
+}
+
+function targetMatches(draft: QueryDraft, conn?: Connection) {
+  const target = draft.target
+  return !!target?.target_token && target.target_token === conn?.target_token &&
+    target.connection_id === draft.connectionId && target.catalog === draft.catalog && target.namespace === draft.namespace
+}
+
+export function confirmQueryTarget(draft: QueryDraft, conn: Connection) {
+  draft.target = draftContext(draft, conn)
+}
+
+export function invalidateQueryTarget(draft: QueryDraft) {
+  draft.target = draftContext(draft)
+}
+
+export function resetQueryTarget(draft: QueryDraft, update: Partial<QueryDraft>, conn?: Connection) {
+  // Selecting another schema does not confirm a pending endpoint change.
+  if (draft.target && !update.connectionId && !targetMatches(draft, conn)) {
+    draft.target = draftContext({ ...draft, ...update })
+  } else {
+    delete draft.target
+  }
 }
 
 export function quoteQueryName(value: string, dialect: string) {
@@ -49,6 +91,21 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
   const columns = reactive<Record<string, QueryColumn[]>>({})
   const expanded = reactive(new Set<string>()), loadingColumns = reactive(new Set<string>())
   const query = ref(''), state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle'), loadingObjects = ref(false), error = ref('')
+  const unavailable = ref('')
+  const targetCheck = computed(() => {
+    const current = draft.value, conn = connection.value
+    if (unavailable.value) return { state: 'blocked', reason: unavailable.value }
+    if (current.target) {
+      if (!conn || !capability.value || conn.id !== current.connectionId) {
+        return { state: 'blocked', reason: '原连接已不可用，请重新选择连接。' }
+      }
+      if (!targetMatches(current, conn)) {
+        return { state: 'confirm', reason: current.target.target_token && conn.target_token
+          ? '原执行目标已变更，请在执行前核对当前目标。' : '无法核实原执行目标，请在执行前核对当前目标。' }
+      }
+    }
+    return { state: 'ready', reason: '' }
+  })
   let generation = 0, searchGeneration = 0, catalogGeneration = 0
   let timer: ReturnType<typeof setTimeout> | undefined, completionTimer: ReturnType<typeof setTimeout> | undefined
   let completionVersion = 0
@@ -71,6 +128,7 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
     objects.value = []
     completionObjects.value = []
     error.value = ''
+    unavailable.value = ''
     expanded.clear()
     loadingColumns.clear()
     Object.keys(columns).forEach(key => delete columns[key])
@@ -81,9 +139,9 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
   async function refresh(contextOnly = false) {
     invalidate()
     const version = generation
-    const target = draft.value, conn = connection.value, cap = capability.value
+    const current = draft.value, conn = connection.value, cap = capability.value
     if (!contextOnly) { catalogs.value = []; namespaces.value = [] }
-    if (!conn || !cap) return
+    if (!conn || !cap || current.connectionId !== conn.id) return
     state.value = 'loading'
     try {
       if (!contextOnly) {
@@ -91,28 +149,49 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
           const { data } = await listQueryCatalogs(conn.id)
           if (generation !== version) return
           catalogs.value = data ?? []
-          const preferred = target.catalog || conn.database
-          if (!pinned()) target.catalog = catalogs.value.includes(preferred) ? preferred : catalogs.value[0] ?? ''
-        } else {
-          if (!pinned()) target.catalog = cap.catalog_mode === 'fixed' ? conn.database : target.catalog || conn.database
+          // Legacy MySQL history may only record the database in namespace.
+          const preferred = current.catalog || (cap.namespace_mode === 'database' && current.namespace) || conn.database
+          if (!pinned()) {
+            if ((current.target || current.catalog) && !catalogs.value.includes(preferred) && (preferred || catalogs.value.length)) {
+              unavailable.value = '原数据库不可用，请重新选择数据库。'
+              state.value = 'ready'
+              return
+            }
+            current.catalog = catalogs.value.includes(preferred) ? preferred : catalogs.value[0] ?? ''
+          }
+        } else if (!pinned()) {
+          current.catalog = cap.catalog_mode === 'fixed' ? conn.database : current.catalog || conn.database
         }
         if (cap.namespace_mode === 'database') {
-          if (!pinned()) target.namespace = target.catalog
+          if (!pinned()) current.namespace = current.catalog
         } else {
-          const { data } = await listQueryNamespaces(conn.id, target.catalog)
+          const { data } = await listQueryNamespaces(conn.id, current.catalog)
           if (generation !== version) return
           namespaces.value = data ?? []
-          const preferred = target.namespace || (cap.namespace_mode === 'qualify' ? 'dbo' :
-            cap.dialect === 'postgres' ? 'public' : conn.username)
-          const folded = preferred ? namespaces.value.filter(name => name.toLowerCase() === preferred.toLowerCase()) : []
-          if (!pinned()) target.namespace = namespaces.value.includes(preferred) ? preferred :
-            folded.length === 1 ? folded[0] : namespaces.value[0] ?? ''
+          // An empty saved namespace means the database's default context.
+          // Only a new selection may fall back to a suggested schema.
+          if (!pinned() && !current.target && !current.namespace) {
+            const preferred = cap.namespace_mode === 'qualify' ? 'dbo' : cap.dialect === 'postgres' ? 'public' : conn.username
+            const folded = preferred ? namespaces.value.filter(name => name.toLowerCase() === preferred.toLowerCase()) : []
+            current.namespace = namespaces.value.includes(preferred) ? preferred :
+              folded.length === 1 ? folded[0] : namespaces.value[0] ?? ''
+          }
         }
       }
+      if (!pinned() && (!contextOnly || current.target) && cap.namespace_mode !== 'database' && current.namespace &&
+        !namespaces.value.includes(current.namespace)) {
+        unavailable.value = '原 Schema 不可用，请重新选择 Schema。'
+        state.value = 'ready'
+        return
+      }
+      if (!pinned() && !current.target && conn.target_token) confirmQueryTarget(current, conn)
       state.value = 'ready'
       await search(true)
     } catch (cause) {
       if (generation !== version) return
+      if (current.target && (cause as { response?: { status?: number } })?.response?.status === 404) {
+        unavailable.value = '原连接已不可用，请重新选择连接。'
+      }
       state.value = 'error'
       error.value = queryError(cause, '加载连接元数据失败')
     }
@@ -121,7 +200,7 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
   async function search(refreshing = false) {
     clearTimeout(timer)
     const version = ++searchGeneration
-    if (state.value !== 'ready' || !draft.value.namespace) return
+    if (state.value !== 'ready' || targetCheck.value.state === 'blocked' || !draft.value.namespace) return
     const q = query.value.trim()
     loadingObjects.value = true
     loadedQuery.value = undefined
@@ -258,6 +337,6 @@ export function useQueryBrowser(draft: ComputedRef<QueryDraft>, connection: Comp
     }
     return draft.value.namespace ? { [draft.value.namespace.replace(/\./g, '\\.')]: schema } : schema
   })
-  return { catalogs, namespaces, objects, columns, expanded, loadingColumns, query, state, loadingObjects, error,
+  return { catalogs, namespaces, objects, columns, expanded, loadingColumns, query, state, targetCheck, loadingObjects, error,
     groups, toggleGroup, loadMore, completionSchema, refresh, toggle, definition, invalidate }
 }

@@ -64,10 +64,18 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 	} else if warning := retentionDurationWarning(r.RetentionSecs); warning != "" {
 		r.Warnings = append(r.Warnings, warning)
 	}
-	if pos, e := CurrentPosition(ctx, src); e != nil {
+	r.SourceUUID, err = readIdentity(ctx, src)
+	if err != nil {
+		r.Errors = append(r.Errors, err.Error())
+	}
+	if status, e := readSourceLogStatus(ctx, src); e != nil {
 		r.Errors = append(r.Errors, "读取 binlog 位点失败: "+e.Error())
 	} else {
-		r.CurrentPosition = pos
+		r.CurrentPosition = status.position
+		r.BinlogDoDB, r.BinlogIgnoreDB = status.doDB, status.ignoreDB
+		if e = status.requireUnfiltered(); e != nil {
+			r.Warnings = append(r.Warnings, e.Error()+"，仅允许按实例停写切换，请人工核对日志覆盖范围")
+		}
 	}
 	if grants, e := readGrants(ctx, src); e != nil {
 		r.Warnings = append(r.Warnings, "无法确认 CDC 账号权限: "+e.Error())
@@ -86,13 +94,6 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 		r.Errors = append(r.Errors, err.Error())
 	} else {
 		for _, t := range tables {
-			targetName := t.Name
-			if cfg.LowerCaseNames {
-				targetName = strings.ToLower(targetName)
-			}
-			if cfg.TargetDBType != "dameng" && targetName == CheckpointTableName {
-				r.Errors = append(r.Errors, "源表名与 CDC 保留表冲突: "+t.Name)
-			}
 			if !incrementalOnly && !strings.EqualFold(t.Engine, "InnoDB") {
 				r.Errors = append(r.Errors, fmt.Sprintf("全量一致快照仅支持 InnoDB 表: %s (engine=%s)", t.Name, t.Engine))
 			}
@@ -137,14 +138,13 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 			}
 		}
 	}
-	if cfg.TargetDBType == "dameng" && !incrementalOnly {
-		// Reject ambiguous name folding before DDL; other per-table failures
-		// belong in the bootstrap report so healthy tables can continue.
-		r.Errors = append(r.Errors, validateDamengNameCollisions(cfg, tables)...)
+	if len(tables) == 0 || len(r.Errors) > 0 {
+		return r
 	}
 	dst, dstErr := openTargetDB(cfg)
 	targetMetadata := targetSchemaMetadata{}
 	targetMetadataReady := false
+	var identifierLimit int
 	if dstErr != nil {
 		r.Errors = append(r.Errors, "连接目标库失败: "+dstErr.Error())
 	} else {
@@ -157,10 +157,33 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 				r.Errors = append(r.Errors, "检查目标 Schema 失败: "+schemaErr.Error())
 			} else if !schemaExists {
 				r.Errors = append(r.Errors, "目标 Schema 不存在: "+cfg.TargetSchema)
-			} else if targetMetadata, dstErr = loadConfiguredTargetSchemaMetadata(ctx, dst, cfg); dstErr != nil {
-				r.Errors = append(r.Errors, "读取目标 Schema 元数据失败: "+dstErr.Error())
 			} else {
-				targetMetadataReady = true
+				limit, e := targetIdentifierLimit(ctx, dst, cfg)
+				if e != nil {
+					r.Errors = append(r.Errors, e.Error())
+					return r
+				}
+				// Missing targets may be explicitly excluded in incremental-only
+				// mode. Validate the resulting scope before any destructive DDL.
+				if !incrementalOnly {
+					if cfg.TargetDBType == "dameng" {
+						r.Errors = append(r.Errors, validateDamengNameCollisions(cfg, tables)...)
+					} else {
+						r.Errors = append(r.Errors, validateTargetNames(cfg, tables, limit)...)
+					}
+					if len(r.Errors) > 0 {
+						return r
+					}
+					targetMetadataReady = true
+				} else {
+					targetMetadata, dstErr = loadScopedTargetMetadata(ctx, dst, cfg, tables, cfg.Mode != "include")
+					if dstErr != nil {
+						r.Errors = append(r.Errors, "读取目标 Schema 元数据失败: "+dstErr.Error())
+						return r
+					}
+					targetMetadataReady = true
+					identifierLimit = limit
+				}
 			}
 		}
 		if incrementalOnly && targetMetadataReady {
@@ -184,44 +207,18 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 			}
 			tables = effective
 			r.Tables = effective
-			if cfg.TargetDBType == "dameng" {
-				r.Errors = append(r.Errors, validateDamengNames(cfg, effective)...)
+			r.Errors = append(r.Errors, validateTargetNames(cfg, effective, identifierLimit)...)
+			if len(r.Errors) > 0 {
+				return r
 			}
-			for _, t := range effective {
-				name := targetTableName(cfg, t.Name)
-				target := targetMetadata.Tables[name]
-				if target == nil {
+			issues := validatePreflightTargetTables(cfg, effective, targetMetadata)
+			tables = nil
+			for _, table := range effective {
+				if problem := issues[table.Name]; problem != "" {
+					r.Errors = append(r.Errors, fmt.Sprintf("目标表 %s: %s", targetTableName(cfg, table.Name), problem))
 					continue
 				}
-				sourceCols := map[string]bool{}
-				for _, sourceCol := range t.Columns {
-					expected := targetObjectName(cfg, sourceCol)
-					sourceCols[expected] = true
-					if !target.ColumnNames[expected] {
-						r.Errors = append(r.Errors, fmt.Sprintf("目标表缺少列: %s.%s", name, expected))
-					}
-				}
-				for _, col := range target.Columns {
-					if !sourceCols[col.Name] && col.Nullable == "NO" && !col.DefaultValue.Valid && col.Identity != "YES" {
-						r.Errors = append(r.Errors, fmt.Sprintf("目标表存在无默认值的额外必填列: %s.%s", name, col.Name))
-					}
-				}
-				if len(t.PrimaryKey) > 0 {
-					expectedPK := make([]string, 0, len(t.PrimaryKey))
-					for _, index := range t.PrimaryKey {
-						column := targetObjectName(cfg, t.Columns[index])
-						expectedPK = append(expectedPK, column)
-					}
-					matched := false
-					for _, columns := range target.UniqueSets {
-						if sameColumnSet(expectedPK, columns) {
-							matched = true
-						}
-					}
-					if !matched {
-						r.Errors = append(r.Errors, fmt.Sprintf("目标表缺少与源主键列一致的主键/唯一约束: %s", name))
-					}
-				}
+				tables = append(tables, table)
 			}
 		}
 		if len(tables) > 0 && targetMetadataReady {
@@ -229,6 +226,7 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 				applier := &PostgresApplier{db: dst, schema: cfg.TargetSchema, lower: cfg.LowerCaseNames}
 				if spatialErr := applier.inspectSpatial(ctx, tables); spatialErr != nil {
 					r.Errors = append(r.Errors, spatialErr.Error())
+					return r
 				}
 			}
 			if triggerErr := checkTargetBusinessTriggers(ctx, dst, cfg, tables); triggerErr != nil {
@@ -258,6 +256,34 @@ func Preflight(ctx context.Context, cfg Config, incrementalOnly bool) PreflightR
 	}
 	r.OK = len(r.Errors) == 0
 	return r
+}
+
+func validatePreflightTargetTables(cfg Config, tables []TableInfo, meta targetSchemaMetadata) map[string]string {
+	if cfg.Mode != "include" {
+		return validateTargetTableCompatibilityFromMetadata(cfg, tables, meta)
+	}
+	// Existing target constraints are enforced by the database at write time.
+	// The actual locator is frozen separately when the execution scope is ready.
+	failures := map[string]string{}
+	for _, t := range tables {
+		target := meta.Tables[targetTableName(cfg, t.Name)]
+		if target == nil {
+			failures[t.Name] = "目标表不存在"
+			continue
+		}
+		if err := checkTargetPrecision(cfg, t, target); err != nil {
+			failures[t.Name] = err.Error()
+			continue
+		}
+		for _, column := range t.Columns {
+			name := targetObjectName(cfg, column)
+			if !target.ColumnNames[name] {
+				failures[t.Name] = "目标表缺少列: " + name
+				break
+			}
+		}
+	}
+	return failures
 }
 
 func applyMissingTargetExclusions(tables []TableInfo, missing map[string]TargetTableIssue, requested []string) ([]TableInfo, []TargetTableIssue, []TargetTableIssue, []string) {
@@ -453,43 +479,6 @@ func readGrants(ctx context.Context, db *sql.DB) (string, error) {
 }
 
 func CurrentPosition(ctx context.Context, db *sql.DB) (Position, error) {
-	rows, err := db.QueryContext(ctx, "SHOW MASTER STATUS")
-	if err != nil {
-		rows, err = db.QueryContext(ctx, "SHOW BINARY LOG STATUS")
-	}
-	if err != nil {
-		return Position{}, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return Position{}, err
-	}
-	if !rows.Next() {
-		return Position{}, fmt.Errorf("binlog 状态为空")
-	}
-	vals := make([]sql.RawBytes, len(cols))
-	args := make([]any, len(cols))
-	for i := range vals {
-		args[i] = &vals[i]
-	}
-	if err := rows.Scan(args...); err != nil {
-		return Position{}, err
-	}
-	var p Position
-	for i, c := range cols {
-		switch strings.ToLower(c) {
-		case "file":
-			p.File = string(vals[i])
-		case "position":
-			n, _ := strconv.ParseUint(string(vals[i]), 10, 32)
-			p.Pos = uint32(n)
-		case "executed_gtid_set":
-			p.GTID = strings.TrimSpace(string(vals[i]))
-		}
-	}
-	if p.File == "" || p.Pos < 4 {
-		return Position{}, fmt.Errorf("binlog 文件或位置不可用")
-	}
-	return p, nil
+	p, _, _, err := ReadSourcePosition(ctx, db)
+	return p, err
 }

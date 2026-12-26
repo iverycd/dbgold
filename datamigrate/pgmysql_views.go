@@ -16,6 +16,7 @@ import (
 )
 
 type pgViewParser struct {
+	gbase8a          bool
 	xugu             bool
 	tokens           []sqlsyntax.Token
 	pos              int
@@ -40,6 +41,11 @@ func (p *pgViewParser) expression(tokens []sqlsyntax.Token, typed bool) sqlsynta
 	if p.xugu {
 		ex.NativeBoolean = true
 		ex.StringLiteral = sqlsyntax.QuoteXuguString
+	}
+	if p.gbase8a {
+		ex.BitLiteral = nil
+		ex.TypedLiteral = false
+		ex.StringLiteral = func(value string) (string, error) { return dialect.GBase8aString(value), nil }
 	}
 	return ex
 }
@@ -99,7 +105,7 @@ func (p *pgViewParser) resolve(parts []string) (string, error) {
 
 func (p *pgViewParser) castReference(reference, target string) (string, error) {
 	c, ok := p.resolved[reference]
-	if !p.xugu && ok && c.DataType == "bit" && c.Length == 1 && (target == "integer" || target == "int4") {
+	if !p.xugu && !p.gbase8a && ok && c.DataType == "bit" && c.Length == 1 && (target == "integer" || target == "int4") {
 		rendered := "CAST(" + reference + " AS UNSIGNED)"
 		c.DataType, c.Length = "int4", 0
 		p.resolved[rendered] = c
@@ -496,8 +502,9 @@ func translatePGViewForTarget(v source.ViewInfo, schema, database string, relati
 	branches = append(branches, ts[start:])
 	var result string
 	var deps []string
+	parser := pgViewParser{xugu: xugu, schema: schema, database: database, relations: relations, name: name, preserveCase: preserveCase}
 	for i, branch := range branches {
-		sql, refs, err := translatePGSelect(v, branch, schema, database, relations, name, preserveCase, xugu)
+		sql, refs, err := parser.translateSelect(v.Columns, branch)
 		if err != nil {
 			return "", nil, err
 		}
@@ -510,7 +517,8 @@ func translatePGViewForTarget(v source.ViewInfo, schema, database string, relati
 	return result, deps, nil
 }
 
-func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database string, relations map[string][]source.ColumnInfo, name func(string) string, preserveCase, xugu bool) (string, []string, error) {
+// Each SELECT branch gets its own aliases, bindings and dependency list.
+func (p pgViewParser) translateSelect(columns []source.ColumnInfo, ts []sqlsyntax.Token) (string, []string, error) {
 	if len(ts) < 4 || !ts[0].Is("SELECT") {
 		return "", nil, fmt.Errorf("仅支持简单 SELECT 视图")
 	}
@@ -549,7 +557,10 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 	if where >= 0 {
 		end = where
 	}
-	p := pgViewParser{xugu: xugu, tokens: ts[from+1 : end], schema: schema, database: database, relations: relations, aliases: map[string]string{}, name: name, preserveCase: preserveCase}
+	if end <= from+1 || from <= projectionStart {
+		return "", nil, fmt.Errorf("SELECT 缺少列或关系")
+	}
+	p.tokens, p.aliases = ts[from+1:end], map[string]string{}
 	fromSQL, e := p.from()
 	if e != nil {
 		return "", nil, e
@@ -574,34 +585,42 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 		}
 	}
 	segments = append(segments, ts[start:from])
-	if len(segments) != len(v.Columns) {
+	if len(segments) != len(columns) {
 		return "", nil, fmt.Errorf("投影列数量与源视图不匹配（不支持通配符）")
 	}
 	projections := []string{}
 	columnNames := map[string]bool{}
 	for i, segment := range segments {
-		columnName := name(v.Columns[i].Name)
+		columnName := p.name(columns[i].Name)
 		key := strings.ToLower(columnName)
-		if columnNames[key] || columnName == "" || (!xugu && utf8.RuneCountInString(columnName) > 64) || (xugu && len(columnName) > 127) || strings.ContainsRune(columnName, 0) {
+		if columnNames[key] || columnName == "" || (!p.xugu && utf8.RuneCountInString(columnName) > 64) || (p.xugu && len(columnName) > 127) || strings.ContainsRune(columnName, 0) {
 			return "", nil, fmt.Errorf("视图列名映射后冲突或超出目标限制")
 		}
 		for _, r := range columnName {
-			if !xugu && r > 0xffff {
-				return "", nil, fmt.Errorf("视图列名含 MySQL 不支持的字符")
+			if !p.xugu && r > 0xffff {
+				return "", nil, fmt.Errorf("视图列名含目标库不支持的字符")
 			}
 		}
 		columnNames[key] = true
 		if len(segment) >= 2 && segment[len(segment)-2].Is("AS") {
 			segment = segment[:len(segment)-2]
 		}
-		if s, found, err := p.coalesceProjection(segment, v.Columns[i]); found {
+		if p.gbase8a {
+			expr, err := p.gbase8aProjection(segment)
+			if err != nil {
+				return "", nil, err
+			}
+			projections = append(projections, expr+" AS "+p.quote(columnName))
+			continue
+		}
+		if s, found, err := p.coalesceProjection(segment, columns[i]); found {
 			if err != nil {
 				return "", nil, err
 			}
 			projections = append(projections, s+" AS "+p.quote(columnName))
 			continue
 		}
-		if s, found, e := p.integerOffset(segment, v.Columns[i]); found {
+		if s, found, e := p.integerOffset(segment, columns[i]); found {
 			if e != nil {
 				return "", nil, e
 			}
@@ -620,20 +639,20 @@ func translatePGSelect(v source.ViewInfo, ts []sqlsyntax.Token, schema, database
 			return "", nil, fmt.Errorf("仅支持列投影或安全常量投影")
 		}
 		if refs == 0 {
-			if xugu {
-				typ, err := typemap.PGToXugu(v.Columns[i])
+			if p.xugu {
+				typ, err := typemap.PGToXugu(columns[i])
 				if err != nil {
 					return "", nil, err
 				}
 				s = "CAST(" + s + " AS " + typ + ")"
 			} else {
-				s, e = pgViewConstant(s, v.Columns[i])
+				s, e = pgViewConstant(s, columns[i])
 			}
 			if e != nil {
 				return "", nil, e
 			}
 		}
-		projections = append(projections, s+" AS "+p.quote(name(v.Columns[i].Name)))
+		projections = append(projections, s+" AS "+p.quote(p.name(columns[i].Name)))
 	}
 	result := "SELECT " + modifier + strings.Join(projections, ", ") + " FROM " + fromSQL
 	if where >= 0 {

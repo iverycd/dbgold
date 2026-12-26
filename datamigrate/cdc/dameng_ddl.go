@@ -90,6 +90,9 @@ func AcknowledgeDDLRecord(ctx context.Context, cfg Config, p Position) (Bootstra
 	if err != nil {
 		return current, err
 	}
+	if err = validateFrozenTarget(ctx, a, resolved); err != nil {
+		return current, err
+	}
 	next := current
 	next.Position, next.SourceSchema, next.LocatorStrategies = p, snapshot, LocatorStrategiesFromTables(resolved)
 	if err = a.acknowledgeDDL(ctx, current, next); err != nil {
@@ -125,10 +128,10 @@ func (a *DamengApplier) acknowledgeDDL(ctx context.Context, expected, next Boots
 		return err
 	}
 	actual := Position{File: file.String, Pos: pos, GTID: gtid.String}
-	if state != "completed" || !PositionEquivalent(actual, expected.Position) || hash.String != expected.SourceSchema.Hash {
+	if state != "completed" || !sameStoredPosition(actual, expected.Position) || hash.String != expected.SourceSchema.Hash {
 		return fmt.Errorf("目标检查点或源结构已变化，拒绝确认旧 DDL")
 	}
-	if PositionReached(actual, next.Position) {
+	if PositionReached(actual, next.Position) || !PositionReached(next.Position, actual) {
 		return fmt.Errorf("DDL 确认不得回退或覆盖检查点")
 	}
 	schemaJSON, err := json.Marshal(next.SourceSchema)

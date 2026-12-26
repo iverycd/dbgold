@@ -19,6 +19,7 @@ func (a *PostgresApplier) ddlAcknowledged(ctx context.Context, p Position) (bool
 		return false, fmt.Errorf("DDL 确认标记的文件位点超出范围: %d", pos)
 	}
 	saved.Pos = uint32(pos)
+	a.decodePosition(&saved)
 	return PositionEquivalent(saved, p), nil
 }
 
@@ -45,7 +46,9 @@ func (a *PostgresApplier) acknowledgeDDL(ctx context.Context, expected, next Boo
 		return fmt.Errorf("DDL 确认的检查点文件位点超出范围: %d", pos)
 	}
 	actual.Pos = uint32(pos)
-	if state != "completed" || !PositionEquivalent(actual, expected.Position) || hash != expected.SourceSchema.Hash {
+	a.decodePosition(&actual)
+	hash = a.checkpointValue(hash)
+	if state != "completed" || !sameStoredPosition(actual, expected.Position) || hash != expected.SourceSchema.Hash {
 		return fmt.Errorf("目标检查点或源结构已变化，拒绝确认旧 DDL")
 	}
 	if PositionReached(actual, next.Position) || !PositionReached(next.Position, actual) {
@@ -61,7 +64,7 @@ func (a *PostgresApplier) acknowledgeDDL(ctx context.Context, expected, next Boo
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET binlog_file=$1,binlog_position=$2,gtid=$3,
 		source_schema_version=$4,source_schema=$5,source_schema_hash=$6,locator_strategies=$7,
-		ack_ddl_file=$1,ack_ddl_position=$2,ack_ddl_gtid=$3,updated_at=now() WHERE job_id=$8`, next.Position.File, int64(next.Position.Pos), next.Position.GTID,
+		ack_ddl_file=$1,ack_ddl_position=$2,ack_ddl_gtid=$3,updated_at=now() WHERE job_id=$8`, a.checkpointText(next.Position.File), int64(next.Position.Pos), a.checkpointText(next.Position.GTID),
 		next.SourceSchema.Version, string(schemaJSON), next.SourceSchema.Hash, string(locators), a.jobID)
 	if err != nil {
 		return err

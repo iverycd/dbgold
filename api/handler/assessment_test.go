@@ -2,21 +2,38 @@ package handler
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 
 	"dbgold/datamigrate"
 	"dbgold/store"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/xuri/excelize/v2"
 )
 
 func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
-	require.GreaterOrEqual(t, len(supportedPairs), 145)
-	for _, pair := range supportedPairs {
+	migrationHandlerTestDB(t)
+	seen := make(map[[2]string]bool)
+	supported, previewOnly := 0, 0
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	GetSupportedPairs(ctx)
+	var pairs []SupportedPair
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &pairs))
+	require.Len(t, pairs, len(supportedPairs))
+	for _, pair := range pairs {
+		key := [2]string{pair.Source, pair.Target}
+		require.False(t, seen[key], "duplicate registry entry %v", key)
+		seen[key] = true
 		t.Run(pair.Source+"-"+pair.Target, func(t *testing.T) {
 			src := &store.Connection{DBType: pair.Source, Host: "127.0.0.1", Port: 3306, Database: "src"}
 			dst := &store.Connection{DBType: pair.Target, Host: "127.0.0.1", Port: 27017, Database: "dst"}
-			cfg := assessmentConfig{SrcConnID: 1, DstConnID: 2, SrcDatabase: "src", TargetSchema: "dst", MigrateMode: "all", MigrateContent: "both"}
+			src.Name, src.OwnerID = t.Name()+"-src", 12
+			dst.Name, dst.OwnerID = t.Name()+"-dst", 12
+			require.NoError(t, store.CreateConnection(src))
+			require.NoError(t, store.CreateConnection(dst))
+			cfg := assessmentConfig{SrcConnID: src.ID, DstConnID: dst.ID, SrcDatabase: "src", TargetSchema: "dst", MigrateMode: "all", MigrateContent: "both"}
 			if pair.Target == "mongodb" {
 				cfg.TargetSchema = ""
 			}
@@ -29,8 +46,21 @@ func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
 			_, err = next.migrationPreview(src, dst)
 			require.NoError(t, err)
 			require.Equal(t, cfg, next)
+			work, err := prepareAssessment(data, 12, false, nil)
+			require.Equal(t, err == nil, pair.SupportsAssessment)
+			if dst.DBType == "gbase8a" {
+				require.ErrorContains(t, err, "请在表迁移中使用预检")
+				previewOnly++
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, work.Run)
+			require.Equal(t, cfg, work.Config)
+			supported++
 		})
 	}
+	require.Equal(t, 145, supported)
+	require.Equal(t, 3, previewOnly)
 }
 
 func TestAssessmentConfigAndRecheckAreOwnerScoped(t *testing.T) {
@@ -117,4 +147,25 @@ func TestAssessmentExcelIncludesAllAndRiskOnly(t *testing.T) {
 	formula, err := xlsx.GetCellFormula("风险清单", "C2")
 	require.NoError(t, err)
 	require.Empty(t, formula)
+}
+
+func TestAssessmentReportSummaryAndRedaction(t *testing.T) {
+	const diagnostic = "source-secret and target%2Bsecret"
+	r := datamigrate.AssessmentReport{
+		Counts:       datamigrate.AssessmentCounts{Total: 4, Passed: 1, Blocked: 3},
+		TableSummary: &datamigrate.AssessmentTableSummary{Total: 2, Affected: 1, Blocked: 1},
+		TaskImpact:   "partial",
+		Items: []datamigrate.AssessmentFinding{{Status: "blocked", Reason: diagnostic, Suggestion: diagnostic,
+			Details: []datamigrate.AssessmentDetail{{Reason: diagnostic, Suggestion: diagnostic}}}},
+		Evidence: []datamigrate.AssessmentEvidence{{Reason: diagnostic}},
+		Coverage: []datamigrate.AssessmentCoverage{{Reason: diagnostic}},
+	}
+	redactAssessmentReport(&r, analysisWork{Source: &store.Connection{Password: "source-secret"}, Target: &store.Connection{Password: "target+secret"}})
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "secret")
+	summary := assessmentHistorySummary(r)
+	require.Contains(t, summary, "部分表受阻")
+	require.Contains(t, summary, "受阻 1 张")
+	require.Contains(t, summary, "阻止 3")
 }

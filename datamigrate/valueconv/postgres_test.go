@@ -113,3 +113,45 @@ func mustPGConvert(t *testing.T, c *PostgresValueConverter, value interface{}, s
 	require.NoError(t, err)
 	return got
 }
+
+func TestMySQLBitSnapshotAndBinlogMatch(t *testing.T) {
+	converter := NewPostgres()
+	for _, tc := range []struct {
+		kind     string
+		raw      []byte
+		binlog   int64
+		expected string
+	}{
+		{"BIT(1)", []byte{1}, 1, "1"},
+		{"BIT(8)", []byte{0x0f}, 15, "00001111"},
+		{"BIT(9)", []byte{0x01, 0x01}, 257, "100000001"},
+		{"BIT(64)", []byte{255, 255, 255, 255, 255, 255, 255, 255}, -1, "1111111111111111111111111111111111111111111111111111111111111111"},
+	} {
+		for _, v := range []any{tc.raw, tc.binlog, uint64(tc.binlog)} {
+			require.Equal(t, tc.expected, mustPGConvert(t, converter, v, "mysql", tc.kind))
+		}
+	}
+	for _, kind := range []string{"BIT(1)", "BIT(8)", "BIT(0)", "BIT(65)", "BIT(8"} {
+		_, err := converter.Convert(int64(256), "mysql", kind)
+		require.Error(t, err)
+	}
+}
+
+func TestMySQLClockValueBounds(t *testing.T) {
+	for _, v := range []any{"00:00:00", []byte("23:59:59.123456")} {
+		val, err := NewPostgres().Convert(v, "mysql", "TIME")
+		require.NoError(t, err)
+		dm, err := MySQLDamengDate(v, "TIME")
+		require.NoError(t, err)
+		require.Equal(t, dm, val)
+	}
+	for _, v := range []any{"-00:00:01", "24:00:00", "838:59:59", "10:00:00.0000001"} {
+		_, err := NewPostgres().Convert(v, "mysql", "TIME")
+		require.ErrorContains(t, err, "TIME")
+		_, err = MySQLDamengDate(v, "TIME")
+		require.ErrorContains(t, err, "TIME")
+	}
+	_, err := NewPostgres().Convert("2025-00-14", "mysql", "DATE")
+	require.ErrorContains(t, err, "零日期")
+	require.Equal(t, "18446744073709551615", mustPGConvert(t, NewPostgres(), ^uint64(0), "mysql", "UNSIGNED BIGINT"))
+}

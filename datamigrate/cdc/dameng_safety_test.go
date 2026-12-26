@@ -92,7 +92,7 @@ func TestDamengStatementsReuseAndCapacity(t *testing.T) {
 	mock.ExpectBegin()
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	cache := newDamengStatements(tx)
+	cache := newTransactionStatements(tx)
 	query := "UPDATE t SET value=? WHERE id=?"
 	prepared := mock.ExpectPrepare(query).WillBeClosed()
 	for i := 0; i < 20; i++ {
@@ -102,7 +102,7 @@ func TestDamengStatementsReuseAndCapacity(t *testing.T) {
 		_, err = cache.ExecContext(context.Background(), query, i, 1)
 		require.NoError(t, err)
 	}
-	for i := 1; i < damengStatementCacheLimit; i++ {
+	for i := 1; i < statementCacheLimit; i++ {
 		q := fmt.Sprintf("INSERT INTO t%d VALUES (?)", i)
 		mock.ExpectPrepare(q).WillBeClosed().ExpectExec().WithArgs(i).WillReturnResult(sqlmock.NewResult(0, 1))
 		_, err = cache.ExecContext(context.Background(), q, i)

@@ -147,7 +147,7 @@ func TestReadDamengStructureCatalog(t *testing.T) {
 	defer func() { _, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE") }()
 	for _, ddl := range []string{
 		`CREATE TABLE ` + schema + `.PARENT (ID BIGINT PRIMARY KEY)`,
-		`CREATE TABLE ` + schema + `.CHILD (ID BIGINT IDENTITY(1,1) PRIMARY KEY, PARENT_ID BIGINT,
+		`CREATE TABLE ` + schema + `.CHILD (ID BIGINT IDENTITY(10,3) PRIMARY KEY, PARENT_ID BIGINT,
 "Name" VARCHAR2(40 CHAR) DEFAULT 'Mixed Case', AMOUNT NUMBER(10,2), STAMP TIMESTAMP(4),
 CONSTRAINT CHILD_FK FOREIGN KEY (PARENT_ID) REFERENCES ` + schema + `.PARENT(ID) ON DELETE CASCADE)`,
 		`CREATE INDEX CHILD_NAME ON ` + schema + `.CHILD ("Name" DESC)`,
@@ -168,6 +168,10 @@ CONSTRAINT CHILD_FK FOREIGN KEY (PARENT_ID) REFERENCES ` + schema + `.PARENT(ID)
 	require.Empty(t, table.Unsupported)
 	require.Len(t, table.Columns, 5)
 	require.Equal(t, "auto_increment", table.Columns[0].Extra)
+	require.NotNil(t, table.Columns[0].IdentityInfo)
+	require.Equal(t, int64(10), table.Columns[0].IdentityInfo.Seed)
+	require.Equal(t, int64(3), table.Columns[0].IdentityInfo.Increment)
+	require.Nil(t, table.Columns[0].IdentityInfo.Last)
 	require.Equal(t, "Name", table.Columns[2].Name)
 	require.Equal(t, "Preserve text", table.Columns[2].Comment)
 	require.Equal(t, "C", table.Columns[2].CharUsed)
@@ -177,7 +181,11 @@ CONSTRAINT CHILD_FK FOREIGN KEY (PARENT_ID) REFERENCES ` + schema + `.PARENT(ID)
 	require.Equal(t, int64(4), table.Columns[4].DateTimePrecision)
 	require.Len(t, table.Keys, 2)
 	for _, key := range table.Keys {
+		if key.Kind == "primary" {
+			require.True(t, key.GeneratedName)
+		}
 		if key.Kind == "foreign" {
+			require.False(t, key.GeneratedName)
 			require.Empty(t, key.Unsupported)
 			require.Equal(t, []string{"ID"}, key.RefColumns)
 			require.Equal(t, "CASCADE", key.OnDelete)

@@ -41,6 +41,9 @@ func MySQLDamengDate(v interface{}, dt string) (interface{}, error) {
 		return nil, nil
 	}
 	dt = strings.ToUpper(dt)
+	if dt == "TIME" {
+		return mysqlClockTime(v)
+	}
 	if dt != "DATE" && dt != "DATETIME" && dt != "TIMESTAMP" {
 		return v, nil
 	}

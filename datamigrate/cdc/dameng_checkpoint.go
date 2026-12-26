@@ -213,6 +213,9 @@ func (a *DamengApplier) SaveBootstrapRecord(ctx context.Context, r BootstrapReco
 			return fmt.Errorf("无效的已保存 bootstrap 状态: %s", stored.State)
 		}
 	}
+	if exists && !sameStoredPosition(stored.Position, r.Position) {
+		return fmt.Errorf("达梦 bootstrap 位点已变化，不能覆盖")
+	}
 	switch r.State {
 	case "snapshot_in_progress", "review_pending", "completed", "aborted":
 	default:
@@ -258,7 +261,12 @@ func (a *DamengApplier) SaveBootstrapRecord(ctx context.Context, r BootstrapReco
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET `+damengBootstrapAssignments+` WHERE JOB_ID=?`, append(values, a.jobID)...)
+	if a.cfg.ManagedCheckpoint {
+		if err = checkpointStoreFor(a).requireOwner(ctx, tx, true); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET `+damengBootstrapAssignments+` WHERE JOB_ID=? AND BOOTSTRAP_STATE=?`, append(values, a.jobID, stored.State)...)
 	if err != nil {
 		return err
 	}
@@ -267,7 +275,7 @@ func (a *DamengApplier) SaveBootstrapRecord(ctx context.Context, r BootstrapReco
 		return err
 	}
 	if n == 0 {
-		if a.cfg.ManagedCheckpoint {
+		if exists || a.cfg.ManagedCheckpoint {
 			return ErrCheckpointMissing
 		}
 		err = a.insertBootstrapRecord(ctx, tx, r)
@@ -278,7 +286,11 @@ func (a *DamengApplier) SaveBootstrapRecord(ctx context.Context, r BootstrapReco
 		return fmt.Errorf("达梦 bootstrap 更新了 %d 条检查点", n)
 	}
 	if cleanupJSON != nil {
-		if _, err = tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET CLEANUP_PLAN=? WHERE JOB_ID=?`, dm.NewClob(string(cleanupJSON)), a.jobID); err != nil {
+		result, err = tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET CLEANUP_PLAN=? WHERE JOB_ID=?`, dm.NewClob(string(cleanupJSON)), a.jobID)
+		if err != nil {
+			return err
+		}
+		if err = requireCheckpointWrite(result); err != nil {
 			return err
 		}
 	}
@@ -308,6 +320,12 @@ func (a *DamengApplier) saveCheckpointTx(ctx context.Context, tx *sql.Tx, p Posi
 	}
 	if n == 1 {
 		return nil
+	}
+	if a.cfg.ManagedCheckpoint || a.checkpointGuard != nil {
+		if n == 0 {
+			return ErrCheckpointMissing
+		}
+		return fmt.Errorf("达梦 CDC 更新了 %d 条检查点", n)
 	}
 	if n != 0 {
 		return fmt.Errorf("达梦 CDC 更新了 %d 条检查点", n)
@@ -363,11 +381,12 @@ func (a *DamengApplier) FinalizeBootstrap(ctx context.Context, r BootstrapRecord
 	if !exists || (stored.State != "snapshot_in_progress" && stored.State != "review_pending" && stored.State != "completed") {
 		return fmt.Errorf("bootstrap checkpoint 不存在或状态不可确认")
 	}
-	if stored.ManifestHash != r.ManifestHash || r.ManifestHash != HashBootstrapManifest(r) {
-		return fmt.Errorf("bootstrap 排除清单已变化，不能确认旧清单")
-	}
-	if stored.State == "completed" {
+	if stored.State == "completed" && stored.ManifestHash == r.ManifestHash {
 		return nil
+	}
+	if stored.State == "completed" || stored.ManifestHash != r.ManifestHash || r.ManifestHash != HashBootstrapManifest(r) ||
+		!sameStoredPosition(stored.Position, r.Position) {
+		return fmt.Errorf("bootstrap 排除清单或位点已变化，不能确认旧清单")
 	}
 	var raw sql.NullString
 	if err = a.db.QueryRowContext(ctx, `SELECT CLEANUP_PLAN FROM `+a.checkpointTable()+` WHERE JOB_ID=?`, a.jobID).Scan(&raw); err != nil {
@@ -395,6 +414,23 @@ func (a *DamengApplier) FinalizeBootstrap(ctx context.Context, r BootstrapRecord
 		if item.Done {
 			continue
 		}
+		if a.cfg.ManagedCheckpoint {
+			if err = checkTargetSchemaOwner(ctx, a); err != nil {
+				return err
+			}
+		}
+		// Old plans may contain DROP CONSTRAINT steps or derive identity
+		// from the review itself. Neither proves ownership of a new table.
+		authorized := false
+		for _, issue := range r.ExcludedTables {
+			if item.Constraint == "" && ownsBootstrapTable(issue) && a.name(issue.Table) == item.Table && issue.ObjectID > 0 && issue.ObjectID == item.ObjectID {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return fmt.Errorf("目标对象 %s 缺少本次新建的身份凭据，已保留", item.Table)
+		}
 		id, exists, err := a.cleanupObjectID(ctx, *item)
 		if err != nil {
 			return err
@@ -404,11 +440,8 @@ func (a *DamengApplier) FinalizeBootstrap(ctx context.Context, r BootstrapRecord
 				return fmt.Errorf("清理对象 %s.%s 已被替换，拒绝删除", a.schema, item.Table)
 			}
 			statement := "DROP TABLE " + a.qualified(item.Table)
-			if item.Constraint != "" {
-				statement = "ALTER TABLE " + a.qualified(item.Table) + " DROP CONSTRAINT " + quoteIdent(item.Constraint)
-			}
 			if _, err = a.db.ExecContext(ctx, statement); err != nil {
-				return fmt.Errorf("清理被排除对象 %s.%s: %w", item.Table, item.Constraint, err)
+				return fmt.Errorf("清理被排除对象 %s.%s: %w", a.schema, item.Table, err)
 			}
 		}
 		item.Done = true
@@ -427,7 +460,12 @@ func (a *DamengApplier) FinalizeBootstrap(ctx context.Context, r BootstrapRecord
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET `+damengBootstrapAssignments+` WHERE JOB_ID=? AND BOOTSTRAP_STATE IN ('snapshot_in_progress','review_pending')`, append(values, a.jobID)...)
+	if a.cfg.ManagedCheckpoint {
+		if err = checkpointStoreFor(a).requireOwner(ctx, tx, true); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE `+a.checkpointTable()+` SET `+damengBootstrapAssignments+` WHERE JOB_ID=? AND BOOTSTRAP_STATE=?`, append(values, a.jobID, stored.State)...)
 	if err != nil {
 		return err
 	}
@@ -462,12 +500,7 @@ func (a *DamengApplier) saveCleanupPlan(ctx context.Context, plan damengCleanupP
 
 func (a *DamengApplier) cleanupObjectID(ctx context.Context, item damengCleanupItem) (int64, bool, error) {
 	var id int64
-	var err error
-	if item.Constraint == "" {
-		err = a.db.QueryRowContext(ctx, `SELECT OBJECT_ID FROM ALL_OBJECTS WHERE OWNER=? AND OBJECT_NAME=? AND OBJECT_TYPE='TABLE'`, a.schema, item.Table).Scan(&id)
-	} else {
-		err = a.db.QueryRowContext(ctx, `SELECT c.ID FROM SYS.SYSOBJECTS c JOIN SYS.SYSOBJECTS t ON t.ID=c.PID JOIN SYS.SYSOBJECTS s ON s.ID=t.SCHID WHERE s.NAME=? AND t.NAME=? AND c.NAME=? AND c.SUBTYPE$='CONS'`, a.schema, item.Table, item.Constraint).Scan(&id)
-	}
+	err := a.db.QueryRowContext(ctx, damengObjectIDSQL, a.schema, item.Table).Scan(&id)
 	if err == sql.ErrNoRows {
 		return 0, false, nil
 	}
@@ -476,54 +509,27 @@ func (a *DamengApplier) cleanupObjectID(ctx context.Context, item damengCleanupI
 
 func (a *DamengApplier) planBootstrapCleanup(ctx context.Context, r BootstrapRecord) (damengCleanupPlan, error) {
 	plan := damengCleanupPlan{Manifest: r.ManifestHash}
-	effective := map[string]bool{}
-	excluded := map[string]BootstrapIssue{}
+	effective := map[string]bool{a.name(CheckpointTableName): true}
 	for _, t := range r.EffectiveTables {
-		effective[targetObjectName(a.cfg, t)] = true
+		effective[a.name(t)] = true
 	}
+	seen := map[string]int64{}
 	for _, issue := range r.ExcludedTables {
-		name := targetObjectName(a.cfg, issue.Table)
-		if effective[name] || name == strings.ToUpper(CheckpointTableName) {
+		name := a.name(issue.Table)
+		if effective[name] {
 			return plan, fmt.Errorf("无效的 bootstrap 排除表 %s", issue.Table)
 		}
-		excluded[name] = issue
-	}
-	// Constraints are planned before tables, and only on this job's effective
-	// or excluded tables. An unrelated referencing table blocks DROP, never CASCADE.
-	rows, err := a.db.QueryContext(ctx, `SELECT c.TABLE_NAME,c.CONSTRAINT_NAME,p.TABLE_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONSTRAINTS p ON p.OWNER=c.R_OWNER AND p.CONSTRAINT_NAME=c.R_CONSTRAINT_NAME WHERE c.OWNER=? AND p.OWNER=? AND c.CONSTRAINT_TYPE='R' ORDER BY c.TABLE_NAME,c.CONSTRAINT_NAME`, a.schema, a.schema)
-	if err != nil {
-		return plan, err
-	}
-	var candidates []damengCleanupItem
-	for rows.Next() {
-		var table, constraint, referenced string
-		if err = rows.Scan(&table, &constraint, &referenced); err != nil {
-			rows.Close()
-			return plan, err
-		}
-		_, failed := excluded[referenced]
-		childIssue, childExcluded := excluded[table]
-		if failed && (effective[table] || childExcluded && ownsBootstrapTable(childIssue)) {
-			candidates = append(candidates, damengCleanupItem{Table: table, Constraint: constraint})
-		}
-	}
-	if err = closeRows(rows); err != nil {
-		return plan, err
-	}
-	for _, issue := range r.ExcludedTables {
-		// schema failures may leave a pre-existing object; there is no transactional
-		// DROP+CREATE guarantee on DM. Never delete that object during review.
-		if ownsBootstrapTable(issue) {
-			candidates = append(candidates, damengCleanupItem{Table: targetObjectName(a.cfg, issue.Table)})
-		}
-	}
-	seen := map[string]bool{}
-	for _, item := range candidates {
-		key := item.Table + "\x00" + item.Constraint
-		if seen[key] {
+		if !ownsBootstrapTable(issue) || issue.ObjectID <= 0 {
 			continue
 		}
-		seen[key] = true
+		if id, exists := seen[name]; exists {
+			if id != issue.ObjectID {
+				return plan, fmt.Errorf("排除表 %s 的对象身份不一致", name)
+			}
+			continue
+		}
+		seen[name] = issue.ObjectID
+		item := damengCleanupItem{Table: name, ObjectID: issue.ObjectID}
 		id, exists, err := a.cleanupObjectID(ctx, item)
 		if err != nil {
 			return plan, err
@@ -531,7 +537,9 @@ func (a *DamengApplier) planBootstrapCleanup(ctx context.Context, r BootstrapRec
 		if !exists {
 			continue
 		}
-		item.ObjectID = id
+		if item.ObjectID != id {
+			return plan, fmt.Errorf("清理对象 %s.%s 已被替换，拒绝删除", a.schema, item.Table)
+		}
 		plan.Items = append(plan.Items, item)
 	}
 	return plan, nil

@@ -50,9 +50,9 @@
         :src-conn="job.src_conn"
         :dst-conn="job.dst_conn"
         :src-database="isMongo ? job.source_database || job.src_conn?.database : job.src_conn?.database"
-        :src-schema="isMongo || pgFamilyJob || job.src_db_type === 'oscar' ? job.source_schema : undefined"
-        :dst-database="report?.mongo_preflight?.database || job.dst_conn?.database"
-        :dst-schema="isMongo ? undefined : job.dst_schema"
+        :src-schema="isMongo || pgFamilyJob || job.dst_db_type === 'gbase8a' || job.src_db_type === 'oscar' ? job.source_schema : undefined"
+        :dst-database="report?.mongo_preflight?.database || (job.dst_db_type === 'gbase8a' && job.dst_schema) || job.dst_conn?.database"
+        :dst-schema="isMongo || job.dst_db_type === 'gbase8a' ? undefined : job.dst_schema"
         :mode-label="migrationModeText"
       />
 

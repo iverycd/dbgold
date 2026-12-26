@@ -4,6 +4,7 @@ package diff
 import (
 	"context"
 	"database/sql"
+	"slices"
 
 	"dbgold/datamigrate/source"
 )
@@ -19,6 +20,10 @@ type Catalog struct {
 	Tables                             map[string]*Table
 	Occupied                           map[string]string
 	TransactionalDDL                   bool
+	// MySQL defaults are part of a preview, even if there is no target table.
+	MySQLVersion, MySQLCharset, MySQLCollation string
+	MySQLPageSize                              int
+	MySQLExisting                              bool // true on the per-table copy used for projecting columns
 	// Only name dependencies not represented by a detailed table are kept
 	// here. They participate in the same preview digest as the definitions.
 	Names *CatalogNames `json:",omitempty"`
@@ -29,6 +34,7 @@ type Catalog struct {
 type Table struct {
 	Name, Identity, Comment, Unsupported string
 	Engine, Charset, Collation           string
+	MySQLRowFormat                       string `json:",omitempty"`
 	Columns                              []Column
 	Keys, Indexes                        []Key
 }
@@ -39,6 +45,7 @@ type Column struct {
 }
 
 type Key struct {
+	GeneratedName                                                                           bool `json:",omitempty"`
 	Name, Kind, Method, RefNamespace, RefTable, OnUpdate, OnDelete, Definition, Unsupported string
 	Columns, RefColumns                                                                     []string
 	Descending                                                                              []bool
@@ -78,25 +85,27 @@ type Pair struct {
 	Target string `json:"target"`
 }
 
-var pgProducts = []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"}
+// Both the public list and request validation use the same product set.
+var comparisonProducts = append([]string{"mysql", "dameng"}, source.PGFamilyProducts()...)
 
 func SupportedPairs() []Pair {
-	pairs := []Pair{{"mysql", "mysql"}, {"mysql", "dameng"}, {"dameng", "vastbase"}, {"vastbase", "dameng"}}
-	for _, target := range pgProducts {
-		pairs = append(pairs, Pair{"mysql", target})
-		for _, src := range pgProducts {
-			pairs = append(pairs, Pair{src, target})
+	pairs := make([]Pair, 0, len(comparisonProducts)*len(comparisonProducts))
+	for _, src := range comparisonProducts {
+		for _, dst := range comparisonProducts {
+			pairs = append(pairs, Pair{src, dst})
 		}
 	}
 	return pairs
 }
 
-// IsDamengVastbasePair limits cross-dialect mapping to these two products.
-func IsDamengVastbasePair(src, target string) bool {
-	return src == "dameng" && target == "vastbase" || src == "vastbase" && target == "dameng"
+func SupportsPair(src, target string) bool {
+	return slices.Contains(comparisonProducts, src) && slices.Contains(comparisonProducts, target)
 }
 
-func SupportsPair(src, target string) bool {
-	return src == "mysql" && (target == "mysql" || target == "dameng" || source.IsPGFamily(target)) ||
-		source.IsPGFamily(src) && source.IsPGFamily(target) || IsDamengVastbasePair(src, target)
+func IsDamengPGPair(src, target string) bool {
+	return src == "dameng" && source.IsPGFamily(target) || target == "dameng" && source.IsPGFamily(src)
+}
+
+func IsCrossMySQLTarget(src, target string) bool {
+	return target == "mysql" && (src == "dameng" || source.IsPGFamily(src))
 }

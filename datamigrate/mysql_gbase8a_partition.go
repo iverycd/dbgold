@@ -32,8 +32,12 @@ type gbase8aPartitionPlan struct {
 }
 
 func planGBase8aPartitions(info *source.TableDDLInfo, lowerCase bool, existingTypes map[string]string) (*gbase8aPartitionPlan, error) {
+	return planGBase8aSourcePartitions("mysql", info, lowerCase, existingTypes)
+}
+
+func planGBase8aSourcePartitions(product string, info *source.TableDDLInfo, lowerCase bool, existingTypes map[string]string) (*gbase8aPartitionPlan, error) {
 	if info == nil || info.TableName == "" {
-		return nil, fmt.Errorf("MySQL 表元数据为空")
+		return nil, fmt.Errorf("源表元数据为空")
 	}
 	dst := info.TableName
 	if lowerCase {
@@ -47,7 +51,7 @@ func planGBase8aPartitions(info *source.TableDDLInfo, lowerCase bool, existingTy
 		return p, nil
 	}
 	var err error
-	p.Plan, p.Clause, err = partition.CompileGBase8aForTarget(info, lowerCase, existingTypes)
+	p.Plan, p.Clause, err = partition.CompileGBase8aSource(product, info, lowerCase, existingTypes)
 	if err != nil {
 		p.Status, p.Error = "blocked", err.Error()
 		return p, err

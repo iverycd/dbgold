@@ -12,7 +12,7 @@ import (
 
 func (m *Migrator) executeGBase8a(ctx context.Context) (MigrationReport, []ObjectResult) {
 	report := newMigrationReport()
-	m.log.Info("开始 MySQL → GBase 8a 自动预检")
+	m.log.Infof("开始 %s → GBase 8a 自动预检", gbase8aSourceLabel(m.reader.DBType()))
 	run := m.planGBase8a(ctx, func(v PartitionCheckProgress) {
 		if v.Total > 0 && (v.Checked%50 == 0 || v.Checked == v.Total) {
 			m.log.Infof("已预检 %d/%d 张表", v.Checked, v.Total)
@@ -137,20 +137,51 @@ func (t *gbase8aTable) failure(stage, ddl string, err error) ObjectResult {
 	return obj
 }
 
+// Oracle and PostgreSQL sequence positions are separate from table DDL.
+// Recheck the binding and range with fresh metadata before creating an
+// AUTO_INCREMENT table, especially before deleting an existing target.
+func (m *Migrator) recheckGBase8aSource(ctx context.Context, t *gbase8aTable) error {
+	if !t.drop && t.autoColumn == "" {
+		return nil
+	}
+	r := m.gbase8aSource()
+	table := t.result.SourceTable
+	current, err := r.GetTableSourceDDL(ctx, table)
+	if err != nil {
+		return err
+	}
+	if current != t.result.sourceDefinition {
+		return fmt.Errorf("预检后源表定义或自增计数已变化，保留目标表")
+	}
+	if t.autoColumn == "" {
+		return nil
+	}
+	if _, err := r.GBase8aTable(ctx, table); err != nil {
+		return err
+	}
+	low, high, next, err := r.GBase8aAutoValues(ctx, table, t.autoColumn, current)
+	if err != nil {
+		return fmt.Errorf("复核源自增列 %s 失败: %w", t.autoColumn, err)
+	}
+	if low != t.autoRange.Min || high != t.autoRange.Max || next != t.autoRange.Next {
+		return fmt.Errorf("预检后源自增列 %s 的范围或下一值已变化，保留目标表", t.autoColumn)
+	}
+	if high != "" && m.cfg.Content == "both" {
+		return t.checkAutoRow(ctx, r, t.autoColumn, high)
+	}
+	return nil
+}
+
 func (m *Migrator) createGBase8aTable(ctx context.Context, run *gbase8aRun, t *gbase8aTable) ObjectResult {
 	dst := t.result.TargetTable
 	w := run.writer
 	if err := t.part.CheckSource(ctx, run.reader); err != nil {
 		return t.failure("preflight", "", err)
 	}
+	if err := m.recheckGBase8aSource(ctx, t); err != nil {
+		return t.failure("preflight", "", err)
+	}
 	if t.drop {
-		current, err := run.reader.GetTableSourceDDL(ctx, t.result.SourceTable)
-		if err != nil {
-			return t.failure("preflight", "", err)
-		}
-		if current != t.result.sourceDefinition {
-			return t.failure("preflight", "", fmt.Errorf("预检后源表定义或自增计数已变化，保留目标表"))
-		}
 		drop := "DROP TABLE " + w.Dialect().QualifyTable(w.Schema(), dst)
 		m.log.DDL(drop)
 		if err := w.DropTable(ctx, dst); err != nil {

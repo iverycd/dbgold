@@ -61,7 +61,7 @@ func openWorksheet(ctx context.Context, conn *store.Connection, namespace string
 			w.conn, err = w.db.Conn(ctx)
 		}
 		if err == nil {
-			err = setQueryNamespace(ctx, w.conn, conn.DBType, namespace)
+			err = setWorksheetNamespace(ctx, w.conn, conn.DBType, namespace)
 		}
 	}
 	if err != nil {

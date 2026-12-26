@@ -39,11 +39,10 @@
           <a-button v-if="pausable(job)" :loading="acting" @click="pause">暂停</a-button>
           <a-button v-if="resumable(job)" type="primary" :loading="acting" @click="resume">恢复任务</a-button>
           <a-button v-if="job.status === 'paused_ddl' && !legacyIncrementalSchema(job)" type="primary" :loading="acting" @click="ack">确认 DDL</a-button>
-          <a-popconfirm v-if="preparable(job.status)" content="仅当整个源 MySQL 实例已停写、目标库也无业务写入时才能继续。确认？" @ok="prepare">
-            <a-button type="primary" :loading="acting">准备切换</a-button>
-          </a-popconfirm>
+          <a-button v-if="preparable(job.status)" type="primary" :loading="acting" @click="cutoverDialog?.open(job.job_id)">准备切换</a-button>
+          <IncrementalCutoverDialog ref="cutoverDialog" @prepared="loadJob()" />
           <a-button v-if="cancelable(job.status)" :loading="acting" @click="cancelCutover">取消切换</a-button>
-          <a-popconfirm v-if="completable(job)" :content="completeConfirmText" @ok="confirmComplete">
+          <a-popconfirm v-if="completable(job)" :key="job.cutover_round" :content="confirmCutoverText(job)" @ok="confirmComplete">
             <a-button type="primary" status="success" :loading="acting">完成切换</a-button>
           </a-popconfirm>
           <a-popconfirm v-if="abortable(job.status)" content="放弃后不能恢复，目标端数据不会自动删除。确认放弃？" @ok="abort">
@@ -75,8 +74,8 @@
       <section class="metrics-grid" aria-label="任务指标">
         <div class="metric-item metric-highlight">
           <span class="metric-label">同步状态</span>
-          <strong>{{ job.caught_up ? '已追平' : '追赶中' }}</strong>
-          <span class="metric-note">{{ job.caught_up ? '目标端已到源端最新位点' : `约落后 ${job.lag_seconds || 0} 秒` }}</span>
+          <strong>{{ syncProgress(job) }}</strong>
+          <span class="metric-note">最近探测 {{ formatIncrementalDate(job.last_probe_at) }}</span>
         </div>
         <div class="metric-item">
           <span class="metric-label">变更统计 I / U / D</span>
@@ -134,14 +133,26 @@
             <div class="overview-grid">
               <section class="content-section">
                 <div class="section-heading compact"><div><span class="eyebrow">CDC POSITION</span><h2>同步位点</h2></div></div>
+                <PositionRow v-if="job.start_file || job.start_gtid" label="增量起始位点" :value="positionText(job.start_file || '', job.start_position || 0, job.start_gtid || '')" @copy="copy" />
+                <PositionRow v-else-if="job.pending_file || job.pending_gtid" label="快照位点" :value="positionText(job.pending_file, job.pending_position, job.pending_gtid)" @copy="copy" />
                 <PositionRow label="目标 Checkpoint" :value="positionText(job.checkpoint_file, job.checkpoint_position, job.checkpoint_gtid)" @copy="copy" />
                 <PositionRow label="源端最新位点" :value="positionText(job.source_head_file, job.source_head_position, job.source_head_gtid)" @copy="copy" />
+                <PositionRow v-if="job.verified_file" label="只读核验至" :value="positionText(job.verified_file, job.verified_position || 0, '')" @copy="copy" />
                 <PositionRow v-if="job.cutover_file || job.cutover_gtid" label="切换边界" :value="positionText(job.cutover_file, job.cutover_position, job.cutover_gtid)" @copy="copy" />
               </section>
 
               <section class="content-section">
                 <div class="section-heading compact"><div><span class="eyebrow">TASK INFO</span><h2>任务信息</h2></div></div>
                 <dl class="info-grid">
+                  <div v-if="job.source_uuid"><dt>源实例 UUID</dt><dd>{{ job.source_uuid }}</dd></div>
+                  <div v-if="job.cutover_scope === 'tables'"><dt>仅核验的关联表</dt><dd>{{ cutoverDependencyText(job.cutover_dependencies) }}</dd></div>
+                  <div v-if="job.history_progress"><dt>历史核验</dt><dd>{{ job.history_progress }}</dd></div>
+                  <div v-if="job.cutover_file"><dt>停写范围</dt><dd>{{ job.cutover_scope === 'tables' ? '指定表' : '整个实例' }}</dd></div>
+                  <div v-if="job.verified_at"><dt>最近核验</dt><dd>{{ formatIncrementalDate(job.verified_at) }}</dd></div>
+                  <div><dt>最近提交</dt><dd>{{ formatIncrementalDate(job.last_commit_at) }}</dd></div>
+                  <div><dt>重连次数</dt><dd>{{ job.reconnect_count || 0 }}</dd></div>
+                  <div><dt>事务缓冲 / 峰值</dt><dd>{{ job.buffered_bytes || 0 }} / {{ job.peak_buffered_bytes || 0 }} 字节</dd></div>
+                  <div v-if="job.log_availability"><dt>日志可用性</dt><dd>{{ job.log_availability }} · {{ formatIncrementalDate(job.log_checked_at) }}</dd></div>
                   <div><dt>当前阶段</dt><dd>{{ job.phase || '—' }}</dd></div>
                   <div><dt>全量完成</dt><dd>{{ job.bootstrap_completed ? '是' : '否' }}</dd></div>
                   <div><dt>启动模式</dt><dd>{{ job.start_mode === 'full_then_cdc' ? '全量 + 增量' : '仅增量' }}</dd></div>
@@ -235,7 +246,7 @@
             <a-empty v-else-if="!bootstrapReviewError" description="暂无全量审阅数据" />
           </a-tab-pane>
 
-          <a-tab-pane v-if="job.start_mode === 'full_then_cdc'" key="logs" title="迁移日志">
+          <a-tab-pane key="logs" title="迁移日志">
             <IncrementalMigrationLogPanel
               v-if="activeTab === 'logs'"
               :key="job.job_id"
@@ -250,12 +261,14 @@
             <div class="tab-toolbar"><div><h2>切换校验结果</h2><p>{{ contentStateText }}</p></div></div>
             <a-alert v-if="job.content_validation_waived_at" type="warning" class="inline-alert">
               用户 #{{ job.content_validation_waived_by }} 于 {{ formatIncrementalDate(job.content_validation_waived_at) }} 确认豁免内容校验，原始结果见下表。
+              <div v-if="job.content_validation_waiver_reason">豁免原因　{{ job.content_validation_waiver_reason }}</div>
             </a-alert>
             <a-table v-if="validationRows.length" :data="validationRows" row-key="table" size="small" :pagination="{ pageSize: 10 }" :scroll="{ x: 960, y: 480 }">
               <template #columns>
                 <a-table-column title="表" data-index="table" :width="190" />
                 <a-table-column title="源库行数" data-index="source" :width="100" />
                 <a-table-column title="目标行数" data-index="target" :width="100" />
+                <a-table-column v-if="validationRows.some(row => row.partition_check)" title="分区校验" data-index="partition_check" :width="190" />
                 <a-table-column title="行数" :width="95"><template #cell="{ record }"><a-tag :color="record.match ? 'green' : 'red'">{{ record.match ? '一致' : '未通过' }}</a-tag></template></a-table-column>
                 <a-table-column title="内容" :width="115"><template #cell="{ record }"><a-tag v-if="record.content" :color="record.content.status === 'passed' ? 'green' : 'orange'">{{ contentResultLabel(record.content.status) }}</a-tag><span v-else>—</span></template></a-table-column>
                 <a-table-column title="详细结果"><template #cell="{ record }"><span class="error-wrap">{{ validationRowDetail(record) }}</span></template></a-table-column>
@@ -271,6 +284,8 @@
 
 <script setup lang="ts">
 import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
+import { confirmIncrementalWaiver } from '@/components/confirmIncrementalWaiver'
+import IncrementalCutoverDialog from '@/components/IncrementalCutoverDialog.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import IncrementalMigrationLogPanel from '@/components/IncrementalMigrationLogPanel.vue'
@@ -285,7 +300,6 @@ import {
   getIncrementalBootstrapReview,
   getIncrementalJob,
   pauseIncrementalJob,
-  prepareIncrementalCutover,
   resumeIncrementalJob,
   stopIncrementalJob,
   type BootstrapFailedObject,
@@ -298,7 +312,10 @@ import {
   bootstrapStageText,
   cancelable,
   completable,
+  confirmCutoverText,
+  syncProgress,
   cutoverContentNeedsAcknowledgment,
+  cutoverDependencyText,
   cutoverHasWarnings,
   formatIncrementalDate,
   incrementalStatusColor,
@@ -312,6 +329,7 @@ import {
 } from '@/utils/incrementalJob'
 
 interface ValidationRow {
+  partition_check?: string
   table: string
   source: number
   target: number
@@ -339,6 +357,7 @@ const route = useRoute()
 const router = useRouter()
 const job = ref<IncrementalJob | null>(null)
 const bootstrapReview = ref<BootstrapReview | null>(null)
+const cutoverDialog = ref<InstanceType<typeof IncrementalCutoverDialog>>()
 const loading = ref(false)
 const refreshing = ref(false)
 const acting = ref(false)
@@ -355,9 +374,6 @@ let disposed = false
 let requestRunning = false
 
 const jobID = computed(() => String(route.params.jobId || ''))
-const completeConfirmText = computed(() => job.value && cutoverHasWarnings(job.value)
-  ? `请确认源库和目标库仍停写，且已核对同步警告及 ${job.value.excluded_table_count} 张排除表。`
-  : '确认源库和目标库仍保持停写？')
 const canExportFailedDDL = computed(() => !!job.value && (
   job.value.failed_object_count > 0 || (bootstrapReview.value?.excluded_tables.length || 0) > 0 || (bootstrapReview.value?.warnings.length || 0) > 0
 ))
@@ -385,7 +401,7 @@ const validationRows = computed<ValidationRow[]>(() => {
     return []
   }
 })
-const validationStateText = computed(() => ({ pending: '等待校验', running: '校验中', passed: '已通过', failed: '失败', mismatch: '存在不一致' }[job.value?.validation_state || ''] || job.value?.validation_state || '未开始'))
+const validationStateText = computed(() => ({ pending: '等待校验', running: '校验中', passed: '已通过', failed: '失败', interrupted: '重启后已失效', mismatch: '存在不一致' }[job.value?.validation_state || ''] || job.value?.validation_state || '未开始'))
 const validationEmptyText = computed(() => job.value?.validation_state ? `当前校验状态：${validationStateText.value}` : '任务尚未进入最终校验阶段')
 const contentStateText = computed(() => {
   if (job.value?.status === 'cutover_blocked' && job.value.content_validation_state === 'pending') {
@@ -515,27 +531,27 @@ async function act(action: () => Promise<unknown>, success: string) {
 
 const pause = () => act(() => pauseIncrementalJob(job.value!.job_id), '正在安全暂停')
 const resume = () => act(() => resumeIncrementalJob(job.value!.job_id), '任务已恢复')
-const ack = () => act(() => acknowledgeIncrementalDDL(job.value!.job_id), 'DDL 已确认')
-const prepare = () => act(() => prepareIncrementalCutover(job.value!.job_id), '已锁定最终位点，正在追赶和校验')
-const cancelCutover = () => act(() => cancelIncrementalCutover(job.value!.job_id), '已取消切换并继续同步')
+function ack() {
+  const reviewed = job.value
+  if (!reviewed) return
+  Modal.confirm({
+    title: '确认 DDL',
+    content: `请确认已在目标库处理以下 DDL 并核对受影响数据。\n${reviewed.blocking_ddl}`,
+    okText: '已核对，恢复同步',
+    onOk: () => act(() => acknowledgeIncrementalDDL(reviewed), 'DDL 已确认'),
+  })
+}
+const cancelCutover = () => act(() => cancelIncrementalCutover(job.value!.job_id, job.value!.cutover_round), '已取消切换并继续同步')
 function confirmComplete() {
   const reviewed = job.value
   if (!reviewed || !completable(reviewed)) return
-  const complete = (waive: boolean) => act(
-    () => stopIncrementalJob(reviewed.job_id, cutoverHasWarnings(reviewed), reviewed.excluded_table_count > 0, waive),
+  const complete = (waive: boolean, reason?: string) => act(
+    () => stopIncrementalJob(reviewed.job_id, cutoverHasWarnings(reviewed), reviewed.excluded_table_count > 0, waive, reviewed.cutover_round, reason),
     waive ? '内容校验已人工豁免，切换完成' : '切换完成',
   )
   if (!cutoverContentNeedsAcknowledgment(reviewed)) return complete(false)
   activeTab.value = 'validation'
-  Modal.confirm({
-    title: '确认豁免内容校验',
-    content: '部分表内容有差异或无法完成校验。确认接受这些结果并继续切换？',
-    maskClosable: false,
-    okText: '确认豁免并切换',
-    cancelText: '查看校验结果',
-    okButtonProps: { status: 'danger' },
-    onOk: () => complete(true),
-  })
+  confirmIncrementalWaiver(reason => complete(true, reason))
 }
 const abort = () => act(() => abortIncrementalJob(job.value!.job_id), '任务已放弃')
 

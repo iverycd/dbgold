@@ -15,6 +15,10 @@ import (
 // inspectColumns reads actual target metadata, including writable/identity
 // properties. It deliberately does not reverse-engineer a user-edited SQL text.
 func inspectColumns(ctx context.Context, w Writer, table string) ([]source.ColumnInfo, error) {
+	return inspectColumnsWithUnits(ctx, w, table, false)
+}
+
+func inspectColumnsWithUnits(ctx context.Context, w Writer, table string, includeUnits bool) ([]source.ColumnInfo, error) {
 	a, err := repairAccess(w)
 	if err != nil {
 		return nil, err
@@ -23,7 +27,7 @@ func inspectColumns(ctx context.Context, w Writer, table string) ([]source.Colum
 	if err != nil {
 		return nil, err
 	}
-	var query string
+	var query, units string
 	args := []any{schema, table}
 	switch a.family {
 	case "xugu":
@@ -47,10 +51,13 @@ func inspectColumns(ctx context.Context, w Writer, table string) ([]source.Colum
 		if a.family == "dameng" {
 			ownerBind, tableBind = "?", "?"
 		}
-		query = fmt.Sprintf(`SELECT c.COLUMN_NAME,c.DATA_TYPE,COALESCE(c.CHAR_LENGTH,c.DATA_LENGTH),COALESCE(c.DATA_PRECISION,0),COALESCE(c.DATA_SCALE,0),CASE WHEN c.NULLABLE='Y' THEN 'YES' ELSE 'NO' END,c.DATA_DEFAULT,'',c.COLUMN_ID,COALESCE(c.DATA_SCALE,0),CASE WHEN vc.VIRTUAL_COLUMN='YES' THEN 'generated' ELSE '' END
+		if includeUnits {
+			units = ",c.CHAR_USED,c.DATA_LENGTH"
+		}
+		query = fmt.Sprintf(`SELECT c.COLUMN_NAME,c.DATA_TYPE,COALESCE(c.CHAR_LENGTH,c.DATA_LENGTH),COALESCE(c.DATA_PRECISION,0),COALESCE(c.DATA_SCALE,0),CASE WHEN c.NULLABLE='Y' THEN 'YES' ELSE 'NO' END,c.DATA_DEFAULT,'',c.COLUMN_ID,COALESCE(c.DATA_SCALE,0),CASE WHEN vc.VIRTUAL_COLUMN='YES' THEN 'generated' ELSE '' END%s
  FROM ALL_TAB_COLUMNS c
  JOIN ALL_TAB_COLS vc ON vc.OWNER=c.OWNER AND vc.TABLE_NAME=c.TABLE_NAME AND vc.COLUMN_NAME=c.COLUMN_NAME
- WHERE c.OWNER=%s AND c.TABLE_NAME=%s ORDER BY c.COLUMN_ID`, ownerBind, tableBind)
+ WHERE c.OWNER=%s AND c.TABLE_NAME=%s ORDER BY c.COLUMN_ID`, units, ownerBind, tableBind)
 	case "sqlserver":
 		query = `SELECT c.name,t.name,CASE WHEN t.name IN ('nvarchar','nchar') AND c.max_length>0 THEN c.max_length/2 ELSE c.max_length END,c.precision,c.scale,CASE WHEN c.is_nullable=1 THEN 'YES' ELSE 'NO' END,OBJECT_DEFINITION(c.default_object_id),CASE WHEN c.is_identity=1 THEN 'auto_increment' ELSE '' END,c.column_id,c.scale,CASE WHEN c.is_computed=1 OR t.name IN ('timestamp','rowversion') THEN 'generated' ELSE '' END FROM sys.columns c JOIN sys.types t ON c.user_type_id=t.user_type_id JOIN sys.tables tb ON tb.object_id=c.object_id JOIN sys.schemas s ON s.schema_id=tb.schema_id WHERE s.name=@p1 AND tb.name=@p2 ORDER BY c.column_id`
 	default:
@@ -66,9 +73,16 @@ func inspectColumns(ctx context.Context, w Writer, table string) ([]source.Colum
 		var c source.ColumnInfo
 		var nullable string
 		var def, extra, generated sql.NullString
-		if err = rows.Scan(&c.Name, &c.DataType, &c.Length, &c.Precision, &c.Scale, &nullable, &def, &extra, &c.Ordinal, &c.DateTimePrecision, &generated); err != nil {
+		fields := []any{&c.Name, &c.DataType, &c.Length, &c.Precision, &c.Scale, &nullable, &def, &extra, &c.Ordinal, &c.DateTimePrecision, &generated}
+		var charUsed sql.NullString
+		var bytes sql.NullInt64
+		if units != "" {
+			fields = append(fields, &charUsed, &bytes)
+		}
+		if err = rows.Scan(fields...); err != nil {
 			return nil, err
 		}
+		c.CharUsed, c.DataLength = charUsed.String, bytes.Int64
 		c.IsNullable = nullable == "YES"
 		c.Extra = extra.String
 		c.Generated = generated.String

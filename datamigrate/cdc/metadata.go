@@ -36,11 +36,93 @@ func LoadExactTables(ctx context.Context, db SourceMetadataReader, database stri
 	return loadTables(ctx, db, database, "all", "", exact)
 }
 
+const sourceMetadataBatchSize = 400
+
+func discoverSourceTables(ctx context.Context, db SourceMetadataReader, database, mode, filter string) ([]string, error) {
+	var candidates []string
+	var allowed map[string]bool
+	if mode == "include" {
+		if names, literal := datamigrate.LiteralTableNames(filter); literal {
+			if len(names) == 0 {
+				return nil, fmt.Errorf("没有匹配的源表")
+			}
+			allowed = make(map[string]bool, len(names))
+			for _, name := range names {
+				if !allowed[name] {
+					allowed[name] = true
+					candidates = append(candidates, name)
+				}
+			}
+		}
+	}
+	// Catalog collations can match more than the original case-sensitive
+	// filter. Each literal may be consumed only once across all batches.
+	names := make([]string, 0, len(candidates))
+	for {
+		size := min(len(candidates), sourceMetadataBatchSize)
+		batch := candidates[:size]
+		scope, args := sourceTableScope(database, batch)
+		rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE'`+scopedTableClause("", scope)+` ORDER BY TABLE_NAME`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var name string
+			if err = rows.Scan(&name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if allowed == nil || allowed[name] {
+				names = append(names, name)
+				delete(allowed, name)
+			}
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err = rows.Close(); err != nil {
+			return nil, err
+		}
+		candidates = candidates[size:]
+		if len(candidates) == 0 {
+			break
+		}
+	}
+	if allowed != nil {
+		return names, nil
+	}
+	return datamigrate.FilterTables(names, mode, filter), nil
+}
+
 func loadTables(ctx context.Context, db SourceMetadataReader, database, mode, filter string, exact []string) ([]TableInfo, error) {
+	if exact == nil && mode != "all" {
+		names, err := discoverSourceTables(ctx, db, database, mode, filter)
+		if err != nil {
+			return nil, err
+		}
+		exact = names
+	}
+	if exact != nil && len(exact) == 0 {
+		return nil, fmt.Errorf("没有匹配的源表")
+	}
+	const batchSize = sourceMetadataBatchSize
+	if len(exact) > batchSize {
+		var result []TableInfo
+		for offset := 0; offset < len(exact); offset += batchSize {
+			batch, err := loadTables(ctx, db, database, mode, filter, exact[offset:min(offset+batchSize, len(exact))])
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, batch...)
+		}
+		return result, nil
+	}
+	scope, args := sourceTableScope(database, exact)
 	rows, err := db.QueryContext(ctx, `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.EXTRA, t.ENGINE, c.COLUMN_TYPE, c.CHARACTER_SET_NAME
 		FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
 		ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME
-		WHERE c.TABLE_SCHEMA = ? AND t.TABLE_TYPE='BASE TABLE' ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`, database)
+		WHERE c.TABLE_SCHEMA = ? AND t.TABLE_TYPE='BASE TABLE'`+scopedTableClause("c.", scope)+` ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -74,13 +156,14 @@ func loadTables(ctx context.Context, db SourceMetadataReader, database, mode, fi
 		return nil, err
 	}
 	pkRows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
-		WHERE TABLE_SCHEMA = ? AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY TABLE_NAME, ORDINAL_POSITION`, database)
+		WHERE TABLE_SCHEMA = ? AND CONSTRAINT_NAME = 'PRIMARY'`+scopedTableClause("", scope)+` ORDER BY TABLE_NAME, ORDINAL_POSITION`, args...)
 	if err != nil {
 		return nil, err
 	}
 	for pkRows.Next() {
 		var table, col string
 		if err := pkRows.Scan(&table, &col); err != nil {
+			pkRows.Close()
 			return nil, err
 		}
 		t := tableMap[table]
@@ -101,10 +184,10 @@ func loadTables(ctx context.Context, db SourceMetadataReader, database, mode, fi
 	if err := pkRows.Close(); err != nil {
 		return nil, err
 	}
-	if err := loadUniqueIndexes(ctx, db, database, tableMap); err != nil {
+	if err := loadScopedUniqueIndexes(ctx, db, tableMap, scope, args); err != nil {
 		return nil, err
 	}
-	selected := datamigrate.FilterTables(order, mode, filter)
+	selected := order
 	if exact != nil {
 		available := make(map[string]bool, len(order))
 		for _, name := range order {
@@ -166,12 +249,30 @@ type uniqueIndexBuilder struct {
 	valid bool
 }
 
-func loadUniqueIndexes(ctx context.Context, db SourceMetadataReader, database string, tables map[string]*TableInfo) error {
+func sourceTableScope(database string, names []string) (string, []any) {
+	args := []any{database}
+	if len(names) == 0 {
+		return "", args
+	}
+	for _, name := range names {
+		args = append(args, name)
+	}
+	return " IN (?" + strings.Repeat(",?", len(names)-1) + ")", args
+}
+
+func scopedTableClause(alias, scope string) string {
+	if scope == "" {
+		return ""
+	}
+	return " AND " + alias + "TABLE_NAME" + scope
+}
+
+func loadScopedUniqueIndexes(ctx context.Context, db SourceMetadataReader, tables map[string]*TableInfo, scope string, args []any) error {
 	rows, err := db.QueryContext(ctx, `SELECT s.TABLE_NAME, s.INDEX_NAME, s.COLUMN_NAME, s.SUB_PART, s.INDEX_TYPE, c.IS_NULLABLE
 		FROM information_schema.STATISTICS s
 		LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA=s.TABLE_SCHEMA AND c.TABLE_NAME=s.TABLE_NAME AND c.COLUMN_NAME=s.COLUMN_NAME
-		WHERE s.TABLE_SCHEMA=? AND s.NON_UNIQUE=0 AND s.INDEX_NAME<>'PRIMARY'
-		ORDER BY s.TABLE_NAME, s.INDEX_NAME, s.SEQ_IN_INDEX`, database)
+		WHERE s.TABLE_SCHEMA=? AND s.NON_UNIQUE=0 AND s.INDEX_NAME<>'PRIMARY'`+scopedTableClause("s.", scope)+`
+		ORDER BY s.TABLE_NAME, s.INDEX_NAME, s.SEQ_IN_INDEX`, args...)
 	if err != nil {
 		return err
 	}
@@ -277,7 +378,7 @@ func ResolveLocatorStrategies(ctx context.Context, cfg Config, tables []TableInf
 	if err = db.PingContext(ctx); err != nil {
 		return nil, err
 	}
-	metadata, err := loadConfiguredTargetSchemaMetadata(ctx, db, cfg)
+	metadata, err := loadScopedTargetMetadata(ctx, db, cfg, tables, true)
 	if err != nil {
 		return nil, err
 	}

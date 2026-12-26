@@ -13,6 +13,19 @@ import (
 	"dbgold/datamigrate/valueconv"
 )
 
+func gbase8aSourceLabel(product string) string {
+	switch product {
+	case "mysql":
+		return "MySQL"
+	case "oracle":
+		return "Oracle"
+	case "postgres":
+		return "PostgreSQL"
+	default:
+		return product
+	}
+}
+
 func (m *Migrator) isGBase8a() bool {
 	_, ok := m.writer.(*target.GBase8aWriter)
 	return ok
@@ -22,7 +35,7 @@ func (m *Migrator) isGBase8a() bool {
 // preview never grants permission to drop a table found later by the job.
 type gbase8aRun struct {
 	preview     *PartitionPreflight
-	reader      *source.MySQLReader
+	reader      source.GBase8aTableSource
 	writer      *target.GBase8aWriter
 	tables      []*gbase8aTable
 	objects     []*gbase8aObject
@@ -39,6 +52,8 @@ type gbase8aTable struct {
 	indexes        []source.IndexInfo
 	comments       []source.CommentInfo
 	drop           bool
+	autoColumn     string
+	autoRange      target.GBase8aAutoRange
 	inlineComments int
 }
 
@@ -50,6 +65,21 @@ func (run *gbase8aRun) issue(obj ObjectRef, level, reason, ddl string) {
 	}
 }
 
+// A new plan or pre-DROP check must not reuse a source catalog snapshot.
+func (m *Migrator) gbase8aSource() source.GBase8aTableSource {
+	switch r := m.reader.(type) {
+	case *source.MySQLReader:
+		return r
+	case *source.OracleReader:
+		return source.NewOracleGBase8aReader(r, m.cfg.Content == "data_only")
+	case *source.PostgresReader:
+		if r.PGProfile().Product == "postgres" {
+			return source.NewPGGBase8aReader(r, m.cfg.Content == "data_only")
+		}
+	}
+	return nil
+}
+
 func (m *Migrator) planGBase8a(ctx context.Context, progress func(PartitionCheckProgress)) *gbase8aRun {
 	p := &PartitionPreflight{SourceType: m.reader.DBType(), TargetType: "gbase8a", Ready: true, Issues: []CompatibilityIssue{}, Tables: []*PartitionTableResult{}}
 	run := &gbase8aRun{preview: p}
@@ -57,10 +87,10 @@ func (m *Migrator) planGBase8a(ctx context.Context, progress func(PartitionCheck
 		p.Ready, p.CanStart, p.FatalError = false, false, err.Error()
 		return run
 	}
-	run.reader, _ = m.reader.(*source.MySQLReader)
+	run.reader = m.gbase8aSource()
 	run.writer, _ = m.writer.(*target.GBase8aWriter)
 	if run.reader == nil || run.writer == nil || m.cfg.MigrationPurpose == "cdc" || m.cfg.ValidateData || m.cfg.MigrateTriggers {
-		return fail(fmt.Errorf("GBase 8a 仅支持 MySQL 全量迁移和行数校验，触发器请导出源定义"))
+		return fail(fmt.Errorf("GBase 8a 仅支持 MySQL、Oracle 或原生 PostgreSQL 全量迁移和行数校验，不支持迁移触发器"))
 	}
 	if m.cfg.Content == "data_only" && (m.cfg.OverwriteExisting || len(m.cfg.GBase8aDistributions) > 0) {
 		return fail(fmt.Errorf("仅数据迁移不得重建目标表或修改表分布"))
@@ -76,6 +106,9 @@ func (m *Migrator) planGBase8a(ctx context.Context, progress func(PartitionCheck
 	}
 	cfg := m.cfg
 	views := len(cfg.ViewNames) > 0
+	if p.SourceType != "mysql" && (len(cfg.RoutineNames) > 0 || slices.Contains(cfg.Objects, "functions") || slices.Contains(cfg.Objects, "procedures")) {
+		return fail(fmt.Errorf("GBase 8a 仅支持从 MySQL 迁移函数和存储过程"))
+	}
 	for _, excluded := range cfg.ExcludedObjects {
 		if excluded.Kind != "table" && excluded.Kind != "index" && excluded.Kind != "view" && excluded.Kind != "function" && excluded.Kind != "procedure" {
 			return fail(fmt.Errorf("GBase 8a 不支持单独排除 %s，请调整选择范围", excluded.Kind))
@@ -118,7 +151,7 @@ func (m *Migrator) planGBase8a(ctx context.Context, progress func(PartitionCheck
 		}
 		tables = slices.DeleteFunc(tables, func(name string) bool { return m.crossExcluded("table", "", name) })
 		if len(tables) == 0 {
-			return fail(fmt.Errorf("当前筛选范围没有匹配的 MySQL 普通表"))
+			return fail(fmt.Errorf("当前筛选范围没有匹配的 %s 普通表", gbase8aSourceLabel(p.SourceType)))
 		}
 		mapped := map[string]int{}
 		for _, name := range tables {
@@ -216,7 +249,7 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 		return err
 	}
 	planPartitions := func(existingTypes map[string]string) error {
-		part, err := planGBase8aPartitions(info, m.cfg.LowerCaseNames, existingTypes)
+		part, err := planGBase8aSourcePartitions(r.DBType(), info, m.cfg.LowerCaseNames, existingTypes)
 		if part != nil {
 			t.part = part
 			t.result = part.PartitionTableResult
@@ -238,6 +271,11 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 			Object: tableRef(src), Column: column, Severity: "warning", Reason: reason, Definition: definition,
 		})
 		definition = ""
+	}
+	if warnings, ok := r.(interface{ GBase8aWarnings(string) []string }); ok {
+		for _, reason := range warnings.GBase8aWarnings(src) {
+			warn("", reason)
+		}
 	}
 	mapped := *info
 	mapped.TableName = dst
@@ -274,6 +312,16 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 		return err
 	}
 	if dataOnly {
+		// Both readers normalize NUMBER/NUMERIC to exact decimal text.
+		// For integer destinations only, reject fractions but apply the
+		// integer skip policy to whole values, even beyond int64.
+		if r.DBType() != "mysql" {
+			for i, col := range mapped.Columns {
+				if col.DataType == "decimal" && typemap.MySQLGBase8aIntegerType(t.create.ColumnTypes[col.Name]) != "" {
+					t.types[i] = "integer"
+				}
+			}
+		}
 		if err := planPartitions(t.create.ColumnTypes); err != nil {
 			return err
 		}
@@ -294,6 +342,9 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 				return err
 			}
 		}
+	}
+	if !dataOnly && t.create.NativeAuto != "" && r.DBType() != "mysql" {
+		t.autoColumn, t.autoRange = autoColumn, auto
 	}
 	if t.create.NativeAuto != "" && m.cfg.Content == "schema_only" && auto.Next != "1" {
 		warn(t.create.NativeAuto, "仅结构迁移不导入历史 ID，目标自增列从初始值编号")
@@ -332,10 +383,10 @@ func (m *Migrator) planGBase8aTable(ctx context.Context, run *gbase8aRun, t *gba
 			return err
 		}
 		if checks {
-			run.issue(tableRef(src), "warning", "目标库无法等价执行 MySQL CHECK 约束，未创建", ddl)
+			run.issue(tableRef(src), "warning", "目标库无法等价执行源表 CHECK 约束，未创建", ddl)
 		}
 	}
-	if t.create.CheckValues && m.cfg.Content != "schema_only" {
+	if (t.create.CheckValues || r.DBType() != "mysql") && m.cfg.Content != "schema_only" {
 		return r.StreamGBase8aRows(ctx, src, "", t.columns, m.cfg.PageSize, func(rows [][]any) error {
 			return w.ValidateGBase8aBatch(dst, t.names, t.types, rows)
 		})
@@ -384,7 +435,7 @@ func (t *gbase8aTable) setPrimaryKey(names []string) {
 
 // Only probe the unique maximum ID, and only the other integer columns.
 // Skipping a lower ID cannot change the next allocation.
-func (t *gbase8aTable) checkAutoRow(ctx context.Context, r *source.MySQLReader, auto, maxID string) error {
+func (t *gbase8aTable) checkAutoRow(ctx context.Context, r source.GBase8aTableSource, auto, maxID string) error {
 	var cols []source.ColumnInfo
 	for _, c := range t.columns {
 		if c.Name != auto && typemap.MySQLGBase8aIntegerType(c.DataType) != "" {

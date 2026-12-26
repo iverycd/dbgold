@@ -185,3 +185,36 @@ func TestGBase8aPartitionRoutingIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestGBase8aCrossSourcePartitionRouting(t *testing.T) {
+	for _, src := range []string{"postgres", "oracle"} {
+		t.Run(src, func(t *testing.T) {
+			info := gbase8aPartitionFixture("RANGE")
+			info.Partition.RowMovement = "disabled"
+			_, _, err := CompileGBase8aSource(src, info, true, nil)
+			require.ErrorContains(t, err, "NULL")
+			info.Columns[0].IsNullable = false
+			_, _, err = CompileGBase8aSource(src, info, true, map[string]string{"id": "SMALLINT"})
+			require.ErrorContains(t, err, "范围")
+			if src == "postgres" {
+				ps := info.Partition.Partitions
+				ps[0], ps[1] = ps[1], ps[0]
+				ps[0].Ordinal, ps[1].Ordinal = 1, 2
+			}
+			plan, q, err := CompileGBase8aSource(src, info, true, map[string]string{"id": "BIGINT"})
+			require.NoError(t, err)
+			require.Contains(t, q, "PARTITION BY RANGE")
+			require.Equal(t, "lo", plan.Target.Partitions[0].Name)
+			require.Equal(t, "Lo", plan.Mapping[0].SourceName)
+			require.Equal(t, source.ClonePartitionSpec(info.Partition), plan.Source)
+			if src == "postgres" {
+				require.Equal(t, "Hi", plan.Source.Partitions[0].Name)
+				info.Partition.Partitions[0].Lower[0].Text = "1"
+			} else {
+				info.Partition.RowMovement = "enabled"
+			}
+			_, _, err = CompileGBase8aSource(src, info, true, nil)
+			require.Error(t, err)
+		})
+	}
+}

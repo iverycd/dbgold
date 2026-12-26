@@ -444,3 +444,27 @@ test('failed launch rechecks show every issue, require explicit missing-table ex
     assert.deepEqual(checks.at(-1).excluded_tables, [])
   }, { start: async () => { throw { response: { status: 400, data: { error: '增量迁移预检未通过', preflight: result } } } } })
 })
+
+test('only the selected MySQL start position reaches preflight and submission', async () => {
+  await withPanel(async ({ p, checks, starts }) => {
+    const gtid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:1-5'
+    Object.assign(p.form, { start_mode: 'incremental_only', position_mode: 'gtid', start_gtid: gtid, start_file: 'mysql.001', start_position: 123 })
+    await p.preflight()
+    assert.equal(checks.at(-1).start_gtid, gtid)
+    assert.equal(checks.at(-1).start_file, undefined)
+    assert.equal(checks.at(-1).start_position, undefined)
+    p.form.position_mode = 'file'
+    await p.preflight()
+    await p.start()
+    for (const req of [checks.at(-1), starts.at(-1)]) {
+      assert.equal(req.start_gtid, undefined)
+      assert.equal(req.start_file, 'mysql.001')
+      assert.equal(req.start_position, 123)
+    }
+    p.form.start_mode = 'full_then_cdc'
+    await p.preflight()
+    assert.equal(checks.at(-1).position_mode, 'auto')
+    assert.equal(checks.at(-1).start_file, undefined)
+    assert.equal(checks.at(-1).start_gtid, undefined)
+  })
+})

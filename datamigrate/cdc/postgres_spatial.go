@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
@@ -120,7 +121,37 @@ func (a *PostgresApplier) convertValue(t *TableInfo, column int, value any) (any
 	if err != nil {
 		return nil, fmt.Errorf("表 %s 列 %s binlog 值解码失败: %w", t.Name, t.Columns[column], err)
 	}
-	converted, err := a.conv.Convert(normalized, "mysql", t.ColumnTypes[column])
+	kind := strings.ToUpper(t.ColumnTypes[column])
+	if normalized != nil && damengMySQLCharacterType(kind) {
+		charset := ""
+		if column < len(t.ColumnCharsets) {
+			charset = t.ColumnCharsets[column]
+		}
+		text, e := decodeDamengMySQLText(normalized, charset)
+		if e != nil {
+			return nil, fmt.Errorf("表 %s 列 %s 转换字符集失败: %w", t.Name, t.Columns[column], e)
+		}
+		// Same text policy as the full MySQL reader. Never strip binary bytes.
+		normalized = strings.ReplaceAll(text, "\x00", "")
+	}
+	if kind == "BIT" && column < len(t.ColumnDefinitions) && t.ColumnDefinitions[column] != "" {
+		kind = strings.ToUpper(t.ColumnDefinitions[column])
+	}
+	if kind == "JSON" && normalized != nil {
+		switch v := normalized.(type) {
+		case []byte:
+			normalized = string(v)
+		case string:
+		default:
+			return nil, fmt.Errorf("表 %s 列 %s 的 JSON 尚未精确解码", t.Name, t.Columns[column])
+		}
+	}
+	if a.checkEmptyText != nil && normalized == "" {
+		if err := a.checkEmptyText(t.Name, t.Columns[column]); err != nil {
+			return nil, err
+		}
+	}
+	converted, err := a.conv.Convert(normalized, "mysql", kind)
 	if err != nil {
 		return nil, fmt.Errorf("表 %s 列 %s 数据转换失败: %w", t.Name, t.Columns[column], err)
 	}

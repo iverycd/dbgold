@@ -27,18 +27,24 @@ func TestGBase8aConnectionAndCapabilities(t *testing.T) {
 	GetSupportedPairs(c)
 	var pairs []SupportedPair
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &pairs))
-	count := 0
+	var sources []string
 	for _, pair := range pairs {
 		require.NotEqual(t, "gbase8a", pair.Source)
 		if pair.Target == "gbase8a" {
-			count++
-			require.Equal(t, "mysql", pair.Source)
-			require.True(t, pair.SupportsRoutines && pair.SupportsViewMigration)
+			sources = append(sources, pair.Source)
+			require.True(t, isGBase8aPair(pair.Source, pair.Target))
+			require.False(t, isSQLMigrationPair(pair.Source, pair.Target))
+			require.Equal(t, pair.Source == "mysql", pair.SupportsRoutines)
+			require.True(t, pair.SupportsViewMigration)
 			require.False(t, pair.SupportsCheckConstraints || pair.SupportsTriggers || pair.SupportsFullSchema)
 		}
 	}
-	require.Equal(t, 1, count)
-	require.False(t, isSQLMigrationPair("mysql", "gbase8a"))
+	require.ElementsMatch(t, []string{"mysql", "oracle", "postgres"}, sources)
+	require.False(t, isGBase8aPair("gbase", "gbase8a"))
+	job := &store.DataMigrationJob{DstDBType: "gbase8a"}
+	migrationSourceLocation(job, &store.Connection{DBType: "oracle", Username: "sales", Database: "orcl"}, "")
+	require.Equal(t, "orcl", job.SourceDatabase)
+	require.Equal(t, "SALES", job.SourceSchema)
 	require.False(t, source.IsPGFamily("gbase8a"))
 	require.True(t, source.IsPGFamily("gbase"))
 	require.True(t, supportsConnectionDatabase("gbase8a"))
@@ -164,6 +170,82 @@ func TestGBase8aMigrationRequests(t *testing.T) {
 	require.Error(t, validateMySQLTableScope("", ""))
 	other := startDataMigrationRequest{GBase8aDistributions: map[string]target.GBase8aDistribution{"t": {Mode: "random"}}}
 	require.Error(t, other.resolveMigrationOptions("mysql", "gbase", true))
+}
+
+func TestGBase8aSchemaMigrationRequests(t *testing.T) {
+	for _, src := range []string{"oracle", "postgres"} {
+		t.Run(src, func(t *testing.T) {
+			migrationHandlerTestDB(t)
+			for _, dbType := range []string{src, "gbase8a"} {
+				require.NoError(t, store.CreateConnection(&store.Connection{OwnerID: 7, DBType: dbType, Name: dbType, Database: "db", Host: "127.0.0.1", Port: 1}))
+			}
+			call := func(h gin.HandlerFunc, fields string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"src_conn_id":1,"dst_conn_id":2,"src_database":"Sales","target_schema":"dw","migrate_mode":"all"`+fields+`}`))
+				c.Set("userID", uint(7))
+				h(c)
+				return rec
+			}
+			for _, fields := range []string{
+				`,"migrate_routines":true`, `,"migrate_triggers":true`, `,"validate_data":true`,
+				`,"migrate_content":"data_only","gbase8a_distributions":{"t":{"mode":"random"}}`,
+				`,"migrate_content":"data_only","overwrite_existing":true`,
+				`,"mysql_read_strategy":"stream"`, `,"oracle_read_strategy":"stream"`,
+			} {
+				for _, h := range []gin.HandlerFunc{StartDataMigration, PreflightDataMigration} {
+					res := call(h, fields)
+					require.Equal(t, http.StatusBadRequest, res.Code, "%s: %s", fields, res.Body.String())
+				}
+			}
+			for _, kind := range []string{"functions", "procedures", "triggers", "primary_keys", "foreign_keys", "sequences", "check_constraints"} {
+				fields := `,"migrate_objects":["` + kind + `"],"table_names":["t"]`
+				if kind == "functions" || kind == "procedures" {
+					fields = `,"migrate_objects":["` + kind + `"],"routine_names":["f"]`
+				}
+				for _, h := range []gin.HandlerFunc{StartObjectMigration, PreflightDataMigration} {
+					res := call(h, fields)
+					require.Equal(t, http.StatusBadRequest, res.Code, "%s: %s", kind, res.Body.String())
+				}
+			}
+			require.Equal(t, http.StatusBadRequest, call(MigrateViews, `,"view_names":[" "]`).Code)
+			require.Equal(t, http.StatusBadRequest, call(StartDataMigration, `,"view_names":["v"]`).Code)
+			require.Equal(t, http.StatusBadGateway, call(PreflightDataMigration, `,"view_names":["v"]`).Code)
+			const spec = `{"Orders":{"mode":"hash","columns":["Org","Region"]}}`
+			for _, tc := range []struct {
+				fields  string
+				h       gin.HandlerFunc
+				content string
+			}{
+				{`,"overwrite_existing":true,"gbase8a_distributions":` + spec, StartDataMigration, "both"},
+				{`,"migrate_content":"data_only"`, StartDataMigration, "data_only"},
+				{`,"migrate_objects":["indexes","comments"],"table_names":["Orders"]`, StartObjectMigration, "schema_only"},
+			} {
+				// Validation should succeed before attempting the intentionally unreachable source.
+				require.Equal(t, http.StatusBadGateway, call(PreflightDataMigration, tc.fields).Code, tc.fields)
+				rec := call(tc.h, tc.fields)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var body struct {
+					ID string `json:"job_id"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				require.Eventually(t, func() bool { return datamigrate.Registry.Get(body.ID) == nil }, 3*time.Second, 5*time.Millisecond)
+				job, err := store.GetDataMigrationJobWithConn(body.ID)
+				require.NoError(t, err)
+				require.Equal(t, tc.content, job.MigrateContent)
+				require.Equal(t, "db", job.SrcConnDatabase)
+				require.Equal(t, "Sales", job.SourceSchema)
+				require.Equal(t, "dw", job.DstSchema)
+				require.False(t, job.MySQLNative || job.ChangeOwner || job.MigrateRoutines || job.MigrateTriggers || job.ValidateData)
+				if tc.content == "both" {
+					require.True(t, job.OverwriteExisting)
+					require.JSONEq(t, spec, string(job.GBase8aDistributions))
+				} else {
+					require.Empty(t, job.GBase8aDistributions)
+				}
+			}
+		})
+	}
 }
 
 // This opt-in probe issues only catalog reads against an isolated cluster.

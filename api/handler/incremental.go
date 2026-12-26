@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"dbgold/datamigrate"
 	"dbgold/datamigrate/cdc"
@@ -88,14 +90,6 @@ func validateIncrementalConnections(c *gin.Context, req incrementalRequest) (*st
 		c.JSON(http.StatusBadRequest, gin.H{"error": "增量迁移目标库必须是可访问的 PostgreSQL、GaussDB、HighGo、Vastbase、GBase（PG兼容）、Kingbase、SeaBox 或达梦连接"})
 		return nil, nil, false
 	}
-	if req.StartMode == "incremental_only" {
-		hasGTID := strings.TrimSpace(req.StartGTID) != ""
-		hasFile := req.StartFile != "" && req.StartPosition >= 4
-		if hasGTID == hasFile {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "仅增量模式必须且只能提供 GTID 或 file/position 之一"})
-			return nil, nil, false
-		}
-	}
 	return src, dst, true
 }
 
@@ -103,6 +97,10 @@ func PreflightIncremental(c *gin.Context) {
 	var req incrementalRequest
 	if e := c.ShouldBindJSON(&req); e != nil {
 		c.JSON(400, gin.H{"error": e.Error()})
+		return
+	}
+	if err := normalizeIncrementalStart(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
 	src, dst, ok := validateIncrementalConnections(c, req)
@@ -117,6 +115,10 @@ func StartIncremental(c *gin.Context) {
 	var req incrementalRequest
 	if e := c.ShouldBindJSON(&req); e != nil {
 		c.JSON(400, gin.H{"error": e.Error()})
+		return
+	}
+	if err := normalizeIncrementalStart(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
 	src, dst, ok := validateIncrementalConnections(c, req)
@@ -174,18 +176,6 @@ func StartIncremental(c *gin.Context) {
 		excludedBytes, _ := json.Marshal(scopeRecord.ExcludedTables)
 		effectiveJSON, excludedJSON = string(effectiveBytes), string(excludedBytes)
 	}
-	var sourceSchema cdc.SourceSchemaSnapshot
-	if req.StartMode == "incremental_only" {
-		cfg.TableNames = scopeRecord.EffectiveTables
-		var err error
-		sourceSchema, err = cdc.CaptureSourceSchema(c.Request.Context(), cfg, cfg.Start)
-		if err != nil {
-			c.JSON(400, gin.H{"error": err.Error()})
-			return
-		}
-		scopeRecord.SourceSchema = sourceSchema
-	}
-	sourceSchemaJSON, _ := json.Marshal(sourceSchema)
 	j := &store.IncrementalMigrationJob{OwnerID: middleware.GetCurrentUserID(c), JobID: jobID, SrcConnID: req.SrcConnID, DstConnID: req.DstConnID,
 		SrcDBType: src.DBType, DstDBType: dst.DBType, SrcDatabase: req.SrcDatabase, TargetSchema: req.TargetSchema,
 		SrcConnName: src.Name, SrcConnHost: src.Host, SrcConnPort: src.Port, SrcConnDatabase: req.SrcDatabase, SrcConnUsername: src.Username,
@@ -197,7 +187,12 @@ func StartIncremental(c *gin.Context) {
 		UniqueLocatorCount: uniqueCount, FullRowLocatorCount: fullRowCount, BootstrapState: "pending", Status: "initializing", Phase: "initializing",
 		EffectiveJSON: effectiveJSON, ExcludedJSON: excludedJSON, EffectiveCount: len(scopeRecord.EffectiveTables), ExcludedCount: len(scopeRecord.ExcludedTables), ManifestHash: scopeRecord.ManifestHash}
 	j.SourceSchemaVersion = cdc.SourceSchemaVersion
-	j.SourceSchemaJSON = string(sourceSchemaJSON)
+	j.SourceUUID = pf.SourceUUID
+	j.BinlogDoDB, j.BinlogIgnoreDB, j.BinlogRetentionSecs = pf.BinlogDoDB, pf.BinlogIgnoreDB, pf.RetentionSecs
+	if j.StartMode == "incremental_only" {
+		j.Phase = "checking_history"
+		j.Summary = "正在核验增量起点和历史 binlog"
+	}
 	j.CheckpointManaged = true
 	if e := createIncrementalAfterPreflight(j, src, dst, func() {
 		if len(scopeRecord.ExcludedTables) > 0 {
@@ -266,12 +261,14 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 	if err != nil {
 		return
 	}
-	if j.CutoverFile != "" || j.CutoverGTID != "" {
-		cdc.Registry.RequestCutover(j.JobID, cdc.Position{File: j.CutoverFile, Pos: j.CutoverPos, GTID: j.CutoverGTID})
-	}
+	// Only a live PrepareIncrementalCutover may arm the applier. A stored
+	// boundary can belong to a round interrupted by a conflict or restart.
 	go func() {
 		ctx, finishMetrics := datamigrate.TrackMetrics(ctx, j.JobID, j.OwnerID, "incremental")
 		var runErr error
+		if fresh && j.StartMode == "incremental_only" {
+			runErr = checkIncrementalHistory(ctx, j, src, dst)
+		}
 		if j.StartMode == "full_then_cdc" && !j.BootstrapDone {
 			datamigrate.MetricsFromContext(ctx).SetStage("snapshot")
 			cfg := configFromIncremental(j, src, dst)
@@ -297,8 +294,9 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 		}
 		// Publish before Remove allows a resume to reuse the same job ID.
 		finishMetrics()
+		defer lockControl(j.JobID)()
 		action := cdc.Registry.Remove(j.JobID)
-		if errors.Is(runErr, cdc.ErrCutoverReady) {
+		if action == "" && errors.Is(runErr, cdc.ErrCutoverReady) {
 			fresh, loadErr := store.GetIncrementalJob(j.JobID)
 			if loadErr != nil {
 				return
@@ -313,13 +311,17 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 			finishIncrementalCutover(fresh, src, dst)
 			return
 		}
-		if errors.Is(runErr, cdc.ErrDDLPause) {
+		if action != "abort" && errors.Is(runErr, cdc.ErrDDLPause) {
 			return
 		}
-		if errors.Is(runErr, cdc.ErrBootstrapReview) {
+		if action != "abort" && errors.Is(runErr, cdc.ErrBootstrapReview) {
+			// The operator may accept the review while this goroutine drains its log.
+			if current, err := store.GetIncrementalJob(j.JobID); err == nil && current.BootstrapDone && current.Status == "catching_up" {
+				launchIncremental(current, src, dst)
+			}
 			return
 		}
-		if errors.Is(runErr, cdc.ErrRowConflict) {
+		if action != "abort" && errors.Is(runErr, cdc.ErrRowConflict) {
 			return
 		}
 		if action == "pause" {
@@ -336,7 +338,7 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 			return
 		}
 		if action == "abort" {
-			if !j.BootstrapDone {
+			if j.StartMode == "full_then_cdc" && !j.BootstrapDone {
 				_ = cdc.AbortTargetBootstrap(context.Background(), configFromIncremental(j, src, dst))
 			}
 			now := time.Now()
@@ -349,15 +351,14 @@ func startIncrementalRunner(j *store.IncrementalMigrationJob, src, dst *store.Co
 			return
 		}
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
-			_ = store.UpdateIncrementalJob(j.JobID, map[string]any{"status": "failed", "phase": "failed", "last_error": runErr.Error(), "summary": runErr.Error()})
+			appendIncrementalLifecycleLog(j.JobID, "cdc", "error", runErr.Error())
+			_, _ = store.UpdateIncrementalJobIfStatus(j.JobID, []string{"initializing", "running", "catching_up", "reconnecting", "cutting_over", "validating", "snapshot", "pausing"}, map[string]any{"status": "failed", "phase": "failed", "last_error": runErr.Error(), "summary": runErr.Error(), "caught_up": false, "buffered_bytes": 0})
 		}
 	}()
 }
 
 func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.Connection) {
-	cfg := configFromIncremental(j, src, dst)
-	cfg.RequireExistingCheckpoint = true
-	claimed, claimErr := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"cutting_over"}, map[string]any{"status": "validating", "phase": "validating", "validation_state": "running", "summary": "已到达切换边界，正在校验行数"})
+	claimed, claimErr := store.UpdateCutoverRound(j, []string{"cutting_over"}, map[string]any{"status": "validating", "phase": "validating", "validation_state": "running", "summary": "已到达切换边界，正在校验行数"})
 	if claimErr != nil {
 		return
 	}
@@ -368,42 +369,35 @@ func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.
 		}
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
+	base, cancel := context.WithCancel(context.Background())
+	worker := &validationWorker{cancel: cancel, done: make(chan struct{})}
+	validationWorkers.Store(j.JobID, worker)
+	go func() {
+		defer close(worker.done)
+		defer validationWorkers.CompareAndDelete(j.JobID, worker)
+		defer cancel()
+		validateIncrementalCutover(base, j, src, dst)
+	}()
+}
+
+func validateIncrementalCutover(base context.Context, j *store.IncrementalMigrationJob, src, dst *store.Connection) {
+	ctx, cancel := context.WithTimeout(base, 6*time.Hour)
 	defer cancel()
 	block := func(state, message string) {
-		_ = store.UpdateIncrementalJob(j.JobID, map[string]any{"status": "cutover_blocked", "phase": "validation_failed", "validation_state": state, "last_error": message, "summary": message})
+		_, _ = store.UpdateCutoverRound(j, []string{"validating"}, map[string]any{"status": "cutover_blocked", "phase": "validation_failed", "validation_state": state, "last_error": message, "summary": message})
 	}
-	if e := checkIncrementalTargetOwner(ctx, cfg); e != nil {
+	cfg, e := cutoverConfig(ctx, j, src, dst, true)
+	if e != nil {
 		block("failed", e.Error())
 		return
 	}
-	boundary := cdc.Position{File: j.CutoverFile, Pos: j.CutoverPos, GTID: j.CutoverGTID}
-	record, exists, e := cdc.LoadTargetBootstrapRecord(ctx, cfg)
-	if e != nil || !exists || record.State != "completed" || !cdc.PositionReached(record.Position, boundary) {
-		message := "目标检查点尚未到达切换边界"
-		if e != nil {
-			message += ": " + e.Error()
-		}
-		block("failed", message)
-		return
-	}
-	tables, e := record.SourceSchema.TableInfos(cfg.SourceDatabase, record.EffectiveTables)
-	if e != nil {
-		block("failed", "无法读取切换校验范围: "+e.Error())
-		return
-	}
-	cfg.SourceSchema = record.SourceSchema
-	cfg.TableNames = make([]string, len(tables))
-	for i, table := range tables {
-		cfg.TableNames[i] = table.Name
-	}
-	if e = checkIncrementalCutoverSource(ctx, cfg, boundary); e != nil {
+	if e = verifyAndSave(ctx, j, cfg); e != nil {
 		block("failed", e.Error())
 		return
 	}
 	counts, match, e := cdc.ValidateCounts(ctx, cfg)
 	payload, _ := json.Marshal(counts)
-	if saveErr := store.UpdateIncrementalJob(j.JobID, map[string]any{"validation_json": string(payload)}); e != nil || saveErr != nil {
+	if saveErr := saveValidation(j, map[string]any{"validation_json": string(payload)}); e != nil || saveErr != nil {
 		block("failed", "行数校验失败: "+errors.Join(e, saveErr).Error())
 		return
 	}
@@ -411,7 +405,7 @@ func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.
 		block("mismatch", "源库和目标库行数不一致，禁止完成切换")
 		return
 	}
-	if e = store.UpdateIncrementalJob(j.JobID, map[string]any{"content_validation_state": "running", "summary": "行数一致，正在校验完整数据内容"}); e != nil {
+	if e = saveValidation(j, map[string]any{"content_validation_state": "running", "summary": "行数一致，正在校验完整数据内容"}); e != nil {
 		block("failed", "无法保存内容校验状态: "+e.Error())
 		return
 	}
@@ -421,7 +415,7 @@ func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.
 	if !contentMatches {
 		contentState = contentValidationNeedsAcknowledgment
 	}
-	if e = store.UpdateIncrementalJob(j.JobID, map[string]any{"validation_json": string(payload), "content_validation_state": contentState, "summary": "已记录内容校验结果，正在复核切换边界及自增水位"}); e != nil {
+	if e = saveValidation(j, map[string]any{"validation_json": string(payload), "content_validation_state": contentState, "summary": "已记录内容校验结果，正在复核切换边界及自增水位"}); e != nil {
 		block("failed", "无法保存内容校验结果: "+e.Error())
 		return
 	}
@@ -431,9 +425,9 @@ func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.
 	}
 	// A content scan may exhaust its deadline. The hard checks still have
 	// their own deadline and cannot be waived with the content result.
-	finalCtx, finalCancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	finalCtx, finalCancel := context.WithTimeout(base, 30*time.Minute)
 	defer finalCancel()
-	if e = checkIncrementalCutoverSource(finalCtx, cfg, boundary); e != nil {
+	if e = verifyAndSave(finalCtx, j, cfg); e != nil {
 		block("failed", e.Error())
 		return
 	}
@@ -455,23 +449,17 @@ func finishIncrementalCutover(j *store.IncrementalMigrationJob, src, dst *store.
 		status = "ready_with_warnings"
 		summary = "校验已通过，请确认同步警告及排除范围"
 	}
-	_, _ = store.UpdateIncrementalJobIfStatus(j.JobID, []string{"validating"}, map[string]any{"status": status, "phase": "ready", "validation_state": "passed", "caught_up": true, "lag_seconds": 0, "last_error": "", "summary": summary})
-}
-
-func checkIncrementalCutoverSource(ctx context.Context, cfg cdc.Config, boundary cdc.Position) error {
-	db, err := sql.Open("mysql", cfg.SourceDSN)
-	if err != nil {
-		return err
+	var stop chan struct{}
+	if j.CutoverScope == tableScope {
+		stop = make(chan struct{})
+		cutoverWatches.Store(j.CutoverRound, stop)
 	}
-	defer db.Close()
-	head, err := cdc.CurrentPosition(ctx, db)
-	if err != nil {
-		return fmt.Errorf("复核切换边界失败: %w", err)
+	updated, err := store.UpdateCutoverRound(j, []string{"validating"}, map[string]any{"status": status, "phase": "ready", "validation_state": "passed", "caught_up": true, "lag_seconds": 0, "last_error": "", "summary": summary})
+	if err == nil && updated && j.CutoverScope == tableScope {
+		go watchTableCutover(j, cfg, stop)
+	} else {
+		stopCutoverWatch(j.CutoverRound)
 	}
-	if !cdc.PositionEquivalent(head, boundary) {
-		return fmt.Errorf("源库位点在准备切换后发生变化，请取消切换、恢复同步后重新停写")
-	}
-	return nil
 }
 
 func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJob, src, dst *store.Connection) (resultErr error) {
@@ -491,7 +479,7 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 	srcCopy := *src
 	srcCopy.Database = j.SrcDatabase
 	preparationStartedAt := time.Now()
-	newReader := source.NewMySQL
+	newReader := source.NewMySQLForPGCDC
 	if dst.DBType == "dameng" {
 		newReader = source.NewMySQLForDameng
 	}
@@ -500,15 +488,34 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 		return e
 	}
 	defer r.Close()
+	// Preflight has already expanded wildcards. New names must not enter
+	// the destructive bootstrap between preflight and the global snapshot lock.
+	cfg := configFromIncremental(j, src, dst)
+	var planned []string
+	for _, locator := range cfg.LocatorStrategies {
+		planned = append(planned, locator.Table)
+	}
 	var snapshot cdc.SourceSchemaSnapshot
 	var inboundForeignKeyDuration time.Duration
 	capture := func(tx *sql.Tx) error {
-		tables, err := cdc.LoadTables(ctx, tx, j.SrcDatabase, j.MigrateMode, j.TableFilter)
+		if err := cdc.CheckSourceIdentity(ctx, tx, j.SourceUUID); err != nil {
+			return err
+		}
+		var tables []cdc.TableInfo
+		var err error
+		if len(planned) > 0 {
+			tables, err = cdc.LoadExactTables(ctx, tx, j.SrcDatabase, planned)
+		} else {
+			tables, err = cdc.LoadTables(ctx, tx, j.SrcDatabase, j.MigrateMode, j.TableFilter)
+		}
 		if err != nil {
 			return err
 		}
 		names := make([]string, len(tables))
 		for i, table := range tables {
+			if !strings.EqualFold(table.Engine, "InnoDB") {
+				return fmt.Errorf("全量一致快照要求 InnoDB 表，%s 当前为 %s", table.Name, table.Engine)
+			}
 			names[i] = table.Name
 		}
 		if err = r.PinSnapshotTables(ctx, names); err != nil {
@@ -520,13 +527,14 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 		if err != nil {
 			return err
 		}
-		snapshot, err = cdc.NewSourceSchema(j.SrcDatabase, tables)
+		snapshot, err = cdc.NewSourceSchemaWithDependencies(ctx, tx, j.SrcDatabase, tables)
 		return err
 	}
-	pos, e := r.CaptureConsistentSnapshotWithMetadata(ctx, capture)
+	pos, lockDuration, e := r.CaptureSelectedSnapshot(ctx, capture)
 	if e != nil {
 		return e
 	}
+	appendIncrementalLifecycleLog(j.JobID, logPhase, "info", fmt.Sprintf("MySQL 全局读锁持有 %s", lockDuration.Round(time.Millisecond)))
 	// Persist the timing after the snapshot has released MySQL's read lock.
 	appendIncrementalLifecycleLog(j.JobID, logPhase, "info", fmt.Sprintf("读取 MySQL 入向外键完成，耗时 %s", inboundForeignKeyDuration.Round(time.Millisecond)))
 	if j.PositionMode != "gtid" {
@@ -534,7 +542,9 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 	}
 	snapshotPosition := cdc.Position{File: pos.File, Pos: pos.Pos, GTID: pos.GTID}
 	appendIncrementalLifecycleLog(j.JobID, "snapshot_init", "info", "已获取一致快照起始位点: "+formatIncrementalPosition(snapshotPosition))
-	cfg := configFromIncremental(j, src, dst)
+	if e = cdc.ValidateBootstrapNames(ctx, cfg, snapshot); e != nil {
+		return e
+	}
 	saveBootstrap := cdc.SaveTargetBootstrapRecord
 	if j.CheckpointManaged {
 		saveBootstrap = cdc.InitializeTargetBootstrapRecord
@@ -570,9 +580,30 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 		return e
 	}
 	defer w.Close()
+	changeOwner, e := cdc.BootstrapChangeOwner(ctx, cfg)
+	if e != nil {
+		return e
+	}
+	if !changeOwner && dst.DBType != "dameng" {
+		appendIncrementalLifecycleLog(j.JobID, "snapshot", "info", "目标 Schema 无同名角色，表和序列保留创建者所有权")
+	}
+	lookupObject, closeTracker, e := cdc.NewObjectTracker(cfg)
+	if e != nil {
+		return e
+	}
+	defer closeTracker()
 	logJob := &datamigrate.Job{LogCh: make(chan string, 4096)}
 	journalDone := startIncrementalLogJournal(j.JobID, logJob)
-	m := datamigrate.NewMigrator(r, w, logJob, datamigrate.Config{MigrationPurpose: "cdc", PreparationStartedAt: preparationStartedAt, PageSize: 20000, MaxParallel: 1, IntraTableParallel: 1, Mode: j.MigrateMode, Filter: j.TableFilter, Content: "both", LowerCaseNames: j.LowerCaseNames, TargetSchema: j.TargetSchema, ChangeOwner: true, TargetDBType: dst.DBType})
+	created := make(map[string]int64)
+	onCreated := func(ctx context.Context, name string) {
+		id, err := lookupObject(ctx, name)
+		if err != nil {
+			appendIncrementalLifecycleLog(j.JobID, "snapshot", "warn", fmt.Sprintf("无法确认 %s 对象身份，禁止自动清理: %v", name, err))
+			return
+		}
+		created[name] = id
+	}
+	m := datamigrate.NewMigrator(r, w, logJob, datamigrate.Config{OnTableCreated: onCreated, MigrationPurpose: "cdc", PreparationStartedAt: preparationStartedAt, PageSize: 20000, MaxParallel: 1, IntraTableParallel: 1, Mode: j.MigrateMode, Filter: j.TableFilter, Content: "both", LowerCaseNames: j.LowerCaseNames, TargetSchema: j.TargetSchema, ChangeOwner: changeOwner, TargetDBType: dst.DBType})
 	report := m.Run(ctx)
 	close(logJob.LogCh)
 	<-journalDone
@@ -589,6 +620,7 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 	// fail_all task would terminate with only transient log lines and the exact
 	// failed DDL could no longer be exported.
 	preliminaryReview := cdc.BuildBootstrapReview(snapshotPosition, expectedTables, report, j.LowerCaseNames, nil)
+	bindCreatedTables(&preliminaryReview, created)
 	preliminaryReview.SourceSchema = snapshot
 	preliminaryReview.State = "snapshot_in_progress"
 	preliminaryReview.LocatorStrategyVersion = cdc.LocatorStrategyVersion
@@ -612,29 +644,30 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 		}
 	}
 
-	tableInfos, e := snapshot.TableInfos(j.SrcDatabase, expectedTables)
-	if e != nil {
-		return fmt.Errorf("读取 CDC 表元数据失败: %w", e)
-	}
-	compatibility, e := cdc.ValidateTargetTableCompatibility(ctx, cfg, tableInfos)
-	if e != nil {
-		return fmt.Errorf("验证目标表 CDC 兼容性失败: %w", e)
+	var compatibility map[string]string
+	if len(preliminaryReview.EffectiveTables) > 0 {
+		viable, err := snapshot.TableInfos(j.SrcDatabase, preliminaryReview.EffectiveTables)
+		if err != nil {
+			return fmt.Errorf("读取 CDC 表元数据失败: %w", err)
+		}
+		compatibility, e = cdc.ValidateTargetTableCompatibility(ctx, cfg, viable)
+		if e != nil {
+			return fmt.Errorf("验证目标表 CDC 兼容性失败: %w", e)
+		}
 	}
 	logPhase = "bootstrap_review"
 	review := cdc.BuildBootstrapReview(snapshotPosition, expectedTables, report, j.LowerCaseNames, compatibility)
-	resolvedTables, e := cdc.ResolveLocatorStrategies(ctx, cfg, tableInfos)
-	if e != nil {
-		return fmt.Errorf("解析 CDC 行定位策略失败: %w", e)
-	}
-	effectiveSet := make(map[string]bool, len(review.EffectiveTables))
-	for _, table := range review.EffectiveTables {
-		effectiveSet[table] = true
-	}
-	allStrategies := cdc.LocatorStrategiesFromTables(resolvedTables)
-	for _, strategy := range allStrategies {
-		if effectiveSet[strategy.Table] {
-			review.LocatorStrategies = append(review.LocatorStrategies, strategy)
+	bindCreatedTables(&review, created)
+	if len(review.EffectiveTables) > 0 {
+		viable, err := snapshot.TableInfos(j.SrcDatabase, review.EffectiveTables)
+		if err != nil {
+			return err
 		}
+		resolved, err := cdc.ResolveLocatorStrategies(ctx, cfg, viable)
+		if err != nil {
+			return fmt.Errorf("解析 CDC 行定位策略失败: %w", err)
+		}
+		review.LocatorStrategies = cdc.LocatorStrategiesFromTables(resolved)
 	}
 	if len(review.EffectiveTables) > 0 {
 		review.SourceSchema, e = snapshot.Select(j.SrcDatabase, review.EffectiveTables)
@@ -652,7 +685,7 @@ func runIncrementalBootstrap(ctx context.Context, j *store.IncrementalMigrationJ
 			}
 			for _, fk := range foreignKeys {
 				if !excluded[fk.TableName] && excluded[fk.RefTable] {
-					review.Warnings = append(review.Warnings, fmt.Sprintf("外键 %s.%s 引用了被排除表 %s，确认排除时该外键会被移除", fk.TableName, fk.ConstraintName, fk.RefTable))
+					review.Warnings = append(review.Warnings, fmt.Sprintf("外键 %s.%s 引用了被排除表 %s，引用关系可能阻止清理，请核实依赖", fk.TableName, fk.ConstraintName, fk.RefTable))
 				}
 			}
 		}
@@ -784,6 +817,7 @@ func configFromIncremental(j *store.IncrementalMigrationJob, src, dst *store.Con
 	req := incrementalRequest{SrcDatabase: j.SrcDatabase, TargetSchema: j.TargetSchema, MigrateMode: j.MigrateMode, TableFilter: j.TableFilter, LowerCaseNames: j.LowerCaseNames, ServerID: j.ServerID, StartGTID: j.StartGTID, StartFile: j.StartFile, StartPosition: j.StartPosition}
 	cfg := incrementalConfig(req, j.JobID, src, dst)
 	cfg.ManagedCheckpoint = j.CheckpointManaged
+	cfg.SourceUUID = j.SourceUUID
 	_ = json.Unmarshal([]byte(j.SourceSchemaJSON), &cfg.SourceSchema)
 	cfg.KeylessChangePolicy = j.KeylessChangePolicy
 	cfg.LocatorStrategyVersion = j.LocatorStrategyVersion
@@ -844,7 +878,7 @@ func applyCompletedBootstrapRecord(j *store.IncrementalMigrationJob, record cdc.
 }
 
 func applySourceSchemaFields(j *store.IncrementalMigrationJob, snapshot cdc.SourceSchemaSnapshot, fields map[string]any) error {
-	if j.DstDBType != "dameng" {
+	if snapshot.Version == 0 && !j.CheckpointManaged && j.DstDBType != "dameng" {
 		return nil
 	}
 	if err := snapshot.Validate(j.SrcDatabase); err != nil {
@@ -899,13 +933,34 @@ func runCDCFromStart(ctx context.Context, j *store.IncrementalMigrationJob, src,
 	baseI, baseU, baseD, baseS, baseW := j.InsertCount, j.UpdateCount, j.DeleteCount, j.SkippedCount, j.WarningCount
 	var mu sync.Mutex
 	var criticalPersistenceErr error
+	var lastStatus string
 	h := cdc.Hooks{Status: func(status, phase, summary string) {
-		_ = store.UpdateIncrementalJob(j.JobID, map[string]any{"status": status, "phase": phase, "summary": summary})
+		if lastStatus == "reconnecting" && (status == "running" || status == "catching_up") {
+			appendIncrementalLifecycleLog(j.JobID, phase, "info", "已按目标检查点恢复同步")
+		}
+		lastStatus = status
+		if status == "reconnecting" {
+			appendIncrementalLifecycleLog(j.JobID, phase, "warn", summary)
+		}
+
+		if status == "cutting_over" {
+			return
+		} // prepare owns the persisted round
+		_, _ = store.UpdateIncrementalJobIfStatus(j.JobID, []string{"initializing", "snapshot", "catching_up", "running", "reconnecting", "paused_bootstrap_review"}, map[string]any{"status": status, "phase": phase, "summary": summary})
 	},
 		Stats: func(s cdc.Stats) {
 			mu.Lock()
 			defer mu.Unlock()
 			fields := map[string]any{"insert_count": baseI + s.Inserts, "update_count": baseU + s.Updates, "delete_count": baseD + s.Deletes, "skipped_count": baseS + s.Skipped, "warning_count": baseW + s.Warnings, "checkpoint_file": s.Position.File, "checkpoint_position": s.Position.Pos, "checkpoint_gtid": s.Position.GTID, "source_head_file": s.SourceHead.File, "source_head_position": s.SourceHead.Pos, "source_head_gtid": s.SourceHead.GTID, "caught_up": s.CaughtUp, "lag_seconds": s.LagSeconds}
+			fields["buffered_bytes"] = s.BufferedBytes
+			fields["peak_buffered_bytes"] = max(j.PeakBufferedBytes, s.PeakBufferedBytes)
+			fields["reconnect_count"] = j.ReconnectCount + s.ReconnectCount
+			if !s.LastProbeAt.IsZero() {
+				fields["last_probe_at"] = s.LastProbeAt
+			}
+			if !s.LastCommitAt.IsZero() {
+				fields["last_commit_at"] = s.LastCommitAt
+			}
 			if !s.LastEventAt.IsZero() {
 				fields["last_event_at"] = s.LastEventAt
 			}
@@ -948,6 +1003,9 @@ func ListIncremental(c *gin.Context) {
 		c.JSON(500, gin.H{"error": e.Error()})
 		return
 	}
+	for i := range j.Items {
+		expireIncrementalProbe(&j.Items[i].IncrementalMigrationJob, time.Now())
+	}
 	c.JSON(200, j)
 }
 func GetIncremental(c *gin.Context) {
@@ -960,6 +1018,7 @@ func GetIncremental(c *gin.Context) {
 		c.JSON(500, gin.H{"error": e.Error()})
 		return
 	}
+	expireIncrementalProbe(&detail.IncrementalMigrationJob, time.Now())
 	c.JSON(200, detail)
 }
 
@@ -1024,6 +1083,7 @@ type acceptBootstrapExclusionsRequest struct {
 }
 
 func AcceptIncrementalBootstrapExclusions(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	var req acceptBootstrapExclusionsRequest
 	if e := c.ShouldBindJSON(&req); e != nil || !req.Acknowledge {
 		c.JSON(400, gin.H{"error": "必须明确确认排除表清单"})
@@ -1107,6 +1167,7 @@ func AcceptIncrementalBootstrapExclusions(c *gin.Context) {
 	c.JSON(200, gin.H{"message": "已确认排除失败表，成功表开始追赶 binlog"})
 }
 func PauseIncremental(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	j, ok := ownedIncremental(c)
 	if !ok {
 		return
@@ -1115,76 +1176,34 @@ func PauseIncremental(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "全量快照阶段不支持可恢复暂停；若必须中断，请放弃任务后显式新建"})
 		return
 	}
-	if !cdc.Registry.Cancel(j.JobID, "pause") {
-		c.JSON(409, gin.H{"error": "任务当前未运行"})
+	if j.Phase == "checking_history" {
+		c.JSON(409, gin.H{"error": "历史核验尚未建立检查点，如需取消请放弃任务"})
 		return
 	}
-	_ = store.UpdateIncrementalJob(j.JobID, map[string]any{"status": "pausing", "phase": "pausing"})
-	c.JSON(200, gin.H{"message": "正在安全暂停"})
-}
-
-// PrepareIncrementalCutover captures the final source watermark. Operators
-// must stop all writes on the MySQL instance before calling this endpoint.
-func PrepareIncrementalCutover(c *gin.Context) {
-	j, ok := ownedIncremental(c)
-	if !ok {
+	changed, err := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"initializing", "running", "catching_up", "reconnecting"}, map[string]any{"status": "pausing", "phase": "pausing", "caught_up": false})
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	if j.Status != "running" && j.Status != "catching_up" {
-		c.JSON(409, gin.H{"error": "任务当前状态不能准备切换"})
-		return
-	}
-	if !cdc.Registry.Running(j.JobID) {
-		c.JSON(409, gin.H{"error": "CDC 任务当前未运行"})
-		return
-	}
-	src, e := store.GetConnection(j.SrcConnID)
-	if e != nil {
-		c.JSON(400, gin.H{"error": "源连接已删除"})
-		return
-	}
-	dst, e := store.GetConnection(j.DstConnID)
-	if e != nil {
-		c.JSON(400, gin.H{"error": "目标连接已删除"})
-		return
-	}
-	cfg := configFromIncremental(j, src, dst)
-	db, e := cdc.OpenSource(cfg.SourceDSN)
-	if e != nil {
-		c.JSON(502, gin.H{"error": e.Error()})
-		return
-	}
-	defer db.Close()
-	boundary, e := cdc.CurrentPosition(c.Request.Context(), db)
-	if e != nil {
-		c.JSON(502, gin.H{"error": "读取最终位点失败: " + e.Error()})
-		return
-	}
-	updated, e := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"running", "catching_up"}, map[string]any{"status": "cutting_over", "phase": "cutting_over", "cutover_file": boundary.File, "cutover_position": boundary.Pos, "cutover_gtid": boundary.GTID, "validation_state": "pending", "validation_json": "", "content_validation_state": "pending", "summary": "已锁定最终位点，源库和目标库必须继续保持停写"})
-	if e != nil {
-		c.JSON(500, gin.H{"error": e.Error()})
-		return
-	}
-	if !updated {
+	if !changed {
 		c.JSON(409, gin.H{"error": "任务状态已变化，请刷新后重试"})
 		return
 	}
-	if !cdc.Registry.RequestCutover(j.JobID, boundary) {
-		rolledBack, _ := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"cutting_over"}, map[string]any{"status": j.Status, "phase": j.Phase, "cutover_file": "", "cutover_position": 0, "cutover_gtid": "", "validation_state": "", "content_validation_state": "", "summary": "准备切换已取消，请刷新状态"})
-		if !rolledBack {
-			_ = store.UpdateIncrementalJob(j.JobID, map[string]any{"cutover_file": "", "cutover_position": 0, "cutover_gtid": "", "validation_state": "", "content_validation_state": ""})
-		}
-		c.JSON(409, gin.H{"error": "任务已正在暂停或停止，请刷新状态"})
+	if !cdc.Registry.Cancel(j.JobID, "pause") {
+		_, _ = store.UpdateIncrementalJobIfStatus(j.JobID, []string{"pausing"}, map[string]any{"status": j.Status, "phase": j.Phase})
+		c.JSON(409, gin.H{"error": "任务当前未运行"})
 		return
 	}
-	j.CutoverFile, j.CutoverPos, j.CutoverGTID = boundary.File, boundary.Pos, boundary.GTID
-	c.JSON(200, gin.H{"message": "已锁定切换边界，正在追赶", "boundary": boundary})
+
+	c.JSON(200, gin.H{"message": "正在安全暂停"})
 }
 
 type completeCutoverRequest struct {
-	AcknowledgeWarnings          bool `json:"acknowledge_warnings"`
-	AcknowledgeExclusions        bool `json:"acknowledge_exclusions"`
-	AcknowledgeContentValidation bool `json:"acknowledge_content_validation"`
+	Round                        string `json:"cutover_round"`
+	AcknowledgeWarnings          bool   `json:"acknowledge_warnings"`
+	AcknowledgeExclusions        bool   `json:"acknowledge_exclusions"`
+	AcknowledgeContentValidation bool   `json:"acknowledge_content_validation"`
+	WaiverReason                 string `json:"content_validation_waiver_reason"`
 }
 
 const (
@@ -1198,6 +1217,7 @@ func incrementalCutoverHasWarnings(j *store.IncrementalMigrationJob) bool {
 }
 
 func StopIncremental(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	j, ok := ownedIncremental(c)
 	if !ok {
 		return
@@ -1216,9 +1236,23 @@ func StopIncremental(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "切换确认请求格式无效"})
 		return
 	}
+	if req.Round != j.CutoverRound {
+		c.JSON(409, gin.H{"error": "切换轮次已失效，请刷新后重新确认"})
+		return
+	}
 	if waiveContent && !req.AcknowledgeContentValidation {
 		c.JSON(409, gin.H{"error": "内容校验存在差异或无法完成，必须单独确认豁免后才能完成切换"})
 		return
+	}
+	if waiveContent {
+		req.WaiverReason = strings.TrimSpace(req.WaiverReason)
+		if (req.Round != "" && req.WaiverReason == "") || utf8.RuneCountInString(req.WaiverReason) > 500 {
+			c.JSON(409, gin.H{"error": "请填写内容校验豁免原因，最多 500 字"})
+			return
+		}
+		if req.WaiverReason == "" {
+			req.WaiverReason = "旧版请求未提供豁免原因"
+		}
 	}
 	if incrementalCutoverHasWarnings(j) && !req.AcknowledgeWarnings {
 		c.JSON(409, gin.H{"error": "存在同步警告，必须明确确认风险后才能完成切换"})
@@ -1238,43 +1272,48 @@ func StopIncremental(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "目标连接已删除"})
 		return
 	}
-	cfg := configFromIncremental(j, src, dst)
-	if e = checkIncrementalTargetOwner(c.Request.Context(), cfg); e != nil {
-		c.JSON(409, gin.H{"error": e.Error()})
+	ctx := c.Request.Context()
+	cfg, err := cutoverConfig(ctx, j, src, dst, true)
+	if err != nil {
+		blockTableCutover(j, err)
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
-	cfg.RequireExistingCheckpoint = true
-	boundary := cdc.Position{File: j.CutoverFile, Pos: j.CutoverPos, GTID: j.CutoverGTID}
-	checkpoint, exists, e := cdc.LoadTargetCheckpoint(c.Request.Context(), cfg)
-	if e != nil {
-		c.JSON(502, gin.H{"error": "读取目标 checkpoint 失败: " + e.Error()})
+	// Recheck the source first, so a late write produces a precise error.
+	if _, err = verifyCutover(ctx, j, cfg, cutoverBoundary(j)); err != nil {
+		blockTableCutover(j, err)
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
-	if !exists || !cdc.PositionReached(checkpoint, boundary) {
-		c.JSON(409, gin.H{"error": "目标 checkpoint 尚未到达切换边界，禁止完成切换", "boundary": boundary, "checkpoint": checkpoint})
+	if _, match, err := cdc.ValidateCounts(ctx, cfg); err != nil || !match {
+		if err == nil {
+			err = fmt.Errorf("源库和目标库行数不一致，禁止完成切换")
+		}
+		blockTableCutover(j, err)
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
-	db, e := sql.Open("mysql", cfg.SourceDSN)
-	if e != nil {
-		c.JSON(502, gin.H{"error": e.Error()})
+	if err = cdc.SyncSequences(ctx, cfg); err != nil {
+		blockTableCutover(j, err)
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
-	defer db.Close()
-	head, e := cdc.CurrentPosition(c.Request.Context(), db)
-	if e != nil {
-		c.JSON(502, gin.H{"error": e.Error()})
-		return
-	}
-	if !cdc.PositionEquivalent(head, boundary) {
-		c.JSON(409, gin.H{"error": "锁定边界后源库又产生了新事务，禁止完成切换；请取消切换、恢复同步后重新停写", "boundary": boundary, "current": head})
+	head, err := verifyCutover(ctx, j, cfg, cutoverBoundary(j))
+	if err != nil {
+		blockTableCutover(j, err)
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
 	now := time.Now()
 	fields := map[string]any{"status": "stopped", "phase": "completed", "last_error": "", "summary": "切换边界复核通过，CDC 已完成", "finished_at": &now}
+	for key, value := range verifiedFields(head) {
+		fields[key] = value
+	}
 	if waiveContent {
 		fields["content_validation_state"] = contentValidationWaived
 		fields["content_validation_waived_by"] = middleware.GetCurrentUserID(c)
 		fields["content_validation_waived_at"] = &now
+		fields["content_validation_waiver_reason"] = req.WaiverReason
 		fields["summary"] = "内容校验已人工豁免，切换完成"
 	}
 	updated, e := store.CompleteIncrementalCutover(j, fields)
@@ -1286,6 +1325,7 @@ func StopIncremental(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "任务状态已变化，请刷新后重试"})
 		return
 	}
+	stopCutoverWatch(j.CutoverRound)
 	releaseIncrementalTarget(c.Request.Context(), j, src, dst)
 	if waiveContent {
 		c.JSON(200, gin.H{"message": "内容校验已人工豁免，切换完成"})
@@ -1295,12 +1335,22 @@ func StopIncremental(c *gin.Context) {
 }
 
 func CancelIncrementalCutover(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	j, ok := ownedIncremental(c)
 	if !ok {
 		return
 	}
-	if !slices.Contains([]string{"cutting_over", "ready_to_cutover", "ready_with_warnings", "cutover_blocked"}, j.Status) {
+	if !slices.Contains([]string{"cutting_over", "validating", "ready_to_cutover", "ready_with_warnings", "cutover_blocked"}, j.Status) {
 		c.JSON(409, gin.H{"error": "任务当前不在切换流程"})
+		return
+	}
+	req, err := decodeCutover(c)
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if req.Round != j.CutoverRound {
+		c.JSON(409, gin.H{"error": "切换轮次已失效，请刷新后重试"})
 		return
 	}
 	running := cdc.Registry.Running(j.JobID)
@@ -1322,8 +1372,20 @@ func CancelIncrementalCutover(c *gin.Context) {
 			return
 		}
 	}
-	fields := map[string]any{"cutover_file": "", "cutover_position": 0, "cutover_gtid": "", "validation_state": "", "validation_json": "", "content_validation_state": "", "last_error": "", "status": "running", "phase": "running", "summary": "已取消切换，继续持续同步"}
-	updated, e := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"cutting_over", "ready_to_cutover", "ready_with_warnings", "cutover_blocked"}, fields)
+	// The applier is restarted only after all readers from this round exit.
+	if value, exists := validationWorkers.Load(j.JobID); exists {
+		worker := value.(*validationWorker)
+		worker.cancel()
+		select {
+		case <-worker.done:
+		case <-c.Request.Context().Done():
+			return
+		}
+	}
+	// Wait for the applier to report a fresh position before another prepare.
+	// It may be opening the checkpoint or draining the previous boundary.
+	fields := clearCutover("initializing", "initializing", "已取消切换，正在恢复持续同步")
+	updated, e := store.UpdateCutoverRound(j, []string{"cutting_over", "validating", "ready_to_cutover", "ready_with_warnings", "cutover_blocked"}, fields)
 	if e != nil {
 		c.JSON(500, gin.H{"error": e.Error()})
 		return
@@ -1332,20 +1394,19 @@ func CancelIncrementalCutover(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "切换状态已变化，请刷新后重试"})
 		return
 	}
-	j.CutoverFile, j.CutoverPos, j.CutoverGTID = "", 0, ""
-	j.Status = "running"
+	stopCutoverWatch(j.CutoverRound)
 	if running {
 		cdc.Registry.ClearCutover(j.JobID)
 	} else {
-		fresh, loadErr := store.GetIncrementalJob(j.JobID)
-		if loadErr == nil && fresh.Status == "running" {
-			launchIncremental(fresh, src, dst)
-		}
+		j.Status, j.Phase = "initializing", "initializing"
+		j.CutoverFile, j.CutoverPos, j.CutoverGTID, j.CutoverRound = "", 0, "", ""
+		launchIncremental(j, src, dst)
 	}
-	c.JSON(200, gin.H{"message": "已取消切换并恢复同步"})
+	c.JSON(200, gin.H{"message": "已取消切换，正在恢复同步"})
 }
 
 func AbortIncremental(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	incrementalStartMu.Lock()
 	defer incrementalStartMu.Unlock()
 	j, ok := ownedIncremental(c)
@@ -1366,7 +1427,7 @@ func AbortIncremental(c *gin.Context) {
 			return
 		}
 	} else {
-		if !j.BootstrapDone {
+		if j.StartMode == "full_then_cdc" && !j.BootstrapDone {
 			if src, srcErr := store.GetConnection(j.SrcConnID); srcErr == nil {
 				if dst, dstErr := store.GetConnection(j.DstConnID); dstErr == nil {
 					_ = cdc.AbortTargetBootstrap(c.Request.Context(), configFromIncremental(j, src, dst))
@@ -1383,6 +1444,7 @@ func AbortIncremental(c *gin.Context) {
 			c.JSON(409, gin.H{"error": "任务状态已变化，请刷新后重试"})
 			return
 		}
+		stopCutoverWatch(j.CutoverRound)
 		if j.CheckpointManaged {
 			src, srcErr := store.GetConnection(j.SrcConnID)
 			dst, dstErr := store.GetConnection(j.DstConnID)
@@ -1398,6 +1460,7 @@ func AbortIncremental(c *gin.Context) {
 }
 
 func ResumeIncremental(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	incrementalStartMu.Lock()
 	defer incrementalStartMu.Unlock()
 	j, ok := ownedIncremental(c)
@@ -1430,6 +1493,10 @@ func ResumeIncremental(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "目标连接已删除"})
 		return
 	}
+	if j.BootstrapState == "history_failed" {
+		c.JSON(409, gin.H{"error": "历史核验失败，未建立检查点，请核对起点并新建任务"})
+		return
+	}
 	if e = checkIncrementalRecovery(c.Request.Context(), j, src, dst); e != nil {
 		c.JSON(409, gin.H{"error": e.Error()})
 		return
@@ -1459,12 +1526,12 @@ func ResumeIncremental(c *gin.Context) {
 			return
 		}
 	}
-	j.Status = "initializing"
-	updated, e := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"paused_manual", "paused_restart", "failed", "paused_row_conflict"}, map[string]any{
-		"status": "initializing", "phase": "initializing", "last_error": "", "summary": "正在从目标 checkpoint 恢复",
+	fields := clearCutover("initializing", "initializing", "正在从目标 checkpoint 恢复")
+	maps.Copy(fields, map[string]any{
 		"conflict_table": "", "conflict_action": "", "conflict_file": "", "conflict_position": 0,
 		"conflict_gtid": "", "conflict_error": "", "conflict_before_hash": "",
 	})
+	updated, e := store.UpdateIncrementalJobIfStatus(j.JobID, []string{"paused_manual", "paused_restart", "failed", "paused_row_conflict"}, fields)
 	if e != nil {
 		c.JSON(500, gin.H{"error": e.Error()})
 		return
@@ -1473,11 +1540,13 @@ func ResumeIncremental(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "任务状态已变化，请刷新后重试"})
 		return
 	}
+	j.Status = "initializing"
 	launchIncremental(j, src, dst)
 	c.JSON(200, gin.H{"message": "任务已恢复"})
 }
 
 func AckIncrementalDDL(c *gin.Context) {
+	defer lockControl(c.Param("jobID"))()
 	incrementalStartMu.Lock()
 	defer incrementalStartMu.Unlock()
 	j, ok := ownedIncremental(c)
@@ -1496,6 +1565,24 @@ func AckIncrementalDDL(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "任务没有待确认 DDL"})
 		return
 	}
+	var ack struct {
+		Boundary *cdc.Position `json:"boundary"`
+		Reviewed bool          `json:"data_reviewed"`
+	}
+	if c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&ack); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(400, gin.H{"error": "DDL 确认请求格式无效"})
+			return
+		}
+	}
+	if ack.Boundary != nil && *ack.Boundary != (cdc.Position{File: j.BlockingFile, Pos: j.BlockingPos, GTID: j.BlockingGTID}) {
+		c.JSON(409, gin.H{"error": "待确认的 DDL 已变化，请重新核对"})
+		return
+	}
+	if cdc.DDLRequiresDataReview(j.BlockingDDL) && (!ack.Reviewed || ack.Boundary == nil) {
+		c.JSON(409, gin.H{"error": "此 DDL 可能改变数据，请先在目标处理并核对受影响数据，再确认当前 DDL 位点"})
+		return
+	}
 	src, e := store.GetConnection(j.SrcConnID)
 	if e != nil {
 		c.JSON(400, gin.H{"error": "源连接已删除"})
@@ -1512,7 +1599,8 @@ func AckIncrementalDDL(c *gin.Context) {
 	}
 	cfg := configFromIncremental(j, src, dst)
 	p := cdc.Position{File: j.BlockingFile, Pos: j.BlockingPos, GTID: j.BlockingGTID}
-	fields := map[string]any{"blocking_ddl": "", "blocking_file": "", "blocking_position": 0, "blocking_gtid": "", "checkpoint_file": p.File, "checkpoint_position": p.Pos, "checkpoint_gtid": p.GTID, "status": "initializing", "last_error": ""}
+	fields := clearCutover("initializing", "initializing", "DDL 已确认，正在从目标 checkpoint 恢复")
+	fields["blocking_ddl"], fields["blocking_file"], fields["blocking_position"], fields["blocking_gtid"] = "", "", 0, ""
 	record, err := cdc.AcknowledgeDDLRecord(c.Request.Context(), cfg, p)
 	if err != nil {
 		c.JSON(409, gin.H{"error": err.Error()})
@@ -1544,6 +1632,7 @@ func AckIncrementalDDL(c *gin.Context) {
 	}
 	j.CheckpointFile, j.CheckpointPos, j.CheckpointGTID = p.File, p.Pos, p.GTID
 	j.BlockingDDL = ""
+	j.Status = "initializing"
 	launchIncremental(j, src, dst)
 	c.JSON(200, gin.H{"message": "DDL 已确认，任务已恢复"})
 }

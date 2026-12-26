@@ -140,3 +140,65 @@ func mysqlEnumSetBinlogValue(value any, definition, kind string) (any, error) {
 func mysqlEnumSetMembers(definition, kind string) ([]string, error) {
 	return sqlsyntax.MySQLEnumSetMembers(definition, kind)
 }
+
+// Narrow text/integer columns surface a database error. Fixed-point and
+// timestamp columns can instead accept an assignment and silently round it.
+// Check their declared scale in the snapshot and again under the DML lock.
+func checkTargetPrecision(cfg Config, table TableInfo, target *targetTableMetadata) error {
+	var metadata map[string]targetColumnMetadata
+	for i, kind := range table.ColumnTypes {
+		if i >= len(table.ColumnDefinitions) || i >= len(table.Columns) {
+			continue
+		}
+		switch strings.ToUpper(kind) {
+		case "DECIMAL", "NUMERIC", "TIMESTAMP", "DATETIME", "TIME":
+		default:
+			continue
+		}
+		if metadata == nil {
+			metadata = make(map[string]targetColumnMetadata, len(target.Columns))
+			for _, c := range target.Columns {
+				metadata[c.Name] = c
+			}
+		}
+		col, ok := metadata[targetObjectName(cfg, table.Columns[i])]
+		if !ok {
+			continue
+		}
+		def := table.ColumnDefinitions[i]
+		_, params, found := strings.Cut(def, "(")
+		if !found {
+			continue
+		}
+		params, _, found = strings.Cut(params, ")")
+		if !found {
+			continue
+		}
+		typ := strings.ToUpper(col.DataType)
+		switch strings.ToUpper(kind) {
+		case "DECIMAL", "NUMERIC":
+			left, right, _ := strings.Cut(params, ",")
+			prec, e1 := strconv.ParseInt(strings.TrimSpace(left), 10, 32)
+			scale, e2 := strconv.ParseInt(strings.TrimSpace(right), 10, 32)
+			if e1 != nil || e2 != nil || prec < 1 || scale < 0 || scale > prec {
+				return fmt.Errorf("表 %s 列 %s 的源小数定义无效", table.Name, col.Name)
+			}
+			switch typ {
+			case "NUMBER", "DECIMAL", "NUMERIC", "DEC":
+				if col.Scale.Valid && col.Scale.Int64 < scale || col.Precision.Valid && col.Precision.Int64 > 0 && col.Precision.Int64-col.Scale.Int64 < prec-scale || cfg.TargetDBType == "dameng" && prec > 38 {
+					return fmt.Errorf("表 %s 列 %s 源 %s 超出目标 %s(%d,%d) 精度或小数位，禁止舍入", table.Name, col.Name, def, typ, col.Precision.Int64, col.Scale.Int64)
+				}
+			case "FLOAT", "REAL", "DOUBLE", "DOUBLE PRECISION", "FLOAT4", "FLOAT8", "INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT":
+				if scale > 0 || strings.Contains(typ, "FLOAT") || typ == "REAL" || strings.HasPrefix(typ, "DOUBLE") {
+					return fmt.Errorf("表 %s 列 %s 源 %s 不能由目标 %s 精确表示", table.Name, col.Name, def, typ)
+				}
+			}
+		default:
+			fsp, err := strconv.ParseInt(strings.TrimSpace(params), 10, 32)
+			if err == nil && strings.HasPrefix(typ, "TIME") && col.TemporalPrecision.Valid && col.TemporalPrecision.Int64 < fsp {
+				return fmt.Errorf("表 %s 列 %s 目标时间精度 %d 低于源 %s，禁止舍入", table.Name, col.Name, col.TemporalPrecision.Int64, def)
+			}
+		}
+	}
+	return nil
+}

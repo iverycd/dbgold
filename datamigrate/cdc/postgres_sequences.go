@@ -48,14 +48,15 @@ func openMySQLSequenceSource(ctx context.Context, dsn string) (*sql.Conn, func()
 }
 
 type postgresSequence struct {
-	reference string
-	qualified string
-	label     string
-	minimum   int64
-	maximum   int64
-	increment int64
-	floor     int64
-	columnMax int64
+	table, column string
+	reference     string
+	qualified     string
+	label         string
+	minimum       int64
+	maximum       int64
+	increment     int64
+	floor         int64
+	columnMax     int64
 }
 
 func postgresGeneratedColumnRange(dataType string, precision, scale sql.NullInt64) (int64, int64, error) {
@@ -107,6 +108,7 @@ func (a *PostgresApplier) planSequence(ctx context.Context, t *TableInfo, idx in
 		return s, fmt.Errorf("表 %s 自增列元数据无效", t.Name)
 	}
 	s.label = t.Name + "." + t.Columns[idx]
+	s.table, s.column = a.name(t.Name), a.name(t.Columns[idx])
 	ref, err := a.resolveSequence(ctx, t, idx)
 	if err != nil {
 		return s, err
@@ -193,6 +195,9 @@ func (a *PostgresApplier) SyncSequences(ctx context.Context, tables []TableInfo)
 			if err != nil {
 				return err
 			}
+			if err = a.verifySequenceBinding(ctx, s); err != nil {
+				return err
+			}
 			advances = append(advances, s)
 		}
 	}
@@ -208,9 +213,46 @@ func (a *PostgresApplier) SyncSequences(ctx context.Context, tables []TableInfo)
 		if s.floor <= current {
 			continue
 		}
+		if err = a.verifySequenceBinding(ctx, s); err != nil {
+			return err
+		}
 		if _, err = a.db.ExecContext(ctx, "SELECT setval($1::regclass,$2,false)", s.reference, s.floor); err != nil {
 			return fmt.Errorf("校正 %s 的自增序列 %s 失败: %w", s.label, s.reference, err)
 		}
+	}
+	return nil
+}
+
+// A name match (including pg_get_serial_sequence) is insufficient. Defaults
+// may have been retargeted or an unselected table may share the generator.
+const postgresSequenceBindingSQL = `SELECT
+	EXISTS(SELECT 1 FROM pg_catalog.pg_depend d
+	 WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=s.oid
+	 AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=t.oid
+	 AND d.refobjsubid=a.attnum AND d.deptype='i')
+	OR COALESCE(pg_get_expr(ad.adbin,ad.adrelid)='nextval('||quote_literal(s.oid::regclass::text)||'::regclass)',FALSE),
+	EXISTS(SELECT 1 FROM pg_catalog.pg_depend d
+	 WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=s.oid
+	 AND NOT (d.classid='pg_catalog.pg_type'::regclass AND d.deptype='i' AND d.refobjsubid=0
+	          AND EXISTS (SELECT 1 FROM pg_catalog.pg_type own_type WHERE own_type.oid=d.objid AND own_type.typrelid=s.oid))
+	 AND (d.classid<>'pg_catalog.pg_attrdef'::regclass OR d.objid IS DISTINCT FROM ad.oid))
+	OR EXISTS(SELECT 1 FROM pg_catalog.pg_depend d
+	 WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=s.oid
+	 AND (d.deptype='e' OR (d.deptype IN ('a','i') AND (d.refobjid<>t.oid OR d.refobjsubid<>a.attnum))))
+	FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+	JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+	LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=t.oid AND ad.adnum=a.attnum
+	JOIN pg_catalog.pg_class s ON s.oid=$1::regclass AND s.relkind='S'
+	WHERE n.nspname=$2 AND t.relname=$3 AND a.attname=$4 AND s.relnamespace=n.oid`
+
+func (a *PostgresApplier) verifySequenceBinding(ctx context.Context, s postgresSequence) error {
+	var direct, shared bool
+	err := a.db.QueryRowContext(ctx, postgresSequenceBindingSQL, s.reference, a.schema, s.table, s.column).Scan(&direct, &shared)
+	if err != nil {
+		return fmt.Errorf("无法核实 %s 序列 %s 的归属: %w", s.label, s.reference, err)
+	}
+	if !direct || shared {
+		return fmt.Errorf("%s 的序列 %s 被共享或未直接绑定，禁止校正", s.label, s.reference)
 	}
 	return nil
 }

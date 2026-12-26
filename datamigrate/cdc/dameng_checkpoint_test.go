@@ -64,10 +64,19 @@ func TestDamengCheckpointIntegration(t *testing.T) {
 
 	t.Run("recover cleanup after drop before progress save", func(t *testing.T) {
 		exec("CREATE TABLE " + schema + ".BAD(ID INT PRIMARY KEY)")
-		exec("CREATE TABLE " + schema + ".GOOD(ID INT REFERENCES " + schema + ".BAD(ID))")
+		exec("CREATE TABLE " + schema + ".BAD_FIRST(ID INT)")
+		exec("CREATE TABLE " + schema + ".GOOD(ID INT CONSTRAINT FK_KEEP REFERENCES " + schema + ".BAD(ID))")
 		exec("CREATE TABLE " + schema + ".SCHEMA_FAILED(ID INT)")
 		a.jobID = "cleanup"
-		review := BootstrapRecord{State: "review_pending", Position: r.Position, EffectiveTables: []string{"Good"}, ExcludedTables: []BootstrapIssue{{Table: "Bad", Stage: "data", Error: "data failed"}, {Table: "Schema_Failed", Stage: "schema", Error: "create failed"}}, LocatorStrategyVersion: LocatorStrategyVersion}
+		review := BootstrapRecord{State: "review_pending", Position: r.Position, EffectiveTables: []string{"Good"}, ExcludedTables: []BootstrapIssue{{Table: "BAD_FIRST", Stage: "data", Error: "copy failed"}, {Table: "Bad", Stage: "data", Error: "data failed"}, {Table: "Schema_Failed", Stage: "schema", Error: "create failed"}}, LocatorStrategyVersion: LocatorStrategyVersion}
+		for i := range review.ExcludedTables {
+			issue := &review.ExcludedTables[i]
+			if ownsBootstrapTable(*issue) {
+				id, err := TargetObjectID(ctx, cfg, issue.Table)
+				require.NoError(t, err)
+				issue.ObjectID = id
+			}
+		}
 		review.ManifestHash = HashBootstrapManifest(review)
 		require.NoError(t, a.SaveBootstrapRecord(ctx, review))
 		require.ErrorContains(t, a.SaveCheckpoint(ctx, Position{Pos: 1000}), "尚未完成")
@@ -76,7 +85,15 @@ func TestDamengCheckpointIntegration(t *testing.T) {
 		plan, err := a.planBootstrapCleanup(ctx, review)
 		require.NoError(t, err)
 		require.Len(t, plan.Items, 2)
-		exec("ALTER TABLE " + schema + ".GOOD DROP CONSTRAINT " + quoteIdent(plan.Items[0].Constraint))
+		exec("DROP TABLE " + schema + ".BAD_FIRST")
+		require.ErrorContains(t, a.FinalizeBootstrap(ctx, review), "清理被排除对象")
+		var pending, refs int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_CONSTRAINTS WHERE OWNER=? AND TABLE_NAME='GOOD' AND CONSTRAINT_NAME='FK_KEEP'`, schema).Scan(&refs))
+		require.Equal(t, 1, refs)
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+a.checkpointTable()+" WHERE JOB_ID=? AND BOOTSTRAP_STATE='review_pending'", a.jobID).Scan(&pending))
+		require.Equal(t, 1, pending)
+		// Only an external operator can resolve an unrelated FK dependency.
+		exec("ALTER TABLE " + schema + ".GOOD DROP CONSTRAINT FK_KEEP")
 		require.NoError(t, a.FinalizeBootstrap(ctx, review))
 		require.NoError(t, a.FinalizeBootstrap(ctx, review))
 		loaded, _, err := a.LoadBootstrapRecord(ctx)
@@ -94,6 +111,14 @@ func TestDamengCheckpointIntegration(t *testing.T) {
 		exec("CREATE TABLE " + schema + ".REPLACED(ID INT)")
 		a.jobID = "replacement"
 		review := BootstrapRecord{State: "review_pending", Position: r.Position, EffectiveTables: []string{"Good"}, ExcludedTables: []BootstrapIssue{{Table: "Replaced", Stage: "data", Error: "data failed"}}}
+		for i := range review.ExcludedTables {
+			issue := &review.ExcludedTables[i]
+			if ownsBootstrapTable(*issue) {
+				id, err := TargetObjectID(ctx, cfg, issue.Table)
+				require.NoError(t, err)
+				issue.ObjectID = id
+			}
+		}
 		review.ManifestHash = HashBootstrapManifest(review)
 		require.NoError(t, a.SaveBootstrapRecord(ctx, review))
 		exec("DROP TABLE " + schema + ".REPLACED")

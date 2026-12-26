@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSchemaCompareDamengVastbasePairs(t *testing.T) {
+func TestSchemaCompareSupportedPairs(t *testing.T) {
 	router := gin.New()
 	router.GET("/schema/compare/supported-pairs", GetSchemaComparePairs)
 	response := httptest.NewRecorder()
@@ -22,19 +22,20 @@ func TestSchemaCompareDamengVastbasePairs(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code)
 	var pairs []diff.Pair
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &pairs))
-	for _, pair := range []diff.Pair{
-		{Source: "dameng", Target: "vastbase"}, {Source: "vastbase", Target: "dameng"},
-		{Source: "mysql", Target: "dameng"}, {Source: "vastbase", Target: "postgres"},
-	} {
-		require.Contains(t, pairs, pair)
-		require.True(t, diff.SupportsPair(pair.Source, pair.Target))
+	products := []string{"mysql", "dameng", "postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"}
+	var want []diff.Pair
+	for _, src := range products {
+		for _, dst := range products {
+			require.True(t, diff.SupportsPair(src, dst), "%s → %s", src, dst)
+			want = append(want, diff.Pair{Source: src, Target: dst})
+		}
 	}
-	for _, pair := range []diff.Pair{
-		{Source: "dameng", Target: "postgres"}, {Source: "postgres", Target: "dameng"},
-		{Source: "dameng", Target: "dameng"}, {Source: "dameng", Target: "mysql"},
-	} {
-		require.NotContains(t, pairs, pair)
-		require.False(t, diff.SupportsPair(pair.Source, pair.Target))
+	require.ElementsMatch(t, want, pairs)
+	for _, unknown := range []string{"", "gbase8a", "oracle", "mongodb", "unknown"} {
+		for _, product := range products {
+			require.False(t, diff.SupportsPair(unknown, product))
+			require.False(t, diff.SupportsPair(product, unknown))
+		}
 	}
 }
 
@@ -113,7 +114,7 @@ func TestSchemaCompareDamengVastbaseApplySelectedColumn(t *testing.T) {
 
 func TestSchemaApplyDetectsNewCaseVariantsBetweenGroups(t *testing.T) {
 	names := []string{"Orders", "User"}
-	for _, kind := range []string{"TABLE", "r", "p", "f"} {
+	for _, kind := range []string{"TABLE", "BASE TABLE", "r", "p", "f"} {
 		// A limited catalog read still returns the entire name inventory.
 		current := diff.Catalog{Occupied: map[string]string{"Orders": kind, "User": kind, "orders": "i", "Unrelated": kind}}
 		require.NoError(t, guardSchemaCaseConflicts(current, names))

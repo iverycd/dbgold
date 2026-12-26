@@ -3,6 +3,7 @@ package cdc
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -25,10 +26,43 @@ type SourceSchemaTable struct {
 	ForeignKeysKnown   bool              `json:"foreign_keys_known,omitempty"`
 }
 type SourceSchemaSnapshot struct {
-	Version  int                 `json:"version"`
-	Database string              `json:"database"`
-	Tables   []SourceSchemaTable `json:"tables"`
-	Hash     string              `json:"hash"`
+	Version           int                 `json:"version"`
+	Database          string              `json:"database"`
+	Tables            []SourceSchemaTable `json:"tables"`
+	Hash              string              `json:"hash"`
+	Dependencies      []sourceDependency  `json:"cascade_dependencies,omitempty"`
+	DependenciesKnown bool                `json:"cascade_dependencies_known,omitempty"`
+}
+
+// NewSourceSchemaWithDependencies captures both FK directions using the
+// caller's existing snapshot reader, without creating a second SQL session.
+func NewSourceSchemaWithDependencies(ctx context.Context, db SourceMetadataReader, database string, tables []TableInfo) (SourceSchemaSnapshot, error) {
+	snapshot, err := NewSourceSchema(database, tables)
+	if err != nil {
+		return SourceSchemaSnapshot{}, err
+	}
+	deps, err := readSourceDependencies(ctx, db, database, tableNames(tables))
+	if err != nil {
+		return SourceSchemaSnapshot{}, err
+	}
+	return snapshot.withDependencies(deps), nil
+}
+
+func (s SourceSchemaSnapshot) withDependencies(deps []sourceDependency) SourceSchemaSnapshot {
+	names := make([]string, len(s.Tables))
+	for i, t := range s.Tables {
+		names[i] = t.Name
+	}
+	scope := sourceDependencyScope(s.Database, names, deps)
+	s.Dependencies = nil
+	for _, dep := range deps {
+		if scope.watched[dep.Child] && scope.watched[dep.Parent] {
+			s.Dependencies = append(s.Dependencies, dep)
+		}
+	}
+	s.DependenciesKnown = true
+	s.Hash = s.digest()
+	return s
 }
 
 func NewSourceSchema(database string, tables []TableInfo) (SourceSchemaSnapshot, error) {
@@ -133,17 +167,31 @@ func (s SourceSchemaSnapshot) Select(database string, names []string) (SourceSch
 	if err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
-	return NewSourceSchema(database, tables)
+	selected, err := NewSourceSchema(database, tables)
+	if err == nil && s.DependenciesKnown {
+		selected = selected.withDependencies(s.Dependencies)
+	}
+	return selected, err
 }
 
 // CaptureSourceSchema proves that the current metadata also describes start.
 // Head is captured AFTER metadata; any intervening DDL makes the proof fail.
 func CaptureSourceSchema(ctx context.Context, cfg Config, start Position) (SourceSchemaSnapshot, error) {
-	db, err := OpenSource(cfg.SourceDSN)
+	return CaptureSourceSchemaWithProgress(ctx, cfg, start, nil)
+}
+
+func CaptureSourceSchemaWithProgress(ctx context.Context, cfg Config, start Position, progress func(position, head Position)) (SourceSchemaSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return SourceSchemaSnapshot{}, err
+	}
+	db, err := sql.Open("mysql", cfg.SourceDSN)
 	if err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
 	defer db.Close()
+	if err = CheckSourceIdentity(ctx, db, cfg.SourceUUID); err != nil {
+		return SourceSchemaSnapshot{}, err
+	}
 	if err = ValidatePositionAvailable(ctx, cfg, start); err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
@@ -154,12 +202,18 @@ func CaptureSourceSchema(ctx context.Context, cfg Config, start Position) (Sourc
 	if err = LoadSourceInboundForeignKeys(ctx, db, cfg.SourceDatabase, tables); err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
+	snapshot, err := NewSourceSchemaWithDependencies(ctx, db, cfg.SourceDatabase, tables)
+	if err != nil {
+		return SourceSchemaSnapshot{}, err
+	}
+	cfg.SourceSchema = snapshot
+	cfg.TableNames = tableNames(tables)
 	head, err := CurrentPosition(ctx, db)
 	if err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
-	if err = validateSchemaInterval(ctx, cfg, start, head); err != nil {
+	if err = validateSchemaIntervalWithProgress(ctx, cfg, start, head, progress); err != nil {
 		return SourceSchemaSnapshot{}, err
 	}
-	return NewSourceSchema(cfg.SourceDatabase, tables)
+	return snapshot, nil
 }

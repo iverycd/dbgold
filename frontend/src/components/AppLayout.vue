@@ -170,9 +170,9 @@ function navigate(key: string) {
   router.push(key)
 }
 
-function handleLogout() {
-  auth.logout()
-  router.push('/login')
+async function handleLogout() {
+  // Keep the current page mounted until its leave guard has accepted navigation.
+  if (!await router.push('/login')) auth.logout()
 }
 </script>
 

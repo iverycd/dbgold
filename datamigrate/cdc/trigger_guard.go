@@ -20,6 +20,12 @@ func checkTargetBusinessTriggers(ctx context.Context, db triggerMetadataReader, 
 	if cfg.TargetDBType == "dameng" {
 		return checkDamengBusinessTriggers(ctx, db, cfg, tables)
 	}
+	return eachTargetBatch(cfg, tables, db, func(scoped targetMetadataReader) error {
+		return checkPostgresEnabledTriggers(ctx, scoped, cfg, tables)
+	})
+}
+
+func checkPostgresEnabledTriggers(ctx context.Context, db triggerMetadataReader, cfg Config, tables []TableInfo) error {
 	selected := map[string]bool{}
 	for _, t := range tables {
 		selected[targetTableName(cfg, t.Name)] = true
@@ -29,7 +35,7 @@ func checkTargetBusinessTriggers(ctx context.Context, db triggerMetadataReader, 
 		return fmt.Errorf("检查 CDC 目标触发器失败: %w", err)
 	}
 	defer rows.Close()
-	for rows.Next() {
+	for nextTargetCatalogRow(ctx, rows) {
 		var table, name string
 		if err := rows.Scan(&table, &name); err != nil {
 			return err
@@ -42,13 +48,13 @@ func checkTargetBusinessTriggers(ctx context.Context, db triggerMetadataReader, 
 }
 
 func (a *PostgresApplier) CheckBusinessTriggers(ctx context.Context, tables []TableInfo) error {
-	return checkTargetBusinessTriggers(ctx, a.db, Config{TargetSchema: a.schema, LowerCaseNames: a.lower}, tables)
+	return checkTargetBusinessTriggers(ctx, a.db, Config{TargetDBType: a.cfg.TargetDBType, TargetSchema: a.schema, LowerCaseNames: a.lower}, tables)
 }
 
 // Hold each table's ordinary write lock while checking its triggers and
 // applying the transaction. CREATE/ENABLE TRIGGER takes a conflicting table
 // lock, so a trigger cannot appear between this check and the replicated DML.
-func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.Tx, changes []Change) error {
+func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.Tx, changes []Change, batchTables map[string]bool, checks *pgForeignKeyChecks) error {
 	tables := []TableInfo{}
 	seen := map[string]bool{}
 	for _, ch := range changes {
@@ -65,8 +71,34 @@ func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.
 		quoted = append(quoted, a.qualified(t.Name))
 	}
 	sort.Strings(quoted)
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+strings.Join(quoted, ",")+" IN ROW EXCLUSIVE MODE"); err != nil {
+	if err := lockTargetTables(ctx, tx, "LOCK TABLE "+strings.Join(quoted, ",")+" IN ROW EXCLUSIVE MODE"); err != nil {
 		return fmt.Errorf("锁定 CDC 目标表: %w", err)
 	}
-	return checkTargetBusinessTriggers(ctx, tx, Config{TargetSchema: a.schema, LowerCaseNames: a.lower}, tables)
+	cfg := Config{TargetDBType: a.cfg.TargetDBType, TargetSchema: a.schema, LowerCaseNames: a.lower}
+	if err := checkTargetBusinessTriggers(ctx, tx, cfg, tables); err != nil {
+		return err
+	}
+	if a.cfg.ManagedCheckpoint {
+		meta, err := loadScopedTargetMetadata(ctx, tx, cfg, tables, true)
+		if err != nil {
+			return err
+		}
+		if err := checkFrozenLocators(cfg, tables, meta); err != nil {
+			return err
+		}
+		for i := range tables {
+			table := &tables[i]
+			target := meta.Tables[a.name(table.Name)]
+			if batchTables != nil {
+				batchTables[table.Name] = canBatchPostgresInsert(table, target)
+			}
+			if table.LocatorStrategy != LocatorFullRow && len(target.UniqueSets) > 1 {
+				if checks.extraUnique == nil {
+					checks.extraUnique = map[string]bool{}
+				}
+				checks.extraUnique[table.Name] = true
+			}
+		}
+	}
+	return nil
 }

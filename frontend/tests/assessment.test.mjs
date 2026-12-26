@@ -69,10 +69,10 @@ test('printable assessment includes all table summaries, risks and historical co
 })
 
 const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
-function assessmentForm() {
+function assessmentForm(registry = []) {
   const submissions = []
   const form = load(descriptor.scriptSetup.content +
-    '\nexport { ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues, charInLength, useNvarchar2, charLengthMultiplier, scaleFixedChar };',
+    '\nexport { loadConnections, ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues, charInLength, useNvarchar2, charLengthMultiplier, scaleFixedChar };',
   {
     defineEmits: () => (_, cfg) => submissions.push(cfg), defineProps: () => ({}),
     require(id) {
@@ -80,7 +80,9 @@ function assessmentForm() {
       if (id === '@/utils/migrationOptions') return load(readSource('utils/migrationOptions.ts'))
       if (id === '@/utils/connectionDatabase') return load(readSource('utils/connectionDatabase.ts'))
       if (id === '@/utils/assessment') return helpers
+      if (id === '@/api/migration') return { getSupportedPairs: async () => ({ data: registry }) }
       if (id === '@/api/connections') return {
+        listConnections: async () => ({ data: [] }),
         listConnectionDatabases: async () => ({ data: ['public'] }),
         listConnectionSchemas: async () => ({ data: ['public'] }),
       }
@@ -202,4 +204,278 @@ test('assessment follows currently registered pairs, content and MongoDB write p
   assert.equal(submissions[2].migrate_mode, 'all')
   assert.equal(submissions[2].table_filter, '')
   assert.equal(submissions[2].migrate_triggers, true)
+})
+
+const templates = load(readSource('utils/assessmentTemplate.ts'), {
+  require: id => id === './connectionDatabase' ? load(readSource('utils/connectionDatabase.ts')) : {},
+})
+const textRisk = {
+  rule_id: 'column.text_capacity', template_id: 'widen_text_v1', status: 'warning',
+  reason: 'Docs.title 的字符容量变小', suggestion: '核对字符长度，调整后重新评估',
+  source_type: 'VARCHAR(128) 字符', target_type: 'VARCHAR(64) 字符',
+}
+const numericRisk = {
+  rule_id: 'column.numeric_capacity', template_id: 'widen_numeric_v1', status: 'warning',
+  reason: '小数位减少', suggestion: '确认数值范围并复评',
+  source_type: 'DECIMAL(8,3)', target_type: 'DECIMAL(10,2)',
+}
+
+function viewScript(path, exposed, { props = {}, modules = {} } = {}) {
+  const { descriptor } = parse(readSource(path))
+  const cleanup = []
+  const view = load(descriptor.scriptSetup.content + '\nexport { ' + exposed + ' };', {
+    AbortController, defineProps: () => props,
+    require: id => {
+      if (id === 'vue') return { ...Vue, onBeforeUnmount: fn => cleanup.push(fn) }
+      if (id === '@/utils/assessment') return helpers
+      if (id === '@/utils/assessmentTemplate') return templates
+      if (id === '@/utils/dbType') return load(readSource('utils/dbType.ts'))
+      return modules[id] || {}
+    },
+  })
+  view.unmount = () => cleanup.forEach(fn => fn())
+  return view
+}
+
+test('logical table impact comes from the report and never from object counts or the filtered page', async () => {
+  const { descriptor } = parse(readSource('views/AssessmentView.vue'))
+  const article = descriptor.template.content.match(/<article class="assessment-print">[\s\S]*?<\/article>/)[0]
+  const report = {
+    report_version: 2, task_impact: 'partial', table_summary: { total: 3, affected: 2, blocked: 1 },
+    coverage: [{ kind: 'index', status: 'failed', reason: '无法读取索引目录' }],
+    counts: { total: 25, blocked: 3, warning: 10, unchecked: 1, passed: 11 }, notes: [],
+    items: [{ name: 'title', kind: 'column', status: 'warning', impact: 'object', details: [textRisk] }],
+  }
+  const print = () => renderToString(Vue.createSSRApp({
+    render: Vue.compile(article),
+    setup: () => ({
+      ...helpers, job: { created_at: 0, config: {}, summary: '共 25 项' }, report, scope: '仅迁移指定表',
+      conclusion: helpers.assessmentConclusion(report), endpoints: '数据库', state: () => helpers.assessmentStates[0],
+    }),
+  }))
+  const html = await print()
+  assert.match(html, /部分表受阻.*共 25 项/)
+  assert.match(html, /逻辑表 3 张，涉及风险 2 张，其中明确受阻 1 张/)
+  assert.match(html, /索引 · 检查失败 · 无法读取索引目录/)
+  assert.match(html, /VARCHAR\(128\) 字符 → VARCHAR\(64\) 字符/)
+  delete report.table_summary
+  report.task_impact = 'blocked'
+  assert.match(await print(), /任务受阻[\s\S]*表级评估未完成/)
+  for (const [task_impact, expected] of [['all_blocked', '全部表受阻'], ['no_match', '无匹配表'], ['clear', '未发现任务级阻止项']]) {
+    assert.equal(helpers.assessmentConclusion({ ...report, task_impact }), expected)
+  }
+  assert.match(helpers.assessmentConclusion({ counts: { blocked: 1 } }), /存在阻止项/)
+  assert.doesNotMatch(helpers.assessmentConclusion({ counts: { passed: 0, unchecked: 1 } }), /全部检查项通过/)
+})
+
+test('remediation templates use native placeholders and require matching version, rule and explicit applicability', () => {
+  const dialects = {
+    mysql: /MODIFY COLUMN `\{\{目标列名\}\}`/, postgres: /ALTER COLUMN "\{\{目标列名\}\}" TYPE /,
+    xugu: /ALTER COLUMN "\{\{目标列名\}\}" .*原有非空及默认值属性/, sqlserver: /ALTER COLUMN \[.*原有可空性/,
+    oracle: /MODIFY \("/, dameng: /MODIFY "/, oscar: /MODIFY "/,
+  }
+  for (const db of ['gaussdb', 'highgo', 'vastbase', 'kingbase', 'gbase', 'seabox']) dialects[db] = dialects.postgres
+  for (const [db, expected] of Object.entries(dialects)) {
+    for (const risk of [textRisk, numericRisk]) {
+      const template = templates.assessmentTemplate(2, db, risk)
+      assert.match(template.sql, expected)
+      assert.match(template.sql, /目标Schema.*目标表名[\s\S]*目标列名/)
+      assert.match(template.sql, risk === textRisk ? /字符类型及长度/ : /精度和小数位数/)
+      assert.doesNotMatch(template.sql, /Docs|title|VARCHAR|DECIMAL|128|64/)
+    }
+  }
+  assert.match(templates.assessmentTemplate(2, 'mysql', textRisk).note, /字符集、排序规则、可空性、默认值、注释/)
+  for (const [version, db, patch] of [
+    [undefined, 'mysql', {}], [3, 'mysql', {}], [2, 'mongodb', {}], [2, 'gbase8a', {}],
+    [2, 'mysql', { rule_id: 'column.exists' }], [2, 'mysql', { template_id: 'widen_numeric_v1' }],
+    [2, 'mysql', { template_id: undefined }], [2, 'mysql', { template_id: 'widen_text_v2' }],
+    [2, 'mysql', { target_type: '' }], [2, 'mysql', { status: 'unchecked' }],
+  ]) assert.equal(templates.assessmentTemplate(version, db, { ...textRisk, ...patch }), undefined)
+})
+
+test('each merged finding retains its own steps and failed clipboard access leaves a manually selectable template', async () => {
+  const details = [textRisk, { rule_id: 'other', reason: '无法确认单位', status: 'unchecked', suggestion: '人工复核' }]
+  const copied = []
+  const view = viewScript('components/AssessmentFindingDetails.vue', 'entries, copy, feedback, state', {
+    props: { version: 2, target: 'mysql', details },
+    modules: { '@/utils/clipboard': { copyText: async sql => {
+      copied.push(sql)
+      if (copied.length > 1) throw new Error('permission denied')
+    } } },
+  })
+  const [first, second] = view.entries.value
+  assert.equal(first.detail.suggestion, textRisk.suggestion)
+  assert.equal(second.detail.suggestion, '人工复核')
+  assert.equal(second.template, undefined)
+  await view.copy(first.template.sql, 0)
+  assert.match(view.feedback.value.message, /已复制/)
+  await view.copy(first.template.sql, 0)
+  assert.match(view.feedback.value.message, /手动选择/)
+  assert.equal(copied[0], first.template.sql)
+  assert.equal(view.entries.value[0].template.sql, first.template.sql)
+  const { descriptor } = parse(readSource('components/AssessmentFindingDetails.vue'))
+  const app = Vue.createSSRApp({
+    render: Vue.compile(descriptor.template.content),
+    setup: () => ({ ...view, target: 'mysql', ...load(readSource('utils/dbType.ts')) }),
+  })
+  app.use(Arco.default ?? Arco)
+  const html = await renderToString(app)
+  assert.match(html, /Docs.title[\s\S]*VARCHAR\(128\)[\s\S]*VARCHAR\(64\)[\s\S]*重新评估/)
+  assert.match(html, /复制失败[\s\S]*无法确认单位[\s\S]*人工复核/)
+  assert.equal(html.match(/<pre/g)?.length, 1)
+  assert.equal(html.match(/<button/g)?.length, 1)
+})
+
+test('filtered exports send criteria for all matching pages, reset stale details and prevent empty exports', async () => {
+  const report = {
+    items: Array.from({ length: 25 }, (_, i) => ({
+      kind: 'column', group: '表结构与类型', table: 'Docs', name: 'title' + i, status: i < 14 ? 'warning' : 'passed',
+    })),
+    counts: { total: 25, warning: 14, passed: 11 },
+  }
+  const downloads = []
+  const job = Vue.shallowRef({ job_id: 'report', report, config: {} })
+  const view = viewScript('views/AssessmentView.vue',
+    'status, kind, search, page, filtered, pageItems, groups, expanded, canExport, exportFiltered, exportHint, exportError', {
+      modules: {
+        'vue-router': { useRouter: () => ({}), useRoute: () => ({ params: { jobId: 'report' } }) },
+        '@/composables/useAnalysis': { useAnalysis: () => ({ job }) },
+        '@/api/assessment': { downloadAssessmentExport: async (id, options) => downloads.push([id, JSON.parse(JSON.stringify(options))]) },
+      },
+    })
+  assert.equal(view.canExport.value, false)
+  view.status.value = 'warning'
+  view.kind.value = 'column'
+  view.search.value = '  dOcS '
+  await flush()
+  assert.equal(view.filtered.value.length, 14)
+  assert.equal(view.pageItems.value.length, 12)
+  assert.equal(view.groups.value[0][1].total, 25)
+  assert.match(view.exportHint.value, /14/)
+  view.expanded.value = 0
+  view.page.value = 2
+  await flush()
+  assert.equal(view.expanded.value, undefined)
+  assert.equal(view.pageItems.value.length, 2)
+  await view.exportFiltered()
+  assert.deepEqual(downloads, [['report', { mode: 'filtered', status: 'warning', kind: 'column', keyword: 'dOcS' }]])
+  view.search.value = 'missing'
+  await flush()
+  assert.equal(view.page.value, 1)
+  assert.equal(view.canExport.value, false)
+  assert.match(view.exportHint.value, /没有匹配/)
+  await view.exportFiltered()
+  assert.equal(downloads.length, 1)
+  view.unmount()
+})
+
+function comparison(props, api) {
+  return viewScript('components/AssessmentComparisonPanel.vue',
+    'result, error, loading, base, change, showFirst, pageItems, download, load', {
+      props, modules: { '@/api/assessment': api },
+    })
+}
+const comparisonData = (job_id, base) => ({
+  data: {
+    current: { job_id }, base, baseline: { job_id: base === 'first' ? 'A' : 'B' },
+    previous_available: true, first_available: true,
+    counts: { resolved: base === 'first' ? 4 : 1, persistent: 1, unclassified: 0, unverified: 0, added: 0 },
+    items: [{ change: 'resolved' }, { change: 'persistent' }],
+  },
+})
+
+test('reassessment compares only the selected baseline, filters groups locally and exports the selected comparison', async () => {
+  const reads = [], downloads = []
+  const view = comparison({ jobId: 'C' }, {
+    getAssessmentComparison: async (id, base) => { reads.push([id, base]); return comparisonData(id, base) },
+    downloadAssessmentExport: async (id, body) => downloads.push([id, body.mode, body.base]),
+  })
+  await flush()
+  assert.equal(view.result.value.baseline.job_id, 'B')
+  assert.equal(view.result.value.counts.resolved, 1)
+  view.change.value = 'persistent'
+  assert.equal(view.pageItems.value.length, 1)
+  view.base.value = 'first'
+  await flush()
+  assert.equal(view.result.value.baseline.job_id, 'A')
+  assert.equal(view.result.value.counts.resolved, 4)
+  assert.equal(view.change.value, undefined)
+  await view.download()
+  assert.deepEqual(reads, [['C', 'previous'], ['C', 'first']])
+  assert.deepEqual(downloads, [['C', 'comparison', 'first']])
+  view.unmount()
+})
+
+test('late and inaccessible comparison responses never restore a previous baseline or enable an export', async () => {
+  const props = Vue.reactive({ jobId: 'C' })
+  const pending = []
+  let downloads = 0
+  const view = comparison(props, {
+    getAssessmentComparison: (id, base, signal) => new Promise((resolve, reject) => pending.push({ id, base, signal, resolve, reject })),
+    downloadAssessmentExport: async () => downloads++,
+  })
+  pending[0].resolve(comparisonData('C', 'previous'))
+  await flush()
+  view.base.value = 'first'
+  await flush()
+  assert.equal(view.result.value, undefined)
+  props.jobId = 'D'
+  await flush()
+  assert.equal(pending[1].signal.aborted, true)
+  assert.equal(pending[2].base, 'previous')
+  pending[2].resolve({ data: { ...comparisonData('D', 'previous').data, first_available: false } })
+  await flush()
+  pending[1].resolve(comparisonData('C', 'first'))
+  await flush()
+  assert.equal(view.result.value.current.job_id, 'D')
+  assert.equal(view.showFirst.value, false)
+  const retry = view.load()
+  pending[3].reject({ response: { status: 403, data: { error: '无权访问' } } })
+  await retry
+  assert.equal(view.error.value, '无权访问')
+  assert.equal(view.result.value, undefined)
+  const inaccessible = view.load()
+  pending[4].resolve({ data: { message: '没有可供对比的基准报告', first_available: false } })
+  await inaccessible
+  await view.download()
+  assert.equal(downloads, 0)
+  assert.match(view.result.value.message, /基准报告/)
+  view.unmount()
+})
+
+test('comparison routes escape job IDs, keep unfiltered export separate and surface JSON errors from Excel responses', async () => {
+  const calls = [], files = []
+  const client = {
+    get: async (path, { params }) => calls.push(['GET', path, params.base]),
+    post: async (path, options, config) => {
+      calls.push(['POST', path, options.mode, config.responseType])
+      if (options.mode === 'filtered') throw { response: { data: new Blob([JSON.stringify({ error: '没有匹配的检查项' })]) } }
+      return { data: new Blob(['workbook']) }
+    },
+  }
+  const api = load(readSource('api/assessment.ts'), {
+    Blob, require: id => id === './index' ? { default: client } : { saveAnalysisWorkbook: (_, name) => files.push(name) },
+  })
+  const controller = new AbortController()
+  await api.getAssessmentComparison('C/1', 'first', controller.signal)
+  await api.downloadAssessmentExport('C/1', { mode: 'comparison', base: 'first' }, controller.signal)
+  await assert.rejects(api.downloadAssessmentExport('C/1', { mode: 'filtered', keyword: 'x' }, controller.signal), /没有匹配的检查项/)
+  assert.deepEqual(calls, [
+    ['GET', '/assessment/jobs/C%2F1/comparison', 'first'],
+    ['POST', '/assessment/jobs/C%2F1/export', 'comparison', 'blob'],
+    ['POST', '/assessment/jobs/C%2F1/export', 'filtered', 'blob'],
+  ])
+  assert.equal(files.length, 1)
+  assert.match(files[0], /首次评估/)
+})
+
+test('assessment form follows registered capabilities and accepts the older registry', async () => {
+  const { form } = assessmentForm([
+    { source: 'mysql', target: 'postgres', supports_assessment: true },
+    { source: 'mysql', target: 'oracle', supports_assessment: false },
+    { source: 'mysql', target: 'gbase8a' },
+    { source: 'mysql', target: 'gaussdb' },
+  ])
+  await form.loadConnections()
+  assert.deepEqual(Array.from(form.pairs.value, pair => pair.target), ['postgres', 'gaussdb'])
 })

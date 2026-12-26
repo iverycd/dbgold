@@ -31,6 +31,20 @@ test('GBase groups preserve raw evidence and count warning records independently
   assert.deepEqual(report, original)
 })
 
+test('GBase 8a reports group source constraint and index warnings for both schema sources', () => {
+  for (const source of ['postgres', 'oracle']) {
+    const summary = summarizeMigrationWarnings({
+      partition_migration: {
+        source_type: source, target_type: 'gbase8a',
+        issues: [{ severity: 'warning', reason: hashIndex, object: { table: 'orders', name: 'idx id' } }],
+      },
+      warnings: [{ table: 'orders', reason: 'idx id ' + hashIndex }, { table: 'orders', reason: '目标库无法等价执行源表 CHECK 约束，未创建' }],
+    })
+    assert.equal(summary.groups.find(group => group.key === 'indexes').items[0].column, 'idx id')
+    assert.equal(summary.groups.find(group => group.key === 'constraints').items.length, 1)
+  }
+})
+
 test('only known ordinary index changes for the correct pair qualify as compatibility notices', () => {
   const warnings = [
     { table: 'A', reason: hashIndex, count: 1 },

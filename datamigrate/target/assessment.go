@@ -92,5 +92,5 @@ func (w *DaMengWriter) AssessmentExistingTables(ctx context.Context, tables []st
 
 // AssessmentColumns respects the caller's deferred constraint policy.
 func AssessmentColumns(ctx context.Context, w Writer, table string) ([]source.ColumnInfo, error) {
-	return inspectColumns(ctx, w, table)
+	return inspectColumnsWithUnits(ctx, w, table, true)
 }

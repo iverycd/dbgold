@@ -27,7 +27,9 @@ type tableProjection struct {
 type planner struct {
 	src, dst         Catalog
 	options          Options
-	dmVastbase       bool
+	dmNames          bool // Dameng ↔ PG family or Dameng ↔ Dameng
+	dmNative         bool
+	toMySQL          bool
 	dmInsensitive    bool
 	tables           map[string]*tableProjection
 	byTarget         map[string]*tableProjection
@@ -49,11 +51,14 @@ func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableCompar
 }
 
 func newPlanner(src, dst Catalog, options Options) *planner {
-	dmVastbase := IsDamengVastbasePair(src.Product, dst.Product)
+	dmNative := src.Product == "dameng" && dst.Product == "dameng"
+	dmNames := dmNative || IsDamengPGPair(src.Product, dst.Product)
 	return &planner{
 		src: src, dst: dst, options: options,
-		dmVastbase:       dmVastbase,
-		dmInsensitive:    dmVastbase && dst.hasDamengSetting("CASE_SENSITIVE=0"),
+		dmNames:          dmNames,
+		dmNative:         dmNative,
+		toMySQL:          IsCrossMySQLTarget(src.Product, dst.Product),
+		dmInsensitive:    dmNames && dst.hasDamengSetting("CASE_SENSITIVE=0"),
 		tables:           map[string]*tableProjection{},
 		ambiguousTargets: map[string]bool{},
 		indexCounts:      map[string]int{},
@@ -170,7 +175,7 @@ func (p *planner) selection() ([]*tableProjection, []string, map[string]string) 
 			continue
 		}
 		selected = append(selected, t)
-		if p.dmVastbase && t.target == nil && t.reason == "" {
+		if p.dmNames && t.target == nil && t.reason == "" {
 			// Reserve selected tables before any CREATE plans reserve index
 			// names. Unselected source objects do not occupy the target.
 			p.reserved[p.creationKey(t.name)] = true
@@ -217,21 +222,26 @@ func (p *planner) add(c Change) string {
 }
 
 func (p *planner) mappedName(name string) string {
-	if p.dmVastbase && p.options.PreserveCase {
+	switch {
+	case p.dmNative || p.dmNames && p.options.PreserveCase:
 		return name
-	}
-	if p.dst.Product == "dameng" {
+	case p.dst.Product == "dameng":
 		return strings.ToUpper(name)
-	}
-	if p.dmVastbase || p.src.Product == "mysql" && source.IsPGFamily(p.dst.Product) && !p.options.PreserveCase {
+	case p.options.PreserveCase:
+		return name
+	case p.dmNames || p.toMySQL || p.src.Product == "mysql" && source.IsPGFamily(p.dst.Product):
 		return strings.ToLower(name)
 	}
 	return name
 }
 
-// Only Dameng ↔ Vastbase folds user-supplied names as well as catalog names.
+// For sources targeting MySQL, a selection may use either the exact source
+// name or the mapped target name. Never fold two selected source names here.
 func (p *planner) matchName(name string) string {
-	if p.dmVastbase {
+	if p.dmNative && p.dmInsensitive {
+		return strings.ToUpper(name)
+	}
+	if p.dmNames {
 		return p.mappedName(name)
 	}
 	return name
@@ -254,6 +264,9 @@ func (p *planner) creationKey(name string) string {
 }
 
 func (p *planner) columnKey(value string) string {
+	if p.dmNative && p.dmInsensitive {
+		return strings.ToUpper(value)
+	}
 	if p.dst.Product == "mysql" {
 		return strings.ToLower(value)
 	}
@@ -280,7 +293,7 @@ func (p *planner) preflight(ctx context.Context) error {
 	targetFolded := map[string]string{}
 	for _, name := range sortedNames(p.dst.Tables) {
 		key := p.tableKey(name)
-		if _, found := targetTables[key]; p.dmVastbase && found {
+		if _, found := targetTables[key]; p.dmNames && found {
 			// Never select one of several matches, even an exact match.
 			p.ambiguousTargets[key] = true
 			targetTables[key] = nil
@@ -293,7 +306,13 @@ func (p *planner) preflight(ctx context.Context) error {
 		if p.dmInsensitive {
 			p.reserved[p.creationKey(name)] = true
 		}
-		targetFolded[strings.ToLower(name)] = name
+		folded := strings.ToLower(name)
+		if prior, ok := targetFolded[folded]; p.toMySQL && !p.options.PreserveCase && ok && prior != name {
+			// A scoped read can have just one detailed table and multiple
+			// spellings in Occupied. Treat them as ambiguous in both scopes.
+			p.ambiguousTargets[p.tableKey(folded)] = true
+		}
+		targetFolded[folded] = name
 	}
 	for name := range p.dst.Occupied {
 		reserve(name)
@@ -302,8 +321,10 @@ func (p *planner) preflight(ctx context.Context) error {
 		reserve(name)
 		table := p.dst.Tables[name]
 		for index := range table.allKeys() {
-			p.reserved[p.indexScope(name, index.Name)] = true
-			if p.dst.Product == "dameng" || p.dmVastbase && index.Kind != "foreign" && index.Kind != "check" {
+			if p.dst.Product == "mysql" && index.Kind != "foreign" && index.Kind != "check" {
+				p.reserved[p.indexScope(name, index.Name)] = true
+			}
+			if p.dst.Product == "dameng" || p.dmNames && index.Kind != "foreign" && index.Kind != "check" {
 				p.reserved[p.creationKey(index.Name)] = true
 			}
 			if index.Kind == "foreign" && p.dst.Product == "mysql" {
@@ -324,20 +345,20 @@ func (p *planner) preflight(ctx context.Context) error {
 		key := p.tableKey(mapped)
 		t := &tableProjection{source: table, name: mapped, target: targetTables[key], reason: table.Unsupported}
 		p.tables[name] = t
-		if t.target != nil {
+		if p.ambiguousTargets[key] {
+			t.reason, t.target = ambiguousTargetTables, nil
+		} else if t.target != nil {
 			t.name = t.target.Name
 			if t.target.Unsupported != "" {
 				t.reason = t.target.Unsupported
 			}
-		} else if p.ambiguousTargets[key] {
-			t.reason = ambiguousTargetTables
 		} else if p.reserved[key] || targetFolded[strings.ToLower(mapped)] != "" {
 			t.reason = "目标名称已被占用或存在大小写冲突"
 		}
-		if !validIdentifier(p.dst, t.name) {
+		if !validIdentifier(p.dst, t.name) || p.toMySQL && strings.ContainsAny(t.name, "./\\") {
 			t.reason = "目标表名不符合数据库限制"
 		}
-		if p.dmVastbase {
+		if p.dmNames {
 			key = p.creationKey(mapped)
 		}
 		if prior := p.byTarget[key]; prior != nil {
@@ -349,7 +370,10 @@ func (p *planner) preflight(ctx context.Context) error {
 		}
 		p.byTarget[key] = t
 		p.projectColumns(t)
-		if p.dmVastbase {
+		if p.toMySQL && p.hasKeyNameCollision(t.source) {
+			t.reason = "多个源键或索引映射到同一 MySQL 名称"
+		}
+		if p.dmNames {
 			if p.hasKeyNameCollision(t.source) || p.hasKeyNameCollision(t.target) {
 				t.reason = "多个键或索引映射到同一目标名称"
 			}
@@ -359,7 +383,7 @@ func (p *planner) preflight(ctx context.Context) error {
 			p.indexCounts[p.mappedName(index.Name)]++
 		}
 	}
-	if !p.dmVastbase {
+	if !p.dmNames {
 		if n := p.src.Names; n != nil {
 			for name := range n.Reserved {
 				p.reserved[name] = true
@@ -376,10 +400,14 @@ func (p *planner) projectColumns(t *tableProjection) {
 	// Resolve to the stored spelling once. Keys, comments, comparisons and
 	// all subsequent DDL use that exact identifier, not the folded key.
 	var targetNames map[string]string
-	if p.dmVastbase && !p.options.PreserveCase && t.target != nil {
+	lookup := p.matchName
+	if p.dst.Product == "mysql" {
+		lookup = p.columnKey
+	}
+	if t.target != nil && (p.dst.Product == "mysql" || p.dmNames && (!p.options.PreserveCase || p.dmNative)) {
 		targetNames = make(map[string]string, len(t.target.Columns))
 		for _, col := range t.target.Columns {
-			key := p.mappedName(col.Name)
+			key := lookup(col.Name)
 			if _, found := targetNames[key]; found {
 				t.reason = "多个目标列仅大小写不同，请严格区分大小写后重新比对"
 				return
@@ -390,12 +418,12 @@ func (p *planner) projectColumns(t *tableProjection) {
 	names := make([]string, 0, len(t.source.Columns))
 	for _, c := range t.source.Columns {
 		name := p.mappedName(c.Name)
-		if actual, found := targetNames[name]; found {
+		if actual, found := targetNames[lookup(name)]; found {
 			name = actual
 		}
 		names = append(names, name)
 	}
-	if p.dst.Product == "dameng" && !p.dmVastbase {
+	if p.dst.Product == "dameng" && !p.dmNames {
 		var err error
 		names, err = damengnames.Plan(names)
 		if err != nil {
@@ -405,18 +433,15 @@ func (p *planner) projectColumns(t *tableProjection) {
 	}
 	seen := map[string]bool{}
 	t.columns = map[string]string{}
+	target := p.dst
+	if p.toMySQL && t.target != nil {
+		target.MySQLExisting = true
+		target.MySQLCharset, target.MySQLCollation = t.target.Charset, t.target.Collation
+	}
 	for i, c := range t.source.Columns {
 		name := names[i]
-		if t.target != nil && p.dst.Product == "mysql" {
-			for _, current := range t.target.Columns {
-				if strings.EqualFold(current.Name, name) {
-					name = current.Name
-					break
-				}
-			}
-		}
 		key := p.columnKey(name)
-		if p.dmVastbase {
+		if p.dmNames {
 			key = p.creationKey(name)
 		}
 		if seen[key] {
@@ -425,8 +450,8 @@ func (p *planner) projectColumns(t *tableProjection) {
 		}
 		seen[key] = true
 		t.columns[c.Name] = name
-		projected := projectColumn(c, name, p.src, p.dst, p.options)
-		if p.dmVastbase && p.dst.Product == "dameng" && damengnames.Forbidden(name) {
+		projected := projectColumn(c, name, p.src, target, p.options)
+		if p.dmNames && !p.dmNative && p.dst.Product == "dameng" && damengnames.Forbidden(name) {
 			// Silently renaming a reserved column could match an unrelated
 			// existing column or make a subsequent strict comparison fail.
 			projected.reason = "达梦保留列名需要人工指定替代名称"
@@ -500,7 +525,7 @@ func (p *planner) prepareCreate(t *tableProjection) {
 		if reason == "" {
 			reason = key.Unsupported
 		}
-		if reason == "" && p.dst.Product != "mysql" &&
+		if reason == "" && p.dst.Product != "mysql" && !(p.dmNative && key.GeneratedName) &&
 			(key.Kind == "unique" || key.Kind == "primary" && p.src.Product != "mysql" && key.Name != "") {
 			scope := p.creationKey(key.Name)
 			if p.reserved[scope] || slices.Contains(reserved, scope) {
@@ -529,7 +554,14 @@ func (p *planner) prepareCreate(t *tableProjection) {
 	}
 	suffix := ""
 	if p.dst.Product == "mysql" {
-		if !sqlWord.MatchString(t.source.Engine) || !sqlWord.MatchString(t.source.Charset) || !sqlWord.MatchString(t.source.Collation) {
+		if p.toMySQL {
+			suffix = " ENGINE=InnoDB"
+			if p.src.Product == "dameng" {
+				suffix += " DEFAULT CHARSET=utf8mb4"
+			} else {
+				suffix += " ROW_FORMAT=DYNAMIC"
+			}
+		} else if !sqlWord.MatchString(t.source.Engine) || !sqlWord.MatchString(t.source.Charset) || !sqlWord.MatchString(t.source.Collation) {
 			c.Reason = "缺少可验证的 MySQL 表引擎或字符集定义"
 		} else {
 			suffix = " ENGINE=" + t.source.Engine + " DEFAULT CHARACTER SET " + t.source.Charset + " COLLATE " + t.source.Collation
@@ -552,7 +584,7 @@ func (p *planner) prepareCreate(t *tableProjection) {
 	t.view.Reason = c.Reason
 	if c.Reason == "" {
 		t.createID = id
-	} else if p.dmVastbase {
+	} else if p.dmNames || p.toMySQL {
 		t.view.Status = comparisonReview
 	}
 }
@@ -560,6 +592,28 @@ func (p *planner) prepareCreate(t *tableProjection) {
 type columnAvailability struct {
 	id       string
 	eligible bool
+}
+
+func (p *planner) displayColumn(c Column) columnDefinition {
+	if p.dmNative {
+		return displayDamengNativeColumn(c)
+	}
+	return displayColumn(c)
+}
+
+// Use identical normalization for visible comparisons and for FK parents
+// that were read as dependencies of a selected table.
+func (p *planner) normalizedColumns(expected projectedColumn, current Column) (projectedColumn, columnDefinition, string) {
+	switch {
+	case p.dmNative:
+		return compareDamengNativeColumn(expected, current, p.dst)
+	case p.dmNames:
+		return compareDamengPGColumn(expected, current, p.dst)
+	case p.toMySQL:
+		return compareToMySQLColumn(expected, current)
+	default:
+		return expected, displayColumn(current), current.Unsupported
+	}
 }
 
 func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailability {
@@ -580,7 +634,7 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 	t.view.Columns = make([]ComparisonRow[ColumnView], 0, max(len(source), len(target)))
 	for i, src := range source {
 		name := src.Name
-		col := ComparisonRow[ColumnView]{Kind: "column", Status: comparisonSame, Source: &ColumnView{displayColumn(src), src.Comment}}
+		col := ComparisonRow[ColumnView]{Kind: "column", Status: comparisonSame, Source: &ColumnView{p.displayColumn(src), src.Comment}}
 		// A name collision may prevent constructing the full projection. In
 		// that case align only by raw name and make no claims about equivalence.
 		if len(t.definitions) == len(source) {
@@ -592,13 +646,13 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 		current, exists := existing[key]
 		if exists {
 			delete(existing, key)
-			col.Target = &ColumnView{displayColumn(current), current.Comment}
+			col.Target = &ColumnView{p.displayColumn(current), current.Comment}
 		}
 		switch {
 		case !t.canPlanObjects():
 			col.Status = t.view.Status
 			col.Reason = firstReason(src.Unsupported, current.Unsupported)
-			if p.dmVastbase && col.Expected != nil {
+			if (p.dmNames || p.toMySQL) && col.Expected != nil {
 				col.Reason = firstReason(col.Reason, t.definitions[i].reason)
 			}
 		case t.target == nil:
@@ -616,7 +670,7 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 				col.Status = comparisonReview
 				t.review(row.Reason)
 			case row.Reason != "":
-				if p.dmVastbase {
+				if p.dmNames || p.toMySQL {
 					col.Status = comparisonReview
 					t.review(row.Reason)
 				}
@@ -629,15 +683,12 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 			col.ChangeIDs, col.Reason = []string{id}, row.Reason
 			available[name] = columnAvailability{id, row.Reason == ""}
 		default:
-			expected := t.definitions[i]
-			actual := col.Target.columnDefinition
-			if p.dmVastbase {
-				expected, actual, current.Unsupported = compareDamengVastbaseColumn(expected, current, p.dst)
-				col.Expected.columnDefinition = expected.definition
-			}
+			expected, actual, issue := p.normalizedColumns(t.definitions[i], current)
+			current.Unsupported = issue
+			col.Expected.columnDefinition = expected.definition
 			fields := columnDifferences(p.dst.Product, expected.definition, actual, p.src.Product == "mysql")
 			available[name] = columnAvailability{eligible: len(fields) == 0 && expected.reason == "" && current.Unsupported == ""}
-			if len(fields) != 0 || src.Unsupported != "" || current.Unsupported != "" || p.src.Product != p.dst.Product && expected.reason != "" {
+			if len(fields) != 0 || src.Unsupported != "" || current.Unsupported != "" || (p.src.Product != p.dst.Product || p.dmNative) && expected.reason != "" {
 				reason := firstReason(expected.reason, current.Unsupported)
 				id := p.add(Change{Table: t.name, Object: name, Kind: "column_definition", Order: 20,
 					Source: col.Source.columnDefinition, Expected: expected.definition, Target: col.Target.columnDefinition,
@@ -667,7 +718,7 @@ func (p *planner) compareColumns(t *tableProjection) map[string]columnAvailabili
 		if _, left := existing[p.columnKey(col.Name)]; !left {
 			continue
 		}
-		extra := ComparisonRow[ColumnView]{Kind: "column", Target: &ColumnView{displayColumn(col), col.Comment}, Status: t.view.Status, Reason: col.Unsupported}
+		extra := ComparisonRow[ColumnView]{Kind: "column", Target: &ColumnView{p.displayColumn(col), col.Comment}, Status: t.view.Status, Reason: col.Unsupported}
 		if t.canPlanObjects() {
 			id := p.add(Change{Table: t.name, Object: col.Name, Kind: "column_extra", Target: extra.Target.columnDefinition, Reason: "列仅存在于目标库"})
 			extra.Status, extra.ChangeIDs = comparisonExtra, []string{id}
@@ -705,7 +756,7 @@ func (p *planner) compareComments(t *tableProjection, available map[string]colum
 		reason := ""
 		if !found && !link.eligible {
 			reason = "需先创建对应列"
-		} else if p.dmVastbase && view.Status == comparisonReview {
+		} else if (p.dmNames || p.toMySQL) && view.Status == comparisonReview {
 			reason = "需先核查对应列的定义"
 		}
 		if id := p.comment(t, name, col.Comment, current, link.id, reason); id != "" {
@@ -780,6 +831,9 @@ func validIdentifier(c Catalog, value string) bool {
 	}
 	length := len(value)
 	if c.Product == "mysql" {
+		if strings.HasSuffix(value, " ") || strings.ContainsFunc(value, func(r rune) bool { return r > 0xffff }) {
+			return false
+		}
 		length = utf8.RuneCountInString(value)
 	}
 	return c.IdentifierLimit <= 0 || length <= c.IdentifierLimit

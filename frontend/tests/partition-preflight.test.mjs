@@ -876,6 +876,22 @@ test('Oracle character length failures are visible in the saved preflight for or
   assert.doesNotMatch(html, /再次自动预检/)
 })
 
+test('GBase 8a previews and saved reports identify the native source and blocked views', async () => {
+  for (const [source, label] of [['oracle', 'Oracle'], ['postgres', 'PostgreSQL']]) {
+    const result = partitionPreflightResponse({
+      source_type: source, target_type: 'gbase8a', ready: false, can_start: false, tables: [],
+      issues: [{ object: { kind: 'view', name: 'v_orders' }, severity: 'error', reason: '无法等价转换' }],
+    }).data.partition_preflight
+    const { html } = await renderPanel(result)
+    assert.ok(html.includes(`${label} → GBase 8a 迁移预检`))
+    assert.match(html, /阻止视图 1/)
+    assert.match(html, /视图 v_orders/)
+    assert.doesNotMatch(html, /MySQL|SQL Server/)
+    const saved = await renderPanel(result, true)
+    assert.ok(saved.html.includes(`${label} → GBase 8a 迁移预检与核验记录`))
+  }
+})
+
 test('GBase 8a preflight and saved report distinguish table warnings and routine-only requests', async () => {
   const result = partitionPreflightResponse({
     source_type: 'mysql', target_type: 'gbase8a',

@@ -30,7 +30,7 @@ func TestPGFamilyPairCapabilities(t *testing.T) {
 	pairs := map[pair]SupportedPair{}
 	for _, capability := range all {
 		if !isPGFamilyPair(capability.Source, capability.Target) {
-			require.Equal(t, isGBase8aPair(capability.Source, capability.Target), capability.SupportsRoutines)
+			require.Equal(t, capability.Source == "mysql" && capability.Target == "gbase8a", capability.SupportsRoutines)
 			continue
 		}
 		key := pair{capability.Source, capability.Target}

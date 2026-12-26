@@ -17,7 +17,7 @@
         <a-table-column title="任务" :width="136">
           <template #cell="{ record }">
             <router-link :to="path(record)">{{ record.job_id.slice(0, 8) }}…</router-link>
-            <small v-if="record.parent_id">复查任务</small>
+            <small v-if="record.parent_id">{{ kind === 'assessment' ? '复评任务' : '复查任务' }}</small>
           </template>
         </a-table-column>
         <a-table-column title="源库 → 目标库">

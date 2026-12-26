@@ -1,12 +1,16 @@
 import { reactive } from 'vue'
+import type { Connection } from '@/api/connections'
 import {
   cancelQueryExecution, closeDepartingQuerySession, closeQuerySession, createQuerySession, getQueryExecution,
-  getQueryPage, startQueryExecution, type ConfirmationRequired, type QueryContext, type QueryExecution,
+  getQueryPage, lookupQueryRequest, startQueryExecution, type ConfirmationRequired, type QueryContext, type QueryExecution,
   type QueryInput, type QueryResult, type QueryStep,
 } from '@/api/query'
 
 export type EditorInput = Pick<QueryInput, 'sql' | 'mode' | 'cursor'> & { lineOffset?: number }
 type SubmittedInput = EditorInput & QueryInput
+type SubmissionState = 'idle' | 'submitting' | 'confirmation' | 'rejected' | 'uncertain' | 'accepted'
+type LookupState = 'idle' | 'checking' | 'not_found' | 'unavailable' | 'replaced' | 'failed'
+type PendingConfirmation = { input: SubmittedInput; context: QueryContext; required: ConfirmationRequired }
 
 interface ServerError {
   response?: { status: number; data?: { error?: string; code?: string } }
@@ -25,11 +29,15 @@ export function isMissingSession(error: unknown) {
 
 export function newQueryRun() {
   return reactive({
-    session: '', execution: '', report: null as QueryExecution | null,
+    session: '', sessionConnection: undefined as Connection | undefined, execution: '', report: null as QueryExecution | null,
     starting: false, closing: false, cancelRequested: false, sendingCancel: false,
-    confirmation: null as { input: SubmittedInput; required: ConfirmationRequired } | null,
-    uncertainInput: null as SubmittedInput | null, lineOffset: 0,
+    // The visible report can belong to the previous execution until this submission is accepted.
+    submissionState: 'idle' as SubmissionState, previousResult: false, targetChanged: false,
+    confirmation: null as PendingConfirmation | null, lineOffset: 0,
+    uncertainInput: null as SubmittedInput | null, uncertainContext: null as QueryContext | null,
+    uncertainSession: '', lookupState: 'idle' as LookupState, lookupMessage: '',
     error: '', statusError: '', resultId: '', page: 1, pageSize: 50, rows: [] as unknown[][],
+    selectedRows: new Set<number>(),
     pageLoading: false, pageError: '', pageVersion: 0, statusVersion: 0, version: 0, timer: undefined as ReturnType<typeof setTimeout> | undefined,
   })
 }
@@ -38,6 +46,11 @@ export type QueryRun = ReturnType<typeof newQueryRun>
 
 export function isRunning(run: QueryRun) {
   return run.starting || Boolean(run.execution && (!run.report || run.report.status === 'running'))
+}
+
+export function needsLeaveWarning(run: QueryRun) {
+  return isRunning(run) || !!run.uncertainInput || run.report?.transaction === 'active' ||
+    run.report?.transaction === 'unknown' || run.report?.status === 'unknown'
 }
 
 export function resultsFor(run: QueryRun) {
@@ -63,6 +76,7 @@ function stopTimer(run: QueryRun) {
 
 function resetRun(run: QueryRun) {
   stopTimer(run)
+  run.selectedRows.clear()
   const version = run.version + 1
   const pageVersion = run.pageVersion + 1
   Object.assign(run, newQueryRun(), { version, pageVersion })
@@ -93,8 +107,10 @@ export function abandonRun(run: QueryRun, token: string) {
 }
 
 function expire(run: QueryRun) {
+  const unknown = needsLeaveWarning(run)
   resetRun(run)
-  run.error = '数据库会话或结果已过期。再次执行将创建新会话。'
+  run.error = unknown ? '数据库会话或结果已过期，无法核实执行或事务状态。请先核对数据库。' :
+    '数据库会话或结果已过期。再次执行将创建新会话。'
 }
 
 function setTimer(run: QueryRun, delay: number) {
@@ -104,7 +120,7 @@ function setTimer(run: QueryRun, delay: number) {
 
 export async function refreshExecution(run: QueryRun) {
   const { session, execution, version } = run
-  if (!session || !execution) return
+  if (!session || !execution || run.starting) return
   const statusVersion = ++run.statusVersion
   try {
     const { data } = await getQueryExecution(session, execution)
@@ -148,7 +164,7 @@ function shouldRefreshPage(run: QueryRun, previous: QueryResult | undefined, cur
 
 export async function loadPage(run: QueryRun) {
   const selected = selectedResult(run)
-  if (!selected || selected.kind !== 'rows') return
+  if (run.starting || !selected || selected.kind !== 'rows') return
   const version = ++run.pageVersion
   run.pageLoading = true
   run.pageError = ''
@@ -174,6 +190,8 @@ export async function loadPage(run: QueryRun) {
 }
 
 export function switchPage(run: QueryRun, page: number, size = run.pageSize) {
+  if (run.starting) return
+  run.selectedRows.clear()
   run.page = page
   run.pageSize = size
   run.rows = []
@@ -181,6 +199,7 @@ export function switchPage(run: QueryRun, page: number, size = run.pageSize) {
 }
 
 export function switchResult(run: QueryRun, id: string) {
+  if (run.starting) return
   ++run.pageVersion
   run.resultId = id
   run.pageLoading = false
@@ -205,16 +224,114 @@ export async function requestCancel(run: QueryRun) {
   }
 }
 
+function clearResults(run: QueryRun) {
+  ++run.pageVersion
+  run.selectedRows.clear()
+  Object.assign(run, { execution: '', report: null, previousResult: false, resultId: '', rows: [], page: 1,
+    pageError: '', pageLoading: false, statusError: '' })
+}
+
+async function accept(run: QueryRun, execution: string, lineOffset: number) {
+  clearResults(run)
+  Object.assign(run, { execution, lineOffset, starting: false, submissionState: 'accepted', error: '',
+    uncertainInput: null, uncertainContext: null, uncertainSession: '', lookupState: 'idle', lookupMessage: '' })
+  if (run.cancelRequested) void requestCancel(run)
+  await refreshExecution(run)
+}
+
+function unconfirmed(input: SubmittedInput) {
+  const { confirmed: _confirmed, confirmation_text: _text, ...original } = input
+  return original
+}
+
+function setLookup(run: QueryRun, state: LookupState, message: string) {
+  run.lookupState = state
+  run.lookupMessage = message
+}
+
+function unavailable(run: QueryRun) {
+  setLookup(run, 'unavailable', '原会话已过期或不可用，无法核实执行和事务状态。请核对数据库，不要在新会话中直接重试。')
+}
+
+// A lookup must never send SQL, even when the original response never reached the client.
+export async function checkSubmission(run: QueryRun) {
+  const { session, uncertainInput: input, version } = run
+  if (!input || run.starting || run.closing || run.confirmation ||
+    ['checking', 'unavailable', 'replaced'].includes(run.lookupState)) return
+  if (!session || session !== run.uncertainSession) { unavailable(run); return }
+  setLookup(run, 'checking', '正在核实原请求…')
+  try {
+    const { data } = await lookupQueryRequest(session, input.request_id)
+    if (run.version !== version || run.uncertainInput !== input || run.session !== session) return
+    if (data.state === 'accepted' && data.execution_id) {
+      await accept(run, data.execution_id, input.lineOffset ?? 0)
+    } else if (data.state === 'not_found' && run.targetChanged) {
+      setLookup(run, 'failed', '尚未确认原请求是否到达。执行目标已变化，不能重试原请求。')
+    } else if (data.state === 'not_found') {
+      setLookup(run, 'not_found', '尚未确认原请求是否到达。可继续检查，或确认后使用原请求重试。若原请求未到达，重试会执行 SQL。')
+    } else if (data.state === 'replaced') {
+      setLookup(run, 'replaced', '原请求已受理，结果已被替换。请核对数据库中的执行结果和事务状态。')
+    } else if (data.state === 'unavailable') {
+      unavailable(run)
+    } else {
+      setLookup(run, 'failed', '未获取到有效的请求状态，请再次检查。')
+    }
+  } catch (error) {
+    if (run.version !== version || run.uncertainInput !== input || run.session !== session) return
+    if (isMissingSession(error)) unavailable(run)
+    else setLookup(run, 'failed', '核实失败，提交状态仍未知。请再次检查。' + queryError(error, ''))
+  }
+}
+
+export function dismissConfirmation(run: QueryRun) {
+  if (!run.confirmation) return
+  run.confirmation = null
+  run.submissionState = run.uncertainInput ? 'uncertain' : 'idle'
+  if (run.uncertainInput) setLookup(run, 'idle', '已取消本次重试。原请求状态仍未知，请再次检查。')
+}
+
+export async function confirmSubmission(run: QueryRun, confirmationText: string) {
+  const pending = run.confirmation
+  if (!pending || !run.session || run.closing || isRunning(run)) return
+  if (pending.required.confirmation_mode === 'type_connection_name' && confirmationText !== pending.required.connection_name) return
+  await submit(run, pending.context, { ...pending.input, confirmed: true, confirmation_text: confirmationText })
+}
+
+// Called only after the user has reviewed the original request and explicitly chosen to retry.
+export async function retrySubmission(run: QueryRun) {
+  if (!run.uncertainInput || !run.uncertainContext || run.lookupState !== 'not_found' ||
+    run.targetChanged || run.confirmation || run.closing || isRunning(run)) return
+  await submit(run, run.uncertainContext, run.uncertainInput)
+}
+
 export async function executeInput(run: QueryRun, context: QueryContext, input: SubmittedInput) {
-  if (isRunning(run) || run.closing) return
+  if (isRunning(run) || run.closing || run.confirmation || run.uncertainInput || (run.targetChanged && run.session)) return
+  await submit(run, { ...context }, unconfirmed(input))
+}
+
+async function submit(run: QueryRun, context: QueryContext, input: SubmittedInput) {
+  const retrying = !!run.uncertainInput
+  if (retrying && (!run.session || run.session !== run.uncertainSession || run.report?.session_lost)) {
+    unavailable(run)
+    return
+  }
   stopTimer(run)
+  // The server may replace the old execution before this POST's response arrives.
+  // Invalidate both polls and page reads before making any asynchronous call.
   const version = ++run.version
+  ++run.pageVersion
+  run.pageLoading = false
+  run.selectedRows.clear()
+  run.previousResult = !!run.report
+  run.submissionState = 'submitting'
+  run.targetChanged = false
   run.starting = true
   run.cancelRequested = false
+  run.sendingCancel = false
   run.confirmation = null
-  run.uncertainInput = null
   run.error = ''
   run.statusError = ''
+  if (retrying) setLookup(run, 'idle', '正在使用原请求重试…')
   let submitting = false
   try {
     if (run.report?.session_lost) {
@@ -222,11 +339,7 @@ export async function executeInput(run: QueryRun, context: QueryContext, input: 
       if (run.session) await closeQuerySession(run.session).catch(error => { if (!isMissingSession(error)) throw error })
       if (run.version !== version) return
       run.session = ''
-      run.execution = ''
-      run.report = null
-      run.rows = []
-      run.resultId = ''
-      ++run.pageVersion
+      clearResults(run)
     }
     if (!run.session) {
       const { data } = await createQuerySession(context)
@@ -238,32 +351,51 @@ export async function executeInput(run: QueryRun, context: QueryContext, input: 
     }
     if (run.cancelRequested) {
       run.cancelRequested = false
+      run.submissionState = 'idle'
       run.error = '已取消执行'
       return
     }
     submitting = true
     const { lineOffset = 0, ...payload } = input
     const { data } = await startQueryExecution(run.session, payload)
-    submitting = false
     if (run.version !== version) return
-    ++run.pageVersion
-    Object.assign(run, { execution: data.id, lineOffset, report: null, resultId: '', rows: [], page: 1, pageError: '', pageLoading: false })
-    run.starting = false
-    if (run.cancelRequested) void requestCancel(run)
-    await refreshExecution(run)
+    if (!data?.id) throw Error('未收到执行编号')
+    submitting = false
+    await accept(run, data.id, lineOffset)
   } catch (error) {
     if (run.version !== version) return
     const response = (error as ServerError).response
-    if (response?.status === 409 && response.data?.code === 'confirmation_required') {
-      if (!run.cancelRequested) run.confirmation = { input, required: response.data as unknown as ConfirmationRequired }
+    const cancelled = run.cancelRequested
+    run.cancelRequested = false
+    const code = response?.data?.code
+    if (code === 'target_changed' || code === 'target_unavailable') {
+      // A 404 for the saved connection is not an expired worksheet. Keep its
+      // transaction, previous results, and close handle while the view reloads targets.
+      run.targetChanged = true
+      run.submissionState = retrying ? 'uncertain' : 'rejected'
+      const reason = queryError(error, '执行目标已变更或不可用，请重新核对。')
+      if (retrying) setLookup(run, 'failed', '原请求状态仍未知，不能重试。' + reason)
+      else run.error = reason
+    } else if (response?.status === 409 && code === 'confirmation_required') {
+      run.submissionState = 'confirmation'
+      run.confirmation = { input: unconfirmed(input), context, required: response.data as unknown as ConfirmationRequired }
+      if (cancelled) dismissConfirmation(run)
+    } else if (submitting && (!response?.status || response.status === 408 || response.status >= 500)) {
+      clearResults(run)
+      run.submissionState = 'uncertain'
+      run.uncertainInput = unconfirmed(input)
+      run.uncertainContext = context
+      run.uncertainSession = run.session
+      setLookup(run, 'idle', '提交状态未知，请先检查原请求。离开页面或切换连接后将无法继续核实。')
+    } else if (retrying) {
+      // Refusing this retry does not establish what happened to the first POST.
+      run.submissionState = 'uncertain'
+      if (isMissingSession(error)) unavailable(run)
+      else setLookup(run, 'failed', '重试未获确认，原请求状态仍未知。' + queryError(error, '请再次检查。'))
     } else if (isMissingSession(error) && run.session) {
       expire(run)
-    } else if (submitting && (!response || (response.status ?? 0) >= 500)) {
-      ++run.pageVersion
-      Object.assign(run, { execution: '', report: null, resultId: '', rows: [], pageLoading: false, pageError: '' })
-      run.uncertainInput = input
-      run.error = '提交状态未知。使用原请求重试可找回本次执行；若服务器尚未收到请求，将执行原 SQL。'
     } else {
+      run.submissionState = 'rejected'
       run.error = queryError(error, '执行请求失败')
     }
   } finally {

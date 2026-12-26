@@ -40,6 +40,10 @@ func validateDamengIdentityNext(table string, column targetColumnMetadata, seedT
 	}
 	var typeMaximum *big.Int
 	switch strings.ToUpper(strings.TrimSpace(column.DataType)) {
+	case "TINYINT":
+		typeMaximum = big.NewInt(math.MaxInt8)
+	case "SMALLINT":
+		typeMaximum = big.NewInt(math.MaxInt16)
 	case "INT", "INTEGER":
 		typeMaximum = big.NewInt(math.MaxInt32)
 	case "BIGINT":
@@ -47,6 +51,8 @@ func validateDamengIdentityNext(table string, column targetColumnMetadata, seedT
 		// at that value is rejected, and allocating it reports -7070 even
 		// though an explicit BIGINT data value can still equal MaxInt64.
 		typeMaximum = big.NewInt(math.MaxInt64 - 1)
+	default:
+		return fmt.Errorf("目标表 %s 自增列 %s 类型 %s 的安全范围未知，禁止切换", table, column.Name, column.DataType)
 	}
 	if typeMaximum != nil && upper.Cmp(typeMaximum) > 0 {
 		return fmt.Errorf("达梦表 %s 自增列 %s 可能的下一值 %s 超过 %s 自增安全上限 %s，不能确认续号安全；请修复后重试切换", table, column.Name, upper, column.DataType, typeMaximum)
@@ -56,7 +62,7 @@ func validateDamengIdentityNext(table string, column targetColumnMetadata, seedT
 	}
 	if sourceNext.Valid {
 		minimum, valid := new(big.Int).SetString(sourceNext.String, 10)
-		if !valid {
+		if !valid || minimum.Sign() <= 0 {
 			return fmt.Errorf("源表 %s 自增水位无效: %s", table, sourceNext.String)
 		}
 		if lower.Cmp(minimum) < 0 {

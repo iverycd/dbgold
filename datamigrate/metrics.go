@@ -58,12 +58,13 @@ type RunMetrics struct {
 // The root and its table-scoped contexts share counters and one lock, so
 // each acknowledged batch appears in the task and table in the same sample.
 type metricState struct {
-	publishMu sync.Mutex
-	mu        sync.Mutex
-	value     MetricSnapshot
-	started   map[*metricTable]struct{}
-	knownRows int
-	rowSum    int64
+	lastCDCProbe time.Time
+	publishMu    sync.Mutex
+	mu           sync.Mutex
+	value        MetricSnapshot
+	started      map[*metricTable]struct{}
+	knownRows    int
+	rowSum       int64
 }
 
 // A native migration can copy the same source into multiple physical
@@ -149,6 +150,9 @@ func (r *RunMetrics) snapshot() MetricSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.value
+	if !r.lastCDCProbe.IsZero() && time.Since(r.lastCDCProbe) > 15*time.Second {
+		s.LagSeconds = nil
+	}
 	// Hand off the completed readings once. A long-running CDC stream must
 	// never refresh a finished snapshot table's last activity.
 	r.value.Copies = nil
@@ -375,7 +379,8 @@ func (r *RunMetrics) CDCProgress(phase string, caughtUp bool, lag int64, lastEve
 	}
 	r.mu.Lock()
 	r.value.Stage = phase
-	if !caughtUp && lastEvent.IsZero() {
+	r.lastCDCProbe = time.Now()
+	if !caughtUp && (lastEvent.IsZero() || lag < 0) {
 		r.value.LagSeconds = nil
 	} else {
 		if caughtUp {

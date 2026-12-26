@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"dbgold/api/handler"
+	"dbgold/datamigrate/dialect"
 	"dbgold/datamigrate/source"
 	"dbgold/diff"
 	"dbgold/store"
@@ -39,16 +40,9 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 	router.POST("/apply", handler.ApplyTableSchemaChanges)
 
 	password := os.Getenv("DBGOLD_SCHEMA_COMPARE_TEST_PASSWORD")
-	for _, pair := range []struct{ source, target string }{
-		{"mysql", "mysql"}, {"mysql", "postgres"}, {"mysql", "dameng"}, {"postgres", "postgres"},
-		{"mysql", "highgo"}, {"highgo", "highgo"},
-		{"mysql", "gbase"}, {"gbase", "gbase"},
-		{"mysql", "seabox"}, {"seabox", "seabox"},
-		{"mysql", "kingbase"}, {"kingbase", "kingbase"},
-		{"dameng", "vastbase"}, {"vastbase", "dameng"},
-	} {
-		t.Run(pair.source+"_to_"+pair.target, func(t *testing.T) {
-			for _, product := range []string{pair.source, pair.target} {
+	for _, pair := range diff.SupportedPairs() {
+		t.Run(pair.Source+"_to_"+pair.Target, func(t *testing.T) {
+			for _, product := range []string{pair.Source, pair.Target} {
 				if os.Getenv("DBGOLD_SCHEMA_COMPARE_"+strings.ToUpper(product)+"_PORT") == "" {
 					t.Skipf("test port for %s is not set", product)
 				}
@@ -83,7 +77,9 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 					driver = "postgres"
 					conn.Username, conn.Database = "postgres", "postgres"
 					if product != "postgres" {
-						if product == "highgo" {
+						if product == "gaussdb" {
+							driver = "opengauss"
+						} else if product == "highgo" {
 							driver = "highgo"
 						}
 						conn.Username, conn.Database = os.Getenv(envPrefix+"USER"), os.Getenv(envPrefix+"DATABASE")
@@ -127,8 +123,8 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				require.NoError(t, store.CreateConnection(conn))
 				return db, conn, namespace
 			}
-			src, sc, from := open(pair.source, "src")
-			dst, dc, to := open(pair.target, "dst")
+			src, sc, from := open(pair.Source, "src")
+			dst, dc, to := open(pair.Target, "dst")
 			execute := func(db *sql.DB, statements ...string) {
 				t.Helper()
 				for _, stmt := range statements {
@@ -145,33 +141,48 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				}
 				return name
 			}
-			account := from + "." + storedName(pair.source, "account")
-			child := from + "." + storedName(pair.source, "child")
-			id := storedName(pair.source, "id")
-			title := storedName(pair.source, "title")
-			memo := storedName(pair.source, "memo")
-			accountID := storedName(pair.source, "account_id")
-			childFK := storedName(pair.source, "fk_child")
-			dmVB := diff.IsDamengVastbasePair(pair.source, pair.target)
+			account := from + "." + storedName(pair.Source, "account")
+			child := from + "." + storedName(pair.Source, "child")
+			id := storedName(pair.Source, "id")
+			title := storedName(pair.Source, "title")
+			memo := storedName(pair.Source, "memo")
+			accountID := storedName(pair.Source, "account_id")
+			childFK := storedName(pair.Source, "fk_child")
+			dmPG := diff.IsDamengPGPair(pair.Source, pair.Target)
+			toMySQL := diff.IsCrossMySQLTarget(pair.Source, pair.Target)
+			dmNative := pair.Source == "dameng" && pair.Target == "dameng"
+			childID, extra := "INT", ""
+			if dmNative {
+				childID = "INT IDENTITY(10,3)"
+			}
 			memoType := "VARCHAR(40)"
 			indexName := "idx_memo"
 			titleType := func(product string) string {
-				if dmVB && product == "dameng" {
+				if (dmPG || pair.Source == "dameng") && product == "dameng" {
 					return "VARCHAR2(30 CHAR)"
 				}
 				return "VARCHAR(30)"
 			}
-			if dmVB {
+			if dmPG || pair.Source == "dameng" {
 				// Test additive DDL independently of byte vs character length.
 				memoType = "INT"
 			}
-			if pair.source == "dameng" {
+			if toMySQL {
+				extra = ", " + storedName(pair.Source, "label") + " " + titleType(pair.Source) + " DEFAULT 'O''Brien', " +
+					storedName(pair.Source, "price") + " NUMERIC(10,2) DEFAULT 1.25"
+				var version string
+				require.NoError(t, dst.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version))
+				if v, err := dialect.ParseMySQLVersion(version); err == nil && v.Expressions() && pair.Source == "postgres" {
+					extra += ", start_date DATE DEFAULT CURRENT_DATE"
+				}
+			}
+			if pair.Source == "dameng" {
 				indexName = from + ".IDX_MEMO"
 			}
 			execute(src,
-				"CREATE TABLE "+account+" ("+id+" INT PRIMARY KEY, "+title+" "+titleType(pair.source)+" DEFAULT 'source', "+memo+" "+memoType+")",
+				"CREATE TABLE "+account+" ("+id+" INT PRIMARY KEY, "+title+" "+titleType(pair.Source)+" DEFAULT 'source', "+memo+" "+memoType+")",
 				"CREATE INDEX "+indexName+" ON "+account+" ("+memo+")",
-				"CREATE TABLE "+child+" ("+id+" INT PRIMARY KEY, "+accountID+" INT, CONSTRAINT "+childFK+" FOREIGN KEY("+accountID+") REFERENCES "+account+"("+id+"))",
+				"CREATE TABLE "+child+" ("+id+" "+childID+" PRIMARY KEY, "+accountID+" INT"+extra+", CONSTRAINT "+childFK+" FOREIGN KEY("+accountID+") REFERENCES "+account+"("+id+"))",
 				"INSERT INTO "+account+" ("+id+","+title+") VALUES (1,'preserve source')",
 				"INSERT INTO "+account+" ("+id+","+title+") VALUES (3,NULL)",
 			)
@@ -181,7 +192,7 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 			// session rules. The preview itself defines its own SQL literal mode.
 			comment := "说明 'quoted' " + string(rune(92)) + "path"
 			commentSQL := "'说明 ''quoted'' " + string(rune(92)) + "path'"
-			if pair.source == "mysql" {
+			if pair.Source == "mysql" {
 				commentSQL = strings.ReplaceAll(commentSQL, string(rune(92)), string(rune(92))+string(rune(92)))
 				execute(src,
 					"ALTER TABLE "+account+" COMMENT = "+commentSQL,
@@ -193,12 +204,12 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 					"COMMENT ON COLUMN "+account+"."+title+" IS "+commentSQL,
 				)
 			}
-			if pair.target == "dameng" {
+			if pair.Target == "dameng" {
 				targetAccount, targetChild = to+".ACCOUNT", to+".CHILD"
 				titleColumn = "TITLE"
 			}
 			execute(dst,
-				"CREATE TABLE "+targetAccount+" ("+storedName(pair.target, "id")+" INT PRIMARY KEY, "+titleColumn+" "+titleType(pair.target)+" DEFAULT 'target')",
+				"CREATE TABLE "+targetAccount+" ("+storedName(pair.Target, "id")+" INT PRIMARY KEY, "+titleColumn+" "+titleType(pair.Target)+" DEFAULT 'target')",
 				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (2,'preserve target')",
 				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (4,NULL)",
 			)
@@ -242,16 +253,16 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				Changes []diff.Change          `json:"changes"`
 				Tables  []diff.TableComparison `json:"tables"`
 			}
-			if dmVB {
+			if dmPG {
 				request["tables"] = []string{"Account", "ACCOUNT"}
 				var scoped preview
 				post("/compare", request, http.StatusOK, &scoped)
 				require.Len(t, scoped.Tables, 1)
-				require.Equal(t, storedName(pair.source, "account"), scoped.Tables[0].SourceName)
-				require.Equal(t, storedName(pair.target, "account"), scoped.Tables[0].TargetName)
+				require.Equal(t, storedName(pair.Source, "account"), scoped.Tables[0].SourceName)
+				require.Equal(t, storedName(pair.Target, "account"), scoped.Tables[0].TargetName)
 
 				// The target lacks Child. Strict mode must keep the source spelling.
-				sourceChild := storedName(pair.source, "child")
+				sourceChild := storedName(pair.Source, "child")
 				request["tables"] = []string{sourceChild}
 				request["preserve_case"] = true
 				var strict preview
@@ -266,14 +277,14 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 			require.NotEmpty(t, initial.PlanID)
 			require.Len(t, initial.Tables, 2)
 			accountView := initial.Tables[0]
-			require.Equal(t, storedName(pair.source, "account"), accountView.SourceName)
+			require.Equal(t, storedName(pair.Source, "account"), accountView.SourceName)
 			require.Len(t, accountView.Columns, 3)
-			require.Equal(t, storedName(pair.source, "id"), accountView.Columns[0].Source.Name)
-			if dmVB {
+			require.Equal(t, storedName(pair.Source, "id"), accountView.Columns[0].Source.Name)
+			if dmPG {
 				require.NotNil(t, accountView.Columns[2].Expected)
 				require.Equal(t, "same", accountView.Columns[0].Status)
-				require.Equal(t, storedName(pair.target, "memo"), accountView.Columns[2].Expected.Name)
-				require.Equal(t, storedName(pair.target, "child"), initial.Tables[1].ExpectedName)
+				require.Equal(t, storedName(pair.Target, "memo"), accountView.Columns[2].Expected.Name)
+				require.Equal(t, storedName(pair.Target, "child"), initial.Tables[1].ExpectedName)
 			}
 			require.Contains(t, accountView.Columns[1].ChangedFields, "default")
 			require.Contains(t, accountView.Columns[1].ChangedFields, "comment")
@@ -290,6 +301,17 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				}
 			}
 			require.GreaterOrEqual(t, len(ids), 4, "%+v", initial.Changes)
+			if toMySQL {
+				// Changing only database defaults must invalidate a preview.
+				// The old ACCOUNT remains utf8mb4_general_ci in both cases.
+				setting := "utf8mb4 COLLATE utf8mb4_bin"
+				if pair.Source == "dameng" {
+					setting = "latin1 COLLATE latin1_swedish_ci"
+				}
+				execute(dst, "ALTER DATABASE "+to+" CHARACTER SET "+setting)
+				post("/apply", map[string]any{"plan_id": initial.PlanID, "change_ids": ids}, http.StatusConflict, nil)
+				post("/compare", request, http.StatusOK, &initial)
+			}
 			var applied struct {
 				Results []struct{ Status, Error, Kind string }
 			}
@@ -331,11 +353,23 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 			require.Len(t, applied.Results, len(additive))
 			var last preview
 			post("/compare", request, http.StatusOK, &last)
-			if dmVB {
+			if dmPG || dmNative || toMySQL {
 				require.Len(t, last.Tables, 3)
 				require.Len(t, last.Tables[0].Columns, 3)
 				require.Equal(t, "same", last.Tables[0].Columns[2].Status, "%+v", last.Tables[0])
 				require.Equal(t, "same", last.Tables[1].Status, "%+v", last.Tables[1])
+			}
+			if dmNative {
+				require.Equal(t, "IDENTITY(10,3)", last.Tables[1].Columns[0].Target.Identity)
+			}
+			if toMySQL {
+				require.Equal(t, "O'Brien", *last.Tables[1].Columns[2].Target.Default)
+				require.Equal(t, "1.25", *last.Tables[1].Columns[3].Target.Default)
+				require.Equal(t, "utf8mb4_general_ci", last.Tables[0].Columns[1].Target.Collation)
+				require.Equal(t, "utf8mb4", last.Tables[1].Columns[2].Target.Charset)
+				if pair.Source != "dameng" {
+					require.Equal(t, "utf8mb4_bin", last.Tables[1].Columns[2].Target.Collation)
+				}
 			}
 			for _, change := range last.Changes {
 				require.NotContains(t, additive, change.ID, "selected difference should have disappeared: %+v", change)

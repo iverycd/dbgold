@@ -171,7 +171,7 @@ const viewErrors = computed(() => nativeViews.value ? props.result?.issues?.filt
 const mysqlPreview = computed(() => nativeMySQL.value || gbase8a.value || props.result?.source_type === 'sqlserver' && props.result.target_type === 'mysql')
 const oraclePGPreview = computed(() => isOracleToPostgresFamily(props.result?.source_type, props.result?.target_type))
 const title = computed(() => {
-  if (gbase8a.value) return props.readonly ? 'MySQL → GBase 8a 迁移预检与核验记录' : 'MySQL → GBase 8a 迁移预检'
+  if (gbase8a.value && props.result) return `${getDbTypeLabel(props.result.source_type)} → GBase 8a 迁移预检${props.readonly ? '与核验记录' : ''}`
   if (summary.value) return summary.value.partitionCount ? '分区迁移记录' : '迁移预检与核验记录'
   if (oraclePGPreview.value && props.result) return `Oracle → ${getDbTypeLabel(props.result.target_type)} 迁移预检${props.readonly ? '与核验记录' : ''}`
   if (nativeMySQL.value) return props.readonly ? 'MySQL → MySQL 迁移预检与核验记录' : 'MySQL → MySQL 迁移预检'
@@ -250,7 +250,7 @@ function download() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(props.result, null, 2)], { type: 'application/json;charset=utf-8' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = gbase8a.value ? 'mysql-gbase8a-preflight.json' : nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oraclePGPreview.value ? `oracle-${props.result?.target_type}-preflight.json` : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
+  link.download = gbase8a.value ? `${props.result?.source_type}-gbase8a-preflight.json` : nativeMySQL.value ? 'mysql-mysql-preflight.json' : mysqlPreview.value ? 'sqlserver-mysql-preflight.json' : oraclePGPreview.value ? `oracle-${props.result?.target_type}-preflight.json` : pgXugu.value ? 'pg-xugu-preflight.json' : props.structurePreview ? 'structure-preflight.json' : 'partition-migration.json'
   link.click()
   URL.revokeObjectURL(url)
 }

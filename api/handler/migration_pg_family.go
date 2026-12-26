@@ -52,10 +52,10 @@ func selectsRoutines(objects []string) bool {
 func validateMigrationSelection(src, dst string, objects, tables, routines []string) error {
 	wantsRoutines := selectsRoutines(objects)
 	nameKind := "签名"
-	if isGBase8aPair(src, dst) {
+	if isMySQLGBase8aPair(src, dst) {
 		nameKind = "名称"
 	}
-	if wantsRoutines && !isPGFamilyPair(src, dst) && !isGBase8aPair(src, dst) {
+	if wantsRoutines && !isPGFamilyPair(src, dst) && !isMySQLGBase8aPair(src, dst) {
 		return fmt.Errorf("仅 PG 内核数据库互迁及 MySQL → GBase 8a 支持选择函数和存储过程")
 	}
 	if !wantsRoutines && len(routines) > 0 {
@@ -87,7 +87,7 @@ func validateMigrationSelection(src, dst string, objects, tables, routines []str
 }
 
 func resolveRoutineMigration(src, dst, content string, requested *bool) bool {
-	if isGBase8aPair(src, dst) {
+	if isMySQLGBase8aPair(src, dst) {
 		return content != "data_only" && requested != nil && *requested
 	}
 	return isPGFamilyPair(src, dst) && content != "data_only" && (requested == nil || *requested)

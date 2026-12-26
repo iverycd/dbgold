@@ -17,6 +17,7 @@ export interface Connection extends MongoConnectionOptions {
   username: string
   created_at: string
   owner_username?: string
+  target_token?: string
   env: string
 }
 

@@ -2,10 +2,13 @@ package cdc
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -26,10 +29,62 @@ type Runner struct {
 
 func NewRunner(cfg Config, hooks Hooks) *Runner { return &Runner{cfg: cfg, hooks: hooks} }
 
+func transientConnection(err error) bool {
+	if errors.Is(err, ErrUnresolvedTargetCommit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, gomysql.ErrBadConn)
+}
+
+// Reopen the source stream from the committed target transaction rather
+// than letting the protocol library retain partial transactions across reconnects.
 func (r *Runner) Run(ctx context.Context) error {
+	runner := *r
+	var totals Stats
+	attempts := 0
+	for {
+		before := totals.Position
+		err := runner.stream(ctx, &totals)
+		if err == nil || ctx.Err() != nil || !runner.cfg.ManagedCheckpoint || !transientConnection(err) || totals.Position == (Position{}) {
+			return err
+		}
+		if totals.Position != before {
+			attempts = 0
+		}
+		if attempts >= 8 {
+			return fmt.Errorf("连接重试已达上限，保留目标检查点: %w", err)
+		}
+		attempts++
+		runner.cfg.RequireExistingCheckpoint = true
+		totals.ReconnectCount++
+		datamigrate.MetricsFromContext(ctx).CDCProgress("reconnecting", false, -1, time.Time{})
+		totals.BufferedBytes = 0
+		totals.CaughtUp = false
+		totals.LagSeconds = -1
+		if r.hooks.Stats != nil {
+			r.hooks.Stats(totals)
+		}
+		if r.hooks.Status != nil {
+			r.hooks.Status("reconnecting", "reconnecting", "连接中断，正在核对目标检查点并重连")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second << min(attempts-1, 4)):
+		}
+	}
+}
+
+func (r *Runner) stream(ctx context.Context, accumulated *Stats) error {
+	limit, err := transactionLimit(r.cfg)
+	if err != nil {
+		return err
+	}
+
 	metrics := datamigrate.MetricsFromContext(ctx)
 	metrics.BeginCDC()
-	if r.hooks.Status != nil {
+	if r.hooks.Status != nil && accumulated.ReconnectCount == 0 {
 		r.hooks.Status("initializing", "initializing", "")
 	}
 	src, err := OpenSource(r.cfg.SourceDSN)
@@ -113,6 +168,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err = ApplyLocatorStrategies(tables, r.cfg.LocatorStrategies); err != nil {
 			return err
 		}
+	}
+	if err = validateFrozenTarget(ctx, applier, tables); err != nil {
+		return err
+	}
+	if !recordExists {
 		record = BootstrapRecord{SourceSchema: snapshot, State: "completed", Position: start, EffectiveTables: tableNames(tables), ExcludedTables: r.cfg.ScopeExclusions,
 			ManifestHash: r.cfg.ScopeManifestHash, LocatorStrategyVersion: LocatorStrategyVersion, LocatorStrategies: r.cfg.LocatorStrategies}
 		if record.ManifestHash == "" {
@@ -127,12 +187,13 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("保存 CDC 定位策略失败: %w", err)
 		}
 	}
+
 	setApplierForeignKeyScope(applier, tables)
 
 	cfg := replication.BinlogSyncerConfig{ServerID: r.cfg.ServerID, Flavor: "mysql", Host: r.cfg.SourceHost, Port: r.cfg.SourcePort,
-		User: r.cfg.SourceUser, Password: r.cfg.SourcePassword, ParseTime: r.cfg.TargetDBType != "dameng", HeartbeatPeriod: 10 * time.Second, ReadTimeout: 60 * time.Second,
-		MaxReconnectAttempts: 0, Logger: slog.Default()}
-	if r.cfg.TargetDBType == "dameng" {
+		User: r.cfg.SourceUser, Password: r.cfg.SourcePassword, ParseTime: false, HeartbeatPeriod: 2 * time.Second, ReadTimeout: 60 * time.Second,
+		Option: replicationIdentity(r.cfg.SourceUUID), DisableRetrySync: true, VerifyChecksum: true, EventCacheCount: 1, Logger: slog.Default()}
+	{
 		// TIMESTAMP is stored as UTC in binlog. The source SQL session, not
 		// this process's local zone, decides its wall-clock target value.
 		cfg.TimestampStringLocation = time.UTC
@@ -150,6 +211,10 @@ func (r *Runner) Run(ctx context.Context) error {
 			return decodeDamengRowsEvent(event, data)
 		}
 	}
+	state := newTransactionState(r.cfg, tables, start)
+	if err = state.loadDependencies(ctx, src, snapshot, r.cfg); err != nil {
+		return err
+	}
 	syncer := replication.NewBinlogSyncer(cfg)
 	defer syncer.Close()
 	var streamer *replication.BinlogStreamer
@@ -165,9 +230,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	state := newTransactionState(r.cfg, tables, start)
 	applied := start
-	totals := Stats{Position: start}
+	totals := *accumulated
+	totals.Position = start
+	defer func() { *accumulated = totals }()
 	head := Position{}
 	lastHeadCheck := time.Time{}
 	eventCtx := ctx
@@ -198,14 +264,21 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			head, lastHeadCheck = latest, time.Now()
 		}
+		totals.LastProbeAt = lastHeadCheck
 		totals.Position, totals.SourceHead = applied, head
 		totals.CaughtUp = PositionReached(applied, head)
 		if totals.CaughtUp {
 			totals.LagSeconds = 0
-		} else if !totals.LastEventAt.IsZero() {
+		} else if totals.LastEventAt.IsZero() {
+			totals.LagSeconds = -1
+		} else {
 			totals.LagSeconds = max(0, int64(time.Since(totals.LastEventAt).Seconds()))
 		}
-		if boundary, ok := Registry.CutoverBoundary(r.cfg.JobID); ok {
+		boundary, cuttingOver, refresh := Registry.publication(r.cfg.JobID)
+		if refresh {
+			lastStatus = ""
+		}
+		if cuttingOver {
 			reached := PositionReached(applied, boundary)
 			emitStats(force || gracefulStop || reached)
 			emitStatus("cutting_over", "cutting_over", "正在追赶切换边界")
@@ -235,7 +308,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	apply := func() (Stats, error) {
-		if r.cfg.TargetDBType == "dameng" {
+		if len(state.Changes) > 0 {
 			var e error
 			state.Changes, e = normalizeDamengTimestamps(eventCtx, src, state.Changes)
 			if e != nil {
@@ -252,7 +325,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		return applier.Apply(eventCtx, state.Changes, state.Position)
 	}
 	commit := func(eventTime time.Time, metadataOnly bool) error {
+		unlock := Registry.LockApply(r.cfg.JobID)
+		if boundary, ok := Registry.CutoverBoundary(r.cfg.JobID); ok {
+			if PositionReached(applied, boundary) {
+				unlock()
+				return ErrCutoverReady
+			}
+			if !PositionReached(boundary, state.Position) {
+				unlock()
+				return fmt.Errorf("事务跨过已登记的切换边界，请取消并重新准备切换")
+			}
+		}
 		stats, advanced, e := state.applyPending(applied, metrics, apply)
+		unlock()
+		totals.BufferedBytes = 0
 		if e != nil {
 			var conflict *RowConflictError
 			if errors.As(e, &conflict) && r.hooks.RowConflict != nil {
@@ -268,6 +354,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			totals = addStats(totals, stats)
 			applied = state.Position
+			totals.LastCommitAt = time.Now()
 		}
 		if err := publish(eventTime, metadataOnly); err != nil {
 			totals.Position, totals.SourceHead = applied, head
@@ -279,8 +366,22 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 		return nil
 	}
+	wait, cancelWait := Registry.eventWait(eventCtx, r.cfg.JobID)
+	defer func() { cancelWait() }()
 	for {
-		ev, err := streamer.GetEvent(eventCtx)
+		if boundary, ok := Registry.CutoverBoundary(r.cfg.JobID); ok && PositionReached(applied, boundary) {
+			emitStats(true)
+			return ErrCutoverReady
+		}
+		ev, err := streamer.GetEvent(wait)
+		if err != nil && errors.Is(err, context.Canceled) && eventCtx.Err() == nil && wait.Err() != nil {
+			cancelWait()
+			wait, cancelWait = Registry.eventWait(eventCtx, r.cfg.JobID)
+			if err := publish(time.Time{}, true); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			if ctx.Err() != nil && !gracefulStop && len(state.Changes) > 0 {
 				// Pause/stop only after the source transaction currently buffered is
@@ -289,6 +390,8 @@ func (r *Runner) Run(ctx context.Context) error {
 				eventCtx, graceCancel = context.WithTimeout(context.Background(), 5*time.Minute)
 				defer graceCancel()
 				gracefulStop = true
+				cancelWait()
+				wait, cancelWait = Registry.eventWait(eventCtx, r.cfg.JobID)
 				continue
 			}
 			if ctx.Err() != nil {
@@ -300,7 +403,21 @@ func (r *Runner) Run(ctx context.Context) error {
 			emitStats(true)
 			return err
 		}
+		if boundary, ok := Registry.CutoverBoundary(r.cfg.JobID); ok && PositionReached(applied, boundary) {
+			emitStats(true)
+			return ErrCutoverReady
+		}
+		buffered := len(state.Changes)
 		outcome, consumeErr := state.Consume(ev)
+		if len(state.Changes) < buffered {
+			buffered = 0
+			totals.BufferedBytes = 0
+		}
+		totals.BufferedBytes += bufferedChangeBytes(state.Changes[buffered:])
+		totals.PeakBufferedBytes = max(totals.PeakBufferedBytes, totals.BufferedBytes)
+		if consumeErr == nil && totals.BufferedBytes > limit {
+			consumeErr = fmt.Errorf("单事务缓冲估算 %d 字节超过上限 %d，未提交本事务，请核对 DBGOLD_CDC_MAX_TRANSACTION_BYTES 后恢复", totals.BufferedBytes, limit)
+		}
 		if consumeErr != nil {
 			totals.Position, totals.SourceHead = applied, head
 			emitStats(true)
@@ -386,17 +503,14 @@ func PositionReached(applied, requested Position) bool {
 		return e1 == nil && e2 == nil && a.Contain(b)
 	}
 	if requested.File == "" {
-		return true
+		return requested.GTID == "" && requested.Pos == 0
 	}
 	if applied.File == requested.File {
 		return applied.Pos >= requested.Pos
 	}
 	ai, aok := binlogIndex(applied.File)
 	bi, bok := binlogIndex(requested.File)
-	if aok && bok {
-		return ai > bi
-	}
-	return applied.File > requested.File
+	return aok && bok && sameBinlogFamily(applied.File, requested.File) && ai > bi
 }
 
 func PositionEquivalent(a, b Position) bool {

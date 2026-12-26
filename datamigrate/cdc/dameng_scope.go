@@ -50,6 +50,7 @@ func (s scopedDamengMetadata) QueryContext(ctx context.Context, query string, ar
 	for _, name := range s.names {
 		args = append(args, name)
 	}
+	traceTargetQuery(ctx)
 	return s.db.QueryContext(ctx, query, args...)
 }
 func damengTargetNames(cfg Config, tables []TableInfo) []string {

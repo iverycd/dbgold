@@ -11,7 +11,7 @@
         <a-select v-model="envFilter" placeholder="全部环境" allow-clear size="small">
           <a-option v-for="env in environments" :key="env" :value="env">{{ env }}</a-option>
         </a-select>
-        <a-select :model-value="tab.connectionId" placeholder="选择数据库连接" allow-search size="small"
+        <a-select :model-value="activeConnection?.id" placeholder="选择数据库连接" allow-search size="small"
           :disabled="run.closing" @change="changeConnection">
           <a-option v-for="conn in filteredConnections" :key="conn.id" :value="conn.id">{{ conn.name }} · {{ getDbTypeLabel(conn.db_type) }}</a-option>
         </a-select>
@@ -91,6 +91,9 @@
             <a-tag v-if="activeConnection?.env" :color="isProd ? 'red' : undefined" size="small">{{ activeConnection.env }}</a-tag>
           </div>
           <div class="query-actions">
+            <a-button size="small" :disabled="!!startupError || booting" @click="historyVisible = true">
+              <template #icon><icon-history /></template>执行历史
+            </a-button>
             <a-button size="small" type="primary" class="execute-button" :disabled="!canExecute" title="Ctrl / ⌘ + Enter" @mousedown.prevent @click="executeCurrent">
               {{ hasSelection ? '执行选区' : '执行当前语句' }}
             </a-button>
@@ -98,6 +101,12 @@
             <a-button v-if="isRunning(run)" size="small" status="danger" :loading="run.cancelRequested" @click="requestCancel(run)">取消执行</a-button>
           </div>
         </div>
+        <a-alert v-if="sessionOutdated" type="warning">连接配置已变更，请先关闭旧会话，再核对执行目标。</a-alert>
+        <a-alert v-else-if="sessionTargetUncertain" type="warning">SQL 可能已更改当前会话的数据库或 Schema。上方显示建会话时的目标，重新打开时请核对。</a-alert>
+        <a-alert v-else-if="targetCheck.state !== 'ready' && !booting" type="warning">
+          {{ targetCheck.reason }}
+          <a-button v-if="targetCheck.state === 'blocked' && !sidebarOpen" size="mini" @click="toggleSidebar">选择目标</a-button>
+        </a-alert>
         <div class="editor-area">
           <SqlEditor :key="tab.id" ref="editor" v-model="tab.sql" execution-mode="session" :dialect="capability?.dialect ?? ''"
             :format-db-type="activeConnection?.db_type" :completion-schema="completionSchema" :default-schema="tab.namespace"
@@ -109,16 +118,25 @@
         @pointerdown="resizeOnPointer" @keydown="resizeOnKey"></div>
       <div class="result-card">
         <div class="result-tabs">
-          <strong>执行结果</strong>
-          <span v-if="run.report">{{ statusLabel(run.report.status) }}</span>
+          <a-tag v-if="run.submissionState === 'rejected'" color="red">本次提交失败</a-tag>
+          <strong>{{ run.previousResult ? '上次执行结果' : '执行结果' }}</strong>
+          <span v-if="run.report && !run.previousResult">{{ statusLabel(run.report.status) }}</span>
           <a-tag v-if="run.report?.transaction === 'active'" color="orange" size="small">事务进行中</a-tag>
           <a-tag v-if="run.report?.transaction === 'unknown'" color="red" size="small">事务状态未知</a-tag>
-          <span class="result-source" v-if="run.session">{{ contextLabel }}</span>
+          <span class="result-source" v-if="run.session" title="建会话时的执行目标">{{ sessionLabel }}</span>
           <a-button v-if="run.session" size="mini" :loading="run.closing" @click="disconnect">关闭会话</a-button>
         </div>
         <div class="result-content">
           <a-alert v-if="run.error" type="error" closable @close="run.error = ''">{{ run.error }}</a-alert>
-          <div v-if="run.uncertainInput" class="result-choice"><a-button size="small" @click="retrySubmission">使用原请求重试</a-button></div>
+          <a-alert v-if="run.uncertainInput" type="warning">
+            {{ run.lookupMessage }}
+            <div v-if="!['replaced', 'unavailable'].includes(run.lookupState)" class="lookup-actions">
+              <a-button size="small" :disabled="run.starting || run.closing" :loading="run.lookupState === 'checking'"
+                @click="checkSubmission(run)">查询执行状态</a-button>
+              <a-button v-if="run.lookupState === 'not_found'" size="small" :disabled="run.closing || sessionOutdated"
+                @click="reviewRetry">核对并重试</a-button>
+            </div>
+          </a-alert>
           <a-alert v-if="run.statusError" type="warning">{{ run.statusError }}</a-alert>
           <a-alert v-if="run.report?.session_lost" type="warning">数据库会话已断开。请核实事务状态，再次执行将创建新会话。</a-alert>
           <div v-if="run.report?.steps?.length" class="steps" aria-label="执行步骤">
@@ -140,31 +158,31 @@
             <strong>{{ interruption.counts }}</strong><div><span>中断原因</span> {{ interruption.reason }}</div>
           </a-alert>
           <a-alert v-if="run.pageError" type="error">{{ run.pageError }} <a-button size="mini" @click="loadPage(run)">重试</a-button></a-alert>
-          <div v-if="result?.kind === 'rows' && run.pageLoading && !run.rows.length" class="result-empty"><a-spin /></div>
-          <div v-else-if="result?.kind === 'rows' && run.rows.length" :key="run.resultId + '-' + run.page" class="result-grid-wrap">
-            <table class="result-grid">
-              <thead><tr><th class="row-number" scope="col">#</th><th v-for="(column, i) in result.columns" :key="i" scope="col">{{ column.name }}<small>{{ column.type }}</small></th></tr></thead>
-              <tbody><tr v-for="(row, rowIndex) in run.rows" :key="rowIndex">
-                <th class="row-number" scope="row">{{ (run.page - 1) * run.pageSize + rowIndex + 1 }}</th>
-                <td v-for="(value, i) in row" :key="i"><button class="result-cell" :class="{ 'null-value': value === null }"
-                  @click="detail = { title: result?.columns[i]?.name || '单元格', text: displayValue(value) }">{{ displayValue(value) }}</button></td>
-              </tr></tbody>
-            </table>
-          </div>
+          <QueryResultGrid v-if="result?.kind === 'rows' && (result.row_count > 0 || run.rows.length)" :key="tab.id + run.resultId + '-' + run.page"
+            v-model:selected-rows="run.selectedRows" :columns="result.columns" :rows="run.rows" :offset="(run.page - 1) * run.pageSize"
+            :disabled="run.starting || run.pageLoading || !!run.pageError || run.closing" @detail="detail = $event">
+            <template #empty>
+              <div class="result-empty"><a-spin v-if="run.pageLoading" /><span v-else-if="!run.pageError">本页暂无数据</span></div>
+            </template>
+            <div class="result-pagination">
+              <a-pagination :current="run.page" :page-size="run.pageSize" :total="result.row_count" :page-size-options="[10,25,50,100]"
+                show-page-size size="small" :disabled="run.starting || run.closing"
+                @change="switchPage(run, $event)" @page-size-change="switchPage(run, 1, $event)" />
+            </div>
+          </QueryResultGrid>
           <div v-else-if="result?.kind === 'command'" class="command-result"><icon-check-circle-fill /><span>影响 {{ result.affected_rows }} 行</span></div>
           <div v-else-if="result?.kind === 'rows' && !run.pageError" class="result-empty">{{ interruption ? '没有可查看的行' : result.complete ? '此结果集没有数据' : '等待读取数据' }}</div>
           <div v-else-if="isRunning(run)" class="result-empty"><a-spin tip="正在执行 SQL…" /></div>
-          <div v-else-if="!run.report && !run.error" class="result-empty"><icon-code-square />执行 SQL 后，结果会显示在这里</div>
-          <div v-if="result?.kind === 'rows' && result.row_count > 0" class="result-pagination">
-            <a-pagination :current="run.page" :page-size="run.pageSize" :total="result.row_count" :page-size-options="[10,25,50,100]"
-              show-page-size size="small" @change="switchPage(run, $event)" @page-size-change="switchPage(run, 1, $event)" />
-          </div>
+          <div v-else-if="!run.report && !run.error && !run.uncertainInput" class="result-empty"><icon-code-square />执行 SQL 后，结果会显示在这里</div>
         </div>
       </div>
     </section>
-    <a-modal :visible="Boolean(run.confirmation)" title="确认执行风险 SQL" :mask-closable="false" :footer="false" @cancel="dismissConfirmation">
+    <QueryHistoryDrawer v-model:visible="historyVisible" :connections="connections" @open="openHistory" />
+    <QuerySubmissionReview v-if="review" :review="review" @cancel="review = undefined" @confirm="submitReview" />
+    <a-modal :visible="Boolean(run.confirmation)" title="确认执行风险 SQL" :mask-closable="false" :footer="false" @cancel="cancelSQL">
       <template v-if="run.confirmation">
-        <a-alert :type="run.confirmation.required.risk_level === 'dangerous' ? 'error' : 'warning'">{{ contextLabel }} · {{ run.confirmation.required.statement_type }} · {{ activeConnection?.env }}</a-alert>
+        <a-alert v-if="sessionOutdated" type="error">连接已变更，请取消本次确认并关闭旧会话。</a-alert>
+        <a-alert v-else :type="run.confirmation.required.risk_level === 'dangerous' ? 'error' : 'warning'">{{ sessionLabel }} · {{ run.confirmation.required.statement_type }} · {{ run.sessionConnection?.env }}</a-alert>
         <p v-if="run.confirmation.required.first_line" class="confirm-context">
           原文行 {{ (run.confirmation.input.lineOffset ?? 0) + run.confirmation.required.first_line }}
           <template v-if="run.confirmation.required.end_line && run.confirmation.required.end_line !== run.confirmation.required.first_line">–{{ (run.confirmation.input.lineOffset ?? 0) + run.confirmation.required.end_line }}</template>
@@ -173,7 +191,7 @@
         <label v-if="run.confirmation.required.confirmation_mode === 'type_connection_name'" class="typed-confirm">请输入连接名称 {{ run.confirmation.required.connection_name }}
           <a-input v-model="confirmationText" placeholder="连接名称" />
         </label>
-        <div class="modal-actions"><a-button @click="dismissConfirmation">取消</a-button><a-button status="danger" type="primary" :disabled="!canConfirm" @click="confirmSQL">确认执行</a-button></div>
+        <div class="modal-actions"><a-button @click="cancelSQL">取消</a-button><a-button status="danger" type="primary" :disabled="!canConfirm" @click="confirmSQL">确认执行</a-button></div>
       </template>
     </a-modal>
     <a-modal :visible="Boolean(detail)" :title="detail?.title" :footer="false" @cancel="detail = null">
@@ -184,18 +202,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, watchPostEffect } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, watchEffect, watchPostEffect } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import SqlEditor from '@/components/SqlEditor.vue'
+import QueryHistoryDrawer from '@/components/QueryHistoryDrawer.vue'
+import QueryResultGrid from '@/components/QueryResultGrid.vue'
+import QuerySubmissionReview, { type SubmissionReview } from '@/components/QuerySubmissionReview.vue'
 import { listConnections, type Connection } from '@/api/connections'
-import { listQueryCapabilities, type QueryCapability, type QueryObject } from '@/api/query'
+import { listQueryCapabilities, type QueryCapability, type QueryHistoryEntry, type QueryObject } from '@/api/query'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { copyText } from '@/utils/clipboard'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryWorkspace } from '@/composables/useQueryWorkspace'
-import { draftContext, hasColumns, queryObjectKey, quoteQueryName, useQueryBrowser, type QueryDraft } from '@/composables/useQueryBrowser'
-import { abandonRun, closeRun, executeInput, interruptedResult, isRunning, loadPage, newQueryRun, queryError, requestCancel, resultsFor,
+import { confirmQueryTarget, draftContext, hasColumns, invalidateQueryTarget, queryObjectKey, quoteQueryName, resetQueryTarget,
+  restoreQueryTarget, useQueryBrowser, type QueryDraft } from '@/composables/useQueryBrowser'
+import { abandonRun, checkSubmission, closeRun, confirmSubmission, dismissConfirmation, executeInput, interruptedResult,
+  isRunning, loadPage, needsLeaveWarning, newQueryRun, queryError, requestCancel, resultsFor, retrySubmission,
   switchPage, switchResult, type EditorInput, type QueryRun } from '@/composables/useQueryExecution'
 
 const { workbenchRef, workspaceRef, sidebarOpen, editorHeight, separatorValue, separatorMin, separatorMax,
@@ -205,6 +228,7 @@ const loginToken = auth.token ?? ''
 const storageKey = computed(() => auth.user?.id ? 'dbgold-query-center-drafts-' + auth.user.id : undefined)
 const connections = ref<Connection[]>([]), capabilities = ref<QueryCapability[]>([])
 const booting = ref(false), startupError = ref('')
+const historyVisible = ref(false), review = shallowRef<SubmissionReview>()
 const envFilter = ref<string>(), manualCatalog = ref(''), confirmationText = ref('')
 const detail = ref<{ title: string; text: string } | null>(null)
 const editor = ref<InstanceType<typeof SqlEditor> | null>(null), hasSelection = ref(false)
@@ -219,10 +243,17 @@ const activeConnection = computed(() => connections.value.find(c => c.id === tab
 const capability = computed(() => capabilities.value.find(c => c.db_type === activeConnection.value?.db_type))
 const environments = computed(() => Array.from(new Set(connections.value.map(c => c.env).filter(Boolean))).sort())
 const filteredConnections = computed(() => connections.value.filter(c => !envFilter.value || c.env === envFilter.value))
-const contextLabel = computed(() => [activeConnection.value?.name || '未选择连接', tab.value.catalog,
-  tab.value.namespace === tab.value.catalog ? '' : tab.value.namespace].filter(Boolean).join(' / '))
+function labelFor(connection?: Connection) {
+  return [connection?.name || '未选择连接', tab.value.catalog,
+    tab.value.namespace === tab.value.catalog ? '' : tab.value.namespace].filter(Boolean).join(' / ')
+}
+const contextLabel = computed(() => labelFor(activeConnection.value))
+const sessionLabel = computed(() => labelFor(run.value.sessionConnection))
+const sessionOutdated = computed(() => !!run.value.session && (run.value.targetChanged ||
+  run.value.sessionConnection?.target_token !== activeConnection.value?.target_token))
+const sessionTargetUncertain = computed(() => run.value.report?.target_uncertain && !run.value.report.session_lost)
 const isProd = computed(() => /生产|prod/i.test(activeConnection.value?.env ?? ''))
-const { catalogs, namespaces, columns, expanded, loadingColumns, query: searchText, state: metadataState, loadingObjects,
+const { catalogs, namespaces, columns, expanded, loadingColumns, query: searchText, state: metadataState, loadingObjects, targetCheck,
   error: metadataError, groups: objectGroups, toggleGroup: toggleGroupState, loadMore, completionSchema, refresh, toggle: toggleObject, definition, invalidate } =
   useQueryBrowser(tab, activeConnection, capability, () => Boolean(run.value.session))
 const groupIcons: Record<string, string> = {
@@ -250,17 +281,32 @@ watchPostEffect(onCleanup => {
   for (const button of groupEnds.value) observer.observe(button)
   onCleanup(() => observer.disconnect())
 })
-const canExecute = computed(() => capability.value && metadataState.value === 'ready' && !isRunning(run.value)
+const canExecute = computed(() => !booting.value && !startupError.value && !review.value && !sessionOutdated.value &&
+  targetCheck.value.state !== 'blocked' && capability.value && metadataState.value === 'ready' && !isRunning(run.value)
   && !run.value.closing && !run.value.confirmation && !run.value.uncertainInput && !!tab.value.sql.trim())
 const resultChoices = computed(() => resultsFor(run.value))
 const selectedChoice = computed(() => resultChoices.value.find(item => item.result.id === run.value.resultId))
 const result = computed(() => selectedChoice.value?.result)
 const interruption = computed(() => interruptedResult(result.value, selectedChoice.value?.step))
-const canConfirm = computed(() => run.value.confirmation?.required.confirmation_mode !== 'type_connection_name' ||
-  run.value.confirmation.required.connection_name === confirmationText.value)
+const canConfirm = computed(() => !sessionOutdated.value && (run.value.confirmation?.required.confirmation_mode !== 'type_connection_name' ||
+  run.value.confirmation.required.connection_name === confirmationText.value))
 
 function newTab() {
   const old = tab.value, draft = { ...blankDraft(), connectionId: old.connectionId, catalog: old.catalog, namespace: old.namespace }
+  if (old.target) restoreQueryTarget(draft, old)
+  addTab(draft)
+}
+
+function openHistory(entry: QueryHistoryEntry) {
+  historyVisible.value = false
+  envFilter.value = undefined
+  const draft = blankDraft()
+  draft.sql = entry.sql
+  restoreQueryTarget(draft, entry)
+  addTab(draft)
+}
+
+function addTab(draft: QueryDraft) {
   runs[draft.id] = newQueryRun()
   tabs.value.push(draft)
   activeId.value = draft.id
@@ -274,19 +320,22 @@ function ask(message: string): Promise<boolean> {
 }
 
 function closeMessage(r: QueryRun) {
+  if (r.uncertainInput || r.report?.transaction === 'unknown' || r.report?.status === 'unknown')
+    return '执行或事务状态尚未核实。关闭会话后将无法继续核实，已提交的写入不会撤销。'
   if (isRunning(r)) return '将取消正在执行的 SQL，回滚未提交事务并清除本次结果。'
   return '将关闭会话，回滚未提交事务并清除本次结果。'
 }
 
 async function disconnect() {
   const r = run.value
-  if (!r.closing && await ask(closeMessage(r))) await closeRun(r)
+  if (!r.closing && await ask(closeMessage(r)) && await closeRun(r) && run.value === r) await refresh()
 }
 
 async function askClose(draft: QueryDraft) {
   const r = runs[draft.id]
   if (r.closing) return
-  if ((draft.sql.trim() || r.session || isRunning(r)) && !await ask('关闭标签将清除草稿。' + (r.session || isRunning(r) ? closeMessage(r) : ''))) return
+  const warn = r.session || needsLeaveWarning(r)
+  if ((draft.sql.trim() || warn) && !await ask('关闭标签将清除草稿。' + (warn ? closeMessage(r) : ''))) return
   if (!runs[draft.id] || !await closeRun(r)) return
   const index = tabs.value.findIndex(t => t.id === draft.id)
   if (index < 0) return
@@ -299,10 +348,14 @@ async function askClose(draft: QueryDraft) {
 async function changeContext(update: Partial<QueryDraft>, namespaceOnly = false) {
   const draft = tab.value, r = run.value
   if (r.closing) return
-  if ((r.session || isRunning(r)) && !await ask(closeMessage(r))) return
+  if ((r.session || needsLeaveWarning(r)) && !await ask(closeMessage(r))) return
   if (draft !== tab.value || !await closeRun(r)) return
+  if (draft !== tab.value) return
+  resetQueryTarget(draft, update, activeConnection.value)
   Object.assign(draft, update)
-  if (draft === tab.value) { ++detailVersion; detail.value = null; await refresh(namespaceOnly) }
+  ++detailVersion
+  detail.value = null
+  await refresh(namespaceOnly)
 }
 
 function changeConnection(value: unknown) {
@@ -315,7 +368,7 @@ function changeNamespace(value: unknown) {
   if (typeof value === 'string' && value !== tab.value.namespace) void changeContext({ namespace: value }, true)
 }
 function refreshBrowser() {
-  if (startupError.value) void boot()
+  if (startupError.value || targetCheck.value.state === 'blocked') void boot()
   else void refresh()
 }
 function objectLabel(obj: QueryObject) {
@@ -337,7 +390,6 @@ function statusLabel(status: string) {
   const labels: Record<string, string> = { running: '执行中', success: '成功', failed: '失败', cancelled: '已取消', unknown: '执行状态未知' }
   return labels[status] ?? status
 }
-function displayValue(value: unknown) { return value === null ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value) }
 async function copyDetail() {
   if (!detail.value) return
   try { await copyText(detail.value.text); Message.success('已复制内容') }
@@ -347,22 +399,57 @@ function chooseResult(id: unknown) {
   if (typeof id === 'string') switchResult(run.value, id)
 }
 function submit(input?: EditorInput) {
-  if (!canExecute.value || !input?.sql.trim()) return
-  confirmationText.value = ''
+  const connection = activeConnection.value
+  if (!canExecute.value || !input?.sql.trim() || !connection) return
   const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
-  void executeInput(run.value, draftContext(tab.value), { ...input, request_id: requestId })
+  const request: SubmissionReview = { kind: 'target', tabId: tab.value.id, connection,
+    context: draftContext(tab.value, connection), input: { ...input, request_id: requestId }, reason: targetCheck.value.reason }
+  if (targetCheck.value.state === 'confirm' && !sessionTargetUncertain.value) review.value = request
+  else sendRequest(request)
 }
 function executeCurrent() { submit(editor.value?.getQueryInput()) }
 function executeScript() { submit({ mode: 'script', sql: tab.value.sql }) }
-function retrySubmission() {
-  const original = run.value.uncertainInput
-  if (original) void executeInput(run.value, draftContext(tab.value), original)
+function reviewRetry() {
+  const { uncertainInput: input, uncertainContext: context, sessionConnection: connection, lookupState } = run.value
+  if (!input || !context || !connection || lookupState !== 'not_found' || sessionOutdated.value) return
+  review.value = { kind: 'retry', tabId: tab.value.id, connection, context, input,
+    reason: '尚未确认原请求是否到达。若请求未到达，重试将执行下方 SQL。编辑器中的后续修改不会提交。' }
 }
-function dismissConfirmation() { run.value.confirmation = null; confirmationText.value = '' }
+function submitReview() {
+  const pending = review.value
+  review.value = undefined
+  if (!pending || pending.tabId !== tab.value.id) return
+  const { connection, context, input } = pending
+  if (pending.kind === 'retry') {
+    if (input === run.value.uncertainInput && !sessionOutdated.value)
+      void handleSubmission(tab.value, run.value, retrySubmission(run.value))
+    return
+  }
+  if (!canExecute.value || connection !== activeConnection.value || context.connection_id !== tab.value.connectionId ||
+    context.target_token !== connection.target_token || context.catalog !== tab.value.catalog || context.namespace !== tab.value.namespace) {
+    Message.warning('执行目标已变化，请重新核对')
+    return
+  }
+  confirmQueryTarget(tab.value, connection)
+  sendRequest(pending)
+}
+function sendRequest({ input, context, connection }: SubmissionReview) {
+  confirmationText.value = ''
+  const r = run.value
+  if (!r.session || r.report?.session_lost) r.sessionConnection = connection
+  void handleSubmission(tab.value, r, executeInput(r, context, input))
+}
+async function handleSubmission(draft: QueryDraft, r: QueryRun, request: Promise<void>) {
+  await request
+  if (!disposed && r.targetChanged && r === runs[draft.id]) {
+    invalidateQueryTarget(draft)
+    await boot()
+  }
+}
+function cancelSQL() { dismissConfirmation(run.value); confirmationText.value = '' }
 function confirmSQL() {
-  const pending = run.value.confirmation
-  if (!pending || !canConfirm.value) return
-  void executeInput(run.value, draftContext(tab.value), { ...pending.input, confirmed: true, confirmation_text: confirmationText.value })
+  if (!run.value.confirmation || !canConfirm.value) return
+  void handleSubmission(tab.value, run.value, confirmSubmission(run.value, confirmationText.value))
   confirmationText.value = ''
 }
 
@@ -372,17 +459,12 @@ function restoreDrafts() {
     const saved = JSON.parse(sessionStorage.getItem(storageKey.value) ?? 'null')
     if (!Array.isArray(saved?.tabs)) return
     const restored: QueryDraft[] = []
-    const allowed = new Set(connections.value.map(c => c.id))
     for (const item of saved.tabs) {
       if (!item || typeof item.sql !== 'string') continue
       const draft = blankDraft()
       draft.sql = item.sql
       if (typeof item.title === 'string') draft.title = item.title
-      if (allowed.has(item.connectionId)) {
-        draft.connectionId = item.connectionId
-        draft.catalog = typeof item.catalog === 'string' ? item.catalog : ''
-        draft.namespace = typeof item.namespace === 'string' ? item.namespace : ''
-      }
+      if (item.connectionId || item.target || item.sql.trim()) restoreQueryTarget(draft, item)
       runs[draft.id] = newQueryRun()
       restored.push(draft)
     }
@@ -401,7 +483,7 @@ async function boot() {
     capabilities.value = caps.data ?? []
     connections.value = (conns.data ?? []).filter(c => capabilities.value.some(cap => cap.db_type === c.db_type))
     if (!initialized) restoreDrafts()
-    if (!tab.value.connectionId && !tab.value.sql.trim()) tab.value.connectionId = connections.value[0]?.id
+    if (!tab.value.target && !tab.value.connectionId && !tab.value.sql.trim()) tab.value.connectionId = connections.value[0]?.id
     initialized = true
     await refresh()
   } catch (error) {
@@ -410,6 +492,7 @@ async function boot() {
 }
 
 watch(activeId, () => {
+  review.value = undefined
   hasSelection.value = false
   confirmationText.value = ''
   ++detailVersion
@@ -419,6 +502,13 @@ watch(activeId, () => {
 }, { flush: 'sync' })
 watch(() => [tab.value.id, tab.value.catalog], () => { manualCatalog.value = tab.value.catalog }, { immediate: true })
 watch(() => [run.value.session, run.value.execution], () => { detail.value = null })
+// A step can switch databases while a different tab is active. A restored draft
+// cannot assume that the initial target was still in use at the end of the session.
+watchEffect(() => {
+  for (const draft of tabs.value) {
+    if (runs[draft.id]?.report?.target_uncertain && draft.target?.target_token) invalidateQueryTarget(draft)
+  }
+})
 watch([tabs, activeId], () => {
   if (!initialized || !storageKey.value) return
   try { sessionStorage.setItem(storageKey.value, JSON.stringify({ tabs: tabs.value, activeIndex: tabs.value.findIndex(t => t.id === activeId.value) })) }
@@ -429,13 +519,16 @@ function depart() {
   Object.values(runs).forEach(r => abandonRun(r, loginToken))
 }
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (Object.values(runs).some(r => isRunning(r) || r.report?.transaction === 'active')) {
+  if (Object.values(runs).some(needsLeaveWarning)) {
     event.preventDefault()
     event.returnValue = ''
   }
 }
 onBeforeRouteLeave(async () => {
-  if (!Object.values(runs).some(r => r.session || isRunning(r))) return true
+  const all = Object.values(runs)
+  if (!all.some(r => r.session || needsLeaveWarning(r))) return true
+  if (all.some(r => r.uncertainInput || r.report?.transaction === 'unknown' || r.report?.status === 'unknown'))
+    return ask('仍有未核实的提交或事务。离开将关闭全部会话，之后无法继续核实，已提交的写入不会撤销。')
   return ask('离开查询中心将关闭全部标签的数据库会话，取消执行并回滚未提交事务。')
 })
 onMounted(() => {
@@ -561,27 +654,12 @@ onBeforeUnmount(() => {
 .result-meta { flex: 1; min-width: min(100%, 245px); min-height: 30px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--fg-muted); font-size: 12px; }
 .result-meta > :not(.result-source) { flex-shrink: 0; white-space: nowrap; }
 .result-source { color: var(--fg-secondary); }
-.result-content { flex: 1; min-height: 0; }
-.result-content { display: flex; flex-direction: column; overflow: hidden; }
+.result-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.lookup-actions { display: flex; gap: 8px; margin-top: 6px; }
 .result-content > .arco-alert { flex: 0 0 auto; width: auto; max-height: 65%; overflow: auto; margin: 8px 10px; }
 .result-empty { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--fg-muted); }
 .result-empty > svg { font-size: 28px; color: var(--fg-muted); }
-.result-grid-wrap { flex: 1; min-height: 0; overflow: auto; }
-.result-grid { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; color: var(--fg-primary); font: 12px var(--font-mono); }
-.result-grid th, .result-grid td { min-width: 108px; max-width: 300px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); white-space: nowrap; text-align: left; }
-.result-grid th { overflow: hidden; text-overflow: ellipsis; padding: 6px 10px; }
-.result-grid td { padding: 0; }
-.result-grid thead th { position: sticky; top: 0; z-index: 2; background: var(--bg-surface2); color: var(--fg-secondary); font-family: var(--font-sans); }
-.result-grid th small { display: block; margin-top: 2px; color: var(--fg-muted); font-size: 10px; font-weight: 400; }
-.result-grid .row-number { position: sticky; left: 0; z-index: 1; min-width: 42px; width: 42px; color: var(--fg-muted); text-align: right; background: var(--bg-surface2); font-weight: 500; }
-.result-grid thead .row-number { z-index: 3; }
-.result-grid tbody tr:nth-child(even) td { background: var(--bg-surface2); }
-.result-grid tbody tr:hover td { background: var(--accent-indigo-dim); }
-.result-cell { display: block; width: 100%; min-height: 30px; padding: 5px 10px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-.result-cell:hover { color: var(--accent-indigo); }
-.result-cell:focus-visible { outline: 2px solid var(--accent-indigo); outline-offset: -2px; }
-.result-cell.null-value { color: var(--fg-muted); font-style: italic; }
-.result-pagination { flex: 0 0 auto; display: flex; justify-content: flex-end; padding: 5px 10px; border-top: 1px solid var(--border); }
+.result-pagination { margin-left: auto; max-width: 100%; overflow-x: auto; }
 .command-result { flex: 1; display: flex; align-items: center; justify-content: center; gap: 14px; color: #15803d; }
 .command-result > svg { font-size: 34px; }
 .command-result div { display: flex; flex-direction: column; gap: 4px; }
@@ -594,18 +672,18 @@ onBeforeUnmount(() => {
 @media (max-width: 1100px) {
   .shortcut { display: none; }
 }
-@media (max-width: 520px) {
+@media (max-width: 700px) {
   .connection-summary > .arco-tag:first-of-type { display: none; }
-  .query-toolbar { flex-wrap: wrap; }
+  .query-toolbar, .query-actions { flex-wrap: wrap; }
+  .query-actions { max-width: 100%; gap: 6px; }
 }
 
 .tab-label, .plain { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
 .tab-label { display: inline-flex; align-items: center; gap: 6px; font: inherit; }
-.catalog-input, .result-choice { display: flex; align-items: center; gap: 6px; }
+.catalog-input { display: flex; align-items: center; gap: 6px; }
 .steps { flex: 0 1 auto; max-height: 32%; min-height: 32px; overflow: auto; padding: 4px 10px; border-bottom: 1px solid var(--border); }
 .step { display: flex; flex-wrap: wrap; gap: 10px; padding: 3px 0; color: var(--fg-secondary); font-size: 12px; }
 .step-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #b91c1c; width: 100%; }
-.result-choice { flex-shrink: 0; justify-content: space-between; padding: 4px 10px; color: var(--fg-muted); font-size: 12px; }
-.result-choice .arco-select { width: min(100%, 230px); }
+.result-choice { flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 230px) max-content; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 10px; color: var(--fg-muted); font-size: 12px; }
 .connection-controls small { color: var(--fg-muted); }
 </style>

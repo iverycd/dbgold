@@ -382,10 +382,20 @@ async function loadSchemas(mode: 'connection' | 'refresh' = 'connection') {
     if (!disposed && version === schemaVersion) schemaLoad.value = undefined
   }
 }
+function incrementalStartFields(input: Pick<IncrementalRequest, 'start_mode' | 'position_mode' | 'start_file' | 'start_position' | 'start_gtid'>) {
+  const mode = input.start_mode === 'full_then_cdc' ? 'auto' : input.position_mode
+  return {
+    position_mode: mode,
+    start_gtid: mode === 'gtid' ? input.start_gtid?.trim() : undefined,
+    start_file: mode === 'file' ? input.start_file?.trim() : undefined,
+    start_position: mode === 'file' ? input.start_position : undefined,
+  }
+}
 function buildRequest(): IncrementalRequest | null {
   if (!form.src_conn_id || !form.dst_conn_id) return null
   return {
     ...form,
+    ...incrementalStartFields(form),
     excluded_tables: [...(form.excluded_tables ?? [])],
     src_conn_id: form.src_conn_id,
     dst_conn_id: form.dst_conn_id,

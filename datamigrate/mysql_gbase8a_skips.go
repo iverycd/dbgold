@@ -24,7 +24,7 @@ type GBase8aSkippedRow struct {
 // verification. Preserve the real mismatches in the report and its exports.
 func (r MigrationReport) GBase8aSkipWarning() string {
 	p := r.PartitionMigration
-	if r.Data.Incomplete == 0 || p == nil || p.SourceType != "mysql" || p.TargetType != "gbase8a" {
+	if r.Data.Incomplete == 0 || p == nil || (p.SourceType != "mysql" && p.SourceType != "oracle" && p.SourceType != "postgres") || p.TargetType != "gbase8a" {
 		return ""
 	}
 	if !p.Ready || !p.CanStart || p.FatalError != "" || len(r.RowCounts) != len(p.Tables) ||

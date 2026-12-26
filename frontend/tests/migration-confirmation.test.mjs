@@ -16,14 +16,14 @@ const modalTemplate = descriptor.template.content.match(/<a-modal[\s\S]*?<\/a-mo
 const renderModal = new Function('Vue', compile(modalTemplate, { mode: 'function' }).code)(Vue)
 
 function page({ start, preflight, objectStart, downloadRoutines, clock = performance, copyText, createEventSource } = {}) {
-  const starts = [], checks = [], errors = []
+  const starts = [], checks = [], errors = [], catalogs = []
   const compiled = ts.transpileModule(`${descriptor.scriptSetup.content}
     export { connections, dataMigrate, supportedPairs, dataTargetConnections, srcConnections, pgConnections,
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
       dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, isMySQLNative, isGBase8a, distributions, handleExportRoutines, objectTypeOptions, pgRequest, viewMigrate, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
-      canRestrictTableDrop, canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
+      canExportRoutines, vmCanMigrate, vmCheckPairSupport, canRestrictTableDrop, canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const context = {
@@ -39,7 +39,11 @@ function page({ start, preflight, objectStart, downloadRoutines, clock = perform
       case '@/utils/migrationReport': return migrationReportUtils
         case '@/utils/migrationOptions': return migrationOptionsUtils
         case '@/api/schema': return { downloadRoutines }
+        case '@/api/connections': return {
+          listConnectionViews: async (...args) => { catalogs.push(['views', ...args]); return { data: ['v_orders'] } },
+        }
         case '@/api/migration': return {
+          listConnectionTables: async (...args) => { catalogs.push(['tables', ...args]); return { data: ['orders'] } },
           startDataMigration: async request => { starts.push(request); return start ? start(request) : { data: { job_id: 'new-job' } } },
           startObjectMigration: async request => objectStart ? objectStart(request) : { data: { job_id: 'object-job' } },
           preflightDataMigration: async request => { checks.push(request); return preflight ? preflight(request) : partitionPreflightResponse() },
@@ -56,7 +60,7 @@ function page({ start, preflight, objectStart, downloadRoutines, clock = perform
     { id: 2, name: '目标连接', db_type: 'postgres', host: 'target', port: 5432, database: 'target_db' },
   ]
   Object.assign(p.dataMigrate, { srcConnId: 1, dstConnId: 2, srcDatabase: 'source_db', dstSchema: 'public' })
-  return { p, starts, checks, errors }
+  return { p, starts, checks, errors, catalogs }
 }
 
 async function renderConfirmation(p) {
@@ -982,6 +986,52 @@ test('GBase 8a hides structural settings for append and keeps object and view se
   assert.equal(views.view_names[0], 'v_orders')
   assert.equal(views.strip_view_schemas, undefined)
 })
+
+for (const source of ['oracle', 'postgres']) {
+  test(`${source} to GBase 8a scopes the source schema and only offers supported objects`, async t => {
+    const scope = Vue.effectScope()
+    t.after(() => scope.stop())
+    const { p, starts, checks, catalogs, errors } = scope.run(() => page())
+    p.connections.value[0].db_type = source
+    p.supportedPairs.value = [{ source, target: 'gbase8a', supports_view_migration: true, supports_routines: false }]
+    p.connections.value.push({ id: 3, name: '8a', db_type: 'gbase8a', database: 'warehouse' })
+    const common = { srcConnId: 1, dstConnId: 3, srcDatabase: 'SALES', dstSchema: 'warehouse' }
+    Object.assign(p.dataMigrate, common)
+    p.checkPairSupport()
+    await p.loadDstSchemas(3)
+    await Vue.nextTick()
+    assert.equal(p.dataMigrate.unsupportedMsg, '')
+    assert.equal(p.dataMigrationScopeLabel.value, '源 Schema SALES 内全部表')
+    assert.equal(p.canExportRoutines.value, false)
+    assert.equal(p.canSelectOracleReadStrategy.value, false)
+    p.distributions.value = [{ table: 'orders', mode: 'hash', columns: ['id'] }]
+    p.requestDataMigration()
+    await p.confirmDataMigration()
+    assert.deepEqual(errors, [])
+    assert.equal(starts.length, 1)
+    assert.equal(checks.length, 0)
+    const request = starts[0]
+    assert.equal(request.src_database, 'SALES')
+    assert.equal(request.target_schema, 'warehouse')
+    assert.equal(request.gbase8a_distributions.orders.columns[0], 'id')
+    assert.equal(request.migrate_triggers, false)
+    assert.equal(request.validate_data, false)
+    assert.equal(request.migrate_routines, undefined)
+
+    Object.assign(p.objMigrate, common, { objects: ['functions', 'procedures', 'indexes', 'comments'] })
+    Object.assign(p.viewMigrate, common, { selected: ['stale'] })
+    p.vmCheckPairSupport()
+    await Vue.nextTick()
+    assert.ok(catalogs.some(args => args.join() === 'views,1,SALES,gbase8a'))
+    assert.ok(catalogs.some(args => args.join() === 'tables,1,SALES,gbase8a'))
+    assert.equal(p.vmCanMigrate.value, false)
+    p.viewMigrate.selected = ['v_orders']
+    assert.equal(p.vmCanMigrate.value, true)
+    assert.deepEqual(Array.from(p.pgRequest('views').view_names), ['v_orders'])
+    assert.deepEqual(Array.from(p.objectTypeOptions.value, o => o.value), ['indexes', 'comments'])
+    assert.deepEqual(Array.from(p.pgRequest('objects').migrate_objects), ['indexes', 'comments'])
+  })
+}
 
 test('GBase 8a trigger SQL export follows the table filter and blocks blank filtered requests', async t => {
   const scope = Vue.effectScope()

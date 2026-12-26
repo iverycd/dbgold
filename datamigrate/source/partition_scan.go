@@ -160,7 +160,7 @@ func (r *MySQLReader) StreamPartitionRows(ctx context.Context, table string, bat
 		return err
 	}
 	query := "SELECT " + plan.projection + " FROM " + mysqlOracleIdent(r.dbName) + "." + mysqlOracleIdent(table)
-	return streamPartitionQuery(ctx, r, query, batchSize, nil, normalize, plan.decodeStream(consume))
+	return streamPartitionQuery(ctx, r, query, batchSize, nil, normalize, plan.decodeStream(r.withPGColumnTypes(table, consume)))
 }
 
 // QueryContext deliberately uses the captured MySQL transaction when present.

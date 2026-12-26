@@ -12,8 +12,8 @@ import (
 func TestDamengTargetMetadataKeepsCatalogNamesAndValidOrderedUniqueKeys(t *testing.T) {
 	db, mock := newTargetMetadataMock(t)
 	mock.ExpectQuery(loadDamengTargetTablesSQL).WithArgs("APP").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("T").AddRow("Mixed"))
-	mock.ExpectQuery(loadDamengTargetColumnsSQL).WithArgs("APP").WillReturnRows(sqlmock.NewRows([]string{"T", "C", "N", "D", "TYPE", "I"}).
-		AddRow("T", "ID", "N", nil, "BIGINT", "YES").AddRow("T", "EMAIL", "N", nil, "VARCHAR", "NO").AddRow("T", "BODY", "Y", nil, "CLOB", "NO").AddRow("Mixed", "Case", "Y", nil, "INT", "NO"))
+	mock.ExpectQuery(loadDamengTargetColumnsSQL).WithArgs("APP").WillReturnRows(sqlmock.NewRows([]string{"T", "C", "N", "D", "TYPE", "I", "PRECISION", "SCALE"}).
+		AddRow("T", "ID", "N", nil, "BIGINT", "YES", nil, nil).AddRow("T", "EMAIL", "N", nil, "VARCHAR", "NO", nil, nil).AddRow("T", "BODY", "Y", nil, "CLOB", "NO", nil, nil).AddRow("Mixed", "Case", "Y", nil, "INT", "NO", nil, nil))
 	mock.ExpectQuery(loadDamengTargetIndexesSQL).WithArgs("APP").WillReturnRows(sqlmock.NewRows([]string{"O", "I", "TO", "T", "U", "S", "K"}).
 		AddRow("APP", "PK", "APP", "T", "UNIQUE", "VALID", "CLUSTER").
 		AddRow("APP", "UQ", "APP", "T", "UNIQUE", "VALID", "NORMAL").

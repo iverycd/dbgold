@@ -40,6 +40,18 @@ func parsePatterns(filter string) []string {
 	return patterns
 }
 
+// LiteralTableNames returns candidates for a bound catalog query. A glob
+// or escape requires the normal filepath.Match discovery path instead.
+func LiteralTableNames(filter string) ([]string, bool) {
+	names := parsePatterns(filter)
+	for _, name := range names {
+		if strings.ContainsAny(name, "*?[\\") {
+			return nil, false
+		}
+	}
+	return names, true
+}
+
 func matchesAny(name string, patterns []string) bool {
 	for _, p := range patterns {
 		if ok, _ := filepath.Match(p, name); ok {

@@ -21,7 +21,7 @@ func decodeDamengRowsEvent(event *replication.RowsEvent, data []byte) error {
 		return err
 	}
 	if event.Type() == replication.EnumRowsEventTypeUnknown {
-		return fmt.Errorf("达梦 CDC 不支持 JSON 部分更新事件，请禁用 binlog_row_value_options=PARTIAL_JSON 并重新建立全量起点；原检查点保留")
+		return fmt.Errorf("CDC 不支持 JSON 部分更新事件，请禁用 binlog_row_value_options=PARTIAL_JSON 并重新建立全量起点；原检查点保留")
 	}
 	var columns []int
 	for i, typ := range event.Table.ColumnType {
@@ -90,7 +90,7 @@ func decodeDamengFullRows(event *replication.RowsEvent, pos int, data []byte) er
 	}
 	for _, skipped := range event.SkippedColumns {
 		if len(skipped) > 0 {
-			return fmt.Errorf("达梦 CDC 需要 binlog_row_image=FULL，收到部分行镜像；原检查点保留")
+			return fmt.Errorf("CDC 需要 binlog_row_image=FULL，收到部分行镜像；原检查点保留")
 		}
 	}
 	return nil
@@ -149,7 +149,7 @@ func normalizeDamengJSON(ctx context.Context, source *sql.DB, changes []Change) 
 				case damengJSONDocument:
 					document = value
 				case *replication.JsonDiff:
-					return nil, fmt.Errorf("达梦 CDC 不支持 JSON 部分更新，请禁用 binlog_row_value_options=PARTIAL_JSON；原检查点保留")
+					return nil, fmt.Errorf("CDC 不支持 JSON 部分更新，请禁用 binlog_row_value_options=PARTIAL_JSON；原检查点保留")
 				default:
 					return nil, fmt.Errorf("JSON binlog 值类型不支持: %T", row[column])
 				}

@@ -55,10 +55,10 @@ type updateConnectionRequest struct {
 	Env             string `json:"env"`
 }
 
-// connectionWithOwner 在连接基础上附带所属用户名，仅 admin 视角返回。
-type connectionWithOwner struct {
+type listedConnection struct {
 	store.Connection
-	OwnerUsername string `json:"owner_username"`
+	TargetToken   string  `json:"target_token"`
+	OwnerUsername *string `json:"owner_username,omitempty"`
 }
 
 func (body updateConnectionRequest) connection() *store.Connection {
@@ -187,6 +187,7 @@ func getOwnedConnection(c *gin.Context, id uint) (*store.Connection, bool) {
 }
 
 func GetConnections(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	isAdmin := middleware.IsAdmin(c)
 	list, err := store.ListConnections(middleware.GetCurrentUserID(c), isAdmin)
 	if err != nil {
@@ -194,24 +195,27 @@ func GetConnections(c *gin.Context) {
 		return
 	}
 	// admin 视角附带「所属用户」用户名，便于前端展示归属
+	var nameByID map[uint]string
 	if isAdmin {
 		users, err := store.ListUsers()
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		nameByID := make(map[uint]string, len(users))
+		nameByID = make(map[uint]string, len(users))
 		for _, u := range users {
 			nameByID[u.ID] = u.Username
 		}
-		resp := make([]connectionWithOwner, len(list))
-		for i := range list {
-			resp[i] = connectionWithOwner{Connection: list[i], OwnerUsername: nameByID[list[i].OwnerID]}
-		}
-		c.JSON(http.StatusOK, resp)
-		return
 	}
-	c.JSON(http.StatusOK, list)
+	resp := make([]listedConnection, len(list))
+	for i := range list {
+		resp[i] = listedConnection{Connection: list[i], TargetToken: queryTargetToken(&list[i])}
+		if isAdmin {
+			name := nameByID[list[i].OwnerID]
+			resp[i].OwnerUsername = &name
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func CreateConnection(c *gin.Context) {
@@ -364,7 +368,11 @@ func ListConnectionDatabases(c *gin.Context) {
 		reader, err = source.NewMySQL(buildDSN(conn), conn.Database, source.ConnPoolConfig{})
 	case "sqlserver":
 		reader, err = source.NewSQLServer(buildDSN(conn), conn.Database, source.ConnPoolConfig{})
-	case "postgres", "highgo", "vastbase", "gbase", "seabox", "kingbase":
+	case "postgres":
+		// List only schemas visible in information_schema. A table migration
+		// does not require access to view or trigger definitions.
+		reader, err = source.NewPostgresProductForPGFamilyContext(c.Request.Context(), conn.DBType, "postgres", buildDSN(conn), "*", source.ConnPoolConfig{})
+	case "highgo", "vastbase", "gbase", "seabox", "kingbase":
 		// PG 兼容库作为源库时，可迁移的「数据库」即库内的 schema 列表
 		reader, err = source.NewPostgresProduct(conn.DBType, pgCompatibleDriverName(conn.DBType), buildDSN(conn), "*", source.ConnPoolConfig{})
 	case "gaussdb":

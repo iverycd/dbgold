@@ -189,6 +189,7 @@ func TestAssessmentPartitionReusesDefinitionsOnlyWithinOneRun(t *testing.T) {
 		reader.read = nil
 		p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
 		require.Zero(t, p.Counts.Blocked, "%+v", p.Items)
+		require.Equal(t, 2, p.TableSummary.Total)
 		require.Equal(t, []string{"Root", "Plain"}, reader.read)
 		require.NotNil(t, m.partitionState.tables["Root"].Plan)
 		require.Nil(t, m.sourceDDLCache.tables)
@@ -247,6 +248,8 @@ func TestAssessmentRelatedObjectsRetainOnlyRisks(t *testing.T) {
 	r.fks = []source.FKInfo{{TableName: "Orders", ConstraintName: "fk", Unsupported: "unsupported reference"}}
 	p := m.AssessCompatibility(t.Context(), AssessmentOptions{}, nil)
 	require.Equal(t, 2, p.Counts.Blocked)
+	require.Equal(t, &AssessmentTableSummary{Total: 1, Affected: 1}, p.TableSummary)
+	require.Equal(t, "clear", p.TaskImpact)
 	require.Equal(t, "bad", p.Items[0].Name)
 	require.Equal(t, "fk", p.Items[1].Name)
 	for _, item := range p.Items {
@@ -300,6 +303,11 @@ func TestAssessmentPGMySQLStopsAfterIndexBlocksTable(t *testing.T) {
 			require.Contains(t, item.Reason, "unsupported index expression")
 		}
 	}
+	require.Equal(t, "partial", p.TaskImpact)
+	// One blocked partition root plus one blocked owner of the bad index.
+	require.Equal(t, 3, p.TableSummary.Total)
+	require.Equal(t, 2, p.TableSummary.Blocked)
+	require.Equal(t, "blocked", statuses["Blocked"])
 	require.Equal(t, "blocked", statuses["BadIndex"])
 	require.Equal(t, "passed", statuses["Good"])
 }

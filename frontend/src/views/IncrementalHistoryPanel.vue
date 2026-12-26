@@ -116,11 +116,14 @@
         <a-empty description="暂无符合条件的增量迁移任务" />
       </template>
     </a-table>
+    <IncrementalCutoverDialog ref="cutoverDialog" @prepared="load()" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { confirmIncrementalWaiver } from '@/components/confirmIncrementalWaiver'
+import IncrementalCutoverDialog from '@/components/IncrementalCutoverDialog.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import MigrationRouteCell, { type MigrationRouteEndpoint } from '@/components/MigrationRouteCell.vue'
@@ -131,7 +134,6 @@ import {
   cancelIncrementalCutover,
   listIncrementalJobs,
   pauseIncrementalJob,
-  prepareIncrementalCutover,
   resumeIncrementalJob,
   stopIncrementalJob,
   type IncrementalJob,
@@ -141,6 +143,8 @@ import {
   abortable,
   cancelable,
   completable,
+  confirmCutoverText,
+  syncProgress,
   cutoverContentNeedsAcknowledgment,
   cutoverHasWarnings,
   formatIncrementalDate,
@@ -160,6 +164,7 @@ const props = defineProps<{ active: boolean }>()
 const route = useRoute()
 const router = useRouter()
 const jobs = ref<IncrementalJob[]>([])
+const cutoverDialog = ref<InstanceType<typeof IncrementalCutoverDialog>>()
 const loading = ref(false)
 const total = ref(0)
 const keywordInput = ref('')
@@ -334,18 +339,16 @@ function confirmAction(title: string, content: string, action: () => Promise<unk
 function confirmComplete(job: IncrementalJob) {
   if (!completable(job)) return
   const warnings = cutoverHasWarnings(job)
-  const complete = (waive: boolean) => act(
-    () => stopIncrementalJob(job.job_id, warnings, job.excluded_table_count > 0, waive),
+  const complete = (waive: boolean, reason?: string) => act(
+    () => stopIncrementalJob(job.job_id, warnings, job.excluded_table_count > 0, waive, job.cutover_round, reason),
     waive ? '内容校验已人工豁免，切换完成' : '切换完成',
   )
   confirmAction(
     '完成切换',
-    warnings
-      ? `请确认源库和目标库仍停写，且已核对同步警告及 ${job.excluded_table_count} 张排除表。`
-      : '请确认源库和目标库仍保持停写。',
+    confirmCutoverText(job),
     () => {
       if (!cutoverContentNeedsAcknowledgment(job)) return complete(false)
-      confirmAction('确认豁免内容校验', '部分表内容有差异或无法完成校验。请核对任务详情中的最终校验结果。确认接受并继续切换？', () => complete(true), true, '确认豁免并切换')
+      confirmIncrementalWaiver(reason => complete(true, reason))
     },
   )
 }
@@ -362,13 +365,13 @@ function runAction(value: string, job: IncrementalJob) {
       void act(() => resumeIncrementalJob(job.job_id), '任务已恢复')
       break
     case 'ack':
-      void act(() => acknowledgeIncrementalDDL(job.job_id), 'DDL 已确认')
+      confirmAction('确认 DDL', `请确认已在目标库处理以下 DDL 并核对受影响数据。\n${job.blocking_ddl}`, () => act(() => acknowledgeIncrementalDDL(job), 'DDL 已确认'))
       break
     case 'prepare':
-      confirmAction('准备切换', '仅当整个源 MySQL 实例已停写、目标库也无业务写入时才能继续。', () => act(() => prepareIncrementalCutover(job.job_id), '已锁定最终位点，正在追赶和校验'))
+      cutoverDialog.value?.open(job.job_id)
       break
     case 'cancel':
-      void act(() => cancelIncrementalCutover(job.job_id), '已取消切换并继续同步')
+      void act(() => cancelIncrementalCutover(job.job_id, job.cutover_round), '已取消切换并继续同步')
       break
     case 'complete':
       confirmComplete(job)
@@ -431,9 +434,7 @@ function progressText(job: IncrementalJob) {
   if (job.status === 'stopped') return '迁移已闭环'
   if (job.status === 'aborted') return '任务已终止'
   if (job.status.startsWith('paused')) return '等待人工处理'
-  if (job.caught_up) return '已追平 · 延迟 0 秒'
-  if (job.lag_seconds > 0) return `延迟 ${job.lag_seconds} 秒`
-  return '正在同步状态'
+  return syncProgress(job)
 }
 
 function compactNumber(value: number) {

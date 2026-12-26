@@ -79,3 +79,23 @@ func TestAssessmentDamengExistingTablesDiscardsPartialResults(t *testing.T) {
 	require.ErrorIs(t, err, catalogErr)
 	require.Nil(t, existing)
 }
+
+func TestAssessmentColumnsPreserveDeclaredUnits(t *testing.T) {
+	db, mock := spatialMock(t)
+	for _, w := range []Writer{&DaMengWriter{db: db, schema: "APP"}, &OracleWriter{db: db, schema: "APP"}} {
+		mock.ExpectQuery("SELECT c.COLUMN_NAME,c.DATA_TYPE,.*c.CHAR_USED,c.DATA_LENGTH FROM ALL_TAB_COLUMNS").WithArgs("APP", "Docs").
+			WillReturnRows(sqlmock.NewRows([]string{"name", "type", "length", "precision", "scale", "nullable", "default", "extra", "ordinal", "time_precision", "generated", "char_used", "data_length"}).
+				AddRow("title", "VARCHAR2", 64, 0, 0, "YES", nil, "", 1, 0, "", "C", 256).
+				AddRow("body", "VARCHAR2", 128, 0, 0, "NO", nil, "", 2, 0, "", "B", 128).
+				AddRow("amount", "NUMBER", 22, 8, 3, "NO", nil, "", 3, 3, "", nil, 22)).RowsWillBeClosed()
+		cols, err := AssessmentColumns(t.Context(), w, "Docs")
+		require.NoError(t, err)
+		require.Len(t, cols, 3)
+		require.Equal(t, "C", cols[0].CharUsed)
+		require.EqualValues(t, 64, cols[0].Length)
+		require.EqualValues(t, 256, cols[0].DataLength)
+		require.Equal(t, "B", cols[1].CharUsed)
+		require.Empty(t, cols[2].CharUsed)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}

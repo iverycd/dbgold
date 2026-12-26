@@ -18,15 +18,27 @@ func MySQLToDameng(col source.ColumnInfo, charInLength, useNvarchar2 bool) strin
 	dt := strings.ToLower(strings.TrimSpace(col.DataType))
 	switch dt {
 	case "tinyint":
+		if mysqlUnsignedColumn(col) {
+			return "SMALLINT"
+		}
 		return "TINYINT"
 	case "smallint":
+		if mysqlUnsignedColumn(col) {
+			return "INT"
+		}
 		return "SMALLINT"
 	case "mediumint":
 		// 达梦没有 mediumint，用 INT 承接（范围更大，不会溢出）
 		return "INT"
 	case "int", "integer":
+		if mysqlUnsignedColumn(col) {
+			return "BIGINT"
+		}
 		return "INT"
 	case "bigint":
+		if mysqlUnsignedColumn(col) && !strings.Contains(strings.ToLower(col.Extra), "auto_increment") {
+			return "NUMBER(20,0)"
+		}
 		return "BIGINT"
 	case "decimal", "numeric":
 		if col.Precision > 0 {
@@ -74,12 +86,20 @@ func MySQLToDameng(col source.ColumnInfo, charInLength, useNvarchar2 bool) strin
 	case "datetime", "timestamp":
 		return "TIMESTAMP"
 	case "time":
+		// DM TIME defaults to whole seconds, unlike TIMESTAMP (6).
+		if col.DateTimePrecision > 0 && col.DateTimePrecision <= 6 {
+			return fmt.Sprintf("TIME(%d)", col.DateTimePrecision)
+		}
 		return "TIME"
 	case "year":
 		return "NUMBER(4)"
 	case "tinyblob", "blob", "mediumblob", "longblob", "binary", "varbinary":
 		return "BLOB"
 	case "bit":
+		typ := MySQLToMySQL(col, false, false)
+		if typ != "bit" && typ != "bit(1)" {
+			return "NUMBER(20)"
+		}
 		return "NUMBER(1)"
 	case "enum":
 		return "VARCHAR2(255)"

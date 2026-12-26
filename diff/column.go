@@ -238,8 +238,13 @@ type projectedColumn struct {
 }
 
 func projectColumn(c Column, name string, from, to Catalog, options Options) projectedColumn {
-	if IsDamengVastbasePair(from.Product, to.Product) {
-		return projectDamengVastbaseColumn(c, name, from, to, options)
+	switch {
+	case IsCrossMySQLTarget(from.Product, to.Product):
+		return projectToMySQLColumn(c, name, from, to)
+	case from.Product == "dameng" && to.Product == "dameng":
+		return projectDamengNativeColumn(c, name, from, to)
+	case IsDamengPGPair(from.Product, to.Product):
+		return projectDamengPGColumn(c, name, from, to, options)
 	}
 	d := displayColumn(c)
 	d.Name = name

@@ -14,7 +14,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func isGBase8aPair(src, dst string) bool { return src == "mysql" && dst == "gbase8a" }
+func isMySQLGBase8aPair(src, dst string) bool { return src == "mysql" && dst == "gbase8a" }
+
+// These sources select a schema inside the connection database. PostgreSQL
+// compatibility alone does not establish support for another product.
+func isGBase8aSchemaPair(src, dst string) bool {
+	return dst == "gbase8a" && (src == "postgres" || src == "oracle")
+}
+
+func isGBase8aPair(src, dst string) bool {
+	return isMySQLGBase8aPair(src, dst) || isGBase8aSchemaPair(src, dst)
+}
 
 func encodeGBase8aDistributions(d map[string]target.GBase8aDistribution) json.RawMessage {
 	if len(d) == 0 {
@@ -53,7 +63,7 @@ func validateMySQLTableScope(mode, filter string) error {
 
 // The table endpoint must never interpret an object-only request as an
 // unrestricted table migration. Preview shares this type with both endpoints.
-func (req *startDataMigrationRequest) resolveGBase8aOptions(preview bool) error {
+func (req *startDataMigrationRequest) resolveGBase8aOptions(src string, preview bool) error {
 	if err := validateMySQLTableScope(req.MigrateMode, req.TableFilter); err != nil {
 		return err
 	}
@@ -61,15 +71,18 @@ func (req *startDataMigrationRequest) resolveGBase8aOptions(preview bool) error 
 		return fmt.Errorf("GBase 8a 请通过表筛选或显式对象选择指定迁移范围")
 	}
 	if req.MySQLReadStrategy != "" {
-		return fmt.Errorf("MySQL → GBase 8a 固定使用单次扫描读取，不支持设置 mysql_read_strategy")
+		return fmt.Errorf("GBase 8a 迁移不支持设置 mysql_read_strategy")
 	}
 	if req.ValidateData {
 		return fmt.Errorf("GBase 8a 支持行数校验，暂不支持逐行内容校验")
 	}
 	if req.MigrateTriggers != nil && *req.MigrateTriggers {
-		return fmt.Errorf("GBase 8a 暂不支持迁移触发器，可导出源库触发器原文")
+		return fmt.Errorf("GBase 8a 暂不支持迁移触发器")
 	}
-	if err := validateMigrationSelection("mysql", "gbase8a", req.MigrateObjects, req.TableNames, req.RoutineNames); err != nil {
+	if src != "mysql" && req.MigrateRoutines != nil && *req.MigrateRoutines {
+		return fmt.Errorf("迁往 GBase 8a 时仅 MySQL 源库支持迁移函数和存储过程")
+	}
+	if err := validateMigrationSelection(src, "gbase8a", req.MigrateObjects, req.TableNames, req.RoutineNames); err != nil {
 		return err
 	}
 	if len(req.TableNames) > 0 && len(req.MigrateObjects) == 0 {
@@ -97,7 +110,7 @@ func (req *startDataMigrationRequest) resolveGBase8aOptions(preview bool) error 
 			return fmt.Errorf("仅迁移数据时不能覆盖重建同名表或指定分布方式")
 		}
 	default:
-		return fmt.Errorf("MySQL → GBase 8a 仅支持 both、schema_only 或 data_only")
+		return fmt.Errorf("GBase 8a 迁移仅支持 both、schema_only 或 data_only")
 	}
 	for table, d := range req.GBase8aDistributions {
 		if strings.TrimSpace(table) == "" {

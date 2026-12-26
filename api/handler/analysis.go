@@ -50,6 +50,10 @@ func RegisterAnalysisRoutes(r *gin.RouterGroup) {
 		jobs.POST("/:jobID/cancel", module.cancel)
 		jobs.POST("/:jobID/recheck", module.recheck)
 		jobs.GET("/:jobID/export", module.export)
+		if module.kind == "assessment" {
+			jobs.GET("/:jobID/comparison", module.compareAssessment)
+			jobs.POST("/:jobID/export", module.exportAssessment)
+		}
 	}
 }
 
@@ -242,6 +246,10 @@ func (m analysisModule) export(c *gin.Context) {
 		return
 	}
 	file, err := m.excel(j)
+	sendAnalysisExcel(c, m.kind+"-"+j.JobID, file, err)
+}
+
+func sendAnalysisExcel(c *gin.Context, filename string, file *excelize.File, err error) {
 	if err != nil {
 		c.JSON(500, gin.H{"error": "报告生成失败"})
 		return
@@ -253,6 +261,6 @@ func (m analysisModule) export(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.Header("Content-Disposition", "attachment; filename="+m.kind+"-"+j.JobID+".xlsx")
+	c.Header("Content-Disposition", "attachment; filename="+filename+".xlsx")
 	c.Data(200, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buf.Bytes())
 }

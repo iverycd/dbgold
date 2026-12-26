@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"dbgold/datamigrate/failure"
 	_ "github.com/sijms/go-ora/v2"
 )
 
@@ -25,17 +26,21 @@ type OracleReader struct {
 // dsn 格式：oracle://username:password@host:port/service
 // owner 为要迁移的 schema（Oracle 用户名），存储为大写
 func NewOracle(dsn, owner string, pool ConnPoolConfig) (*OracleReader, error) {
+	return newOracleReaderContext(context.Background(), dsn, strings.ToUpper(owner), pool)
+}
+
+func newOracleReaderContext(ctx context.Context, dsn, owner string, pool ConnPoolConfig) (*OracleReader, error) {
 	db, err := sql.Open("oracle", dsn)
 	if err != nil {
 		return nil, err
 	}
 	pool.applyTo(db)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
 
-	return &OracleReader{db: db, owner: strings.ToUpper(owner), version: detectOracleMajorVersion(db)}, nil
+	return &OracleReader{db: db, owner: owner, version: detectOracleMajorVersionContext(ctx, db)}, nil
 }
 
 func detectOracleMajorVersion(db *sql.DB) int {
@@ -52,6 +57,21 @@ func detectOracleMajorVersionContext(ctx context.Context, db *sql.DB) int {
 		}
 	}
 	return 11
+}
+
+// A migration account may see the identity catalog but not V$INSTANCE.
+// Probe once while opening the connection, before sharing the reader.
+func (r *OracleReader) probeIdentityCatalog(ctx context.Context) error {
+	if r.version < 12 {
+		var count int
+		err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ALL_TAB_IDENTITY_COLS WHERE 1=0`).Scan(&count)
+		if err == nil {
+			r.version = 12
+		} else if failure.IsTaskError(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *OracleReader) Close() error            { return r.db.Close() }

@@ -15,13 +15,15 @@ import (
 	"dbgold/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 func CreateQueryWorksheet(c *gin.Context) {
 	var req struct {
-		ConnectionID uint   `json:"connection_id" binding:"required"`
-		Catalog      string `json:"catalog"`
-		Namespace    string `json:"namespace"`
+		ConnectionID uint    `json:"connection_id" binding:"required"`
+		TargetToken  *string `json:"target_token"`
+		Catalog      string  `json:"catalog"`
+		Namespace    string  `json:"namespace"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
@@ -29,6 +31,13 @@ func CreateQueryWorksheet(c *gin.Context) {
 	}
 	conn, ok := ownedQueryConnection(c, req.ConnectionID)
 	if !ok {
+		return
+	}
+	// Older clients do not supply the token. A supplied snapshot must still
+	// match before opening a driver connection, including fixed services.
+	token := queryTargetToken(conn)
+	if req.TargetToken != nil && (*req.TargetToken != token || !matchesQueryCatalog(conn, req.Catalog, req.Namespace)) {
+		c.JSON(409, gin.H{"code": "target_changed", "error": "查询目标已变更，请重新核对连接、数据库和 Schema"})
 		return
 	}
 	selected, err := queryCatalogConnection(conn, req.Catalog)
@@ -44,12 +53,18 @@ func CreateQueryWorksheet(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), queryTimeout)
 	defer cancel()
 	backend, err := m.open(ctx, selected, req.Namespace)
+	if errors.Is(err, errWorksheetSchemaChanged) {
+		c.JSON(409, gin.H{"code": "target_changed", "error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeQueryGatewayError(c, err)
 		return
 	}
+	catalog, namespace := queryAuditContext(selected, req.Namespace)
 	s := &queryWorksheet{
-		owner: middleware.GetCurrentUserID(c), connection: *conn, catalog: selected.Database, namespace: req.Namespace,
+		owner: middleware.GetCurrentUserID(c), connection: *conn, targetToken: &token,
+		catalog: catalog, namespace: namespace,
 		backend: backend, lastUse: time.Now(), transaction: "idle", requests: make(map[string]struct{}),
 	}
 	id := uuid.NewString()
@@ -108,6 +123,62 @@ type worksheetRequest struct {
 	ConfirmationText string `json:"confirmation_text"`
 }
 
+func validWorksheetRequestID(id string) bool {
+	return len(id) <= 128 && strings.TrimSpace(id) != ""
+}
+
+func (s *queryWorksheet) matchesConnection(latest *store.Connection) bool {
+	return store.SameConnectionExecution(latest, &s.connection) &&
+		latest.Name == s.connection.Name && latest.Env == s.connection.Env
+}
+
+// GetWorksheetRequest recovers a lost submission receipt. It never submits
+// SQL or renews the session. A miss means only that the request has not yet
+// been accepted; a later submission must still use the original request ID.
+func GetWorksheetRequest(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	s, ok := findWorksheet(c)
+	if !ok {
+		return
+	}
+	id := c.Query("request_id")
+	if !validWorksheetRequestID(id) {
+		c.JSON(400, gin.H{"error": "无效的执行请求标识"})
+		return
+	}
+	s.mu.Lock()
+	e := s.current
+	_, accepted := s.requests[id]
+	closed := s.closed || s.expired(time.Now())
+	unavailable := s.lost || e != nil && (e.status == "running" || e.status == "unknown")
+	s.mu.Unlock()
+	switch {
+	case closed:
+		c.JSON(410, gin.H{"error": "查询会话已关闭或已过期"})
+	case e != nil && e.requestID == id:
+		c.JSON(200, gin.H{"state": "accepted", "execution_id": e.id})
+	case accepted:
+		c.JSON(200, gin.H{"state": "replaced"})
+	case unavailable:
+		c.JSON(200, gin.H{"state": "unavailable"})
+	default:
+		latest, err := store.GetConnectionOwned(s.connection.ID, s.owner, middleware.IsAdmin(c))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(404, gin.H{"error": "连接不存在或无权使用"})
+			return
+		}
+		if err != nil {
+			c.JSON(500, gin.H{"error": "暂时无法核实连接配置，请再次检查"})
+			return
+		}
+		if !s.matchesConnection(latest) {
+			c.JSON(200, gin.H{"state": "unavailable"})
+			return
+		}
+		c.JSON(200, gin.H{"state": "not_found"})
+	}
+}
+
 func confirmWorksheet(c *gin.Context, s *queryWorksheet, batches []queryBatch, req worksheetRequest) bool {
 	risk, kind := "readonly", ""
 	for _, b := range batches {
@@ -163,7 +234,7 @@ func StartWorksheetExecution(c *gin.Context) {
 		c.JSON(413, gin.H{"error": fmt.Sprintf("SQL 长度超过上限 %d 字节", m.maxBytes)})
 		return
 	}
-	if len(req.RequestID) > 128 || strings.TrimSpace(req.RequestID) == "" {
+	if !validWorksheetRequestID(req.RequestID) {
 		c.JSON(400, gin.H{"error": "无效的执行请求标识"})
 		return
 	}
@@ -173,8 +244,8 @@ func StartWorksheetExecution(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !store.SameConnectionExecution(latest, &s.connection) || latest.Name != s.connection.Name || latest.Env != s.connection.Env {
-		c.JSON(409, gin.H{"error": "连接配置已变更，请关闭当前会话后重新连接"})
+	if !s.matchesConnection(latest) {
+		c.JSON(409, gin.H{"code": "target_changed", "error": "连接配置已变更，请关闭当前会话后重新连接"})
 		return
 	}
 	batches, err := queryBatches(req.SQL, s.connection.DBType, req.Mode, req.Cursor)
@@ -184,7 +255,7 @@ func StartWorksheetExecution(c *gin.Context) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.expired(time.Now()) {
 		c.JSON(410, gin.H{"error": "查询会话已关闭"})
 		return
 	}
@@ -263,7 +334,10 @@ func GetWorksheetExecution(c *gin.Context) {
 			steps[i].Results[j] = &r
 		}
 	}
-	body := gin.H{"id": e.id, "status": e.status, "transaction": s.transaction, "session_lost": s.lost, "steps": steps, "expires_at": s.lastUse.Add(worksheetIdle)}
+	body := gin.H{
+		"id": e.id, "status": e.status, "transaction": s.transaction, "session_lost": s.lost,
+		"target_uncertain": s.targetToken == nil, "steps": steps, "expires_at": s.lastUse.Add(worksheetIdle),
+	}
 	s.mu.Unlock()
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, body)

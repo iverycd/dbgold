@@ -14,7 +14,7 @@ import (
 	"dbgold/datamigrate/typemap"
 )
 
-// ErrGBase8aIntegerOverflow applies only to a valid MySQL integer that an
+// ErrGBase8aIntegerOverflow applies only to a valid source integer that an
 // integer target cannot store. Other conversion failures must stop the copy.
 var ErrGBase8aIntegerOverflow = errors.New("整数超出 GBase 8a 目标列范围")
 

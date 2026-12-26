@@ -20,6 +20,8 @@ import (
 
 // Config 迁移任务配置
 type Config struct {
+	// Called after this run creates a table, before any data is loaded.
+	OnTableCreated func(context.Context, string) `json:"-"`
 	// Called synchronously per batch, possibly concurrently for different tables.
 	SaveGBase8aSkippedRows func(context.Context, []GBase8aSkippedRow) error `json:"-"`
 	GBase8aDistributions   map[string]target.GBase8aDistribution            `json:"gbase8a_distributions,omitempty"`
@@ -165,6 +167,9 @@ type sourceTypeSetter interface {
 
 // NewMigrator 创建 Migrator
 func NewMigrator(reader source.Reader, writer target.Writer, job *Job, cfg Config) *Migrator {
+	if r, ok := reader.(*source.MySQLReader); ok && writer != nil && source.IsPGFamily(writer.DBType()) {
+		r.UsePGColumnTypes()
+	}
 	if _, ok := writer.(*target.GBase8aWriter); ok {
 		cfg.TargetDBType = "gbase8a"
 		if cfg.Mode == "" {
@@ -972,6 +977,9 @@ func (m *Migrator) run(ctx context.Context) (report MigrationReport) {
 					return report
 				}
 				continue
+			}
+			if m.cfg.OnTableCreated != nil {
+				m.cfg.OnTableCreated(ctx, table)
 			}
 			m.log.DDLf("创建表 %s ... OK", table)
 			report.Tables.Success++

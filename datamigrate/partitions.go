@@ -933,12 +933,17 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 	var pks, indexes []source.IndexInfo
 	var fks []source.FKInfo
 	var pe, ie, fe error
+	// GaussDB needs the partition root's key, not a schema-wide PK or FK
+	// inventory. Only MySQL targets use the referencing-table check below.
+	gaussAssessment := m.assessment != nil && m.usesGaussDBAssessmentIndexes()
 	if scoped, ok := r.(interface {
 		AssessmentPartitionIndexes(context.Context, string) ([]source.IndexInfo, error)
 	}); ok && m.assessment != nil && m.isMySQLDameng() {
 		readPartitionIndexes = scoped.AssessmentPartitionIndexes
 	} else {
-		pks, pe = m.reader.GetPrimaryKeys(ctx)
+		if !gaussAssessment {
+			pks, pe = m.reader.GetPrimaryKeys(ctx)
+		}
 		if m.scopedIndexReader() != nil {
 			// Only planned roots need this check. The ordinary index definitions
 			// can be reused by the manifest, unlike the partition-specific flags.
@@ -952,7 +957,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 			if m.stopMigrationTask(ctx, ie) {
 				return ie
 			}
-		} else {
+		} else if !gaussAssessment {
 			indexes, ie = m.reader.GetIndexes(ctx)
 		}
 		if isXugu {
@@ -961,7 +966,7 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 					return e
 				}
 			}
-		} else {
+		} else if !gaussAssessment {
 			fks, fe = m.readSourceForeignKeys(ctx)
 		}
 		if pr, ok := r.(interface {
@@ -996,6 +1001,20 @@ func (m *Migrator) checkPartitionConstraints(ctx context.Context) error {
 			continue
 		}
 		all := append(slices.Clone(pks), indexes...)
+		if gaussAssessment {
+			if readPartitionIndexes == nil && m.scopedIndexReader() == nil {
+				m.blockPartitionTable(t, fmt.Errorf("缺少按表读取分区索引的能力，无法证明分区约束完整"))
+				continue
+			}
+			pk, err := m.reader.GetPrimaryKey(ctx, t.SourceTable)
+			if err != nil {
+				m.blockPartitionTable(t, fmt.Errorf("无法核实分区表源主键: %s", catalogAssessmentError(err)))
+				continue
+			}
+			if len(pk) > 0 {
+				all = append(all, source.IndexInfo{TableName: t.SourceTable, IndexName: "PRIMARY", Columns: pk, IsPrimary: true, IsUnique: true})
+			}
+		}
 		if readPartitionIndexes != nil {
 			extra, e := readPartitionIndexes(ctx, t.SourceTable)
 			if e != nil {

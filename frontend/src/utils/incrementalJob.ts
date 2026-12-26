@@ -56,7 +56,7 @@ export function legacyIncrementalSchema(job: IncrementalJob) {
 }
 
 export function resumable(job: IncrementalJob) {
-  return !legacyIncrementalSchema(job) && ['paused_manual', 'paused_restart', 'failed', 'paused_row_conflict'].includes(job.status) && job.locator_strategy_version === 1
+  return job.bootstrap_state !== 'history_failed' && !legacyIncrementalSchema(job) && ['paused_manual', 'paused_restart', 'failed', 'paused_row_conflict'].includes(job.status) && job.locator_strategy_version === 1
 }
 
 export function preparable(status: string) {
@@ -64,7 +64,7 @@ export function preparable(status: string) {
 }
 
 export function cancelable(status: string) {
-  return ['cutting_over', 'ready_to_cutover', 'ready_with_warnings', 'cutover_blocked'].includes(status)
+  return ['cutting_over', 'validating', 'ready_to_cutover', 'ready_with_warnings', 'cutover_blocked'].includes(status)
 }
 
 export function completable(job: IncrementalJob) {
@@ -85,12 +85,13 @@ export function abortable(status: string) {
 }
 
 export function bootstrapLogPolling(job: IncrementalJob) {
-  return ['initializing', 'snapshot', 'paused_bootstrap_review'].includes(job.status)
+  return ['initializing', 'snapshot', 'paused_bootstrap_review', 'running', 'catching_up', 'reconnecting'].includes(job.status)
 }
 
 export function positionText(file: string, position: number, gtid: string) {
   const filePosition = file ? `${file}:${position || 0}` : '—'
-  return gtid ? `${filePosition} · GTID ${gtid}` : filePosition
+  if (!gtid) return filePosition
+  return file ? `${filePosition} · GTID ${gtid}` : `GTID ${gtid}`
 }
 
 export function connectionEndpoint(conn: { host: string; port: number }) {
@@ -99,3 +100,31 @@ export function connectionEndpoint(conn: { host: string; port: number }) {
 }
 
 export const formatIncrementalDate = (value?: string) => value ? new Date(value).toLocaleString('zh-CN') : '—'
+
+export function syncProgress(job: IncrementalJob, now = Date.now()) {
+  if (job.phase === 'checking_history') return '核验历史日志'
+  if (job.status === 'reconnecting') return '正在重连'
+  if (!['running', 'catching_up'].includes(job.status)) return incrementalStatusText(job.status)
+  const probe = Date.parse(job.last_probe_at || '')
+  if (!Number.isFinite(probe) || now - probe > 15000) return '同步进度未知'
+  if (job.caught_up) return '已追平'
+  return job.lag_seconds > 0 ? `约落后 ${job.lag_seconds} 秒` : '正在追赶'
+}
+
+export function confirmCutoverText(job: IncrementalJob) {
+  const scope = job.cutover_scope === 'tables' ? '有效表及关联写入' : '源 MySQL 实例'
+  const warnings = cutoverHasWarnings(job) ? `已核对同步警告及 ${job.excluded_table_count} 张排除表。` : ''
+  return `${warnings}请确认${scope}与目标表仍停写，直至流量切换完成。`
+}
+
+export function cutoverDependencyText(raw?: string) {
+  if (!raw) return '未记录'
+  try {
+    const list = JSON.parse(raw)
+    if (list === null) return '无'
+    if (Array.isArray(list) && list.every(name => typeof name === 'string')) return list.join('、') || '无'
+  } catch {
+    // Older or incomplete records must not be shown as an empty scope.
+  }
+  return '无法读取，请重新核对停写范围'
+}

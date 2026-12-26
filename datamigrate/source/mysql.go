@@ -45,6 +45,8 @@ func (c ConnPoolConfig) applyTo(db *sql.DB) {
 
 // MySQLReader 实现 Reader 接口，连接到 MySQL 数据库
 type MySQLReader struct {
+	pgTypes         bool
+	pgBits          sync.Map // table -> BIT column declarations, including their widths
 	oracleTarget    bool
 	xuguTarget      bool
 	damengTarget    bool
@@ -120,6 +122,18 @@ func (r *MySQLReader) CaptureConsistentSnapshot(ctx context.Context) (BinlogPosi
 // CaptureConsistentSnapshotWithMetadata runs capture under the global read lock.
 // The callback may pin table metadata on tx until FinishSnapshot.
 func (r *MySQLReader) CaptureConsistentSnapshotWithMetadata(ctx context.Context, capture func(*sql.Tx) error) (BinlogPosition, error) {
+	return r.captureSnapshot(ctx, capture, nil)
+}
+
+// CaptureSelectedSnapshot establishes a read view on a pinned table only.
+// The callback must call PinSnapshotTables under the same global read lock.
+func (r *MySQLReader) CaptureSelectedSnapshot(ctx context.Context, capture func(*sql.Tx) error) (BinlogPosition, time.Duration, error) {
+	var held time.Duration
+	p, err := r.captureSnapshot(ctx, capture, &held)
+	return p, held, err
+}
+
+func (r *MySQLReader) captureSnapshot(ctx context.Context, capture func(*sql.Tx) error, held *time.Duration) (BinlogPosition, error) {
 	if r.snapshotTx != nil {
 		return BinlogPosition{}, fmt.Errorf("snapshot already active")
 	}
@@ -131,6 +145,7 @@ func (r *MySQLReader) CaptureConsistentSnapshotWithMetadata(ctx context.Context,
 	if _, err = lockConn.ExecContext(ctx, "FLUSH TABLES WITH READ LOCK"); err != nil {
 		return BinlogPosition{}, fmt.Errorf("acquire snapshot read lock: %w", err)
 	}
+	lockStart := time.Now()
 	locked := true
 	defer func() {
 		if locked {
@@ -147,8 +162,21 @@ func (r *MySQLReader) CaptureConsistentSnapshotWithMetadata(ctx context.Context,
 	r.snapshotCursors = make(map[string]*snapshotCursor)
 	// A consistent read establishes the InnoDB read view while writes are locked.
 	var firstTable string
-	err = tx.QueryRowContext(ctx, `SELECT TABLE_NAME FROM information_schema.TABLES
+	if held != nil {
+		if capture == nil {
+			err = fmt.Errorf("missing snapshot table selection")
+		} else if err = capture(tx); err == nil {
+			if len(r.snapshotTables) == 0 {
+				err = fmt.Errorf("没有匹配的源表")
+			} else {
+				firstTable = r.snapshotTables[0]
+			}
+		}
+		capture = nil
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT TABLE_NAME FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB' ORDER BY TABLE_NAME LIMIT 1`, r.dbName).Scan(&firstTable)
+	}
 	if err == nil {
 		var one int
 		if err = tx.QueryRowContext(ctx, fmt.Sprintf("SELECT 1 FROM `%s` LIMIT 1", strings.ReplaceAll(firstTable, "`", "``"))).Scan(&one); err != nil && err != sql.ErrNoRows {
@@ -184,14 +212,27 @@ func (r *MySQLReader) CaptureConsistentSnapshotWithMetadata(ctx context.Context,
 		return BinlogPosition{}, err
 	}
 	locked = false
+	if held != nil {
+		*held = time.Since(lockStart)
+	}
 	return pos, nil
 }
 
-func readBinlogPosition(ctx context.Context, conn *sql.Conn) (BinlogPosition, error) {
-	rows, err := conn.QueryContext(ctx, "SHOW MASTER STATUS")
-	if err != nil {
-		rows, err = conn.QueryContext(ctx, "SHOW BINARY LOG STATUS")
+// QueryMySQLBinlogStatus uses the current command first. Only a syntax
+// rejection from an older server warrants retrying the legacy spelling.
+func QueryMySQLBinlogStatus(ctx context.Context, conn interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (*sql.Rows, error) {
+	rows, err := conn.QueryContext(ctx, "SHOW BINARY LOG STATUS")
+	var serverErr *mysql.MySQLError
+	if errors.As(err, &serverErr) && serverErr.Number == 1064 && ctx.Err() == nil {
+		return conn.QueryContext(ctx, "SHOW MASTER STATUS")
 	}
+	return rows, err
+}
+
+func readBinlogPosition(ctx context.Context, conn *sql.Conn) (BinlogPosition, error) {
+	rows, err := QueryMySQLBinlogStatus(ctx, conn)
 	if err != nil {
 		return BinlogPosition{}, fmt.Errorf("read binlog position: %w", err)
 	}
@@ -354,6 +395,9 @@ func (r *MySQLReader) GetTableDDLInfo(ctx context.Context, table string) (*Table
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	if r.pgTypes {
+		r.rememberPGBitTypes(info)
+	}
 	if err := r.loadMySQLSpatialSRIDs(ctx, info); err != nil {
 		return nil, err
 	}
@@ -470,7 +514,7 @@ func (r *MySQLReader) ReadPage(ctx context.Context, table string, pkCols []strin
 		normalizeMySQLValues(vals, colTypeName)
 		result = append(result, vals)
 	}
-	return cols, colTypeName, result, rows.Err()
+	return cols, r.pgColumnTypes(table, cols, colTypeName), result, rows.Err()
 }
 
 // readSnapshotCursorPage streams a keyless table from one stable result set.
@@ -535,7 +579,7 @@ func (r *MySQLReader) readSnapshotCursorPage(ctx context.Context, table string, 
 		cursor.rows.Close()
 		delete(r.snapshotCursors, table)
 	}
-	return cursor.columns, cursor.typeNames, result, nil
+	return cursor.columns, r.pgColumnTypes(table, cursor.columns, cursor.typeNames), result, nil
 }
 
 func normalizeMySQLValues(values []interface{}, typeNames []string) {

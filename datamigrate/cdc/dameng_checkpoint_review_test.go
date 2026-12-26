@@ -30,6 +30,8 @@ func TestDamengReviewSaveKeepsFrozenCleanupIdentityIntegration(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = a.Close() })
 	review := BootstrapRecord{State: "review_pending", Position: Position{File: "mysql-bin.000001", Pos: 120}, EffectiveTables: []string{"Good"}, ExcludedTables: []BootstrapIssue{{Table: "Failed", Stage: "data", Error: "copy failed"}}}
+	review.ExcludedTables[0].ObjectID, err = TargetObjectID(ctx, a.cfg, "Failed")
+	require.NoError(t, err)
 	review.ManifestHash = HashBootstrapManifest(review)
 	require.NoError(t, a.SaveBootstrapRecord(ctx, review))
 	exec("DROP TABLE " + schema + ".FAILED")

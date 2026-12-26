@@ -47,7 +47,7 @@ func (w *DaMengWriter) mysqlInsertRow(table string, cols, types []string, row []
 	out := w.convertRow(row, types)
 	for i, dt := range types {
 		switch strings.ToUpper(dt) {
-		case "DATE", "DATETIME", "TIMESTAMP":
+		case "TIME", "DATE", "DATETIME", "TIMESTAMP":
 			v, err := valueconv.MySQLDamengDate(row[i], dt)
 			if err != nil {
 				return nil, fmt.Errorf("%s.%s: %w", table, cols[i], err)

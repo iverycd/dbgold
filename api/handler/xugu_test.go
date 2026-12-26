@@ -36,10 +36,10 @@ func TestXuguMigrationEntryPoints(t *testing.T) {
 			xuguPairs = append(xuguPairs, pair)
 		}
 	}
-	expected := []SupportedPair{{Source: "mysql", Target: "xugu", SupportsViewMigration: true}}
+	expected := []SupportedPair{{Source: "mysql", Target: "xugu", SupportsAssessment: true, SupportsViewMigration: true}}
 	pgSources := []string{"postgres", "gaussdb", "highgo", "vastbase", "gbase", "seabox", "kingbase"}
 	for _, src := range pgSources {
-		expected = append(expected, SupportedPair{Source: src, Target: "xugu", SupportsViewMigration: true, SupportsCheckConstraints: true})
+		expected = append(expected, SupportedPair{Source: src, Target: "xugu", SupportsAssessment: true, SupportsViewMigration: true, SupportsCheckConstraints: true})
 		require.NoError(t, validateObjectMigrationOptions(src, "xugu", []string{"primary_keys", "indexes", "foreign_keys", "check_constraints", "comments"}))
 		require.Error(t, validateObjectMigrationOptions(src, "xugu", []string{"sequences"}))
 		require.Error(t, validateTriggerMigration(src, "xugu", "both", true))

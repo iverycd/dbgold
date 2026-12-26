@@ -50,6 +50,9 @@ type LocatorStrategy struct {
 }
 
 type PreflightResult struct {
+	SourceUUID          string             `json:"source_uuid,omitempty"`
+	BinlogDoDB          string             `json:"binlog_do_db,omitempty"`
+	BinlogIgnoreDB      string             `json:"binlog_ignore_db,omitempty"`
 	OK                  bool               `json:"ok"`
 	LogBin              bool               `json:"log_bin"`
 	BinlogFormat        string             `json:"binlog_format"`
@@ -72,7 +75,9 @@ type TargetTableIssue struct {
 }
 
 type Config struct {
-	SourceSchema SourceSchemaSnapshot
+	SourceUUID          string
+	MaxTransactionBytes int64
+	SourceSchema        SourceSchemaSnapshot
 	// ManagedCheckpoint enables the API task's durable checkpoint and schema owner guards.
 	ManagedCheckpoint         bool
 	RequireExistingCheckpoint bool
@@ -102,10 +107,12 @@ type Config struct {
 }
 
 type BootstrapIssue struct {
-	Table string `json:"table"`
-	Stage string `json:"stage"`
-	Error string `json:"error"`
-	DDL   string `json:"ddl,omitempty"`
+	// ObjectID is captured immediately after a successful CREATE in this snapshot.
+	ObjectID int64  `json:"object_id,omitempty"`
+	Table    string `json:"table"`
+	Stage    string `json:"stage"`
+	Error    string `json:"error"`
+	DDL      string `json:"ddl,omitempty"`
 }
 
 // BootstrapFailedObject preserves a full-snapshot failure independently from
@@ -140,20 +147,23 @@ type BootstrapReview struct {
 }
 
 type Stats struct {
-	Inserts, Updates, Deletes, Skipped, Warnings int64
-	Position                                     Position
-	SourceHead                                   Position
-	CaughtUp                                     bool
-	LagSeconds                                   int64
-	LastEventAt                                  time.Time
+	LastProbeAt, LastCommitAt                        time.Time
+	BufferedBytes, PeakBufferedBytes, ReconnectCount int64
+	Inserts, Updates, Deletes, Skipped, Warnings     int64
+	Position                                         Position
+	SourceHead                                       Position
+	CaughtUp                                         bool
+	LagSeconds                                       int64
+	LastEventAt                                      time.Time
 }
 
 type CountValidation struct {
-	Table  string `json:"table"`
-	Source int64  `json:"source"`
-	Target int64  `json:"target"`
-	Match  bool   `json:"match"`
-	Error  string `json:"error,omitempty"`
+	PartitionCheck string `json:"partition_check,omitempty"`
+	Table          string `json:"table"`
+	Source         int64  `json:"source"`
+	Target         int64  `json:"target"`
+	Match          bool   `json:"match"`
+	Error          string `json:"error,omitempty"`
 }
 
 type Hooks struct {

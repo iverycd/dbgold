@@ -119,5 +119,5 @@ func (r *MySQLReader) StreamMySQLTable(ctx context.Context, table string, span *
 	}
 	defer rows.Close()
 	format := streamRowFormat{preserveTypeCase: r.rawMySQLValues(), emptyNilBytes: r.rawMySQLValues()}
-	return streamSQLBatches(ctx, rows, batchSize, nil, format, normalize, plan.decodeStream(consume))
+	return streamSQLBatches(ctx, rows, batchSize, nil, format, normalize, plan.decodeStream(r.withPGColumnTypes(table, consume)))
 }

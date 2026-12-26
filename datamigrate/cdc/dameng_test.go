@@ -105,7 +105,7 @@ func TestDamengTriggerGuardFailsClosed(t *testing.T) {
 			db, mock := newSequenceMock(t)
 			mock.ExpectQuery(damengTriggerLockSQL).WillReturnRows(sqlmock.NewRows([]string{"PARA_VALUE"}).AddRow(tc.lock))
 			if tc.lock == "0" {
-				mock.ExpectQuery(damengBusinessTriggersSQL).WithArgs("APP").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TRIGGER_NAME", "STATUS"}).AddRow("ITEMS", "T_EFFECT", tc.status))
+				mock.ExpectQuery(scopedTestQuery(damengBusinessTriggersSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TRIGGER_NAME", "STATUS"}).AddRow("ITEMS", "T_EFFECT", tc.status))
 			}
 			err := checkDamengBusinessTriggers(context.Background(), db, Config{TargetDBType: "dameng", TargetSchema: "app"}, []TableInfo{{Name: "Items"}})
 			if tc.wantErr {
@@ -128,7 +128,7 @@ func scopedTestQuery(query string) string {
 func expectDamengApplyMetadata(mock sqlmock.Sqlmock, identity string) {
 	mock.ExpectQuery(scopedTestQuery(damengBusinessTriggersSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TRIGGER_NAME", "STATUS"}))
 	mock.ExpectQuery(scopedTestQuery(loadDamengTargetTablesSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("ITEMS"))
-	mock.ExpectQuery(scopedTestQuery(loadDamengTargetColumnsSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "COLUMN_NAME", "NULLABLE", "DATA_DEFAULT", "DATA_TYPE", "IDENTITY"}).AddRow("ITEMS", "ID", "N", nil, "BIGINT", identity).AddRow("ITEMS", "VALUE", "Y", nil, "VARCHAR", "NO"))
+	mock.ExpectQuery(scopedTestQuery(loadDamengTargetColumnsSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "COLUMN_NAME", "NULLABLE", "DATA_DEFAULT", "DATA_TYPE", "IDENTITY", "PRECISION", "SCALE"}).AddRow("ITEMS", "ID", "N", nil, "BIGINT", identity, nil, nil).AddRow("ITEMS", "VALUE", "Y", nil, "VARCHAR", "NO", nil, nil))
 	mock.ExpectQuery(scopedTestQuery(loadDamengTargetIndexesSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME", "UNIQUENESS", "STATUS", "INDEX_TYPE"}))
 	mock.ExpectQuery(scopedTestQuery(loadDamengTargetIndexColumnsSQL)).WithArgs("APP", "ITEMS").WillReturnRows(sqlmock.NewRows([]string{"INDEX_OWNER", "INDEX_NAME", "TABLE_OWNER", "TABLE_NAME", "COLUMN_NAME", "COLUMN_POSITION"}))
 }

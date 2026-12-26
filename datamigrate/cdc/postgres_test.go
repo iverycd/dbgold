@@ -79,8 +79,10 @@ func TestSyncSequencesFallsBackToCatalog(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"data_type", "precision", "scale"}).AddRow("bigint", 64, 0))
 	mock.ExpectQuery(`SELECT MAX("sysid") FROM "target"."code_itemlev"`).
 		WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(99))
+	mock.ExpectQuery(postgresSequenceBindingSQL).WithArgs(`"target"."seq_code_itemlev_sysid"`, "target", "code_itemlev", "sysid").WillReturnRows(sqlmock.NewRows([]string{"direct", "shared"}).AddRow(true, false))
 	mock.ExpectQuery(`SELECT last_value,is_called FROM "target"."seq_code_itemlev_sysid"`).
 		WillReturnRows(sqlmock.NewRows([]string{"last_value", "is_called"}).AddRow(1, false))
+	mock.ExpectQuery(postgresSequenceBindingSQL).WithArgs(`"target"."seq_code_itemlev_sysid"`, "target", "code_itemlev", "sysid").WillReturnRows(sqlmock.NewRows([]string{"direct", "shared"}).AddRow(true, false))
 	mock.ExpectExec(`SELECT setval($1::regclass,$2,false)`).
 		WithArgs(`"target"."seq_code_itemlev_sysid"`, int64(100)).
 		WillReturnResult(sqlmock.NewResult(0, 1))

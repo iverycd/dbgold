@@ -231,6 +231,8 @@ func runServerWithReady(ctx context.Context, cfg *config.Config, onReady func())
 		return err
 	}
 
+	stopLogMonitor := handler.StartIncrementalLogMonitor(ctx)
+	defer stopLogMonitor()
 	stopDashboard := handler.StartDashboard()
 	defer stopDashboard()
 	server := &http.Server{

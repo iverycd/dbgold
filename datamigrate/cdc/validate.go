@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
-	"strings"
 
 	"dbgold/datamigrate/validation"
 )
@@ -26,39 +25,22 @@ func ValidateCounts(ctx context.Context, cfg Config) ([]CountValidation, bool, e
 	if err = dst.PingContext(ctx); err != nil {
 		return nil, false, err
 	}
-	tables, err := LoadConfiguredTables(ctx, src, cfg)
+	if err = CheckSourceIdentity(ctx, src, cfg.SourceUUID); err != nil {
+		return nil, false, err
+	}
+	var tables []TableInfo
+	if cfg.SourceSchema.Version != 0 {
+		tables, err = cfg.SourceSchema.TableInfos(cfg.SourceDatabase, cfg.TableNames)
+	} else {
+		tables, err = LoadConfiguredTables(ctx, src, cfg)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	if len(tables) == 0 {
 		return nil, false, fmt.Errorf("有效 CDC 表清单为空，无法校验行数")
 	}
-	results := make([]CountValidation, 0, len(tables))
-	allMatch := true
-	for _, t := range tables {
-		item := CountValidation{Table: t.Name}
-		srcTable := "`" + strings.ReplaceAll(t.Name, "`", "``") + "`"
-		if err = src.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+srcTable).Scan(&item.Source); err != nil {
-			item.Error = "源库计数失败: " + err.Error()
-			allMatch = false
-			results = append(results, item)
-			continue
-		}
-		targetName := targetObjectName(cfg, t.Name)
-		target := quoteIdent(targetSchemaName(cfg)) + "." + quoteIdent(targetName)
-		if err = dst.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", target)).Scan(&item.Target); err != nil {
-			item.Error = "目标库计数失败: " + err.Error()
-			allMatch = false
-			results = append(results, item)
-			continue
-		}
-		item.Match = item.Source == item.Target
-		if !item.Match {
-			allMatch = false
-		}
-		results = append(results, item)
-	}
-	return results, allMatch, nil
+	return validateCutoverCounts(ctx, src, dst, cfg, tableNames(tables))
 }
 
 // CutoverTableValidation keeps the historical count-report fields alongside
@@ -81,6 +63,10 @@ func ValidateCutoverContents(ctx context.Context, cfg Config, counts []CountVali
 		return results, false, false
 	}
 	defer src.Close()
+	if err = CheckSourceIdentity(ctx, src, cfg.SourceUUID); err != nil {
+		markCutoverContentError(cfg, results, err)
+		return results, false, false
+	}
 	dst, err := openTargetDB(cfg)
 	if err != nil {
 		markCutoverContentError(cfg, results, fmt.Errorf("读取目标库失败: %w", err))

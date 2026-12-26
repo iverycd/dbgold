@@ -179,6 +179,7 @@ func AssessmentView(ctx context.Context, r Reader, name string) (ViewInfo, error
 // SpecialValueChecks returns only the existence of known edge cases. Aggregate
 // flags keep individual values out of reports and scan each source table once.
 type SpecialValueCheck struct {
+	RuleID string
 	Column string
 	Risk   string
 	Found  bool
@@ -205,19 +206,22 @@ func SpecialValueChecks(ctx context.Context, r Reader, info *TableDDLInfo) ([]Sp
 		}
 		name := quote(col.Name)
 		typ, _, _ := strings.Cut(strings.ToLower(col.DataType), "(")
-		var predicate, risk string
+		var predicate, risk, rule string
 		if mysql {
 			switch typ {
 			case "date", "datetime", "timestamp":
+				rule = "values.zero_date"
 				predicate = "YEAR(" + name + ")=0 OR MONTH(" + name + ")=0 OR DAYOFMONTH(" + name + ")=0"
 				risk = "年月日含零的日期"
 			}
 		} else {
 			switch typ {
 			case "date", "timestamp", "timestamptz", "timestamp without time zone", "timestamp with time zone":
+				rule = "values.infinite_date"
 				predicate = "NOT pg_catalog.isfinite(" + name + ")"
 				risk = "无穷日期或时间"
 			case "float4", "float8", "real", "double precision", "numeric", "decimal":
+				rule = "values.nonfinite_number"
 				predicate = "CAST(" + name + " AS text) IN ('NaN','Infinity','-Infinity')"
 				risk = "NaN 或无穷数值"
 			}
@@ -225,7 +229,7 @@ func SpecialValueChecks(ctx context.Context, r Reader, info *TableDDLInfo) ([]Sp
 		if predicate == "" {
 			continue
 		}
-		checks = append(checks, SpecialValueCheck{Column: col.Name, Risk: risk})
+		checks = append(checks, SpecialValueCheck{Column: col.Name, Risk: risk, RuleID: rule})
 		exprs = append(exprs, "COALESCE(MAX(CASE WHEN "+predicate+" THEN 1 ELSE 0 END),0)")
 	}
 	if len(checks) == 0 {

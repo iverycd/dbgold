@@ -6,7 +6,7 @@ import (
 	"errors"
 )
 
-const damengStatementCacheLimit = 256
+const statementCacheLimit = 256
 
 type damengDMLExecutor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -15,18 +15,18 @@ type damengDMLExecutor interface {
 
 // Cache belongs to ONE source transaction/physical target session. Session
 // controls and checkpoint SQL deliberately bypass it.
-type damengStatements struct {
+type transactionStatements struct {
 	tx         *sql.Tx
 	statements map[string]*sql.Stmt
 }
 
-func newDamengStatements(tx *sql.Tx) *damengStatements {
-	return &damengStatements{tx: tx, statements: make(map[string]*sql.Stmt)}
+func newTransactionStatements(tx *sql.Tx) *transactionStatements {
+	return &transactionStatements{tx: tx, statements: make(map[string]*sql.Stmt)}
 }
-func (c *damengStatements) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+func (c *transactionStatements) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	stmt := c.statements[query]
 	if stmt == nil {
-		if len(c.statements) >= damengStatementCacheLimit {
+		if len(c.statements) >= statementCacheLimit {
 			return c.tx.ExecContext(ctx, query, args...)
 		}
 		var err error
@@ -38,12 +38,12 @@ func (c *damengStatements) ExecContext(ctx context.Context, query string, args .
 	}
 	return stmt.ExecContext(ctx, args...)
 }
-func (c *damengStatements) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+func (c *transactionStatements) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	// This rare existence-only path (all columns are keys/identities) stays on
 	// Tx to preserve database/sql's deferred Scan errors without synthetic Rows.
 	return c.tx.QueryRowContext(ctx, query, args...)
 }
-func (c *damengStatements) Close() error {
+func (c *transactionStatements) Close() error {
 	var err error
 	for query, stmt := range c.statements {
 		err = errors.Join(err, stmt.Close())

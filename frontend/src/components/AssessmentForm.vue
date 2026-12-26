@@ -94,7 +94,7 @@
     </section>
     <a-alert type="warning">评估只读，不写入业务库或安装扩展。报告按表汇总通过结果，单独列出风险和未检查项。部分专用预检和可选的特殊值检查可能扫描表。</a-alert>
     <div class="actions">
-      <span>已注册 {{ pairs.length }} 个全量迁移方向</span>
+      <span>支持 {{ pairs.length }} 个独立评估方向</span>
       <a-button type="primary" :loading="busy" :disabled="!canStart" @click="submit">开始评估</a-button>
     </div>
   </div>
@@ -179,7 +179,7 @@ async function loadConnections() {
   try {
     const [list, supported] = await Promise.all([listConnections(), getSupportedPairs()])
     connections.value = list.data ?? []
-    pairs.value = (supported.data ?? []).filter(pair => pair.target !== 'gbase8a')
+    pairs.value = (supported.data ?? []).filter(pair => pair.supports_assessment ?? (pair.target !== 'gbase8a'))
   } catch {
     loadError.value = '无法读取连接或支持的迁移方向'
   } finally {

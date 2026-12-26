@@ -4,6 +4,32 @@
 
 点击「开始比对」后，服务端保存任务并返回任务号。刷新、切换菜单或关闭浏览器后，可从「比对历史」恢复查看或取消。比对阶段仅读元数据。任务配置、结果目录、表和变更详情保存在应用的 SQLite 中，报告可能包含数据库对象名、注释、默认值和 DDL。升级时需同步更新前后端，服务启动时自动创建明细表。
 
+## 支持范围与映射
+
+支持 MySQL、达梦和七种 PG 系产品之间的双向比对及同构比对，共 81 个方向。PG 系包括 PostgreSQL、GaussDB、HighGo、Vastbase、GBase 的 PG 兼容版本、SeaBox 和 Kingbase。GBase 8a 不在此范围内。源库与目标库可以使用同一连接上的不同业务范围，同一数据库的同一 Schema 不能互相比对。
+
+新增 21 个方向均支持预览、生成增量 SQL、勾选确认应用和重新比对。可执行项包括能完整还原的缺表、已有表缺少的可空且无默认值的普通列、兼容的普通索引、注释和新表的兼容外键。建表包含可核实的主键和唯一约束。勾选依赖新增列或新表的变更时，必须同时选择所需的前置项。只在目标端存在的对象、已有列类型和默认值的变更、已有表缺少的键约束、不能可靠映射的表达式均保留供人工处理。不会因比对结果自动删表、删列或覆盖数据。
+
+### 达梦与 PG 系
+
+- 达梦与七种 PG 系之间默认忽略表名、字段名的大小写。新建达梦对象用大写，新建 PG 系对象用小写。勾选「严格区分大小写」后按源名匹配。已有对象的 DDL 使用目录中的真实名称。名称冲突、父键缺失、引用列定义不兼容时，受影响的操作不可勾选。
+- 比较时按目标列的类型、长度单位、精度与已知默认值判断等价性。字节长度无法对应字符容量、带时区类型、跨库自增、未知函数和自定义类型等需人工核查。GaussDB 分布式目标建表仍需确认分布键与约束。
+- 达梦同构保留原名，按目标实例的大小写设置匹配。自增列按起点和步长比对与建表，计数器当前值不参与比对。无法读取定义时保留为人工项。达梦目录确认的系统约束名由目标重新分配，用户指定的名称保留。
+
+### 八种异构来源到 MySQL
+
+| 场景 | 处理方式 |
+| --- | --- |
+| 新建对象 | 默认转小写。勾选「保留源对象名称大小写」后沿用源名。历史重比沿用原选择，调整后需重新预览 |
+| `lower_case_table_names` | 0 区分表名大小写，1 强制表名小写但可保留列名，2 匹配时忽略大小写且使用目标实际拼写。多个候选冲突时禁止自动操作 |
+| PG 系建表 | `ENGINE=InnoDB ROW_FORMAT=DYNAMIC`，继承目标数据库的默认字符集和排序规则 |
+| 达梦建表 | `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`，由 MySQL 决定排序规则 |
+| 已有表 | 保留实际引擎、字符集及排序规则。修改列注释前按目标完整列定义生成 SQL 并重新核验 |
+| 类型与默认值 | 仅转换能从元数据验证的类型和默认值。无界数值、可能溢出的整数、未知表达式等转人工核查。PG 系的 `CURRENT_DATE` 仅对版本能力已确认的目标生成表达式 |
+| 索引与外键 | 核对版本、页大小、行格式、列数和索引宽度。不自动截短索引。跨库文本唯一性、不可确认的 CHECK 和外键语义需人工核查。外键与目标辅助索引同名且列一致时仍展示该索引 |
+
+例如源表 `ORDERS` 对应区分大小写的 MySQL 库中已有的 `orders`。默认设置会直接比对已有表。切换到保留源名后提示名称冲突，避免另建一张表。预览后目标默认字符集、排序规则或已选对象变化时，需要重新比对。
+
 ## 运行与应用
 
 | 操作 | 接口 | 行为 |
@@ -39,25 +65,29 @@
 
 ## 验证记录
 
-### 60 种方向
+### 九库 81 个方向
 
-`TestSchemaCompareAllSupportedPairs` 遍历 `diff.SupportedPairs()`。下表中「双」表示全表和指定表两种 SQL 模拟场景均通过，共 120 项。「实」表示另通过隔离服务器上的同步预览与应用集成测试。「—」表示未支持。PG 列为 PostgreSQL，DM 为达梦。各 PG 系列产品以代码中注册的名称列出。
+在原有 60 个方向上增加达梦同构 1 个、达梦与除 Vastbase 外的六种 PG 系产品双向 12 个、七种 PG 系产品及达梦到 MySQL 8 个。表中每格的「双」表示全表、指定表两种目录模拟均通过。「新」表示本次新增，另通过勾选应用及重比模拟。「实」表示通过隔离实库的预览、应用及重比。未标「实」的方向尚未在对应产品实库验证。
 
-| 源库 ＼ 目标库 | MySQL | DM | PG | gaussdb | highgo | vastbase | gbase | seabox | kingbase |
+| 源库 ＼ 目标库 | MySQL | 达梦 | PostgreSQL | GaussDB | HighGo | Vastbase | GBase | SeaBox | Kingbase |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MySQL | 双＋实 | 双＋实 | 双＋实 | 双 | 双 | 双 | 双 | 双 | 双 |
-| DM | — | — | — | — | — | 双 | — | — | — |
-| PG | — | — | 双＋实 | 双 | 双 | 双 | 双 | 双 | 双 |
-| gaussdb | — | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
-| highgo | — | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
-| vastbase | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
-| gbase | — | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
-| seabox | — | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
-| kingbase | — | — | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
+| MySQL | 双实 | 双实 | 双实 | 双实 | 双 | 双 | 双 | 双 | 双 |
+| 达梦 | 双新实 | 双新实 | 双新实 | 双新实 | 双新 | 双 | 双新 | 双新 | 双新 |
+| PostgreSQL | 双新实 | 双新实 | 双实 | 双实 | 双 | 双 | 双 | 双 | 双 |
+| GaussDB | 双新实 | 双新实 | 双实 | 双实 | 双 | 双 | 双 | 双 | 双 |
+| HighGo | 双新 | 双新 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
+| Vastbase | 双新 | 双 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
+| GBase | 双新 | 双新 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
+| SeaBox | 双新 | 双新 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
+| Kingbase | 双新 | 双新 | 双 | 双 | 双 | 双 | 双 | 双 | 双 |
 
-模拟用例检查全表的源端独有、目标端独有及列差异，指定表用例核对 SQL 绑定值，逐项比较按全目录选择同一范围生成的差异及显示数据。实库还通过达梦、MySQL、PostgreSQL 三套目录读取测试、PostgreSQL 跨库和后台任务测试。其余 56 个方向未对真实产品执行应用测试。同步应用集成测试现有的 14 个方向中，10 个因缺少对应服务器跳过。
+- `TestSchemaCompareAllSupportedPairs` 独立列出九种产品。81 个全表与 81 个指定表场景均通过。核对缺表、缺列、目标独有表、绑定的实际表名，以及两种读取方式下同一范围的差异与展示数据。
+- `TestSchemaCompareApplyNewDirections` 覆盖新增的 21 个方向，验证增量 DDL、依赖、拒绝混入人工项、仅执行已选变更及重比。异构方向另模拟复核后出现同名变体，原生 PostgreSQL 事务路径验证回滚。
+- `TestSchemaCompareApplyLive` 使用隔离的 MySQL 8.0.46、DM8（镜像 `20260930-arm64`）、PostgreSQL 16.6 和 GaussDB Kernel 505.2.1.SPC0800。四库的 16 个方向全部通过，含新增 8 个。检查两轮选择性应用、旧预览失效、原数据保留、新表外键与重比。专项场景验证达梦 `IDENTITY(10,3)`、MySQL 库默认字符集变化、文本引号与精确小数默认值。原有 MySQL、达梦、PostgreSQL 三套目录读取测试、PostgreSQL 跨库及后台任务测试也通过。
+- `TestSchemaCompareJobsMySQLLive` 在 `lower_case_table_names=0` 和 `1` 的两个 MySQL 8.0.46 实例上验证了后台提交、保留源名、历史重比、确认应用与最终目录拼写。模式 2 仅做模拟。前端 775 项测试和生产构建通过。
+- 本次缺少 HighGo、Vastbase、GBase PG 兼容版本、SeaBox 和 Kingbase 的隔离测试库。涉及这五种产品的 65 个实库方向跳过，其中新增 13 个。以下历史性能样例不计入实库通过数。
 
-### 2,001 张表的三轮对照
+### 历史记录 · 2,001 张表的三轮对照
 
 使用本机隔离的 DM8 和 PostgreSQL 16。目标端以 PostgreSQL 运行 Vastbase 共用的 PG 目录查询和达梦到 Vastbase 的映射规则。**未连接真实 Vastbase 或原业务库**。本地没有复现原请求的 90 秒超时。
 
@@ -76,7 +106,7 @@
 
 单独对照达梦全量列查询。两种方法均按对象 ID 分批补自增和生成列标志。保持其他条件相同时，一次读取列定义的总耗时中位数为 442.975 毫秒，按 500 个表名分批为 662.434 毫秒。两者列数和目录摘要一致。因此全量只查一次列定义，另查 5 批标志。指定表才对列定义加名称过滤。
 
-### 任务和复核
+### 历史记录 · 任务和复核
 
 - 同一隔离样例的一次后台全表测试中，提交耗时 0.716 毫秒，任务约 993 毫秒完成。目录读取 657.924 毫秒，生成方案和摘要 150.268 毫秒，序列化 108.392 毫秒，保存 69.769 毫秒。达梦列定义首行等待 0.998 毫秒，后续读取 381.034 毫秒。成功打开第 2,001 张表的详情。
 - 从全表预览只确认一项新增整型列。全量复核 776 毫秒，包含执行共 891 毫秒。未验证在 180 秒内一次应用全部差异。
@@ -94,10 +124,23 @@ go vet ./api/... ./diff ./store
 (cd frontend && npm test && npm run build)
 ```
 
+单独复测九库范围矩阵与新增方向的应用流程。
+
+```sh
+go test -count=1 -v ./diff ./api/handler -run '^TestSchemaCompare(AllSupportedPairs|ApplyNewDirections)$'
+```
+
+实库测试会创建并清理临时对象。只在专用的隔离环境设置 `DBGOLD_SCHEMA_COMPARE_TEST_DDL=1`、`DBGOLD_SCHEMA_COMPARE_TEST_PASSWORD` 和各产品的 `DBGOLD_SCHEMA_COMPARE_<PRODUCT>_PORT`。产品名使用大写注册名。MySQL、达梦和 PostgreSQL 分别使用本机 root、SYSDBA 和 postgres 测试账号。其余 PG 系产品另设同前缀的 `USER`、`DATABASE`，可选 `HOST`、`PASSWORD`。未配置端口的方向会跳过。PostgreSQL 跨库用例另设 `DBGOLD_SCHEMA_COMPARE_TEST_CREATEDB=1`。三套独立目录测试分别读取 `DBGOLD_STRUCTURE_TEST_PG_DSN`、`DBGOLD_STRUCTURE_TEST_MYSQL_DSN`、`DBGOLD_STRUCTURE_TEST_DM_DSN`。
+
+```sh
+go test -count=1 -v ./diff -run '^TestRead.*StructureCatalog$'
+go test -count=1 -v -timeout=10m ./api/handler -run '^TestSchemaCompare(Apply|CrossDatabase|JobsPostgres|JobsMySQL)Live$'
+```
+
 只读实库测试 `TestSchemaCompareDamengScopeLive` 使用独立环境变量。通过本地环境安全传入 `DBGOLD_COMPARE_BENCH_DM_DSN` 和 `DBGOLD_COMPARE_BENCH_VASTBASE_DSN`，另设 `DBGOLD_COMPARE_BENCH_DM_SCHEMA`、`DBGOLD_COMPARE_BENCH_VASTBASE_SCHEMA` 和 `DBGOLD_COMPARE_BENCH_TABLES`。表名采用 JSON 数组，至少两项，使用源端真实拼写。第一项用于单表，整个数组用于小批量。建议选择含外键的样例并保持测试期间结构稳定。
 
 ```sh
 go test -count=3 -v -timeout=5h ./diff -run '^TestSchemaCompareDamengScopeLive$'
 ```
 
-该测试对照新版全目录与新版按范围读取的结果，记录阶段、数量、耗时和摘要。跨版本性能对照另需用基线版本在相同环境复测。`TestRead*StructureCatalog`、`TestSchemaCompareApplyLive`、`TestSchemaCompareCrossDatabaseLive`、`TestSchemaCompareJobsPostgresLive` 会创建并清理对象，仅在隔离测试库启用。
+该测试对照新版全目录与新版按范围读取的结果，记录阶段、数量、耗时和摘要。跨版本性能对照另需用基线版本在相同环境复测。`TestRead*StructureCatalog`、`TestSchemaCompareApplyLive`、`TestSchemaCompareCrossDatabaseLive`、`TestSchemaCompareJobsPostgresLive`、`TestSchemaCompareJobsMySQLLive` 会创建并清理对象，仅在隔离测试库启用。
