@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"dbgold/datamigrate/source"
@@ -53,7 +53,7 @@ JOIN $catalog.pg_namespace ns ON ns.oid=co.relnamespace WHERE ns.nspname=$1 AND 
 	return pgCatalog{}, lastErr
 }
 
-func readPGCatalog(ctx context.Context, q Queryer, c *Catalog, selected map[string]bool) error {
+func readPGInventory(ctx context.Context, q Queryer, c *Catalog) error {
 	p, err := detectPGCatalog(ctx, q)
 	if err != nil {
 		return err
@@ -79,54 +79,88 @@ FROM $catalog.pg_database d,$catalog.pg_namespace n WHERE d.datname=current_data
 	}); err != nil {
 		return err
 	}
+	c.pg = p
+	const inventory = `SELECT co.relname,co.relkind::text,co.oid::text
+FROM $catalog.pg_class co JOIN $catalog.pg_namespace ns ON ns.oid=co.relnamespace WHERE ns.nspname=$1`
+	return catalogRows(ctx, q, "读取 PG 关系目录", p.sql(inventory), func(rows *sql.Rows) error {
+		var name, kind, id string
+		if err := rows.Scan(&name, &kind, &id); err != nil {
+			return err
+		}
+		c.Occupied[name] = kind
+		if kind == "r" || kind == "p" || kind == "f" {
+			c.Tables[name] = &Table{Name: name, Identity: id}
+		}
+		return nil
+	}, c.Namespace)
+}
+
+func readPGDetails(ctx context.Context, q Queryer, c *Catalog, filtered bool) error {
+	if len(c.Tables) == 0 {
+		return nil
+	}
+	for names := range catalogTableFilter(c, filtered).batches() {
+		scope := pgCatalogScope{args: []any{c.Namespace}}
+		expected := len(c.Tables)
+		if names != nil {
+			scope.filter = " AND $table.relname::text=ANY($2::text[])"
+			scope.args = append(scope.args, pq.Array(names))
+			expected = len(names)
+		}
+		if err := readPGProperties(ctx, q, c.pg, c, scope, expected); err != nil {
+			return err
+		}
+		attnums, err := readPGColumns(ctx, q, c.pg, c, scope)
+		if err != nil {
+			return err
+		}
+		if err := readPGIndexes(ctx, q, c.pg, c, scope, attnums); err != nil {
+			return err
+		}
+		if err := readPGConstraints(ctx, q, c.pg, c, scope, attnums); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readPGProperties(ctx context.Context, q Queryer, p pgCatalog, c *Catalog, scope pgCatalogScope, expected int) error {
 	persistence := p.field("pg_class.relpersistence", "co.relpersistence::text", "'p'")
 	partition := p.field("pg_class.parttype", "COALESCE(co.parttype IN ('p','s'),false)", "false")
 	rowSecurity := p.field("pg_class.relrowsecurity", "co.relrowsecurity", "false")
 	relOptions := p.field("pg_class.reloptions", "COALESCE(co.reloptions::text,'')", "''")
 	query := `SELECT co.relname,co.relkind::text,co.oid::text,COALESCE(obj_description(co.oid,'pg_class'),''),` + persistence + `,
 EXISTS(SELECT 1 FROM $catalog.pg_inherits h WHERE h.inhrelid=co.oid OR h.inhparent=co.oid),` + partition + `,` + rowSecurity + `,` + relOptions + `
-FROM $catalog.pg_class co JOIN $catalog.pg_namespace ns ON ns.oid=co.relnamespace WHERE ns.nspname=$1 ORDER BY co.relname`
-	if err := catalogRows(ctx, q, "读取 PG 关系目录", p.sql(query), func(rows *sql.Rows) error {
+FROM $catalog.pg_class co JOIN $catalog.pg_namespace ns ON ns.oid=co.relnamespace
+WHERE ns.nspname=$1 AND co.relkind IN ('r','p','f')` + scope.forAlias("co")
+	seen := make(map[string]bool, expected)
+	if err := catalogRows(ctx, q, "读取 PG 表属性", p.sql(query), func(rows *sql.Rows) error {
 		var name, kind, id, persistence string
 		var comment, options sql.NullString
 		var inherits, partitioned, rowSecurity bool
 		if err := rows.Scan(&name, &kind, &id, &comment, &persistence, &inherits, &partitioned, &rowSecurity, &options); err != nil {
 			return err
 		}
-		c.Occupied[name] = kind
-		if kind != "r" && kind != "p" && kind != "f" || !catalogSelected(selected, name) {
+		t := c.Tables[name]
+		if t == nil {
 			return nil
 		}
-		t := &Table{Name: name, Identity: id, Comment: comment.String}
+		if t.Identity != id || c.Occupied[name] != kind {
+			return fmt.Errorf("读取时表 %q 已发生变化", name)
+		}
+		seen[name] = true
+		t.Comment = comment.String
 		if kind != "r" || inherits || partitioned || persistence != "p" || rowSecurity || strings.Contains(options.String, "orientation=column") {
 			t.Unsupported = "分区、继承、临时、外部、列存或启用行级安全的表需要手工处理"
 		}
-		c.Tables[name] = t
 		return nil
-	}, c.Namespace); err != nil {
+	}, scope.args...); err != nil {
 		return err
 	}
-	if len(c.Tables) == 0 {
-		return nil
+	if len(seen) != expected {
+		return &CatalogStageError{"读取 PG 表属性", fmt.Errorf("读取时表已消失或类型已变化，请重新比对")}
 	}
-	scope := pgCatalogScope{args: []any{c.Namespace}}
-	if selected != nil {
-		names := make([]string, 0, len(c.Tables))
-		for name := range c.Tables {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		scope.filter = " AND $table.relname::text=ANY($2::text[])"
-		scope.args = append(scope.args, pq.Array(names))
-	}
-	attnums, err := readPGColumns(ctx, q, p, c, scope)
-	if err != nil {
-		return err
-	}
-	if err := readPGIndexes(ctx, q, p, c, scope, attnums); err != nil {
-		return err
-	}
-	return readPGConstraints(ctx, q, p, c, scope, attnums)
+	return nil
 }
 
 type pgCatalogScope struct {
@@ -367,28 +401,37 @@ WHERE n.nspname=$1 AND cn.contype IN ('f','c','x')` + scope.forAlias("t") + ` OR
 	if err != nil {
 		return err
 	}
+	// A foreign key may point outside the schema or this batch of tables.
+	// Resolve all such references by relation ID instead of querying each parent.
 	external := make(map[string]map[int]string)
+	for _, item := range constraints {
+		if item.refID != "" && (item.key.RefNamespace != c.Namespace || attnums[item.key.RefTable] == nil) {
+			external[item.refID] = nil
+		}
+	}
+	const reference = `SELECT attrelid::text,attnum,attname FROM $catalog.pg_attribute
+WHERE attrelid=ANY($1::oid[]) AND attnum>0 AND NOT attisdropped`
+	for ids := range slices.Chunk(sortedNames(external), catalogBatchSize) {
+		if err := catalogRows(ctx, q, "读取 PG 外键引用列", p.sql(reference), func(rows *sql.Rows) error {
+			var id, name string
+			var attnum int
+			if err := rows.Scan(&id, &attnum, &name); err != nil {
+				return err
+			}
+			if external[id] == nil {
+				external[id] = make(map[int]string)
+			}
+			external[id][attnum] = name
+			return nil
+		}, pq.Array(ids)); err != nil {
+			return err
+		}
+	}
 	for _, item := range constraints {
 		key := item.key
 		refNames := attnums[key.RefTable]
 		if (key.RefNamespace != c.Namespace || refNames == nil) && item.refID != "" {
 			refNames = external[item.refID]
-			if refNames == nil {
-				refNames = make(map[int]string)
-				const reference = `SELECT attnum,attname FROM $catalog.pg_attribute WHERE attrelid=$1 AND attnum>0 AND NOT attisdropped`
-				if err := catalogRows(ctx, q, "读取 PG 外键引用列", p.sql(reference), func(rows *sql.Rows) error {
-					var attnum int
-					var name string
-					if err := rows.Scan(&attnum, &name); err != nil {
-						return err
-					}
-					refNames[attnum] = name
-					return nil
-				}, item.refID); err != nil {
-					return err
-				}
-				external[item.refID] = refNames
-			}
 		}
 		for _, attribute := range item.refs {
 			column := refNames[attribute]

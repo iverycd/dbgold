@@ -36,7 +36,9 @@ test('dashboard formats committed counts, unknown progress and job routes', () =
   assert.equal(utils.taskStatus({ status: 'done', outcome: 'warning' }), '风险告警')
   assert.equal(utils.taskStatus({ kind: 'data', status: 'done', outcome: 'warning' }), '已完成（有警告）')
   assert.equal(utils.taskStatus({ kind: 'data', status: 'failed', outcome: 'warning' }), '执行失败')
-  for (const kind of ['data','incremental','assessment','data-compare']) {
+  assert.equal(utils.taskStatus({ kind: 'schema-compare', stage: '读取达梦列定义' }, true), '读取达梦列定义')
+  assert.equal(utils.taskStatus({ kind: 'schema-compare', outcome: 'mismatch' }), '结构差异')
+  for (const kind of ['data','incremental','assessment','data-compare','schema-compare']) {
     const prefix = ['data','incremental'].includes(kind) ? '/history/' : '/'
     assert.equal(utils.taskPath({ kind, job_id:'abc/123' }), prefix + kind + '/abc%2F123')
   }

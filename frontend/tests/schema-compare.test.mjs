@@ -14,7 +14,9 @@ const { outputText } = ts.transpileModule(`${descriptor.scriptSetup.content}
     selectDependencies, runApply, selectCatalog, scopeName, lists, tableList, loadTables, loadNamespaces,
     loadCatalogs, sideConnections, sqlText,
     preserveCaseAllowed, damengVastbase, caseModeHint, selectedTableCount,
-    openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock };`, {
+    openChangeList, listVisible, listScope, clearListFilters, visibleRows, focusedIDs, clock,
+    job, running, elapsed, refresh, cancelJob, cancelling, recheck, readOnly, restoreJob, editScope,
+    openDetails, activeChange, detailVisible, changeError, definitions, loadingChange };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 })
 
@@ -31,13 +33,108 @@ const changes = [
   { id: 'later-table', table: 'users', kind: 'table_missing', status: 'applicable', order: 10, execution_order: 3 },
 ]
 
+const composable = ts.transpileModule(readFileSync(new URL('../src/composables/useAnalysis.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('history, tasks and on-demand details share the schema comparison job routes', async () => {
+  const calls = []
+  const api = {
+    get(path, opts) { calls.push(['GET', path, opts?.params ?? opts?.signal]) },
+    post(path, body) { calls.push(['POST', path, body]) },
+  }
+  function client(file) {
+    const source = readFileSync(new URL('../src/api/' + file + '.ts', import.meta.url), 'utf8')
+    const code = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+    const context = { exports: {}, require(name) { assert.equal(name, './index'); return { default: api } } }
+    vm.runInNewContext(code, context)
+    return context.exports
+  }
+  const jobs = client('analysis'), schema = client('schema')
+  const kind = 'schema-compare', id = 'job-1', path = '/schema/compare/jobs'
+  const params = { page: 1, page_size: 20, status: 'running' }
+  const payload = { tables: ['Orders'] }, { signal } = new AbortController()
+  await jobs.listAnalyses(kind, params)
+  await jobs.startAnalysis(kind, payload)
+  await jobs.getAnalysisJob(kind, id)
+  await jobs.cancelAnalysis(kind, id)
+  await jobs.recheckAnalysis(kind, id)
+  await schema.getSchemaTable(id, 0, signal)
+  await schema.getSchemaChange(id, 'abc#1', signal)
+  await jobs.listAnalyses('data-compare', params)
+  assert.deepEqual(calls, [
+    ['GET', path, params], ['POST', path, payload], ['GET', path + '/job-1', undefined],
+    ['POST', path + '/job-1/cancel', undefined], ['POST', path + '/job-1/recheck', undefined],
+    ['GET', path + '/job-1/tables/0', signal], ['GET', path + '/job-1/changes/abc%231', signal],
+    ['GET', '/data-compare/jobs', params],
+  ])
+})
+
 function setup(t, options = {}) {
-  const compareCalls = [], applyCalls = [], notices = []
+  const compareCalls = [], applyCalls = [], notices = [], reads = [], cancelCalls = [], rechecks = []
+  const route = Vue.reactive({ path: '/schema-compare', params: {} })
+  async function navigate(path) {
+    route.path = path
+    route.params = { jobId: path.split('/')[2] }
+    await settle()
+  }
+  if (options.initialJob) {
+    route.path += '/' + options.initialJob
+    route.params.jobId = options.initialJob
+  }
+  const tasks = new Map()
+  const timers = new Map()
+  let nextTimer = 1
+  const task = (config, id = 'job-' + (tasks.size + 1)) => {
+    tasks.set(id, config)
+    return { data: { job_id: id } }
+  }
   const context = {
     exports: {},
+    AbortController,
+    document: { visibilityState: 'visible' },
+    window: {
+      clearTimeout(id) { timers.delete(id) },
+      setTimeout(callback) { timers.set(nextTimer, callback); return nextTimer++ },
+    },
     require(id) {
       switch (id) {
         case 'vue': return { ...Vue, onMounted() {}, onBeforeUnmount() {} }
+        case 'vue-router': return { useRoute: () => route, useRouter: () => ({ push: navigate }) }
+        case '@/composables/useAnalysis': return analysis.exports
+        case '@/api/analysis': return {
+          startAnalysis: async (kind, request) => {
+            assert.equal(kind, 'schema-compare')
+            const config = JSON.parse(JSON.stringify(request))
+            compareCalls.push(config)
+            if (options.compareSchema) return options.compareSchema(config)
+            if (options.compareError) throw options.compareError
+            return task(config)
+          },
+          getAnalysisJob: async (kind, id) => {
+            assert.equal(kind, 'schema-compare')
+            reads.push(id)
+            if (options.getJob) return options.getJob(id)
+            const config = tasks.get(id) || options.config
+            const product = ep => (options.connections ?? connections).find(c => c.id === ep.connection_id).db_type
+            return { data: { job_id: id, kind, status: 'done', config,
+              source_type: product(config.source), target_type: product(config.target),
+              created_at: new Date(Date.now() - 125000).toISOString(),
+              report: { plan_id: 'plan', expires_at: new Date(Date.now() + 60_000).toISOString(), can_apply: true,
+                tables: [], changes, ...options.plan }, ...options.job } }
+          },
+          cancelAnalysis: async (kind, id) => {
+            cancelCalls.push([kind, id])
+            if (options.cancelError) throw options.cancelError
+          },
+          recheckAnalysis: async (kind, id) => {
+            rechecks.push([kind, id])
+            return task(tasks.get(id) || options.config)
+          },
+        }
         case '@/api/connections': return {
           listConnections: async () => ({ data: options.connections ?? connections }),
         }
@@ -48,12 +145,7 @@ function setup(t, options = {}) {
         case '@/api/schema': return {
           getSchemaComparePairs: async () => ({ data: options.pairs ?? [{ source: 'mysql', target: 'postgres' }] }),
           listSchemaCompareTables: options.listSchemaCompareTables ?? (async () => ({ data: [] })),
-          compareSchema: async request => {
-            compareCalls.push(JSON.parse(JSON.stringify(request)))
-            if (options.compareSchema) return options.compareSchema(request)
-            if (options.compareError) throw options.compareError
-            return { data: { plan_id: 'plan', expires_at: new Date(Date.now() + 60_000).toISOString(), changes, ...options.plan } }
-          },
+          getSchemaChange: options.getSchemaChange,
           applySchemaChanges: async (planID, ids) => {
             applyCalls.push({ planID, ids: Array.from(ids) })
             if (options.applyError) throw options.applyError
@@ -68,10 +160,12 @@ function setup(t, options = {}) {
       }
     },
   }
+  const analysis = { ...context, exports: {} }
+  vm.runInNewContext(composable, analysis)
   const scope = Vue.effectScope()
   t.after(() => scope.stop())
   scope.run(() => vm.runInNewContext(outputText, context))
-  return { view: context.exports, compareCalls, applyCalls, notices }
+  return { view: context.exports, compareCalls, applyCalls, notices, timers, cancelCalls, reads, rechecks, route, navigate }
 }
 
 async function compare(view, tableInput = 'MixedCaseTable') {
@@ -178,7 +272,7 @@ test('an in-flight comparison cannot restore a plan after changing case mode', a
   await view.selectConnection('target', 5)
   const pending = view.runCompare()
   view.form.preserveCase = true
-  finish({ data: { plan_id: 'obsolete', changes } })
+  finish({ data: { job_id: 'obsolete' } })
   await pending
   assert.equal(view.plan.value, null)
   assert.equal(view.canCompare.value, true)
@@ -432,10 +526,141 @@ test('drill-down filters only the displayed changes and expiry still blocks cros
   assert.equal(view.selectedKeys.value.length, 0)
 })
 
-function component(name, inlineTemplate) {
+test('background comparisons submit once, restore progress and wait for the cancellation result', async t => {
+  const options = { job: { status: 'running', stage: '读取达梦列定义', done: 12, total: 2100, report: undefined } }
+  const { view, compareCalls, reads, route, timers, cancelCalls } = setup(t, options)
+  await compare(view, '')
+  assert.equal(route.path, '/schema-compare/job-1')
+  assert.deepEqual(reads, ['job-1'])
+  assert.equal(view.job.value.stage, '读取达梦列定义')
+  assert.equal(view.running.value, true)
+  assert.match(view.elapsed.value, /2 分 [56] 秒/)
+  assert.equal(view.plan.value, null)
+  assert.equal(timers.size, 1)
+  await view.runCompare()
+  assert.equal(compareCalls.length, 1)
+  const reload = setup(t, { ...options, initialJob: 'job-1', config: compareCalls[0] })
+  await settle()
+  assert.equal(reload.view.job.value.total, 2100)
+  assert.equal(reload.compareCalls.length, 0)
+  await view.cancelJob()
+  await view.cancelJob()
+  assert.deepEqual(cancelCalls, [['schema-compare', 'job-1']])
+  assert.equal(view.cancelling.value, true)
+  assert.equal(view.running.value, true)
+  options.job = { status: 'cancelled', summary: '任务已取消' }
+  await view.refresh()
+  assert.equal(view.plan.value, null)
+  assert.equal(view.running.value, false)
+  assert.equal(timers.size, 0)
+  assert.equal(view.canPreview.value, false)
+})
+
+test('a completion racing cancellation uses the server result; recheck creates a distinct job', async t => {
+  const options = { job: { status: 'running', report: undefined }, cancelError: { response: { status: 409 } } }
+  const { view, rechecks, route, compareCalls } = setup(t, options)
+  await compare(view)
+  options.job = { status: 'done' }
+  await view.cancelJob()
+  assert.equal(view.job.value.status, 'done')
+  assert.equal(view.cancelling.value, false)
+  assert.equal(view.compareError.value, '')
+  view.selectedKeys.value = ['table']
+  await view.recheck()
+  assert.deepEqual(rechecks, [['schema-compare', 'job-1']])
+  assert.equal(route.path, '/schema-compare/job-2')
+  assert.equal(compareCalls.length, 1)
+  assert.deepEqual(Array.from(view.form.tables), ['MixedCaseTable'])
+  assert.equal(view.selectedKeys.value.length, 0)
+})
+
+test('failed and interrupted jobs retain stage errors but never expose a partial plan', async t => {
+  for (const status of ['failed', 'interrupted']) {
+    const { view, timers } = setup(t, { job: { status, summary: '读取列定义时中断' } })
+    await compare(view)
+    assert.equal(view.job.value.summary, '读取列定义时中断')
+    assert.equal(view.plan.value, null)
+    assert.equal(timers.size, 0)
+    assert.equal(view.canPreview.value, false)
+  }
+})
+
+test('history reload is read-only for an expired, unavailable or consumed plan', async t => {
+  for (const plan of [{ can_apply: false, plan_id: '' }, { expires_at: new Date(0).toISOString() }]) {
+    const { view, applyCalls } = setup(t, { plan })
+    await compare(view)
+    assert.equal(view.readOnly.value, true)
+    assert.equal(view.rows.value.length, changes.length)
+    view.selectedKeys.value = ['table']
+    view.openPreview()
+    await view.runApply()
+    assert.equal(applyCalls.length, 0)
+  }
+  const { view, applyCalls } = setup(t)
+  await compare(view)
+  view.selectedKeys.value = ['table']
+  view.openPreview()
+  await view.runApply()
+  view.editScope()
+  view.form.tables = ['another']
+  view.restoreJob()
+  assert.equal(view.readOnly.value, true)
+  assert.deepEqual(Array.from(view.form.tables), ['MixedCaseTable'])
+  assert.equal(applyCalls.length, 1)
+})
+
+test('a delayed result for a previous route cannot replace a new job or revive a revoked preview', async t => {
+  const options = {}
+  const { view, navigate, timers } = setup(t, options)
+  await compare(view)
+  view.selectedKeys.value = ['table']
+  view.openPreview()
+  let finish
+  options.getJob = () => new Promise(resolve => { finish = resolve })
+  const pending = view.refresh()
+  options.config = view.job.value.config
+  delete options.getJob
+  await navigate('/schema-compare/another')
+  finish({ data: { job_id: 'job-1', status: 'done', report: { plan_id: 'stale' } } })
+  await pending
+  assert.equal(view.job.value.job_id, 'another')
+  assert.equal(view.previewVisible.value, false)
+  assert.equal(view.selectedKeys.value.length, 0)
+  options.getJob = async () => { throw { response: { status: 403, data: { error: '无权访问' } } } }
+  await view.refresh()
+  assert.equal(view.job.value, undefined)
+  assert.equal(view.plan.value, null)
+  assert.equal(view.form.source.connectionId, 0)
+  assert.equal(view.compareError.value, '无权访问')
+  assert.equal(timers.size, 0)
+})
+
+test('change definitions load on demand and access revocation clears the entire result', async t => {
+  let finish
+  const { view } = setup(t, { getSchemaChange: async (jobID, id) => {
+    assert.equal(jobID, 'job-1')
+    if (id === 'fk') return new Promise(resolve => { finish = resolve })
+    if (id === 'index') throw { response: { status: 404, data: { error: '比对详情不存在或无权访问' } } }
+    return { data: { id, source: { name: 'child' } } }
+  } })
+  await compare(view)
+  const pending = view.openDetails(changes[0])
+  await view.openDetails(changes[3])
+  finish({ data: { id: 'fk' } })
+  await pending
+  assert.equal(view.activeChange.value.id, 'table')
+  assert.match(view.definitions.value[0].value, /child/)
+  assert.equal(view.loadingChange.value, false)
+  await view.openDetails(changes[2])
+  assert.equal(view.detailVisible.value, false)
+  assert.equal(view.plan.value, null)
+  assert.equal(view.job.value, undefined)
+})
+
+function component(name, inlineTemplate, api = {}) {
   const { descriptor } = parse(readFileSync(new URL('../src/components/' + name + '.vue', import.meta.url), 'utf8'))
   const script = compileScript(descriptor, { id: name, inlineTemplate })
-  const context = { exports: {}, Set, require: id => id === 'vue' ? Vue : {} }
+  const context = { exports: {}, Set, AbortController, require: id => id === 'vue' ? Vue : id === '@/api/schema' ? api : {} }
   vm.runInNewContext(ts.transpileModule(script.content, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, context)
@@ -459,6 +684,55 @@ function directory(t, tables) {
   t.after(() => scope.stop())
   return scope.run(() => comparison.setup({ tables }, { expose() {}, emit() {} }))
 }
+
+test('large directories search unloaded columns and keys, request only active tables and ignore old results', async t => {
+  let finishFirst
+  const seen = [], unavailable = []
+  const summary = Array.from({ length: 2100 }, (_, i) => ({
+    source_name: 't' + i, status: 'different', table_index: i, columns: [], keys: [], properties: [], change_ids: [],
+    search_names: i === 2099 ? ['unit_price'] : i === 1700 ? ['idx_child'] : [],
+  }))
+  const panelComponent = component('SchemaComparison', false, {
+    async getSchemaTable(jobID, index, signal) {
+      assert.equal(jobID, 'j')
+      seen.push({ index, signal })
+      if (index === 0) return new Promise(resolve => { finishFirst = resolve })
+      if (index === 50) throw { response: { status: 403, data: { error: '无权访问' } } }
+      return { data: { ...summary[index],
+        columns: [{ ...equal, source: column('unit_price', 'int') }],
+        keys: [{ kind: 'index', status: 'same', source: { name: 'idx_child' } }] } }
+    },
+  })
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const panel = scope.run(() => panelComponent.setup({ tables: summary, jobId: 'j' },
+    { expose() {}, emit: (...args) => unavailable.push(args) }))
+  assert.equal(panel.directoryRows.value.length, 50)
+  assert.equal(seen.length, 1)
+  panel.selectPage(42)
+  await settle()
+  assert.equal(panel.directoryPage.value, 42)
+  assert.equal(seen[0].signal.aborted, true)
+  assert.equal(panel.detail.value.source_name, 't2050')
+  finishFirst({ data: summary[0] })
+  await settle()
+  assert.equal(panel.detail.value.source_name, 't2050')
+  panel.search.value = 'PRICE'
+  await settle()
+  assert.equal(panel.visibleTables.value.length, 1)
+  assert.equal(panel.detail.value.source_name, 't2099')
+  assert.equal(panel.currentRows.value[0].source.name, 'unit_price')
+  panel.search.value = 'idx_'
+  await settle()
+  assert.equal(panel.tab.value, 'keys')
+  assert.equal(panel.visibleRows.value[0].source.name, 'idx_child')
+  assert.deepEqual(seen.map(item => item.index), [0, 2050, 2099, 1700])
+  panel.search.value = ''
+  panel.selectPage(2)
+  await settle()
+  assert.deepEqual(unavailable, [['unavailable', '无权访问']])
+  assert.equal(panel.detail.value, undefined)
+})
 
 test('table directory selects the first difference and searches mapped fields without dropping unchanged context', async t => {
   const panel = directory(t, [account, orders, products])

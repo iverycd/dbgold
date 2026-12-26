@@ -26,30 +26,39 @@
             <a-option value="all">全部表</a-option>
             <a-option v-for="item in counts" :key="item.status" :value="item.status">{{ item.label }}</a-option>
           </a-select>
-          <a-input v-model="search" placeholder="搜索表名或字段名" allow-clear aria-label="搜索表名或字段名">
+          <a-input v-model="search" placeholder="搜索表、字段或键名" allow-clear aria-label="搜索表、字段或键名">
             <template #prefix><icon-search /></template>
           </a-input>
           <div v-if="visibleTables.length" class="compact-selector">
-            <a-select :model-value="active?.index" allow-search aria-label="选择对照表" @change="value => selectTable(Number(value))">
-              <a-option v-for="item in visibleTables" :key="item.index" :value="item.index" :label="item.title">
-                {{ item.title }} · {{ statusNames[item.table.status] }}
-              </a-option>
-            </a-select>
+            <a-select :model-value="active?.index" :options="compactOptions" allow-search aria-label="选择对照表"
+              :virtual-list-props="visibleTables.length > pageSize ? { height: 220 } : undefined"
+              @change="value => selectTable(Number(value))" />
           </div>
         </div>
-        <nav class="table-list" aria-label="选择对照表">
+        <div v-if="visibleTables.length > pageSize" class="directory-pages">
+          <a-pagination :current="directoryPage" :total="visibleTables.length" :page-size="pageSize"
+            simple size="small" @change="selectPage" />
+        </div>
+        <nav :key="directoryPage" class="table-list" aria-label="选择对照表">
           <button
-            v-for="item in visibleTables" :key="item.index" type="button" :title="item.title"
+            v-for="item in directoryRows" :key="item.index" type="button" :title="item.title"
             :aria-current="active === item ? 'true' : undefined" @click="selectTable(item.index)"
           >
             <icon-storage />
             <span class="table-name">{{ item.name }}</span>
             <span class="state" :class="item.table.status">{{ shortNames[item.table.status] }}</span>
-            <span class="quantity" :title="'变更清单中有 ' + item.table.change_ids.length + ' 项'">{{ item.table.change_ids.length }}</span>
+            <span class="quantity" :title="'变更清单中有 ' + (item.table.change_ids?.length || 0) + ' 项'">{{ item.table.change_ids?.length || 0 }}</span>
           </button>
         </nav>
       </aside>
-      <div v-if="active" class="detail">
+      <div v-if="active && !detail" class="empty" aria-live="polite">
+        <a-alert v-if="detailError" type="error">
+          {{ detailError }}
+          <a-button type="text" @click="retry++">重新加载</a-button>
+        </a-alert>
+        <a-spin v-else :tip="'正在读取 ' + active.name + ' 的结构'" />
+      </div>
+      <div v-else-if="active && detail" class="detail">
         <div class="table-title">
           <h2><icon-storage aria-hidden="true" />{{ active.title }}</h2>
           <span class="state" :class="active.table.status"><i class="dot" />{{ statusNames[active.table.status] }}</span>
@@ -83,7 +92,7 @@
           v-if="visibleRows.length" :key="[active.index, tab, mode, needle].join(':')"
           :rows="visibleRows" :tab="tab" :source-label="sourceLabel" :target-label="targetLabel"
           :expanded="expanded" @toggle="toggleRow"
-          :table="active.table" @locate="ids => emit('changes', active?.table, ids)"
+          :table="detail" @locate="ids => emit('changes', active?.table, ids)"
         />
         <div v-else class="empty">
           <a-empty :description="emptyText" />
@@ -99,18 +108,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowReactive, watch } from 'vue'
-import type { SchemaComparisonStatus, SchemaTableComparison } from '@/api/schema'
+import { computed, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { getSchemaTable, type SchemaComparisonStatus, type SchemaTableComparison } from '@/api/schema'
 import SchemaDefinitionGrid from './SchemaDefinitionGrid.vue'
 
 const props = defineProps<{
   tables: SchemaTableComparison[]
+  jobId?: string
   sourceLabel: string
   targetLabel: string
   totalChanges: number
   selectedCount: number
 }>()
-const emit = defineEmits<{ changes: [table?: SchemaTableComparison, ids?: string[]] }>()
+const emit = defineEmits<{
+  changes: [table?: SchemaTableComparison, ids?: string[]]
+  unavailable: [message: string]
+}>()
 const statusNames = {
   different: '结构不同', missing: '目标缺表', extra: '目标独有', review: '需人工核查', same: '一致',
 }
@@ -138,21 +151,59 @@ const counts = computed(() => (Object.keys(statusNames) as SchemaComparisonStatu
 const directory = computed(() => props.tables.map((table, index) => {
   const name = table.source_name || table.target_name || table.expected_name || ''
   const mapped = table.target_name || table.expected_name
-  return { index, table, name, title: mapped && mapped !== name ? name + ' → ' + mapped : name }
+  return { index: table.table_index ?? index, table, name, title: mapped && mapped !== name ? name + ' → ' + mapped : name }
 }))
 const matches = (name?: string) => name?.toLocaleLowerCase().includes(needle.value)
 const matchesTable = (table: SchemaTableComparison) =>
   matches(table.source_name) || matches(table.expected_name) || matches(table.target_name)
-function matchesColumn(row: SchemaTableComparison['columns'][number]) {
+function matchesObject(row: SchemaTableComparison['columns' | 'keys'][number]) {
   return matches(row.source?.name) || matches(row.expected?.name) || matches(row.target?.name)
 }
 const visibleTables = computed(() => directory.value.filter(({ table }) => {
   if (filter.value === 'changes' ? table.status === 'same' : filter.value !== 'all' && filter.value !== table.status) return false
-  return !needle.value || matchesTable(table) || table.columns.some(matchesColumn)
+  return !needle.value || matchesTable(table) || (table.search_names?.some(matches)
+    ?? (table.columns.some(matchesObject) || table.keys.some(matchesObject)))
 }))
 const active = computed(() => visibleTables.value.find(item => item.index === selectedIndex.value) ?? visibleTables.value[0])
+const pageSize = 50
+const directoryPage = computed(() => Math.floor(Math.max(0, visibleTables.value.findIndex(item => item === active.value)) / pageSize) + 1)
+const directoryRows = computed(() => visibleTables.value.slice((directoryPage.value - 1) * pageSize, directoryPage.value * pageSize))
+const compactOptions = computed(() => visibleTables.value.map(item => ({
+  value: item.index, label: item.title + ' · ' + statusNames[item.table.status],
+})))
+
+function selectPage(page: number) {
+  const first = visibleTables.value[(page - 1) * pageSize]
+  if (first) selectTable(first.index)
+}
+
+// The directory is searchable without loading definitions for every table.
+const detail = shallowRef<SchemaTableComparison>()
+const detailError = ref('')
+const retry = ref(0)
+watch([active, () => props.jobId, retry], async ([item, jobId], _, onCleanup) => {
+  detail.value = undefined
+  detailError.value = ''
+  if (!item) return
+  if (!jobId) {
+    detail.value = item.table
+    return
+  }
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  try {
+    const { data } = await getSchemaTable(jobId, item.index, request.signal)
+    if (!request.signal.aborted) detail.value = data
+  } catch (error: any) {
+    if (request.signal.aborted) return
+    const message = error.response?.data?.error || '读取表结构失败'
+    if ([401, 403, 404].includes(error.response?.status)) emit('unavailable', message)
+    else detailError.value = message
+  }
+}, { immediate: true })
+
 const columnCounts = computed(() => {
-  const table = active.value?.table
+  const table = detail.value
   function count(side: 'source' | 'target', name?: string) {
     if (!table || !name) return table?.status === 'review' ? '未匹配' : '无此表'
     const n = table.columns.filter(row => row[side]).length
@@ -161,13 +212,13 @@ const columnCounts = computed(() => {
   return { source: count('source', table?.source_name), target: count('target', table?.target_name) }
 })
 const tabs = computed(() => categories.map(item => ({
-  ...item, count: active.value?.table[item.key].filter(row => row.status !== 'same').length ?? 0,
+  ...item, count: detail.value?.[item.key].filter(row => row.status !== 'same').length ?? 0,
 })))
-const searchColumns = computed(() => !!needle.value && !!active.value && !matchesTable(active.value.table))
+const searchObjects = computed(() => !!needle.value && !!active.value && !matchesTable(active.value.table))
 const currentRows = computed(() => {
-  const table = active.value?.table
+  const table = detail.value
   if (!table) return []
-  return tab.value === 'columns' && searchColumns.value ? table.columns.filter(matchesColumn) : table[tab.value]
+  return tab.value !== 'properties' && searchObjects.value ? table[tab.value].filter(matchesObject) : table[tab.value]
 })
 const typeCount = computed(() => currentRows.value.filter(row => row.changed_fields?.includes('type')).length)
 const visibleRows = computed(() => currentRows.value.filter(row => {
@@ -205,8 +256,9 @@ function selectTable(index: number) {
   selectedIndex.value = index
 }
 
-watch([active, needle], () => {
-  chooseTab(searchColumns.value ? 'columns' : tabs.value.find(item => item.count)?.key ?? 'columns')
+watch([detail, needle], () => {
+  if (searchObjects.value) chooseTab(detail.value?.columns.some(matchesObject) ? 'columns' : 'keys')
+  else chooseTab(tabs.value.find(item => item.count)?.key ?? 'columns')
 }, { immediate: true })
 </script>
 
@@ -260,6 +312,7 @@ aside { border-right: 1px solid var(--border); background: #fcfdfe; }
 .directory-controls :deep(.arco-input), .directory-controls :deep(.arco-select-view) { font-size: 13px; }
 .directory-controls .compact-selector { display: none; min-width: 0; }
 .table-list { overflow-y: auto; padding: 8px; border-top: 1px solid var(--border); }
+.directory-pages { display: flex; justify-content: center; padding: 0 8px 8px; }
 .table-list button { display: grid; align-items: center; grid-template-columns: 15px minmax(0, 1fr) auto minmax(22px, auto); gap: 7px; width: 100%; padding: 10px 8px; margin-bottom: 2px; border-radius: var(--radius-sm); }
 .table-list button:hover { background: var(--bg-muted); }
 .table-list button[aria-current=true] { background: #e6f7ed; color: #166534; box-shadow: inset 3px 0 #16a34a; }
@@ -295,7 +348,7 @@ h2 :deep(.arco-icon) { flex: none; margin-top: 3px; font-size: 18px; color: var(
   .directory-controls { grid-template-columns: minmax(0, 1fr) 118px minmax(0, 1fr); }
   .directory-controls :deep(.arco-input-wrapper) { grid-column: 1; grid-row: 1; }
   .directory-controls .compact-selector { display: block; }
-  .table-list, .directory-heading { display: none; }
+  .table-list, .directory-heading, .directory-pages { display: none; }
   .detail { max-height: max(540px, 74dvh); }
   .counts { gap: 4px; }
   .counts button { font-size: 12px; padding-inline: 6px; gap: 4px; }
@@ -315,6 +368,9 @@ h2 :deep(.arco-icon) { flex: none; margin-top: 3px; font-size: 18px; color: var(
   .tabs button { gap: 4px; font-size: 12px; padding: 8px 0; }
   .view-controls { width: 100%; justify-content: space-between; margin-block: 8px; gap: 6px; }
   .modes button { padding: 5px 6px; }
+}
+@container (max-width: 410px) {
+  .counts { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
 @container (max-width: 365px) {
   .tabs { gap: 8px; }

@@ -121,4 +121,10 @@ func TestAnalysisAndDashboardRequireAuthentication(t *testing.T) {
 			check(http.MethodPost, path+suffix)
 		}
 	}
+	for _, suffix := range []string{"", "/job", "/job/tables/0", "/job/changes/id"} {
+		check(http.MethodGet, "schema/compare/jobs"+suffix)
+	}
+	for _, suffix := range []string{"", "/job/cancel", "/job/recheck"} {
+		check(http.MethodPost, "schema/compare/jobs"+suffix)
+	}
 }

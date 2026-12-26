@@ -1,31 +1,55 @@
 <template>
   <div class="schema-workspace">
-    <section v-if="plan && !editingScope" class="schema-surface route-summary" aria-label="当前比对范围">
+    <section v-if="jobId && !job" class="schema-surface schema-actions">
+      <a-spin v-if="loading" tip="正在读取比对任务" />
+      <router-link to="/history?tab=schema-compare">比对历史</router-link>
+      <router-link to="/schema-compare">新建比对</router-link>
+    </section>
+    <section v-else-if="job && !editingScope" class="schema-surface route-summary" aria-label="当前比对范围">
       <div class="route-path">
         <template v-for="side in sides" :key="side.key">
           <icon-arrow-right v-if="side.key === 'target'" class="route-arrow" aria-hidden="true" />
-          <div v-if="chosenConnections[side.key]" class="route-end">
+          <div class="route-end">
             <span class="muted">{{ side.title }}</span>
-            <a-tag :color="getDbTypeColor(chosenConnections[side.key]!.db_type)" size="small">
-              {{ getDbTypeLabel(chosenConnections[side.key]!.db_type) }}
+            <a-tag :color="getDbTypeColor(jobTypes[side.key])" size="small">
+              {{ getDbTypeLabel(jobTypes[side.key]) }}
             </a-tag>
-            <strong :title="chosenConnections[side.key]?.name">{{ chosenConnections[side.key]?.name }}</strong>
+            <strong :title="jobNames[side.key]">{{ jobNames[side.key] }}</strong>
             <span class="separator">/</span>
             <code :title="scopeName(side.key)">{{ scopeName(side.key) }}</code>
           </div>
         </template>
       </div>
       <div class="schema-actions route-controls">
-        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
-        <span class="muted">{{ form.tables.length ? '指定 ' + selectedTableCount + ' 张表' : '全部表' }}</span>
-        <a-button :disabled="busy" @click="editingScope = true">
+        <router-link to="/history?tab=schema-compare">比对历史</router-link>
+        <a-button v-if="running" status="danger" :disabled="cancelling" :loading="busy" @click="cancelJob">
+          {{ cancelling ? '正在取消' : '取消比对' }}
+        </a-button>
+        <a-button v-if="!running" :disabled="busy" @click="editScope">
           <template #icon><icon-settings /></template>
           调整范围
         </a-button>
-        <a-button type="primary" :disabled="!canCompare" @click="runCompare">
+        <a-button v-if="!running" type="primary" :disabled="busy" :loading="submitting" @click="recheck">
           <template #icon><icon-refresh /></template>
           重新比对
         </a-button>
+      </div>
+      <div class="job-status" role="status">
+        <a-tag size="small" :color="running ? 'arcoblue' : job.status === 'done' ? 'green' : job.status === 'failed' ? 'red' : 'gray'">
+          {{ jobStatus[job.status] }}
+        </a-tag>
+        <code :title="job.job_id">{{ job.job_id.slice(0, 8) }}</code>
+        <a-spin v-if="running && !job.total" :size="14" />
+        <span v-if="running && job.stage">{{ job.stage }}</span>
+        <template v-if="running && job.total > 0">
+          <a-progress class="job-progress" :percent="Math.min(1, job.done / job.total)" :show-text="false" />
+          <span>{{ job.done }} / {{ job.total }}</span>
+        </template>
+        <span>耗时 {{ elapsed }}</span>
+        <span class="muted">{{ form.tables.length ? '指定 ' + selectedTableCount + ' 张表' : '全部表' }}</span>
+        <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
+        <span v-if="running" class="muted">可离开页面，稍后从比对历史查看进度。</span>
+        <span v-else-if="job.summary" :class="{ failure: job.status === 'failed' }">{{ job.summary }}</span>
       </div>
     </section>
     <section v-else class="schema-surface scope-form" aria-label="比对范围">
@@ -133,9 +157,10 @@
         </a-form-item>
 
         <div class="schema-actions scope-actions">
+          <router-link to="/history?tab=schema-compare">比对历史</router-link>
           <span v-if="sameScope" class="muted">请选择不同的源端和目标端范围。</span>
-          <a-button v-if="plan" :disabled="busy" @click="editingScope = false">收起配置</a-button>
-          <a-button type="primary" html-type="submit" :loading="comparing" :disabled="!canCompare">
+          <a-button v-if="job" :disabled="busy" @click="restoreJob">返回原任务</a-button>
+          <a-button type="primary" html-type="submit" :loading="submitting" :disabled="!canCompare">
             <template #icon><icon-search /></template>
             {{ plan || applyResults.length ? '重新比对' : '开始比对' }}
           </a-button>
@@ -143,10 +168,13 @@
       </a-form>
     </section>
 
-    <a-alert v-if="compareError" type="error">{{ compareError }}</a-alert>
+    <a-alert v-if="compareError" type="error">
+      {{ compareError }}
+      <a-button v-if="jobId && !editingScope" type="text" :disabled="busy || loading" @click="refresh">重新加载</a-button>
+    </a-alert>
 
     <a-alert v-if="planUsed" type="info">本次预览已提交。下方为应用前的结构，重新比对可查看目标库的最新结构。</a-alert>
-    <a-alert v-else-if="expired" type="warning">比对结果已过期，请重新比对。</a-alert>
+    <a-alert v-else-if="readOnly" type="warning">{{ readOnlyMessage }}</a-alert>
     <a-alert v-if="applyError" type="error">{{ applyError }}</a-alert>
 
     <section v-if="applyResults.length" class="schema-surface" aria-label="应用结果">
@@ -181,13 +209,16 @@
     </section>
 
     <SchemaComparison
-      v-if="plan?.tables?.length"
+      v-if="plan?.tables?.length && job"
+      :key="job.job_id"
+      :job-id="job.job_id"
       :tables="plan.tables"
-      :source-label="getDbTypeLabel(sourceConnection?.db_type ?? '')"
-      :target-label="getDbTypeLabel(targetConnection?.db_type ?? '')"
+      :source-label="getDbTypeLabel(job.source_type)"
+      :target-label="getDbTypeLabel(job.target_type)"
       :total-changes="rows.length"
       :selected-count="selectedChanges.length"
       @changes="openChangeList"
+      @unavailable="clearJob"
     />
     <section v-else-if="plan" class="schema-surface">
       <a-button v-if="rows.length" @click="openChangeList()">变更清单（{{ rows.length }}）</a-button>
@@ -203,10 +234,10 @@
       <div class="schema-heading list-summary">
         <div class="status-counts">
           <h2>全部变更 {{ rows.length }} 项</h2>
-          <span class="success">可应用 <b>{{ applicableCount }}</b></span>
+          <span class="success">{{ readOnly ? '可自动处理' : '可应用' }} <b>{{ applicableCount }}</b></span>
           <span class="pending">需人工处理 <b>{{ rows.length - applicableCount }}</b></span>
         </div>
-        <div v-if="applicableCount" class="schema-actions">
+        <div v-if="applicableCount && !readOnly" class="schema-actions">
           <span class="muted">跨表已选 <b>{{ selectedChanges.length }}</b> 项</span>
           <a-button type="primary" :disabled="!canPreview" @click="openPreview">
             <template #icon><icon-eye /></template>
@@ -215,7 +246,7 @@
         </div>
       </div>
       <a-alert v-if="planUsed" type="info" class="schema-notice">本次预览已提交。重新比对可查看目标库的最新结构。</a-alert>
-      <a-alert v-else-if="expired" type="warning" class="schema-notice">比对结果已过期，请重新比对。</a-alert>
+      <a-alert v-else-if="readOnly" type="warning" class="schema-notice">{{ readOnlyMessage }}</a-alert>
       <a-empty v-if="!rows.length" description="所选范围内未发现表结构差异" />
       <template v-else>
         <div class="schema-filters">
@@ -241,13 +272,13 @@
           </template>
           <span class="muted">当前显示 {{ visibleRows.length }} 项</span>
         </div>
-        <a-alert v-if="missingDependencies.length" type="warning" class="schema-notice">
+        <a-alert v-if="missingDependencies.length && !readOnly" type="warning" class="schema-notice">
           还需选择 <strong>{{ missingDependencies.length }} 项前置差异</strong>。可在差异详情中核对前置项。
           <a-button size="small" :disabled="busy" @click="selectDependencies">一并选中前置差异</a-button>
         </a-alert>
         <a-table
           v-model:selected-keys="selectedKeys"
-          :row-selection="planUsed || expired ? undefined : { type: 'checkbox', onlyCurrent: false, showCheckedAll: true }"
+          :row-selection="readOnly ? undefined : { type: 'checkbox', onlyCurrent: false, showCheckedAll: true }"
           :data="visibleRows"
           row-key="id"
           :pagination="{ current: page, pageSize: 10, showPageSize: false, showTotal: true }"
@@ -267,7 +298,7 @@
             </a-table-column>
             <a-table-column title="处理方式" :width="130">
               <template #cell="{ record }">
-                <a-tag size="small" :color="record.status === 'applicable' ? 'green' : 'orange'">{{ record.status === 'applicable' ? '可应用' : '需人工处理' }}</a-tag>
+                <a-tag size="small" :color="record.status === 'applicable' ? 'green' : 'orange'">{{ record.status === 'applicable' ? (readOnly ? '可自动处理' : '可应用') : '需人工处理' }}</a-tag>
               </template>
             </a-table-column>
             <a-table-column title="说明" data-index="reason" />
@@ -295,7 +326,12 @@
         </div>
         <a-alert v-if="activeChange.reason" :type="activeChange.status === 'manual' ? 'warning' : 'info'" class="schema-notice">{{ activeChange.reason }}</a-alert>
         <p v-if="activeChange.depends_on?.length" class="notice-detail">依赖 <code>{{ activeChange.depends_on.map(dependencyLabel).join('、') }}</code></p>
-        <div class="schema-definitions">
+        <a-spin v-if="loadingChange" tip="正在读取差异详情" />
+        <a-alert v-else-if="changeError" type="error">
+          {{ changeError }}
+          <a-button type="text" @click="openDetails(activeChange)">重试</a-button>
+        </a-alert>
+        <div v-else class="schema-definitions">
           <div v-for="definition in definitions" :key="definition.label">
             <h3>{{ definition.label }}</h3>
             <pre>{{ definition.value }}</pre>
@@ -332,7 +368,7 @@
         <span v-if="damengVastbase" class="muted">{{ caseModeLabel }}</span>
       </div>
       <p class="notice-detail">将按下列顺序执行 <strong>{{ selectedChanges.length }} 项差异</strong>。请核对目标库及 DDL。</p>
-      <a-alert v-if="expired" type="warning" class="schema-notice">比对结果已过期，请重新比对。</a-alert>
+      <a-alert v-if="readOnly" type="warning" class="schema-notice">{{ readOnlyMessage }}</a-alert>
       <a-table class="sql-preview" table-layout-fixed :data="selectedChanges" row-key="id" :pagination="{ pageSize: 10, showPageSize: false, showTotal: true }" size="small">
         <template #columns>
           <a-table-column title="差异">
@@ -359,13 +395,15 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { Message } from '@arco-design/web-vue'
 import SchemaComparison from '@/components/SchemaComparison.vue'
+import { useAnalysis } from '@/composables/useAnalysis'
 import { listConnections, type Connection } from '@/api/connections'
 import { listQueryCatalogs, listQueryNamespaces } from '@/api/query'
 import {
-  applySchemaChanges, compareSchema, getSchemaComparePairs, listSchemaCompareTables,
-  type SchemaApplyResult, type SchemaChange, type SchemaComparePair, type SchemaComparePlan, type SchemaTableComparison,
+  applySchemaChanges, getSchemaChange, getSchemaComparePairs, listSchemaCompareTables,
+  type SchemaApplyResult, type SchemaChange, type SchemaComparePair, type SchemaComparePlan, type SchemaCompareRequest, type SchemaTableComparison,
 } from '@/api/schema'
 import { copyText } from '@/utils/clipboard'
 import { isPostgresDatabase } from '@/utils/connectionDatabase'
@@ -391,11 +429,21 @@ const connections = ref<Connection[]>([])
 const pairs = ref<SchemaComparePair[]>([])
 const initializing = ref(false)
 const setupError = ref('')
-const compareError = ref('')
+const route = useRoute()
+const jobId = computed(() => String(route.params.jobId || ''))
+const { job, loading, busy: submitting, error: compareError, start, cancel, recheck, refresh, clearJob } =
+  useAnalysis<SchemaComparePlan, SchemaCompareRequest>('schema-compare')
+const jobStatus = { running: '比对中', done: '已完成', failed: '比对失败', cancelled: '已取消', interrupted: '已中断' }
+const running = computed(() => job.value?.status === 'running')
+const cancelling = ref(false)
+const jobNames = computed(() => ({ source: job.value?.source_name || '', target: job.value?.target_name || '' }))
+const jobTypes = computed(() => ({ source: job.value?.source_type || '', target: job.value?.target_type || '' }))
 const applyError = ref('')
-const comparing = ref(false)
 const applying = ref(false)
-const activeChange = ref<SchemaChange | null>(null)
+const activeChange = shallowRef<SchemaChange | null>(null)
+const loadingChange = ref(false)
+const changeError = ref('')
+let changeRequest: AbortController | undefined
 const detailVisible = ref(false)
 const plan = shallowRef<SchemaComparePlan | null>(null)
 const editingScope = ref(false)
@@ -405,6 +453,14 @@ const listScope = ref<'current' | 'all'>('all')
 const focusedIDs = ref<string[]>([])
 const planUsed = ref(false)
 const clock = ref(Date.now())
+const elapsed = computed(() => {
+  const task = job.value
+  if (!task) return '—'
+  const end = task.finished_at ? Date.parse(task.finished_at) : clock.value
+  const seconds = Math.max(0, Math.floor((end - Date.parse(task.created_at)) / 1000))
+  if (!Number.isFinite(seconds)) return '—'
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+})
 const selectedKeys = ref<(number | string)[]>([])
 const search = ref('')
 const statusFilter = ref('all')
@@ -425,7 +481,7 @@ const isMySQL = (side: Side) => chosenConnections.value[side]?.db_type === 'mysq
 const hasDatabase = (side: Side) => isDameng(side) || !!form[side].catalog
 function scopeName(side: Side) {
   const { catalog, namespace } = form[side]
-  return isMySQL(side) || isDameng(side) ? namespace : `${catalog} / ${namespace}`
+  return !catalog || isMySQL(side) || isDameng(side) ? namespace : `${catalog} / ${namespace}`
 }
 function endpoint(side: Side) {
   const { connectionId, catalog, namespace } = form[side]
@@ -448,13 +504,18 @@ const caseModeHint = computed(() => {
 })
 const sameScope = computed(() => !!form.source.namespace && form.source.connectionId === form.target.connectionId &&
   form.source.catalog === form.target.catalog && form.source.namespace === form.target.namespace)
-const busy = computed(() => comparing.value || applying.value)
+const busy = computed(() => submitting.value || applying.value)
 const canCompare = computed(() => !!sourceConnection.value && sideConnections.value.target.some(conn => conn.id === form.target.connectionId) &&
-  sides.every(({ key }) => hasDatabase(key) && form[key].namespace) && !sameScope.value && !busy.value)
+  sides.every(({ key }) => hasDatabase(key) && form[key].namespace) && !sameScope.value && !busy.value && !running.value)
 const rows = computed(() => (plan.value?.changes ?? []).map(change => ({ ...change, disabled: change.status !== 'applicable' })))
 const applicableCount = computed(() => rows.value.filter(row => !row.disabled).length)
 const changeById = computed(() => new Map(rows.value.map(row => [row.id, row])))
-const expired = computed(() => !!plan.value && Date.parse(plan.value.expires_at) <= clock.value)
+const expired = computed(() => !!plan.value?.expires_at && Date.parse(plan.value.expires_at) <= clock.value)
+const readOnly = computed(() => !!plan.value && (planUsed.value || expired.value || !plan.value.can_apply ||
+  !plan.value.plan_id || !Number.isFinite(Date.parse(plan.value.expires_at)) || !sourceConnection.value || !targetConnection.value))
+const readOnlyMessage = computed(() => expired.value
+  ? '本次预览已过期，仍可查看历史结果。请重新比对后再应用变更。'
+  : '本次比对结果仅供查看。请重新比对并确认新的预览后再应用变更。')
 const visibleRows = computed(() => {
   const needle = search.value.trim().toLocaleLowerCase()
   const ids = listScope.value === 'current' && listTable.value
@@ -479,7 +540,7 @@ const missingDependencies = computed(() => {
   }
   return [...missing]
 })
-const canPreview = computed(() => !!plan.value?.plan_id && !!selectedChanges.value.length && !missingDependencies.value.length && !busy.value && !expired.value && !planUsed.value)
+const canPreview = computed(() => !!plan.value?.plan_id && !!selectedChanges.value.length && !missingDependencies.value.length && !busy.value && !readOnly.value)
 const definitions = computed(() => [
   { label: '源库定义', value: formatDefinition(activeChange.value?.source) },
   { label: '预期目标定义', value: formatDefinition(activeChange.value?.expected) },
@@ -491,9 +552,18 @@ const skippedCount = computed(() => applyResults.value.filter(result => result.s
 const unknownCount = computed(() => applyResults.value.length - appliedCount.value - failedCount.value - skippedCount.value)
 
 watch([search, statusFilter, focusedIDs], () => { page.value = 1 })
-watch(damengVastbase, () => { form.preserveCase = false }, { flush: 'sync' })
-watch(form, invalidatePlan, { flush: 'sync' })
+let restoring = false
+watch(damengVastbase, () => {
+  if (!restoring && (!job.value || editingScope.value)) form.preserveCase = false
+}, { flush: 'sync' })
+watch(form, () => {
+  if (restoring) return
+  invalidatePlan()
+  editingScope.value = !!job.value
+  compareError.value = ''
+}, { flush: 'sync' })
 watch(() => form.source, () => {
+  if (restoring) return
   if (form.tables.length || form.tableInput) {
     form.tables = []
     form.tableInput = ''
@@ -508,7 +578,10 @@ onMounted(() => {
   void loadSetup()
   timer = setInterval(() => { clock.value = Date.now() }, 1000)
 })
-onBeforeUnmount(() => clearInterval(timer))
+onBeforeUnmount(() => {
+  clearInterval(timer)
+  changeRequest?.abort()
+})
 
 async function loadSetup() {
   initializing.value = true
@@ -603,17 +676,72 @@ function invalidatePlan() {
   comparisonVersion++
   plan.value = null
   planUsed.value = false
-  editingScope.value = false
   listVisible.value = false
   listTable.value = undefined
   selectedKeys.value = []
   clearListFilters()
+  changeRequest?.abort()
   activeChange.value = null
   detailVisible.value = false
   previewVisible.value = false
   applyResults.value = []
-  compareError.value = ''
   applyError.value = ''
+}
+
+// Restore a job snapshot without clearing the selected tables or querying the live databases.
+function setScope(config?: SchemaCompareRequest) {
+  restoring = true
+  try {
+    for (const { key } of sides) {
+      const endpoint = config?.[key]
+      form[key] = endpoint ? {
+        connectionId: endpoint.connection_id,
+        catalog: endpoint.catalog || (jobTypes.value[key] === 'mysql' ? endpoint.namespace : ''),
+        namespace: endpoint.namespace,
+      } : emptyScope()
+      lists[key] = scopeLists()
+    }
+    tableList.value = nameList()
+    form.tables = [...(config?.tables ?? [])]
+    form.tableInput = ''
+    form.preserveCase = !!config?.preserve_case
+    form.charInLength = !!config?.char_in_length
+    form.useNvarchar2 = !!config?.use_nvarchar2
+  } finally {
+    restoring = false
+  }
+}
+
+function restoreJob() {
+  invalidatePlan()
+  editingScope.value = false
+  clock.value = Date.now()
+  setScope(job.value?.config)
+  if (job.value?.status === 'done') plan.value = job.value.report ?? null
+}
+
+watch(job, (next, previous) => {
+  if (next?.status !== 'running' || next.job_id !== previous?.job_id) cancelling.value = false
+  if (next && next.job_id === previous?.job_id && next.status === 'running') return
+  restoreJob()
+}, { flush: 'sync' })
+
+function editScope() {
+  editingScope.value = true
+  for (const { key } of sides) {
+    if (!chosenConnections.value[key]) continue
+    void loadCatalogs(key)
+    if (hasDatabase(key)) void loadNamespaces(key)
+  }
+  if (sourceConnection.value && form.source.namespace) void loadTables()
+}
+
+async function cancelJob() {
+  if (!running.value || busy.value || cancelling.value) return
+  const id = jobId.value
+  cancelling.value = true
+  await cancel()
+  if (id === jobId.value && (compareError.value || !running.value)) cancelling.value = false
 }
 
 async function runCompare() {
@@ -629,17 +757,7 @@ async function runCompare() {
   }
   invalidatePlan()
   const version = comparisonVersion
-  comparing.value = true
-  try {
-    const { data } = await compareSchema(request)
-    if (version !== comparisonVersion) return
-    clock.value = Date.now()
-    plan.value = data
-  } catch (error) {
-    if (version === comparisonVersion) compareError.value = messageFor(error, '表结构比对失败')
-  } finally {
-    comparing.value = false
-  }
+  await start(request, () => version === comparisonVersion)
 }
 
 function commitTableInput() {
@@ -657,10 +775,28 @@ function executionOrder(change: SchemaChange) {
   return change.execution_order ?? change.order ?? 0
 }
 
-function openDetails(change: SchemaChange) {
+async function openDetails(change: SchemaChange) {
+  if (!job.value) return
+  changeRequest?.abort()
+  const request = changeRequest = new AbortController()
   activeChange.value = change
   detailVisible.value = true
+  loadingChange.value = true
+  changeError.value = ''
+  try {
+    const { data } = await getSchemaChange(job.value.job_id, change.id, request.signal)
+    if (!request.signal.aborted) activeChange.value = data
+  } catch (error: any) {
+    if (request.signal.aborted) return
+    const message = messageFor(error, '读取差异详情失败')
+    if ([401, 403, 404].includes(error.response?.status)) clearJob(message)
+    else changeError.value = message
+  } finally {
+    if (!request.signal.aborted) loadingChange.value = false
+  }
 }
+
+watch(detailVisible, visible => { if (!visible) changeRequest?.abort() })
 
 function openPreview() {
   clock.value = Date.now()
@@ -672,16 +808,23 @@ async function runApply() {
   if (!canPreview.value || !plan.value || !previewVisible.value) return
   applying.value = true
   applyError.value = ''
+  const preview = plan.value
   try {
-    const { data } = await applySchemaChanges(plan.value.plan_id, selectedChanges.value.map(change => change.id))
-    applyResults.value = data.results ?? []
-  } catch (error) {
-    applyError.value = messageFor(error, '应用请求未返回执行结果，请重新比对确认目标库结构')
+    const { data } = await applySchemaChanges(preview.plan_id, selectedChanges.value.map(change => change.id))
+    if (plan.value === preview) applyResults.value = data.results ?? []
+  } catch (error: any) {
+    if (plan.value !== preview) return
+    const message = messageFor(error, '应用请求未返回执行结果，请重新比对确认目标库结构')
+    if ([401, 403, 404].includes(error.response?.status)) clearJob(message)
+    else applyError.value = message
   } finally {
-    planUsed.value = true
-    listVisible.value = false
-    selectedKeys.value = []
-    previewVisible.value = false
+    preview.can_apply = false
+    if (plan.value === preview) {
+      planUsed.value = true
+      listVisible.value = false
+      selectedKeys.value = []
+      previewVisible.value = false
+    }
     applying.value = false
   }
 }
@@ -775,7 +918,14 @@ code, .list-name { font: 13px/1.55 var(--font-mono); overflow-wrap: anywhere; }
 .route-arrow { flex: none; font-size: 17px; color: #15803d; }
 .separator { color: var(--border-strong); }
 .route-controls { margin-left: auto; gap: 8px; }
-.route-controls .muted { margin-right: 4px; }
+.schema-workspace a { color: #166534; font-size: 13px; text-underline-offset: 3px; }
+.job-status {
+  display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; flex-basis: 100%; min-width: 0;
+  color: var(--fg-secondary); font-size: 13px; border-top: 1px solid var(--border); padding-top: 10px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.job-status code { font-size: 12px; color: var(--fg-muted); }
+.job-status .job-progress { width: 140px; }
 
 /* Connection form */
 .schema-route { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 16px; }
@@ -798,6 +948,7 @@ code, .list-name { font: 13px/1.55 var(--font-mono); overflow-wrap: anywhere; }
 }
 .schema-side :deep(.arco-alert) { margin-top: 10px; }
 .scope-actions { justify-content: flex-end; padding-top: 14px; border-top: 1px solid var(--border); }
+.scope-actions a { margin-right: auto; }
 
 /* Changes, results and SQL preview */
 .status-counts { gap: 8px 16px; color: var(--fg-muted); font-size: 13px; }
@@ -836,7 +987,7 @@ pre {
 }
 @container (max-width: 580px) {
   .route-controls { width: 100%; justify-content: flex-end; }
-  .route-controls .muted { margin-right: auto; }
+  .route-controls a { margin-right: auto; }
   .route-controls :deep(.arco-btn) { padding-inline: 8px; }
 }
 @media (max-width: 960px) {

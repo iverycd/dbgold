@@ -19,6 +19,11 @@ type Catalog struct {
 	Tables                             map[string]*Table
 	Occupied                           map[string]string
 	TransactionalDDL                   bool
+	// Only name dependencies not represented by a detailed table are kept
+	// here. They participate in the same preview digest as the definitions.
+	Names *CatalogNames `json:",omitempty"`
+	pg    pgCatalog
+	mysql *mySQLConstraintInventory
 }
 
 type Table struct {

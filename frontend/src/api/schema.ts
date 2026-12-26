@@ -82,6 +82,8 @@ export interface SchemaComparisonRow<T> {
 }
 
 export interface SchemaTableComparison {
+  table_index?: number
+  search_names?: string[]
   source_name?: string
   expected_name?: string
   target_name?: string
@@ -96,6 +98,7 @@ export interface SchemaTableComparison {
 export interface SchemaComparePlan {
   plan_id: string
   expires_at: string
+  can_apply: boolean
   changes: SchemaChange[] | null
   tables: SchemaTableComparison[]
 }
@@ -110,8 +113,11 @@ export const getSchemaComparePairs = () => api.get<SchemaComparePair[]>('/schema
 export const listSchemaCompareTables = (params: SchemaCompareEndpoint) =>
   api.get<string[]>('/schema/compare/tables', { params })
 
-export const compareSchema = (data: SchemaCompareRequest) =>
-  api.post<SchemaComparePlan>('/schema/compare', data, { timeout: 100_000 })
+export const getSchemaTable = (id: string, index: number, signal: AbortSignal) =>
+  api.get<SchemaTableComparison>(`/schema/compare/jobs/${encodeURIComponent(id)}/tables/${index}`, { signal })
+
+export const getSchemaChange = (id: string, change: string, signal: AbortSignal) =>
+  api.get<SchemaChange>(`/schema/compare/jobs/${encodeURIComponent(id)}/changes/${encodeURIComponent(change)}`, { signal })
 
 export const applySchemaChanges = (plan_id: string, change_ids: string[]) =>
   api.post<{ results: SchemaApplyResult[] }>('/schema/compare/apply', { plan_id, change_ids }, { timeout: 190_000 })

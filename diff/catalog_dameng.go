@@ -1,9 +1,11 @@
 package diff
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -12,7 +14,7 @@ func (c Catalog) hasDamengSetting(setting string) bool {
 	return c.Product == "dameng" && strings.Contains("\n"+c.Mode+"\n", "\n"+setting+"\n")
 }
 
-func readDamengCatalog(ctx context.Context, q Queryer, c *Catalog, selected map[string]bool) error {
+func readDamengInventory(ctx context.Context, q Queryer, c *Catalog) error {
 	const scope = `SELECT ID,NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME=?`
 	var id, actualName string
 	if err := q.QueryRowContext(ctx, scope, c.Namespace).Scan(&id, &actualName); err != nil {
@@ -47,66 +49,72 @@ func readDamengCatalog(ctx context.Context, q Queryer, c *Catalog, selected map[
 	} else if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	const inventory = `SELECT o.OBJECT_NAME,o.OBJECT_TYPE,o.OBJECT_ID,t.TEMPORARY,
-CASE WHEN EXISTS (SELECT 1 FROM ALL_PART_TABLES p WHERE p.OWNER=o.OWNER AND p.TABLE_NAME=o.OBJECT_NAME) THEN 1 ELSE 0 END
-FROM ALL_OBJECTS o LEFT JOIN ALL_TABLES t ON t.OWNER=o.OWNER AND t.TABLE_NAME=o.OBJECT_NAME AND o.OBJECT_TYPE='TABLE'
-WHERE o.OWNER=? ORDER BY o.OBJECT_NAME,o.OBJECT_TYPE,o.OBJECT_ID`
-	if err := catalogRows(ctx, q, "读取达梦表和对象", inventory, func(rows *sql.Rows) error {
+	const inventory = `SELECT OBJECT_NAME,OBJECT_TYPE,OBJECT_ID FROM ALL_OBJECTS
+WHERE OWNER=? AND OBJECT_TYPE NOT IN ('TABLE PARTITION','TABLE SUBPARTITION','INDEX PARTITION','INDEX SUBPARTITION')
+ORDER BY OBJECT_NAME,OBJECT_TYPE,OBJECT_ID`
+	return catalogRows(ctx, q, "读取达梦表和对象", inventory, func(rows *sql.Rows) error {
 		var name, kind, id string
-		var temporary sql.NullString
-		var partitioned int
-		if err := rows.Scan(&name, &kind, &id, &temporary, &partitioned); err != nil {
+		if err := rows.Scan(&name, &kind, &id); err != nil {
 			return err
-		}
-		if kind == "TABLE PARTITION" || kind == "TABLE SUBPARTITION" || kind == "INDEX PARTITION" || kind == "INDEX SUBPARTITION" {
-			return nil
 		}
 		if _, exists := c.Occupied[name]; !exists || kind == "TABLE" {
 			c.Occupied[name] = kind
 		}
-		if kind != "TABLE" || !catalogSelected(selected, name) {
-			return nil
+		if kind == "TABLE" {
+			c.Tables[name] = &Table{Name: name, Identity: id}
 		}
-		t := &Table{Name: name, Identity: id}
-		if temporary.String == "Y" || partitioned != 0 {
-			t.Unsupported = "临时或分区表需要手工处理"
-		}
-		c.Tables[name] = t
 		return nil
-	}, c.Namespace); err != nil {
-		return err
-	}
+	}, c.Namespace)
+}
+
+func readDamengDetails(ctx context.Context, q Queryer, c *Catalog, filtered bool) error {
 	if len(c.Tables) == 0 {
 		return nil
 	}
-	if err := readDamengColumns(ctx, q, c); err != nil {
+	scope := catalogTableFilter(c, filtered)
+	// Avoid a correlated partition lookup for every object (including indexes).
+	for _, query := range []string{
+		`SELECT TABLE_NAME FROM ALL_TABLES WHERE OWNER=? AND TEMPORARY='Y'`,
+		`SELECT TABLE_NAME FROM ALL_PART_TABLES WHERE OWNER=?`,
+	} {
+		if err := scope.rows(ctx, q, "读取达梦临时表和分区表", query, "TABLE_NAME", "", func(rows *sql.Rows) error {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			if t := c.Tables[name]; t != nil {
+				t.Unsupported = "临时或分区表需要手工处理"
+			}
+			return nil
+		}, c.Namespace); err != nil {
+			return err
+		}
+	}
+	if err := readDamengColumns(ctx, q, c, scope); err != nil {
 		return err
 	}
-	if err := readDamengComments(ctx, q, c); err != nil {
+	if err := readDamengComments(ctx, q, c, scope); err != nil {
 		return err
 	}
-	constraintIndexes, err := readDamengConstraints(ctx, q, c)
+	constraintIndexes, err := readDamengConstraints(ctx, q, c, scope)
 	if err != nil {
 		return err
 	}
-	return readDamengIndexes(ctx, q, c, constraintIndexes)
+	return readDamengIndexes(ctx, q, c, constraintIndexes, scope)
 }
 
-func readDamengColumns(ctx context.Context, q Queryer, c *Catalog) error {
+func readDamengColumns(ctx context.Context, q Queryer, c *Catalog, scope catalogFilter) error {
+	// Read the compatibility view once for the full schema. Joining it back
+	// to ALL_OBJECTS and sorting rows with large DATA_DEFAULT values is costly.
 	const query = `SELECT c.TABLE_NAME,c.COLUMN_NAME,c.DATA_TYPE,c.COLUMN_ID,c.CHAR_LENGTH,c.DATA_LENGTH,c.DATA_PRECISION,c.DATA_SCALE,c.CHAR_USED,
-c.NULLABLE,c.DATA_DEFAULT,CASE WHEN sc.INFO2 & 0x01=0x01 THEN 1 ELSE 0 END,NVL(ci.INFO1,0)
-FROM ALL_TAB_COLUMNS c JOIN ALL_OBJECTS o ON o.OBJECT_NAME=c.TABLE_NAME AND o.OWNER=c.OWNER AND o.OBJECT_TYPE='TABLE'
-JOIN SYS.SYSCOLUMNS sc ON sc.ID=o.OBJECT_ID AND sc.NAME=c.COLUMN_NAME
-LEFT JOIN SYS.SYSCOLINFOS ci ON ci.ID=o.OBJECT_ID AND ci.COLID=sc.COLID
-WHERE c.OWNER=? ORDER BY c.TABLE_NAME,c.COLUMN_ID`
-	return catalogRows(ctx, q, "读取达梦列定义", query, func(rows *sql.Rows) error {
+c.NULLABLE,c.DATA_DEFAULT FROM ALL_TAB_COLUMNS c WHERE c.OWNER=?`
+	if err := scope.rows(ctx, q, "读取达梦列定义", query, "c.TABLE_NAME", "", func(rows *sql.Rows) error {
 		var table, nullable string
 		var column Column
 		var length, bytes, precision, scale sql.NullInt64
 		var def, units sql.NullString
-		var identity, flags int64
 		if err := rows.Scan(&table, &column.Name, &column.DataType, &column.Ordinal, &length, &bytes, &precision, &scale, &units,
-			&nullable, &def, &identity, &flags); err != nil {
+			&nullable, &def); err != nil {
 			return err
 		}
 		t := c.Tables[table]
@@ -115,22 +123,87 @@ WHERE c.OWNER=? ORDER BY c.TABLE_NAME,c.COLUMN_ID`
 		}
 		column.Length, column.DataLength, column.Precision, column.Scale = length.Int64, bytes.Int64, precision.Int64, scale.Int64
 		column.CharUsed, column.IsNullable = units.String, nullable == "Y"
-		if identity == 1 {
-			column.Extra = "auto_increment"
-		}
-		if flags&1 != 0 {
-			column.Generated = strings.TrimSpace(def.String)
-			if column.Generated == "" {
-				column.Unsupported = "生成列定义不可见"
-			}
-		} else if def.Valid && strings.TrimSpace(def.String) != "" {
-			value := strings.TrimSpace(def.String)
+		if value := strings.TrimSpace(def.String); def.Valid && value != "" {
 			column.Default = &value
 		}
 		column.FormattedType = damengFormattedType(&column)
 		t.Columns = append(t.Columns, column)
 		return nil
-	}, c.Namespace)
+	}, c.Namespace); err != nil {
+		return err
+	}
+	for tables := range slices.Chunk(sortedNames(c.Tables), catalogBatchSize) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := readDamengColumnFlags(ctx, q, c, tables); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readDamengColumnFlags(ctx context.Context, q Queryer, c *Catalog, tables []string) error {
+	const stage = "读取达梦自增列和生成列"
+	const query = `SELECT sc.ID,sc.NAME,CASE WHEN sc.INFO2 & 0x01=0x01 THEN 1 ELSE 0 END,NVL(ci.INFO1,0)
+FROM SYS.SYSCOLUMNS sc LEFT JOIN SYS.SYSCOLINFOS ci ON ci.ID=sc.ID AND ci.COLID=sc.COLID WHERE sc.ID IN `
+	type columnID struct {
+		object int64
+		name   string
+	}
+	// Use actual object IDs and exact column spellings. Native COLID and
+	// compatibility COLUMN_ID cannot be assumed to match after dropping columns.
+	args := make([]any, 0, len(tables))
+	pending := make(map[columnID]*Column)
+	for _, name := range tables {
+		t := c.Tables[name]
+		id, err := strconv.ParseInt(t.Identity, 10, 64)
+		if err != nil {
+			return &CatalogStageError{stage, fmt.Errorf("表 %q 的对象编号无效: %w", name, err)}
+		}
+		args = append(args, id)
+		slices.SortFunc(t.Columns, func(a, b Column) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+		for i := range t.Columns {
+			col := &t.Columns[i]
+			key := columnID{id, col.Name}
+			if pending[key] != nil || i > 0 && col.Ordinal == t.Columns[i-1].Ordinal {
+				return &CatalogStageError{stage, fmt.Errorf("表 %q 的列名或序号重复，请重新比对", name)}
+			}
+			pending[key] = col
+		}
+	}
+	if err := catalogRows(ctx, q, stage, query+catalogPlaceholders(len(args)), func(rows *sql.Rows) error {
+		var id, identity, flags int64
+		var name sql.NullString
+		if err := rows.Scan(&id, &name, &identity, &flags); err != nil {
+			return err
+		}
+		key := columnID{id, name.String}
+		col := pending[key]
+		if col == nil {
+			return nil
+		}
+		delete(pending, key)
+		if identity == 1 {
+			col.Extra = "auto_increment"
+		}
+		if flags&1 != 0 {
+			if col.Default == nil {
+				col.Unsupported = "生成列定义不可见"
+			} else {
+				col.Generated, col.Default = *col.Default, nil
+			}
+		}
+		return nil
+	}, args...); err != nil {
+		return err
+	}
+	for _, col := range pending {
+		// Never turn an unverified generated expression into a writable default.
+		col.Default = nil
+		col.Unsupported = "无法确认自增列或生成列属性，请重新比对"
+	}
+	return nil
 }
 
 func damengFormattedType(c *Column) string {
@@ -168,47 +241,55 @@ func damengFormattedType(c *Column) string {
 	return typ
 }
 
-func readDamengComments(ctx context.Context, q Queryer, c *Catalog) error {
-	const comments = `SELECT TVNAME,CAST(NULL AS VARCHAR(128)),COMMENT$ FROM SYS.SYSTABLECOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL
-UNION ALL SELECT TVNAME,COLNAME,COMMENT$ FROM SYS.SYSCOLUMNCOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL`
-	return catalogRows(ctx, q, "读取达梦表和字段注释", comments, func(rows *sql.Rows) error {
+func readDamengComments(ctx context.Context, q Queryer, c *Catalog, scope catalogFilter) error {
+	const comments = `SELECT TVNAME,COMMENT$ FROM SYS.SYSTABLECOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL`
+	if err := scope.rows(ctx, q, "读取达梦表注释", comments, "TVNAME", "", func(rows *sql.Rows) error {
 		var table, comment string
-		var column sql.NullString
-		if err := rows.Scan(&table, &column, &comment); err != nil {
+		if err := rows.Scan(&table, &comment); err != nil {
 			return err
 		}
-		t := c.Tables[table]
-		if t == nil {
-			return nil
-		}
-		if !column.Valid {
+		if t := c.Tables[table]; t != nil {
 			t.Comment = comment
-			return nil
-		}
-		for i := range t.Columns {
-			if t.Columns[i].Name == column.String {
-				t.Columns[i].Comment = comment
-				break
-			}
 		}
 		return nil
-	}, c.Namespace, c.Namespace)
+	}, c.Namespace); err != nil {
+		return err
+	}
+	const columns = `SELECT TVNAME,COLNAME,COMMENT$ FROM SYS.SYSCOLUMNCOMMENTS WHERE SCHNAME=? AND COMMENT$ IS NOT NULL`
+	byName := make(map[dmObjectID]*Column)
+	for name, t := range c.Tables {
+		for i := range t.Columns {
+			col := &t.Columns[i]
+			byName[dmObjectID{name, col.Name}] = col
+		}
+	}
+	return scope.rows(ctx, q, "读取达梦字段注释", columns, "TVNAME", "", func(rows *sql.Rows) error {
+		var key dmObjectID
+		var comment string
+		if err := rows.Scan(&key.table, &key.name, &comment); err != nil {
+			return err
+		}
+		if column := byName[key]; column != nil {
+			column.Comment = comment
+		}
+		return nil
+	}, c.Namespace)
 }
 
 type dmObjectID struct{ table, name string }
 
-func readDamengConstraints(ctx context.Context, q Queryer, c *Catalog) (map[dmObjectID]bool, error) {
+func readDamengConstraints(ctx context.Context, q Queryer, c *Catalog, scope catalogFilter) (map[dmObjectID]bool, error) {
 	const query = `SELECT k.TABLE_NAME,k.CONSTRAINT_NAME,k.CONSTRAINT_TYPE,k.INDEX_NAME,k.STATUS,k.VALIDATED,k.SEARCH_CONDITION,
 kc.COLUMN_NAME,k.R_OWNER,r.TABLE_NAME,rc.COLUMN_NAME,k.DELETE_RULE
 FROM ALL_CONSTRAINTS k
 LEFT JOIN ALL_CONS_COLUMNS kc ON kc.OWNER=k.OWNER AND kc.TABLE_NAME=k.TABLE_NAME AND kc.CONSTRAINT_NAME=k.CONSTRAINT_NAME
 LEFT JOIN ALL_CONSTRAINTS r ON r.OWNER=k.R_OWNER AND r.CONSTRAINT_NAME=k.R_CONSTRAINT_NAME
 LEFT JOIN ALL_CONS_COLUMNS rc ON rc.OWNER=r.OWNER AND rc.CONSTRAINT_NAME=r.CONSTRAINT_NAME AND rc.POSITION=kc.POSITION
-WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C') ORDER BY k.TABLE_NAME,k.CONSTRAINT_NAME,kc.POSITION`
+WHERE k.OWNER=? AND k.CONSTRAINT_TYPE IN ('P','U','R','C')`
 	constraintIndexes := make(map[dmObjectID]bool)
 	keys := make(map[dmObjectID]*Key)
 	var order []dmObjectID
-	err := catalogRows(ctx, q, "读取达梦约束", query, func(rows *sql.Rows) error {
+	err := scope.rows(ctx, q, "读取达梦约束", query, "k.TABLE_NAME", "k.TABLE_NAME,k.CONSTRAINT_NAME,kc.POSITION", func(rows *sql.Rows) error {
 		var id dmObjectID
 		var kind string
 		var indexName, status, validated, definition, column, refNamespace, refTable, refColumn, onDelete sql.NullString
@@ -288,16 +369,16 @@ func dmIntrinsicNotNull(t *Table, key *Key) bool {
 	return false
 }
 
-func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintIndexes map[dmObjectID]bool) error {
-	generated, err := readDamengGeneratedIndexes(ctx, q, c.Namespace)
+func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintIndexes map[dmObjectID]bool, scope catalogFilter) error {
+	generated, err := readDamengGeneratedIndexes(ctx, q, c.Namespace, scope)
 	if err != nil {
 		return err
 	}
-	const headers = `SELECT TABLE_NAME,INDEX_NAME,OWNER,UNIQUENESS,STATUS,INDEX_TYPE FROM ALL_INDEXES WHERE TABLE_OWNER=? ORDER BY TABLE_NAME,INDEX_NAME`
+	const headers = `SELECT TABLE_NAME,INDEX_NAME,OWNER,UNIQUENESS,STATUS,INDEX_TYPE FROM ALL_INDEXES WHERE TABLE_OWNER=?`
 	type indexID struct{ owner, table, name string }
 	indexes := make(map[indexID]*Key)
 	var order []indexID
-	if err := catalogRows(ctx, q, "读取达梦索引定义", headers, func(rows *sql.Rows) error {
+	if err := scope.rows(ctx, q, "读取达梦索引定义", headers, "TABLE_NAME", "TABLE_NAME,INDEX_NAME", func(rows *sql.Rows) error {
 		var id indexID
 		var unique, status, method sql.NullString
 		if err := rows.Scan(&id.table, &id.name, &id.owner, &unique, &status, &method); err != nil {
@@ -320,8 +401,11 @@ func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintInd
 	}, c.Namespace); err != nil {
 		return err
 	}
-	const columns = `SELECT TABLE_NAME,INDEX_NAME,INDEX_OWNER,COLUMN_NAME,DESCEND FROM ALL_IND_COLUMNS WHERE TABLE_OWNER=? ORDER BY TABLE_NAME,INDEX_NAME,COLUMN_POSITION`
-	if err := catalogRows(ctx, q, "读取达梦索引列", columns, func(rows *sql.Rows) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	const columns = `SELECT TABLE_NAME,INDEX_NAME,INDEX_OWNER,COLUMN_NAME,DESCEND FROM ALL_IND_COLUMNS WHERE TABLE_OWNER=?`
+	if err := scope.rows(ctx, q, "读取达梦索引列", columns, "TABLE_NAME", "TABLE_NAME,INDEX_NAME,COLUMN_POSITION", func(rows *sql.Rows) error {
 		var id indexID
 		var column, direction sql.NullString
 		if err := rows.Scan(&id.table, &id.name, &id.owner, &column, &direction); err != nil {
@@ -350,12 +434,12 @@ func readDamengIndexes(ctx context.Context, q Queryer, c *Catalog, constraintInd
 	return nil
 }
 
-func readDamengGeneratedIndexes(ctx context.Context, q Queryer, namespace string) (map[dmObjectID]bool, error) {
+func readDamengGeneratedIndexes(ctx context.Context, q Queryer, namespace string, scope catalogFilter) (map[dmObjectID]bool, error) {
 	const query = `SELECT i.ID,i.NAME,t.NAME FROM SYS.SYSINDEXES x JOIN SYS.SYSOBJECTS i ON i.ID=x.ID
 JOIN SYS.SYSOBJECTS t ON t.ID=i.PID JOIN SYS.SYSOBJECTS s ON s.ID=t.SCHID
 WHERE s.NAME=? AND i.SUBTYPE$='INDEX' AND i.ID BETWEEN 33554432 AND 50331647`
 	generated := make(map[dmObjectID]bool)
-	err := catalogRows(ctx, q, "确认达梦系统索引和所属表", query, func(rows *sql.Rows) error {
+	err := scope.rows(ctx, q, "确认达梦系统索引和所属表", query, "t.NAME", "", func(rows *sql.Rows) error {
 		var identifier int64
 		var id dmObjectID
 		if err := rows.Scan(&identifier, &id.name, &id.table); err != nil {

@@ -86,6 +86,9 @@
       <a-tab-pane key="incremental" title="增量迁移">
         <IncrementalHistoryPanel :active="activeTab === 'incremental'" />
       </a-tab-pane>
+      <a-tab-pane key="schema-compare" title="结构比对">
+        <AnalysisHistoryPanel v-if="activeTab === 'schema-compare'" kind="schema-compare" />
+      </a-tab-pane>
       <a-tab-pane key="data-compare" title="数据比对">
         <AnalysisHistoryPanel v-if="activeTab === 'data-compare'" kind="data-compare" />
       </a-tab-pane>
@@ -113,7 +116,7 @@ type DataOrigin = 'all' | 'single' | 'batch'
 const route = useRoute()
 const router = useRouter()
 function normalizeTab(value: unknown) {
-  return typeof value === 'string' && ['incremental', 'data-compare', 'assessment'].includes(value) ? value : 'data'
+  return typeof value === 'string' && ['incremental', 'data-compare', 'schema-compare', 'assessment'].includes(value) ? value : 'data'
 }
 const activeTab = ref(normalizeTab(route.query.tab))
 const dataJobs = ref<DataMigrationJob[]>([])

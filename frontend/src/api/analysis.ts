@@ -1,6 +1,6 @@
 import api from './index'
 
-export type AnalysisKind = 'data-compare' | 'assessment'
+export type AnalysisKind = 'data-compare' | 'assessment' | 'schema-compare'
 export interface AnalysisJob<R = unknown, C = unknown> {
   job_id: string
   kind: AnalysisKind
@@ -21,15 +21,16 @@ export interface AnalysisJob<R = unknown, C = unknown> {
   config: C
   report?: R
 }
-const path = (kind: AnalysisKind, id: string) => `/${kind}/jobs/${encodeURIComponent(id)}`
+const jobs = (kind: AnalysisKind) => kind === 'schema-compare' ? '/schema/compare/jobs' : `/${kind}/jobs`
+const path = (kind: AnalysisKind, id: string) => `${jobs(kind)}/${encodeURIComponent(id)}`
 export function getAnalysisJob<R, C>(kind: AnalysisKind, id: string) {
-  return api.get<AnalysisJob<R, C>>(path(kind, id))
+  return api.get<AnalysisJob<R, C>>(path(kind, id), kind === 'schema-compare' ? { timeout: 120_000 } : undefined)
 }
 export type AnalysisRow = Omit<AnalysisJob, 'config' | 'report'>
 export const listAnalyses = (kind: AnalysisKind, params: {page: number; page_size: number; status?: string; keyword?: string}) =>
-  api.get<{items: AnalysisRow[]; total: number}>(`/${kind}/jobs`, { params })
+  api.get<{items: AnalysisRow[]; total: number}>(jobs(kind), { params })
 export const startAnalysis = (kind: AnalysisKind, config: unknown) =>
-  api.post<{job_id: string}>(`/${kind}/jobs`, config)
+  api.post<{job_id: string}>(jobs(kind), config)
 export const cancelAnalysis = (kind: AnalysisKind, id: string) => api.post(path(kind, id) + '/cancel')
 export const recheckAnalysis = (kind: AnalysisKind, id: string) =>
   api.post<{job_id: string}>(path(kind, id) + '/recheck')

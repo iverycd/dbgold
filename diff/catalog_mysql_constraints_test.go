@@ -70,7 +70,7 @@ func TestMySQLConstraintCatalogMergesExactNamesAndOrderedColumns(t *testing.T) {
 	mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).
 		WillReturnRows(mysqlCheckRows().AddRow("Chk", "(`A` > 0)")).RowsWillBeClosed()
 
-	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
+	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c, false))
 	keys := c.Tables["Child"].Keys
 	require.Len(t, keys, 5)
 	require.Equal(t, "BrokenReference", keys[0].Name)
@@ -107,7 +107,7 @@ func TestMySQLConstraintCatalogDigestIgnoresRuleRowOrder(t *testing.T) {
 			AddRow("Child", "OwnerFK", "Owner", c.Namespace, "Owners", "Id", 1).
 			AddRow("Child", "ParentFK", "Parent", c.Namespace, "Parents", "Id", 1))
 		mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlCheckRows().AddRow("CheckId", "Id > 0"))
-		require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
+		require.NoError(t, readMySQLForeignKeys(t.Context(), db, c, false))
 		require.Len(t, c.Tables["Child"].Keys, 3)
 		return repair.Hash(c)
 	}
@@ -135,7 +135,7 @@ func TestMySQLConstraintCatalogMarksInconsistentCompositeForeignKey(t *testing.T
 			mock.ExpectQuery(mysqlConstraintColumns).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintColumnRows().
 				AddRow("Child", "ParentFK", "A", "Owners", "Parent", "Id", 1).
 				AddRow("Child", "ParentFK", "B", tc.namespace, tc.table, "Code", tc.ordinal))
-			require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
+			require.NoError(t, readMySQLForeignKeys(t.Context(), db, c, false))
 			keys := c.Tables["Child"].Keys
 			require.Len(t, keys, 1)
 			require.Equal(t, "ParentFK", keys[0].Name)
@@ -173,7 +173,7 @@ func TestMySQLConstraintCatalogSkipsUnusedForeignKeyQueries(t *testing.T) {
 				mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlCheckRows())
 			}
 			q := &countedConstraintReads{Queryer: db}
-			require.NoError(t, readMySQLForeignKeys(t.Context(), q, c))
+			require.NoError(t, readMySQLForeignKeys(t.Context(), q, c, false))
 			if tc.hasCheck {
 				require.Equal(t, 2, q.queries)
 				require.Len(t, c.Tables["Child"].Keys, 1)
@@ -205,7 +205,7 @@ func TestMySQLConstraintCatalogMatchesOnlyUnambiguousChecks(t *testing.T) {
 		AddRow("C", "Amount >= 0").
 		AddRow("ManyClauses", "Y = 2").
 		AddRow("Null", nil)).RowsWillBeClosed()
-	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c))
+	require.NoError(t, readMySQLForeignKeys(t.Context(), db, c, false))
 	child := c.Tables["Child"].Keys
 	require.Len(t, child, 5)
 	require.Equal(t, "Amount >= 0", child[0].Definition)
@@ -224,7 +224,7 @@ func TestMySQLConstraintCatalogOptionalChecksRespectContext(t *testing.T) {
 			mock.ExpectQuery(mysqlConstraintInventory).WithArgs(c.Namespace, c.Namespace).WillReturnRows(mysqlConstraintInventoryRows().
 				AddRow("Child", "C", "CHECK"))
 			mock.ExpectQuery(mysqlCheckDefinitions).WithArgs(c.Namespace, c.Namespace).WillReturnError(cause)
-			err := readMySQLForeignKeys(t.Context(), db, c)
+			err := readMySQLForeignKeys(t.Context(), db, c, false)
 			if cause == context.Canceled || cause == context.DeadlineExceeded {
 				require.ErrorIs(t, err, cause)
 				require.ErrorContains(t, err, "读取检查约束定义")
@@ -264,7 +264,7 @@ func TestMySQLConstraintCatalogReportsFailedRead(t *testing.T) {
 						AddRow("Child", "ParentFK", "Id", c.Namespace, "Parent", "Id", 1).RowError(0, tc.cause))
 				}
 			}
-			err := readMySQLForeignKeys(t.Context(), db, c)
+			err := readMySQLForeignKeys(t.Context(), db, c, false)
 			require.ErrorIs(t, err, tc.cause)
 			require.ErrorContains(t, err, tc.stage)
 		})

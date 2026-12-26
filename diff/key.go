@@ -3,20 +3,38 @@ package diff
 import (
 	"crypto/sha256"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
+func (t *Table) allKeys() iter.Seq[Key] {
+	return func(yield func(Key) bool) {
+		for _, list := range [][]Key{t.Keys, t.Indexes} {
+			for _, key := range list {
+				if !yield(key) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (p *planner) projectedKeyName(t *tableProjection, raw Key) string {
+	name := p.mappedName(raw.Name)
+	if raw.Kind != "primary" && p.src.Product == "mysql" && p.dst.Product != "mysql" {
+		return p.mysqlKeyName(t.name, name)
+	}
+	return name
+}
+
 func (p *planner) projectKey(t *tableProjection, raw Key) Key {
 	key := raw
-	key.Name = p.mappedName(raw.Name)
+	key.Name = p.projectedKeyName(t, raw)
 	key.Columns = mappedColumns(t, raw.Columns)
 	if p.dmVastbase && key.Kind == "check" {
 		key.Unsupported = firstReason(key.Unsupported, "跨库 CHECK 表达式需要人工核查")
-	}
-	if key.Kind != "primary" && p.src.Product == "mysql" && p.dst.Product != "mysql" {
-		key.Name = p.mysqlKeyName(t.name, key)
 	}
 	if key.Kind == "foreign" {
 		if raw.RefNamespace != "" && raw.RefNamespace != p.src.Namespace {
@@ -46,8 +64,8 @@ func mappedColumns(t *tableProjection, columns []string) []string {
 	return names
 }
 
-func (p *planner) mysqlKeyName(table string, key Key) string {
-	base := key.Name
+func (p *planner) mysqlKeyName(table, name string) string {
+	base := name
 	if p.dst.Product == "dameng" || p.indexCounts[base] > 1 {
 		base = table + "_" + base
 	}
@@ -57,7 +75,7 @@ func (p *planner) mysqlKeyName(table string, key Key) string {
 	if !utf8.ValidString(base) || p.dst.IdentifierLimit < 16 {
 		return base
 	}
-	sum := sha256.Sum256([]byte(table + "\x00" + key.Name))
+	sum := sha256.Sum256([]byte(table + "\x00" + name))
 	head := base[:min(len(base), p.dst.IdentifierLimit-13)]
 	for !utf8.ValidString(head) {
 		head = head[:len(head)-1]
@@ -423,7 +441,7 @@ func (p *planner) planMissingKey(t *tableProjection, row *Change, key Key, avail
 			row.Reason = reason
 			return
 		}
-		if p.dmVastbase && p.dst.Product == "dameng" {
+		if p.dst.Product == "dameng" {
 			name := p.creationKey(key.Name)
 			if p.reserved[name] {
 				row.Reason = "目标外键名称已被占用"
@@ -462,10 +480,9 @@ func (p *planner) indexScope(table, index string) string {
 func foreignScope(name string) string { return "foreign\x00" + strings.ToLower(name) }
 
 func (p *planner) refTable(name string) *tableProjection {
-	for _, table := range p.tables {
-		if table.name == name {
-			return table
-		}
+	// Reuse the preflight lookup instead of scanning every source table per FK.
+	if table := p.byTarget[p.sourceNameKey(name)]; table != nil && table.name == name {
+		return table
 	}
 	return nil
 }

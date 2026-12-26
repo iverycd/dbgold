@@ -198,7 +198,7 @@ func TestSchemaCompareApplyLive(t *testing.T) {
 				titleColumn = "TITLE"
 			}
 			execute(dst,
-				"CREATE TABLE "+targetAccount+" (id INT PRIMARY KEY, "+titleColumn+" "+titleType(pair.target)+" DEFAULT 'target')",
+				"CREATE TABLE "+targetAccount+" ("+storedName(pair.target, "id")+" INT PRIMARY KEY, "+titleColumn+" "+titleType(pair.target)+" DEFAULT 'target')",
 				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (2,'preserve target')",
 				"INSERT INTO "+targetAccount+" (id,"+titleColumn+") VALUES (4,NULL)",
 			)

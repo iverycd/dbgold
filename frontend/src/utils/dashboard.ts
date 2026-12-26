@@ -12,13 +12,14 @@ const stages: Record<string, string> = {
   ready_to_cutover: '待切换', ready_with_warnings: '切换告警', failed: '执行失败', interrupted: '已中断',
   mismatch: '数据差异', incomplete: '未完整检查', blocked: '评估阻止', warning: '风险告警',
 }
-export const kindNames = { data: '迁移', incremental: '增量', 'data-compare': '比对', assessment: '评估' }
+export const kindNames = { data: '迁移', incremental: '增量', 'data-compare': '数据比对', 'schema-compare': '结构比对', assessment: '评估' }
 export function taskPath(t: {kind: JobKind; job_id: string}) {
   const prefix = t.kind === 'data' || t.kind === 'incremental' ? '/history/' : '/'
   return prefix + t.kind + '/' + encodeURIComponent(t.job_id)
 }
 export function taskStatus(t: DashboardTask, active = false) {
-  if (active && (t.kind === 'assessment' || t.kind === 'data-compare')) return t.stage || '运行中'
+  if (active && (t.kind === 'assessment' || t.kind === 'data-compare' || t.kind === 'schema-compare')) return t.stage || '运行中'
+  if (t.kind === 'schema-compare' && t.outcome === 'mismatch') return '结构差异'
   if (active) return stages[t.stage] || stages[t.status] || '运行中'
   if (t.kind === 'data' && isMigrationWarning(t)) return migrationWarningLabel
   return stages[t.status] || stages[t.outcome || ''] || '待处理'

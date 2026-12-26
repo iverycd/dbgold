@@ -57,7 +57,7 @@ const page = ref(1)
 const total = ref(0)
 const statuses = { running: '运行中', done: '已完成', cancelled: '已取消', failed: '失败', interrupted: '已中断' }
 const outcomes: Record<string, string> = { passed: '通过', mismatch: '有差异', incomplete: '未完整检查', warning: '有告警', blocked: '有阻止项' }
-const path = (row: AnalysisRow) => `/${props.kind}/${row.job_id}`
+const path = (row: AnalysisRow) => `/${props.kind}/${encodeURIComponent(row.job_id)}`
 function resultLabel(row: AnalysisRow) {
   return row.status === 'done' ? outcomes[row.outcome] || statuses.done : statuses[row.status]
 }
@@ -79,8 +79,13 @@ async function load(silent = false) {
     jobs.value = data.items
     total.value = data.total
     error.value = ''
-  } catch {
-    if (id === serial) error.value = '任务列表刷新失败'
+  } catch (e: any) {
+    if (id !== serial) return
+    if ([401, 403, 404].includes(e.response?.status)) {
+      jobs.value = []
+      total.value = 0
+    }
+    error.value = e.response?.data?.error || '任务列表刷新失败'
   } finally {
     if (id === serial) {
       loading.value = false

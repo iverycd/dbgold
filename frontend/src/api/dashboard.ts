@@ -1,7 +1,7 @@
 import api from './index'
 
 export type TrendRange = '1m' | '5m' | '1h' | '24h' | '7d' | '30d'
-export type JobKind = 'data' | 'incremental' | 'assessment' | 'data-compare'
+export type JobKind = 'data' | 'incremental' | 'assessment' | 'data-compare' | 'schema-compare'
 
 export interface DashboardTask {
   job_id: string

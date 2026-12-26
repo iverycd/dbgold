@@ -162,7 +162,10 @@ func ApplyTableSchemaChanges(c *gin.Context) {
 		return
 	}
 	defer dst.Close()
-	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, plan.request, schemaApplyTimeout)
+	started := time.Now()
+	ctx = withSchemaTrace(ctx, plan.ID)
+	sourceCatalog, targetCatalog, err := readSchemaCompareCatalogs(ctx, src, dst, srcConn, dstConn, plan.request, schemaApplyTimeout, nil)
+	slog.InfoContext(ctx, "schema apply catalog recheck", "trace_id", plan.ID, "elapsed", time.Since(started), "failed", err != nil)
 	if err != nil {
 		schemaCompareError(c, err, srcConn, dstConn)
 		return

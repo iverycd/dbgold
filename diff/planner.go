@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -29,6 +30,7 @@ type planner struct {
 	dmVastbase       bool
 	dmInsensitive    bool
 	tables           map[string]*tableProjection
+	byTarget         map[string]*tableProjection
 	ambiguousTargets map[string]bool
 	indexCounts      map[string]int
 	reserved         map[string]bool
@@ -42,8 +44,13 @@ func Build(src, dst Catalog, options Options) []Change {
 
 // BuildComparison produces the DDL plan and its aligned display data in one pass.
 func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableComparison) {
+	changes, tables, _ := BuildComparisonContext(context.Background(), src, dst, options, nil)
+	return changes, tables
+}
+
+func newPlanner(src, dst Catalog, options Options) *planner {
 	dmVastbase := IsDamengVastbasePair(src.Product, dst.Product)
-	p := planner{
+	return &planner{
 		src: src, dst: dst, options: options,
 		dmVastbase:       dmVastbase,
 		dmInsensitive:    dmVastbase && dst.hasDamengSetting("CASE_SENSITIVE=0"),
@@ -53,17 +60,96 @@ func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableCompar
 		reserved:         map[string]bool{},
 		changes:          []Change{},
 	}
-	p.preflight()
-	views := []TableComparison{}
+}
+
+// BuildComparisonContext allows long previews to stop between tables. Only
+// return a plan after all rows and dependencies have been calculated.
+func BuildComparisonContext(ctx context.Context, src, dst Catalog, options Options, progress func(done, total int)) ([]Change, []TableComparison, error) {
+	p := newPlanner(src, dst, options)
+	if err := p.preflight(ctx); err != nil {
+		return nil, nil, err
+	}
+	selected, extras, requested := p.selection()
+	views := make([]TableComparison, 0, len(selected)+len(extras))
+	total := len(selected) + len(extras)
+	for _, name := range requested {
+		if name != "" {
+			total++
+		}
+	}
+	report := func() {
+		if progress != nil && (len(views)%32 == 0 || len(views) == total) {
+			progress(len(views), total)
+		}
+	}
+	report()
+	for _, t := range selected {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		t.initComparison()
+		if t.target == nil && t.reason == "" {
+			p.prepareCreate(t)
+		}
+	}
+	for _, t := range selected {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		p.compareTable(t)
+		views = append(views, t.view)
+		report()
+	}
+	for _, name := range extras {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		t := &tableProjection{name: name, target: dst.Tables[name]}
+		if p.ambiguousTargets[p.tableKey(name)] {
+			t.reason = ambiguousTargetTables
+		}
+		t.initComparison()
+		p.compareTable(t)
+		views = append(views, t.view)
+		report()
+	}
+	for _, key := range sortedNames(requested) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if name := requested[key]; name != "" {
+			t := &tableProjection{name: name, reason: "两端目录均未找到所选表"}
+			t.initComparison()
+			id := p.add(Change{Table: name, Kind: "table_unsupported", Reason: t.reason})
+			t.view.ChangeIDs = []string{id}
+			views = append(views, t.view)
+			report()
+		}
+	}
+	slices.SortStableFunc(p.changes, func(a, b Change) int {
+		if a.Order != b.Order {
+			return a.Order - b.Order
+		}
+		return strings.Compare(changeKey(a), changeKey(b))
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return p.changes, views, nil
+}
+
+// selection is shared by the inventory pass and the final DDL planner.
+// A target spelling may select a source table even when the source spelling differs.
+func (p *planner) selection() ([]*tableProjection, []string, map[string]string) {
 	matched := map[string]bool{}
 	// Keep the user's spelling when reporting a missing selection. Both
 	// source and target spellings can identify the same projected table.
 	requested := map[string]string{}
-	for _, name := range options.Tables {
+	for _, name := range p.options.Tables {
 		requested[p.matchName(name)] = name
 	}
 	selectedName := func(name string) bool {
-		if len(options.Tables) == 0 {
+		if len(p.options.Tables) == 0 {
 			return true
 		}
 		key := p.matchName(name)
@@ -90,47 +176,17 @@ func BuildComparison(src, dst Catalog, options Options) ([]Change, []TableCompar
 			p.reserved[p.creationKey(t.name)] = true
 		}
 	}
-	for _, t := range selected {
-		t.initComparison()
-		if t.target == nil && t.reason == "" {
-			p.prepareCreate(t)
-		}
-	}
-	for _, t := range selected {
-		p.compareTable(t)
-		views = append(views, t.view)
-	}
-	for _, name := range sortedNames(dst.Tables) {
+	var extras []string
+	for _, name := range sortedNames(p.dst.Tables) {
 		if matched[name] {
 			continue
 		}
 		if !selectedName(name) {
 			continue
 		}
-		t := &tableProjection{name: name, target: dst.Tables[name]}
-		if p.ambiguousTargets[p.tableKey(name)] {
-			t.reason = ambiguousTargetTables
-		}
-		t.initComparison()
-		p.compareTable(t)
-		views = append(views, t.view)
+		extras = append(extras, name)
 	}
-	for _, key := range sortedNames(requested) {
-		if name := requested[key]; name != "" {
-			t := &tableProjection{name: name, reason: "两端目录均未找到所选表"}
-			t.initComparison()
-			id := p.add(Change{Table: name, Kind: "table_unsupported", Reason: t.reason})
-			t.view.ChangeIDs = []string{id}
-			views = append(views, t.view)
-		}
-	}
-	slices.SortStableFunc(p.changes, func(a, b Change) int {
-		if a.Order != b.Order {
-			return a.Order - b.Order
-		}
-		return strings.Compare(changeKey(a), changeKey(b))
-	})
-	return p.changes, views
+	return selected, extras, requested
 }
 
 func sortedNames[V any](values map[string]V) []string {
@@ -206,7 +262,20 @@ func (p *planner) columnKey(value string) string {
 
 const ambiguousTargetTables = "多个目标表仅大小写不同，请严格区分大小写后重新比对"
 
-func (p *planner) preflight() {
+func (p *planner) preflight(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n := p.src.Names; n != nil {
+		for name, count := range n.IndexCounts {
+			p.indexCounts[name] = count
+		}
+	}
+	if n := p.dst.Names; n != nil {
+		for name := range n.Reserved {
+			p.reserved[name] = true
+		}
+	}
 	targetTables := map[string]*Table{}
 	targetFolded := map[string]string{}
 	for _, name := range sortedNames(p.dst.Tables) {
@@ -232,9 +301,9 @@ func (p *planner) preflight() {
 	for name := range p.dst.Tables {
 		reserve(name)
 		table := p.dst.Tables[name]
-		for _, index := range append(slices.Clone(table.Keys), table.Indexes...) {
+		for index := range table.allKeys() {
 			p.reserved[p.indexScope(name, index.Name)] = true
-			if p.dmVastbase && (p.dst.Product == "dameng" || index.Kind != "foreign" && index.Kind != "check") {
+			if p.dst.Product == "dameng" || p.dmVastbase && index.Kind != "foreign" && index.Kind != "check" {
 				p.reserved[p.creationKey(index.Name)] = true
 			}
 			if index.Kind == "foreign" && p.dst.Product == "mysql" {
@@ -242,8 +311,11 @@ func (p *planner) preflight() {
 			}
 		}
 	}
-	byTarget := map[string]*tableProjection{}
+	p.byTarget = make(map[string]*tableProjection, len(p.src.Tables))
 	for _, name := range sortedNames(p.src.Tables) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		table := p.src.Tables[name]
 		mapped := p.mappedName(name)
 		if p.dst.Product == "mysql" && p.dst.CaseMode == 1 {
@@ -268,11 +340,14 @@ func (p *planner) preflight() {
 		if p.dmVastbase {
 			key = p.creationKey(mapped)
 		}
-		if prior := byTarget[key]; prior != nil {
+		if prior := p.byTarget[key]; prior != nil {
 			t.reason = "多个源表映射到同一目标名称"
 			prior.reason = t.reason
 		}
-		byTarget[key] = t
+		if p.src.Names != nil && p.src.Names.Collisions[key] {
+			t.reason = "多个源表映射到同一目标名称"
+		}
+		p.byTarget[key] = t
 		p.projectColumns(t)
 		if p.dmVastbase {
 			if p.hasKeyNameCollision(t.source) || p.hasKeyNameCollision(t.target) {
@@ -280,15 +355,21 @@ func (p *planner) preflight() {
 			}
 			continue
 		}
-		for _, index := range append(slices.Clone(table.Keys), table.Indexes...) {
+		for index := range table.allKeys() {
 			p.indexCounts[p.mappedName(index.Name)]++
 		}
 	}
 	if !p.dmVastbase {
-		for name := range byTarget {
+		if n := p.src.Names; n != nil {
+			for name := range n.Reserved {
+				p.reserved[name] = true
+			}
+		}
+		for name := range p.byTarget {
 			p.reserved[name] = true
 		}
 	}
+	return ctx.Err()
 }
 
 func (p *planner) projectColumns(t *tableProjection) {
