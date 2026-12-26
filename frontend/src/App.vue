@@ -1,5 +1,5 @@
 <template>
-  <app-layout v-if="isAuthenticated">
+  <app-layout v-if="showLayout">
     <router-view />
   </app-layout>
   <router-view v-else />
@@ -14,7 +14,7 @@ import AppLayout from '@/components/AppLayout.vue'
 const auth = useAuthStore()
 const route = useRoute()
 
-const isAuthenticated = computed(() => !!auth.token && route.path !== '/login')
+const showLayout = computed(() => !!auth.token && route.matched.length > 0 && route.path !== '/login' && !route.meta.standalone)
 
 onMounted(() => {
   if (auth.token) {

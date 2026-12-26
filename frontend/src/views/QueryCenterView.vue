@@ -1,5 +1,5 @@
 <template>
-  <div ref="workbenchRef" class="query-center" :class="{ 'sidebar-open': sidebarOpen }">
+  <div v-if="!loginExpired" ref="workbenchRef" class="query-center" :class="{ 'sidebar-open': sidebarOpen }">
     <aside id="query-object-panel" class="object-panel" aria-label="对象浏览器" tabindex="-1">
       <div class="panel-heading">
         <strong class="panel-title">对象浏览器</strong>
@@ -213,6 +213,7 @@ import { listConnections, type Connection } from '@/api/connections'
 import { listQueryCapabilities, type QueryCapability, type QueryHistoryEntry, type QueryObject } from '@/api/query'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { copyText } from '@/utils/clipboard'
+import { releaseQueryTab } from '@/utils/queryTab'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryWorkspace } from '@/composables/useQueryWorkspace'
 import { confirmQueryTarget, draftContext, hasColumns, invalidateQueryTarget, queryObjectKey, quoteQueryName, resetQueryTarget,
@@ -225,6 +226,8 @@ const { workbenchRef, workspaceRef, sidebarOpen, editorHeight, separatorValue, s
   toggleSidebar, resizeOnPointer, resizeOnKey } = useQueryWorkspace()
 const auth = useAuthStore()
 const loginToken = auth.token ?? ''
+const loginExpired = ref(false)
+const previousTitle = document.title
 const storageKey = computed(() => auth.user?.id ? 'dbgold-query-center-drafts-' + auth.user.id : undefined)
 const connections = ref<Connection[]>([]), capabilities = ref<QueryCapability[]>([])
 const booting = ref(false), startupError = ref('')
@@ -518,6 +521,17 @@ watch([tabs, activeId], () => {
 function depart() {
   Object.values(runs).forEach(r => abandonRun(r, loginToken))
 }
+function checkLogin(event?: Event) {
+  if (disposed || (loginToken && auth.token === loginToken && localStorage.getItem('token') === loginToken)) return
+  if (event?.type === 'dbgold:session-expired') event.preventDefault()
+  // An account change in another tab bypasses the router leave guard.
+  disposed = true
+  loginExpired.value = true
+  depart()
+  releaseQueryTab()
+  window.location.replace('/login')
+}
+watch(() => auth.token, () => checkLogin())
 function beforeUnload(event: BeforeUnloadEvent) {
   if (Object.values(runs).some(needsLeaveWarning)) {
     event.preventDefault()
@@ -532,14 +546,26 @@ onBeforeRouteLeave(async () => {
   return ask('离开查询中心将关闭全部标签的数据库会话，取消执行并回滚未提交事务。')
 })
 onMounted(() => {
+  document.title = '查询中心 · DBGold'
+  window.addEventListener('dbgold:session-expired', checkLogin)
+  window.addEventListener('storage', checkLogin)
+  window.addEventListener('pageshow', checkLogin)
+  window.addEventListener('focus', checkLogin)
   window.addEventListener('pagehide', depart)
   window.addEventListener('beforeunload', beforeUnload)
-  void boot()
+  checkLogin()
+  if (!disposed) void boot()
 })
 onBeforeUnmount(() => {
   disposed = true
+  document.title = previousTitle
+  releaseQueryTab()
   invalidate()
   ++detailVersion
+  window.removeEventListener('dbgold:session-expired', checkLogin)
+  window.removeEventListener('storage', checkLogin)
+  window.removeEventListener('pageshow', checkLogin)
+  window.removeEventListener('focus', checkLogin)
   window.removeEventListener('pagehide', depart)
   window.removeEventListener('beforeunload', beforeUnload)
   depart()

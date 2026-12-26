@@ -342,9 +342,9 @@ async function submit(run: QueryRun, context: QueryContext, input: SubmittedInpu
       clearResults(run)
     }
     if (!run.session) {
-      const { data } = await createQuerySession(context)
+      const { data, discard } = await createQuerySession(context)
       if (run.version !== version) {
-        await closeQuerySession(data.id).catch(() => {})
+        discard()
         return
       }
       run.session = data.id

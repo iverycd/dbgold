@@ -112,11 +112,11 @@ test('a click to cancel before submit returns sends the real execution id; late 
 
 test('abandoning an in-flight connection closes the late session without submitting SQL', async () => {
   const created = deferred(), closed = [], submitted = []
-  const { run } = work({ createQuerySession: () => created.promise, closeQuerySession: async id => closed.push(id),
+  const { run } = work({ createQuerySession: () => created.promise,
     startQueryExecution: async (...args) => submitted.push(args) })
   const a = run.newQueryRun(), task = run.executeInput(a, ctx, input)
   run.abandonRun(a, 'token')
-  created.resolve(data({ id: 'late' }))
+  created.resolve({ data: { id: 'late' }, discard: () => closed.push('late') })
   await task
   assert.deepEqual(closed, ['late'])
   assert.deepEqual(submitted, [])

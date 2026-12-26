@@ -122,7 +122,12 @@ export const getQueryDefinition = (ctx: QueryContext, obj: QueryObject) =>
     params: { catalog: ctx.catalog, namespace: ctx.namespace, object: obj.name, type: obj.type, parent: obj.parent, signature: obj.signature },
   })
 
-export const createQuerySession = (context: QueryContext) => api.post<{ id: string }>('/query/sessions', context)
+export async function createQuerySession(context: QueryContext) {
+  const { data, config } = await api.post<{ id: string }>('/query/sessions', context)
+  // Creation may finish after logout. Only the original credentials can release this session.
+  const authorization = String(config.headers.Authorization)
+  return { data, discard: () => closeWithKeepalive(data.id, authorization) }
+}
 export const closeQuerySession = (session: string) => api.delete(sessionPath(session))
 export const lookupQueryRequest = (session: string, requestId: string) =>
   api.get<QueryRequestStatus>(sessionPath(session) + '/requests', { params: { request_id: requestId } })
@@ -136,5 +141,9 @@ export const getQueryPage = (session: string, id: string, result: string, offset
 
 // Page navigation can outlive the Vue instance. Let the browser finish the short close request.
 export function closeDepartingQuerySession(id: string, token: string) {
-  void fetch('/api' + sessionPath(id), { method: 'DELETE', headers: { Authorization: 'Bearer ' + token }, keepalive: true }).catch(() => {})
+  closeWithKeepalive(id, 'Bearer ' + token)
+}
+
+function closeWithKeepalive(id: string, authorization: string) {
+  void fetch('/api' + sessionPath(id), { method: 'DELETE', headers: { Authorization: authorization }, keepalive: true }).catch(() => {})
 }

@@ -28,6 +28,10 @@
           <template #icon><icon-thunderbolt /></template>
           迁移生成
         </a-menu-item>
+        <a-menu-item key="/query" title="在独立标签页中打开查询中心">
+          <template #icon><icon-code-square /></template>
+          查询中心 <icon-launch class="query-launch" aria-hidden="true" />
+        </a-menu-item>
         <a-menu-item key="/batch-migration">
           <template #icon><icon-import /></template>
           批量迁移
@@ -43,10 +47,6 @@
         <a-menu-item key="/history">
           <template #icon><icon-history /></template>
           任务中心
-        </a-menu-item>
-        <a-menu-item key="/query">
-          <template #icon><icon-code-square /></template>
-          查询中心
         </a-menu-item>
         <a-menu-item v-if="auth.user?.role === 'admin'" key="/users">
           <template #icon><icon-user-group /></template>
@@ -108,8 +108,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { Message } from '@arco-design/web-vue'
 import { useAuthStore } from '@/stores/auth'
 import { getVersion, type VersionInfo } from '@/api/system'
+import { openQueryTab } from '@/utils/queryTab'
 
 const router = useRouter()
 const route = useRoute()
@@ -148,7 +150,6 @@ const PAGE_TITLES: Record<string, string> = {
   '/data-compare': '数据比对',
   '/assessment': '兼容性评估',
   '/connections': '连接管理',
-  '/query': '查询中心',
   '/migration': '迁移生成',
   '/schema-compare': '结构比对',
   '/batch-migration': '批量迁移',
@@ -167,6 +168,10 @@ const pageTitle = computed(() => {
 const userInitial = computed(() => auth.user?.username?.[0]?.toUpperCase() ?? 'U')
 
 function navigate(key: string) {
+  if (key === '/query') {
+    openQueryTab(router.resolve(key).href, auth.token, message => Message.warning(message))
+    return
+  }
   router.push(key)
 }
 
@@ -233,6 +238,12 @@ async function handleLogout() {
   background: transparent !important;
   border: none !important;
   overflow-y: auto;
+}
+
+.query-launch {
+  margin-left: 6px;
+  font-size: 12px;
+  opacity: 0.75;
 }
 
 .sider-version {

@@ -1,11 +1,13 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { setApiToken } from '@/api'
 import { login as apiLogin, getMe } from '@/api/auth'
 import type { User } from '@/api/auth'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(localStorage.getItem('token'))
   const user = ref<User | null>(null)
+  watch(token, setApiToken, { immediate: true, flush: 'sync' })
 
   async function login(username: string, password: string) {
     const res = await apiLogin(username, password)
@@ -15,19 +17,22 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function fetchMe() {
-    if (!token.value) return
+    const requestedToken = token.value
+    if (!requestedToken) return
     try {
       const res = await getMe()
-      user.value = res.data
+      if (token.value === requestedToken && localStorage.getItem('token') === requestedToken) {
+        user.value = res.data
+      }
     } catch {
-      logout()
+      if (token.value === requestedToken) logout()
     }
   }
 
   function logout() {
+    if (token.value && localStorage.getItem('token') === token.value) localStorage.removeItem('token')
     token.value = null
     user.value = null
-    localStorage.removeItem('token')
   }
 
   return { token, user, login, fetchMe, logout }

@@ -5,8 +5,9 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 14px;
-  height: 100%;
-  min-height: 0;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 310px;
 }
 
 .query-center.sidebar-open {
@@ -82,11 +83,5 @@
     border: 0;
     border-radius: var(--radius-md);
     background: rgba(15, 23, 42, 0.3);
-  }
-}
-
-@media (max-height: 420px) {
-  .query-center {
-    height: max(100%, 310px);
   }
 }

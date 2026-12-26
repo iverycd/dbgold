@@ -20,7 +20,7 @@ const router = createRouter({
     { path: '/assessment/:jobId?', component: () => import('@/views/AssessmentView.vue') },
     { path: '/data-compare/:jobId?', component: () => import('@/views/DataCompareView.vue') },
     { path: '/connections', component: ConnectionsView },
-    { path: '/query', component: () => import('@/views/QueryCenterView.vue') },
+    { path: '/query', component: () => import('@/views/QueryCenterView.vue'), meta: { standalone: true } },
     { path: '/migration', component: MigrationView },
     { path: '/schema-compare/:jobId?', component: () => import('@/views/SchemaCompareView.vue') },
     { path: '/batch-migration', component: BatchMigrationView },
