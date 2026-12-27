@@ -16,27 +16,34 @@ func AssessmentTargetVersion(ctx context.Context, w Writer) (string, error) {
 	return source.AssessmentVersion(ctx, a.db, w.DBType())
 }
 
-// Permissions which cannot be proven via the catalogs stay unchecked. Never
-// create a probe table, install an extension or consume a sequence value.
+// DM users may own additional schemas created with AUTHORIZATION. The
+// username catalog alone cannot establish whether such a schema exists.
+func AssessmentSchemaExists(ctx context.Context, w Writer, schema string) (bool, error) {
+	if dm, ok := w.(*DaMengWriter); ok {
+		var n int
+		err := dm.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM SYS.VSYSOBJSCHEMAS WHERE NAME=?", strings.ToUpper(schema)).Scan(&n)
+		if err == nil {
+			return n == 1, nil
+		}
+	}
+	return w.SchemaExists(ctx, schema)
+}
+
+// AssessmentCanCreate preserves the original single-check API. A complete
+// assessment uses one shared permission snapshot for creation and writing.
 func AssessmentCanCreate(ctx context.Context, w Writer, schema string) (bool, error) {
-	a, err := repairAccess(w)
-	if err != nil {
-		return false, err
+	result := NewAssessmentPermissions(w, schema).CanCreate(ctx)
+	if result.Status == "unchecked" {
+		return false, fmt.Errorf("%s", result.Reason)
 	}
-	var allowed bool
-	switch a.family {
-	case "postgres":
-		err = a.db.QueryRowContext(ctx, "SELECT has_schema_privilege($1, 'USAGE') AND has_schema_privilege($1, 'CREATE')", schema).Scan(&allowed)
-	case "sqlserver":
-		err = a.db.QueryRowContext(ctx, "SELECT CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE')=1 AND HAS_PERMS_BY_NAME(@p1, 'SCHEMA', 'ALTER')=1 THEN 1 ELSE 0 END", schema).Scan(&allowed)
-	default:
-		return false, fmt.Errorf("无法只读确认当前账号在该 Schema 的全部建表权限")
-	}
-	return allowed, err
+	return result.Status == "passed", nil
 }
 
 // AssessmentTableExists only consults the catalog, even for existing tables.
 func AssessmentTableExists(ctx context.Context, w Writer, table string) (bool, error) {
+	if ow, ok := w.(*OscarWriter); ok {
+		return ow.assessmentTableExists(ctx, ow.schema, table)
+	}
 	a, err := repairAccess(w)
 	if err != nil || a.db == nil {
 		return false, fmt.Errorf("当前驱动不支持只读目标表检查")

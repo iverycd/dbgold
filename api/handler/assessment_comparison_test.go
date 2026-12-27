@@ -37,6 +37,7 @@ func (a assessmentClient) save(id, parent, status string, owner uint, report dat
 	b, err := json.Marshal(report)
 	require.NoError(a.t, err)
 	job := &store.AnalysisJob{Kind: "assessment", JobID: id, ParentID: parent, OwnerID: owner, SourceType: "mysql", TargetType: "postgres", Endpoints: "same",
+		Summary:    assessmentHistorySummary(report),
 		ConfigJSON: `{"src_conn_id":1,"dst_conn_id":2,"src_database":"biz","target_schema":"public","migrate_mode":"all","migrate_content":"data_only"}`, Status: status, Outcome: "blocked", ReportJSON: string(b)}
 	require.NoError(a.t, store.CreateAnalysisJob(job))
 }

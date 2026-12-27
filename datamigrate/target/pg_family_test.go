@@ -99,7 +99,7 @@ func TestPGFamilyAppendScopeAndDeferredChecks(t *testing.T) {
 			defer db.Close()
 			w := pgSequenceWriter(db, "App", "kingbase")
 			w.(interface{ pgCatalog() *pgFamilyCatalog }).pgCatalog().profile = source.PGProfile{Catalog: "sys_catalog", Schema: "App"}
-			m.ExpectQuery(`SELECT has_table_privilege.*"sys_catalog".pg_class`).WithArgs("App", "a").WillReturnRows(sqlmock.NewRows([]string{"writable"}).AddRow(true))
+			m.ExpectQuery(`SELECT has_table_privilege.*"sys_catalog".pg_class`).WithArgs("App", "a").WillReturnRows(sqlmock.NewRows([]string{"insert", "read", "security"}).AddRow(true, true, false))
 			required := "a.attnotnull"
 			if tc.deferred {
 				required = "FALSE"

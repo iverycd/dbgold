@@ -104,7 +104,9 @@ func (b *assessmentBuilder) recordEvidence(f AssessmentFinding) {
 	if f.RuleID != "" {
 		e.RuleVersion = 1
 	}
-	if f.Table != "" && (f.Kind != "table" || f.RuleID == "column.exists") {
+	if f.RuleID == assessmentWriteRule {
+		e.TargetTable = f.Target
+	} else if f.Table != "" && (f.Kind != "table" || f.RuleID == "column.exists") {
 		if i, ok := b.index[assessmentKey{ObjectRef: ObjectRef{Kind: "table", Table: f.Table, Name: f.Table}}]; ok {
 			e.TargetTable = b.Items[i].Target
 		}
@@ -153,6 +155,12 @@ func (b *assessmentBuilder) affect(table string) {
 	b.affected[table] = true
 }
 
+// BlocksTable distinguishes a failure of the whole load from an unrelated
+// object's diagnostic. Older reports did not record Impact.
+func (f AssessmentFinding) BlocksTable() bool {
+	return f.Status == "blocked" && (f.Kind == "table" || f.Impact == "table" && f.Table != "")
+}
+
 func (b *assessmentBuilder) record(f *AssessmentFinding) {
 	if f.Impact == "" {
 		switch f.Kind {
@@ -167,6 +175,12 @@ func (b *assessmentBuilder) record(f *AssessmentFinding) {
 		default:
 			f.Impact = "object"
 		}
+	}
+	if f.BlocksTable() {
+		if b.blockedTables == nil {
+			b.blockedTables = make(map[string]bool)
+		}
+		b.blockedTables[f.Table] = true
 	}
 	if f.Impact == "task" && f.Status == "blocked" {
 		b.globalBlock = true
@@ -203,7 +217,7 @@ func (b *assessmentBuilder) summarize() {
 			continue
 		}
 		sum.Total++
-		if item.Status == "blocked" {
+		if b.blocked(item.Table) {
 			sum.Blocked++
 		}
 		if b.affected[item.Table] {

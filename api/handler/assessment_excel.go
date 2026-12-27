@@ -117,7 +117,7 @@ func assessmentWorkbook(job *store.AnalysisJob, report *datamigrate.AssessmentRe
 			"sequence": "序列", "trigger": "触发器",
 		}
 		states := map[string]string{
-			"checked": "已检查", "skipped": "已跳过", "failed": "检查失败", "unsupported": "不支持",
+			"scope": "范围说明", "checked": "已检查", "skipped": "已跳过", "failed": "检查失败", "unsupported": "不支持",
 			"disabled": "未启用", "not_applicable": "不适用", "unchecked": "未检查",
 		}
 		for _, x := range report.Coverage {

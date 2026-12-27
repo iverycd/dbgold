@@ -11,6 +11,16 @@ import (
 	"github.com/lib/pq"
 )
 
+// PGAppendPermissionError identifies a verified load restriction. A failed
+// catalog read is a separate preflight error, never a confirmed denial.
+type PGAppendPermissionError struct {
+	Table, Reason string
+}
+
+func (e *PGAppendPermissionError) Error() string {
+	return fmt.Sprintf("目标表 %s %s", e.Table, e.Reason)
+}
+
 // info and the optional source constraints already use target identifiers.
 // In include mode even NOT NULL checks are left to the target during COPY.
 func CheckPGFamilyAppend(ctx context.Context, w Writer, table string, info *source.TableDDLInfo, expected ...*source.PGTable) error {
@@ -21,16 +31,21 @@ func CheckPGFamilyAppend(ctx context.Context, w Writer, table string, info *sour
 	if err != nil {
 		return err
 	}
-	var writable bool
-	q := `SELECT has_table_privilege(c.oid,'INSERT') AND has_table_privilege(c.oid,'SELECT') AND NOT ` +
+	var insert, read, security bool
+	q := `SELECT has_table_privilege(c.oid,'INSERT'), has_table_privilege(c.oid,'SELECT'), ` +
 		t.optional("pg_class.relrowsecurity", "c.relrowsecurity", "FALSE") +
 		` FROM @.pg_class c JOIN @.pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p')`
-	if err := t.db.QueryRowContext(ctx, t.catalogSQL(q), t.schema, table).Scan(&writable); err != nil {
+	if err := t.db.QueryRowContext(ctx, t.catalogSQL(q), t.schema, table).Scan(&insert, &read, &security); err != nil {
 		return fmt.Errorf("读取目标表 %s 权限: %w", table, err)
 	}
-	if !writable {
-		return fmt.Errorf("目标表 %s 缺少 INSERT 或 SELECT 权限，或已启用行级安全策略", table)
+	switch {
+	case !insert:
+		return &PGAppendPermissionError{table, "缺少 PG 系追加预检要求的表级 INSERT 权限"}
+	case !read:
+		return &PGAppendPermissionError{table, "缺少读取追加基线所需的表级 SELECT 权限"}
+	case security:
+		return &PGAppendPermissionError{table, "已启用行级安全策略，PG 系追加预检不允许写入"}
 	}
 	if err := t.checkColumns(ctx, table, info); err != nil {
 		return err

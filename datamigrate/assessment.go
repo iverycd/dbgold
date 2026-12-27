@@ -78,6 +78,13 @@ type assessmentBuilder struct {
 	appendOnly        bool
 	targets           map[string]assessmentTarget // by exact source name, only when known
 	sameName          int
+	permissions       target.AssessmentPermissions
+	tableCreator      target.AssessmentTableCreator
+	createsPassed     map[string]bool
+	writesPassed      int
+	writeChecked      map[string]bool
+	blockedTables     map[string]bool
+	crossOracleInfo   map[string]*source.TableDDLInfo
 }
 
 type assessmentTarget struct {
@@ -209,6 +216,14 @@ func (b *assessmentBuilder) add(kind, name, status, reason, suggestion string) {
 }
 
 func (b *assessmentBuilder) finish() AssessmentReport {
+	if len(b.createsPassed) > 0 {
+		b.put(AssessmentFinding{Kind: "permission", Name: "目标建表权限", Status: "passed",
+			Reason: fmt.Sprintf("已确认 %d 张目标表的建表权限", len(b.createsPassed))})
+	}
+	if b.writesPassed > 0 {
+		b.put(AssessmentFinding{Kind: "permission", Name: "目标写入权限", Status: "passed",
+			Reason: fmt.Sprintf("已确认 %d 张目标表的写入权限", b.writesPassed)})
+	}
 	if b.sameName > 0 {
 		suggestion := "核对覆盖策略并备份目标数据"
 		if b.appendOnly {
@@ -247,8 +262,7 @@ func (b *assessmentBuilder) issues(issues []CompatibilityIssue) {
 }
 
 func (b *assessmentBuilder) blocked(table string) bool {
-	i, found := b.index[assessmentKey{ObjectRef: ObjectRef{Kind: "table", Name: table, Table: table}}]
-	return found && b.Items[i].Status == "blocked"
+	return b.blockedTables[table]
 }
 
 func (b *assessmentBuilder) plan(issues []CompatibilityIssue, objects []PlannedObject, partitions *PartitionPreflight) {
@@ -380,8 +394,11 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 	if m.cfg.Content == "schema_only" {
 		b.scanSpecialValues = false
 		b.cover("values", "not_applicable", "仅迁移表结构，无需额外扫描特殊值。")
-	} else if !options.ScanSpecialValues {
-		b.cover("values", "disabled", "未启用额外的特殊值扫描。专用预检保留原有检查范围。")
+	} else {
+		if !options.ScanSpecialValues {
+			b.cover("values", "disabled", "未启用额外的特殊值扫描。专用预检保留原有检查范围。")
+		}
+		b.cover("values", "scope", "特殊值与实际数据长度仅按适用规则探测，未对全部字段逐值转换、核对实际长度或比对内容。请按需核对超长文本、日期边界、浮点特殊值和精度。")
 	}
 	if b.appendOnly {
 		b.cover("table", "not_applicable", "仅追加数据，不生成新表及关联对象的建表计划。")
@@ -417,8 +434,7 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 	var plans []source.PGTable
 	switch p := result.(type) {
 	case *PGFamilyPreflight:
-		b.globalBlock = p.fatal != nil
-		b.plan(p.Issues, p.Objects, p.PartitionPreflight)
+		m.assessPGPlan(&b, p)
 		for _, name := range p.order {
 			if t := p.tables[name]; t != nil {
 				plans = append(plans, *t)
@@ -479,7 +495,8 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 				// alone cannot distinguish a table from a view.
 				b.targets[name] = assessmentTarget{exists: true}
 			}
-			m.assessExisting(ctx, &b, name, nil)
+			info := b.crossOracleInfo[m.objName(name)]
+			m.assessPlannedTarget(ctx, &b, name, info, true)
 		}
 	case *damengnative.Preflight:
 		if p.Source.Schema != "" {
@@ -489,6 +506,24 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 			b.Scope.TargetSchema = p.Target.Schema
 		}
 		b.native(p)
+		if !b.globalBlock && p.Snapshot != nil && m.cfg.Content != "schema_only" {
+			for _, table := range p.Snapshot.Tables {
+				if ctx.Err() != nil {
+					break
+				}
+				if _, ok := b.index[assessmentKey{ObjectRef: ObjectRef{Kind: "table", Name: table.Name, Table: table.Name}}]; !ok || b.blocked(table.Name) {
+					continue
+				}
+				write := target.AssessmentWrite{Table: table.Name, NewTable: !b.appendOnly}
+				for _, col := range table.Columns {
+					if col.Writable {
+						write.Columns = append(write.Columns, col.Name)
+						write.Identity = write.Identity || col.Identity
+					}
+				}
+				b.checkWrite(ctx, table.Name, write)
+			}
+		}
 	case *PartitionPreflight:
 		b.partitions(p)
 		if !b.globalBlock {
@@ -509,7 +544,7 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 		}
 		progress("汇总表结构与目标状态", i+1, len(plans))
 		b.put(AssessmentFinding{Kind: "table", Name: name, Target: m.objName(name), Status: "passed", Reason: "通过专用迁移计划检查"})
-		m.assessExisting(ctx, &b, name, nil)
+		m.assessPlannedTarget(ctx, &b, name, &t.Info, true)
 		m.assessValues(ctx, &b, &t.Info)
 	}
 	if len(options.Views) > 0 {
@@ -517,11 +552,8 @@ func (m *Migrator) AssessCompatibility(ctx context.Context, options AssessmentOp
 	} else if !m.isDamengNative() {
 		b.Notes = append(b.Notes, "本次未选择视图。表迁移不会自动纳入未选择的视图。")
 	}
-	if m.cfg.Content != "schema_only" {
-		if options.ScanSpecialValues {
-			b.Notes = append(b.Notes, "额外扫描仅覆盖可评估表的普通日期列及 PG 数值列，按账号可见行探测零日期、无穷值或 NaN。")
-		}
-		b.add("values", "特殊值与实际数据长度", "unchecked", "未对全部字段执行逐值转换或内容比对", "重点核对超长文本、日期边界、浮点特殊值及精度")
+	if b.scanSpecialValues {
+		b.Notes = append(b.Notes, "额外扫描仅覆盖可评估表的普通日期列及 PG 数值列，按账号可见行探测零日期、无穷值或 NaN。")
 	}
 	if !slices.ContainsFunc(b.Items, func(f AssessmentFinding) bool { return f.Kind == "table" }) &&
 		!slices.ContainsFunc(b.Items, func(f AssessmentFinding) bool { return f.Status == "blocked" }) && !m.isDamengNative() {
@@ -541,7 +573,7 @@ func (m *Migrator) assessEnvironment(ctx context.Context, b *assessmentBuilder) 
 		}
 		m.cfg.TargetSchema = schema
 	}
-	exists, err := m.writer.SchemaExists(ctx, schema)
+	exists, err := target.AssessmentSchemaExists(ctx, m.writer, schema)
 	if err != nil || !exists {
 		reason := "目标 Schema 不存在或当前账号不可见"
 		if err != nil {
@@ -562,20 +594,24 @@ func (m *Migrator) assessEnvironment(ctx context.Context, b *assessmentBuilder) 
 	version("源库版本", s, e)
 	t, e := target.AssessmentTargetVersion(ctx, m.writer)
 	version("目标库版本", t, e)
-	if m.cfg.Content != "data_only" {
-		allowed, e := target.AssessmentCanCreate(ctx, m.writer, schema)
-		switch {
-		case e != nil:
-			b.add("permission", "目标建表权限", "unchecked", e.Error(), "请管理员核对目标账号的目录读取、Schema 使用和建表权限。复评仍无法确认时，需在目标库人工核实。")
-		case !allowed:
-			b.add("permission", "目标建表权限", "blocked", "缺少 Schema 使用或建表权限", "请管理员核对目标 Schema 的使用和建表权限，按需授权后用同一迁移账号复评，两项权限均须通过。")
+	b.permissions = target.NewAssessmentPermissions(m.writer, schema)
+	if !b.appendOnly && ctx.Err() == nil {
+		result := b.permissions.CanCreate(ctx)
+		if ctx.Err() != nil {
 			return false
-		default:
-			b.add("permission", "目标建表权限", "passed", "已核对 Schema 使用和建表权限", "")
 		}
+		if creator, ok := b.permissions.(target.AssessmentTableCreator); ok && creator.TableScopedCreate() {
+			b.tableCreator = creator
+			b.createsPassed = make(map[string]bool)
+			return true
+		}
+		suggestion := ""
+		if result.Status != "passed" {
+			suggestion = "请管理员核实当前账号及生效角色在目标库和 Schema 的建表权限，按需授权后复评。"
+		}
+		b.put(AssessmentFinding{Kind: "permission", RuleID: "environment.permission", Name: "目标建表权限",
+			Status: result.Status, Reason: result.Reason, Suggestion: suggestion})
+		return result.Status != "blocked"
 	}
-	if m.cfg.Content != "schema_only" {
-		b.add("permission", "目标写入权限", "unchecked", "未执行写入测试", "请核对目标账号的写入权限")
-	}
-	return true
+	return ctx.Err() == nil
 }

@@ -268,7 +268,7 @@ func (out *assessmentComparison) compare(before, after *datamigrate.AssessmentRe
 		old.includeChecks(before, now)
 		now.includeChecks(after, old)
 		for _, item := range after.Items {
-			if item.Kind == "table" && item.Status == "blocked" && item.Table != "" {
+			if item.BlocksTable() && item.Table != "" {
 				blocked[item.Table] = true
 			}
 		}

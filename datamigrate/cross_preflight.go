@@ -174,6 +174,9 @@ func (m *Migrator) planCrossMigration(ctx context.Context, running bool) (*Cross
 			return p, nil
 		}
 		oracle = plan
+		if m.assessment != nil {
+			m.assessment.crossOracleInfo = plan.info
+		}
 		for _, t := range plan.tables {
 			ref := tableRef(t)
 			if e := plan.tableErrors[t]; e != nil {

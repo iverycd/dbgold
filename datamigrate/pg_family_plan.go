@@ -2,6 +2,7 @@ package datamigrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"dbgold/datamigrate/source"
 	"dbgold/datamigrate/target"
 )
+
+var errPGFamilyAllBlocked = errors.New("全部所选表已被阻止，没有可执行的表")
 
 // The public fields are a read-only preview. Execution always builds a fresh
 // plan and keeps dependencies and frozen metadata on the server.
@@ -208,7 +211,7 @@ func (m *Migrator) planPGFamily(ctx context.Context) *PGFamilyPreflight {
 			return p.stop(fmt.Errorf("筛选范围没有匹配的可迁移源表"))
 		}
 		if len(p.usable()) == 0 && len(m.cfg.RoutineNames) == 0 {
-			return p.stop(fmt.Errorf("全部所选表已被阻止，没有可执行的表"))
+			return p.stop(errPGFamilyAllBlocked)
 		}
 	}
 	if m.cfg.Content != "data_only" {
@@ -265,7 +268,7 @@ func (m *Migrator) planPGFamily(ctx context.Context) *PGFamilyPreflight {
 		p.CanStart = len(p.usable()) > 0
 	}
 	if !p.CanStart && len(p.order) > 0 && !m.cfg.objectMode() {
-		return p.stop(fmt.Errorf("全部所选表已被阻止，没有可执行的表"))
+		return p.stop(errPGFamilyAllBlocked)
 	}
 	if !p.CanStart && p.Ready {
 		return p.stop(fmt.Errorf("所选范围没有可迁移的对象"))

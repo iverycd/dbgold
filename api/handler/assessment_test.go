@@ -15,6 +15,7 @@ import (
 func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
 	migrationHandlerTestDB(t)
 	seen := make(map[[2]string]bool)
+	relational := make(map[string]int)
 	supported, previewOnly := 0, 0
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
@@ -58,10 +59,36 @@ func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
 			require.Equal(t, cfg, work.Config)
 			checkAssessmentSelection(t, src, dst)
 			supported++
+			if dst.DBType != "mongodb" {
+				relational[dst.DBType]++
+				for _, mode := range []string{"all", "include", "exclude"} {
+					for _, content := range []string{"both", "schema_only", "data_only"} {
+						if isDamengNativePair(src.DBType, dst.DBType) && (mode != "all" || content != "both") {
+							continue
+						}
+						variant := cfg
+						// Resolve defaults again for each content mode.
+						variant.MigrateTriggers, variant.MigrateRoutines = nil, nil
+						variant.MigrateMode, variant.MigrateContent = mode, content
+						if mode != "all" {
+							variant.TableFilter = "orders*"
+						}
+						req, err := variant.migrationPreview(src, dst)
+						require.NoError(t, err, "%s/%s", mode, content)
+						require.Equal(t, variant.TargetSchema, req.TargetSchema)
+						require.Equal(t, mode, req.MigrateMode)
+						require.Equal(t, content, req.MigrateContent)
+					}
+				}
+			}
 		})
 	}
 	require.Equal(t, 145, supported)
 	require.Equal(t, 3, previewOnly)
+	require.Equal(t, map[string]int{
+		"postgres": 11, "gaussdb": 11, "highgo": 11, "vastbase": 11, "gbase": 11, "seabox": 11, "kingbase": 11,
+		"mysql": 12, "dameng": 12, "oracle": 10, "sqlserver": 10, "xugu": 8, "oscar": 4,
+	}, relational)
 }
 
 func TestAssessmentConfigAndRecheckAreOwnerScoped(t *testing.T) {

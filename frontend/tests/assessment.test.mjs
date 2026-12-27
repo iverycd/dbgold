@@ -49,12 +49,13 @@ test('printable assessment includes all table summaries, risks and historical co
   const { descriptor } = parse(readSource('views/AssessmentView.vue'))
   const article = descriptor.template.content.match(/<article class="assessment-print">[\s\S]*?<\/article>/)[0]
   const report = {
-    counts: { unchecked: 1 }, notes: [],
+    counts: { unchecked: 2 }, notes: [],
     items: [
       { kind: 'existing', name: '同名目标表', status: 'warning', reason: '目标库存在 13 张同名表' },
       ...Array.from({ length: 13 }, (_, i) => ({ kind: 'table', name: 'Orders' + i, status: 'passed' })),
       { kind: 'column', name: 'LegacyColumn', status: 'passed' },
       { kind: 'permission', name: '写入权限', status: 'unchecked', reason: '未执行写入测试' },
+      { kind: 'values', name: '特殊值与实际数据长度', status: 'unchecked', reason: '旧报告未逐值比对' },
     ],
   }
   const html = await renderToString(Vue.createSSRApp({
@@ -67,6 +68,8 @@ test('printable assessment includes all table summaries, risks and historical co
   }))
   assert.equal(html.match(/<tr>/g).length, report.items.length + 1)
   assert.match(html, /目标库存在 13 张同名表[\s\S]*Orders12[\s\S]*LegacyColumn[\s\S]*未执行写入测试/)
+  assert.match(html, /特殊值与实际数据长度[\s\S]*旧报告未逐值比对/)
+  assert.equal(helpers.filterFindings(report.items, 'unchecked', 'values').length, 1)
 })
 
 const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
@@ -270,6 +273,66 @@ test('logical table impact comes from the report and never from object counts or
   }
   assert.match(helpers.assessmentConclusion({ counts: { blocked: 1 } }), /存在阻止项/)
   assert.doesNotMatch(helpers.assessmentConclusion({ counts: { passed: 0, unchecked: 1 } }), /全部检查项通过/)
+})
+
+test('permission filtering and printing use one write summary, each exception and the separate coverage note', async () => {
+  const tables = Array.from({ length: 93 }, (_, i) => ({
+    kind: 'table', group: '表结构与类型', name: 'Orders' + (i + 1), status: 'passed',
+  }))
+  const permission = { kind: 'permission', name: '目标写入权限', group: '基础环境' }
+  const report = {
+    report_version: 2, task_impact: 'partial', table_summary: { total: 93, affected: 2, blocked: 1 },
+    counts: { total: 96, blocked: 1, warning: 0, unchecked: 1, passed: 94 },
+    coverage: [{ kind: 'values', status: 'scope', reason: '未逐值比对内容' }],
+    items: [
+      ...tables,
+      { ...permission, status: 'passed', reason: '已确认 91 张目标表的写入权限' },
+      { ...permission, status: 'blocked', impact: 'table', table: 'Orders92', target: 'DST92', reason: '缺少 INSERT 权限' },
+      { ...permission, status: 'unchecked', impact: 'object', table: 'Orders93', target: 'DST93', reason: '角色授权无法确认' },
+    ],
+    evidence: tables.map(({ name }, i) => ({
+      ...permission, rule_id: 'target.table.write', rule_version: 1, table: name, target: 'DST' + (i + 1),
+      status: i < 91 ? 'passed' : i === 91 ? 'blocked' : 'unchecked',
+    })),
+  }
+  const job = Vue.shallowRef({ job_id: 'mixed', created_at: 0, config: {}, report })
+  const view = viewScript('views/AssessmentView.vue', 'status, kind, kinds, search, filtered, pageItems, groups, state, conclusion', {
+    modules: {
+      'vue-router': { useRouter: () => ({}), useRoute: () => ({ params: { jobId: 'mixed' } }) },
+      '@/composables/useAnalysis': { useAnalysis: () => ({ job }) },
+    },
+  })
+  assert.deepEqual(Array.from(view.kinds.value), ['table', 'permission'])
+  view.kind.value = 'permission'
+  assert.equal(view.filtered.value.length, 3)
+  view.status.value = 'passed'
+  assert.deepEqual(view.filtered.value.map(item => item.reason), ['已确认 91 张目标表的写入权限'])
+  view.status.value = 'blocked'
+  view.search.value = ' orders92 '
+  assert.deepEqual(view.filtered.value.map(item => item.impact), ['table'])
+  view.status.value = 'unchecked'
+  view.search.value = ' dst93 '
+  await flush()
+  assert.deepEqual(view.pageItems.value.map(item => item.table), ['Orders93'])
+  const counts = new Map(view.groups.value).get('基础环境')
+  assert.deepEqual({ ...counts }, { total: 3, blocked: 1, passed: 1, warning: 0, unchecked: 1 })
+
+  const { descriptor } = parse(readSource('views/AssessmentView.vue'))
+  const article = descriptor.template.content.match(/<article class="assessment-print">[\s\S]*?<\/article>/)[0]
+  const html = await renderToString(Vue.createSSRApp({
+    render: Vue.compile(article),
+    setup: () => ({ ...helpers, ...view, job, report, scope: '', endpoints: '' }),
+  }))
+  assert.match(html, /部分表受阻 · 共 96 项检查/)
+  assert.match(html, /逻辑表 93 张，涉及风险 2 张，其中明确受阻 1 张/)
+  assert.match(html, /特殊值 · 范围说明 · 未逐值比对内容/)
+  assert.equal(html.match(/<tr>/g).length, 97)
+  const printed = html.split('</tr>').filter(row => row.includes('目标写入权限')).map(row => row.replace(/<[^>]+>/g, ''))
+  assert.equal(printed.length, 3)
+  assert.match(printed[0], /已确认 91 张目标表的写入权限/)
+  assert.match(printed[1], /阻止整表权限目标写入权限Orders92DST92缺少 INSERT 权限/)
+  assert.match(printed[2], /未检查对象权限目标写入权限Orders93DST93角色授权无法确认/)
+  view.unmount()
 })
 
 test('remediation templates use native placeholders and require matching version, rule and explicit applicability', () => {

@@ -202,10 +202,20 @@ func (m *Migrator) assessValues(ctx context.Context, b *assessmentBuilder, info 
 }
 
 func (m *Migrator) assessExisting(ctx context.Context, b *assessmentBuilder, name string, info *source.TableDDLInfo) {
+	m.assessPlannedTarget(ctx, b, name, info, false)
+}
+
+func (m *Migrator) assessPlannedTarget(ctx context.Context, b *assessmentBuilder, name string, info *source.TableDDLInfo, columnsChecked bool) {
 	if ctx.Err() != nil || b.blocked(name) {
 		return
 	}
 	to := m.assessmentTableName(name)
+	if !b.appendOnly {
+		m.assessTablePermissions(ctx, b, name, to, info)
+		if ctx.Err() != nil || b.blocked(name) {
+			return
+		}
+	}
 	state, known := b.targets[name]
 	if !known {
 		var err error
@@ -225,9 +235,10 @@ func (m *Migrator) assessExisting(ctx context.Context, b *assessmentBuilder, nam
 	}
 	if b.appendOnly {
 		b.pass(AssessmentFinding{RuleID: "target.exists", Kind: "table", Table: name, Name: name, Target: to})
-	}
-	if info != nil && b.appendOnly {
-		m.assessAppendColumns(ctx, b, name, to, info)
+		if info != nil && !columnsChecked {
+			m.assessAppendColumns(ctx, b, name, to, info)
+		}
+		m.assessTablePermissions(ctx, b, name, to, info)
 		if ctx.Err() != nil || b.blocked(name) {
 			return
 		}
