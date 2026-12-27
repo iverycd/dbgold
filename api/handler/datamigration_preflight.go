@@ -58,6 +58,11 @@ func PreflightDataMigration(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "目标库连接不存在"})
 		return
 	}
+	src, dst, err = req.Scope.resolve(src, dst, req.SrcDatabase, req.TargetSchema)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := validateMigrationPreview(&req, src, dst); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

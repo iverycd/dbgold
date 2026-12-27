@@ -17,26 +17,27 @@ import (
 // Restrict saved input to migration settings. A view inventory is supplemental
 // to the selected tables; never turn it into a wide table or object migration.
 type assessmentConfig struct {
-	SrcConnID         uint     `json:"src_conn_id"`
-	DstConnID         uint     `json:"dst_conn_id"`
-	SrcDatabase       string   `json:"src_database"`
-	TargetSchema      string   `json:"target_schema"`
-	SourceCatalog     string   `json:"source_catalog"`
-	TargetCatalog     string   `json:"target_catalog"`
-	MigrateMode       string   `json:"migrate_mode"`
-	TableFilter       string   `json:"table_filter"`
-	MigrateContent    string   `json:"migrate_content"`
-	LowerCaseNames    bool     `json:"lower_case_names"`
-	CharInLength      bool     `json:"char_in_length"`
-	UseNvarchar2      bool     `json:"use_nvarchar2"`
-	ChangeOwner       *bool    `json:"change_owner,omitempty"`
-	Distributed       bool     `json:"distributed"`
-	MigrateTriggers   *bool    `json:"migrate_triggers,omitempty"`
-	MigrateRoutines   *bool    `json:"migrate_routines,omitempty"`
-	OverwriteExisting bool     `json:"overwrite_existing"`
-	MongoWriteMode    string   `json:"mongo_write_mode,omitempty"`
-	ViewNames         []string `json:"view_names,omitempty"`
-	ScanSpecialValues bool     `json:"scan_special_values,omitempty"`
+	Scope             *migrationSelection `json:"scope,omitempty"`
+	SrcConnID         uint                `json:"src_conn_id"`
+	DstConnID         uint                `json:"dst_conn_id"`
+	SrcDatabase       string              `json:"src_database"`
+	TargetSchema      string              `json:"target_schema"`
+	SourceCatalog     string              `json:"source_catalog"`
+	TargetCatalog     string              `json:"target_catalog"`
+	MigrateMode       string              `json:"migrate_mode"`
+	TableFilter       string              `json:"table_filter"`
+	MigrateContent    string              `json:"migrate_content"`
+	LowerCaseNames    bool                `json:"lower_case_names"`
+	CharInLength      bool                `json:"char_in_length"`
+	UseNvarchar2      bool                `json:"use_nvarchar2"`
+	ChangeOwner       *bool               `json:"change_owner,omitempty"`
+	Distributed       bool                `json:"distributed"`
+	MigrateTriggers   *bool               `json:"migrate_triggers,omitempty"`
+	MigrateRoutines   *bool               `json:"migrate_routines,omitempty"`
+	OverwriteExisting bool                `json:"overwrite_existing"`
+	MongoWriteMode    string              `json:"mongo_write_mode,omitempty"`
+	ViewNames         []string            `json:"view_names,omitempty"`
+	ScanSpecialValues bool                `json:"scan_special_values,omitempty"`
 
 	CharLengthMultiplier *float64 `json:"char_length_multiplier,omitempty"`
 	ScaleFixedChar       bool     `json:"scale_fixed_char,omitempty"`
@@ -146,6 +147,10 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 	if !supportsIndependentAssessment(dst.DBType) {
 		return w, errors.New("GBase 8a 暂不支持独立迁移评估，请在表迁移中使用预检")
 	}
+	src, dst, err = cfg.Scope.resolve(src, dst, cfg.SrcDatabase, cfg.TargetSchema)
+	if err != nil {
+		return w, err
+	}
 	req, err := cfg.migrationPreview(src, dst)
 	if err != nil {
 		return w, err
@@ -169,7 +174,9 @@ func prepareAssessment(raw json.RawMessage, owner uint, admin bool, parent *stor
 			return analysisResult{}, ctx.Err()
 		}
 		if report.Scope != nil {
-			if report.Scope.SourceSchema == "" {
+			if src.DBType == "sqlserver" && src.SelectedSchema != "" {
+				report.Scope.SourceSchema = src.SelectedSchema
+			} else if report.Scope.SourceSchema == "" {
 				report.Scope.SourceSchema = cfg.SrcDatabase
 			}
 			report.Scope.Mode, report.Scope.Content = cfg.MigrateMode, cfg.MigrateContent

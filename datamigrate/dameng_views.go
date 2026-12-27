@@ -11,7 +11,7 @@ import (
 )
 
 func (m *Migrator) damengSourceSchema() string {
-	if m.isSQLServerDameng() {
+	if m.isSQLServerDameng() && m.dmSourceSchema == "" {
 		return "dbo"
 	}
 	return m.dmSourceSchema
@@ -35,7 +35,7 @@ func (m *Migrator) prepareDamengView(v source.ViewInfo) (source.ViewInfo, error)
 		return v, fmt.Errorf("源视图定义为空或不可读取")
 	}
 	if m.isSQLServerDameng() {
-		sql, _, err := tsqldameng.View(v.Definition, m.cfg.TargetSchema)
+		sql, _, err := tsqldameng.ViewInSchema(v.Definition, m.damengSourceSchema(), m.cfg.TargetSchema)
 		if err != nil {
 			return v, err
 		}

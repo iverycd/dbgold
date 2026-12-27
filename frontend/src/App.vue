@@ -1,6 +1,6 @@
 <template>
   <app-layout v-if="showLayout">
-    <router-view />
+    <router-view :key="route.path === '/migration' ? String(route.query.assessment || '') : undefined" />
   </app-layout>
   <router-view v-else />
 </template>

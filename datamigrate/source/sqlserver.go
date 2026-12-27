@@ -14,6 +14,7 @@ import (
 type SQLServerReader struct {
 	db     *sql.DB
 	dbName string
+	schema string
 }
 
 // NewSQLServer 创建并连接 SQL Server Reader
@@ -57,8 +58,8 @@ func (r *SQLServerReader) ListTables(ctx context.Context) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT t.name FROM sys.tables t
 		 INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-		 WHERE t.type = 'U'
-		 ORDER BY t.name`)
+		 WHERE t.type = 'U'`+r.schemaFilter("t.schema_id")+`
+		 ORDER BY t.name`, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -84,11 +85,11 @@ func (r *SQLServerReader) GetTableDDLInfo(ctx context.Context, table string) (*T
 		        c.COLUMN_DEFAULT,
 		        sc.is_identity
 		 FROM INFORMATION_SCHEMA.COLUMNS c
-		 JOIN sys.tables st ON c.TABLE_NAME = st.name
+		 JOIN sys.tables st ON c.TABLE_NAME = st.name AND SCHEMA_ID(c.TABLE_SCHEMA) = st.schema_id
 		 JOIN sys.columns sc ON st.object_id = sc.object_id AND c.COLUMN_NAME = sc.name
-		 WHERE c.TABLE_CATALOG = DB_NAME() AND c.TABLE_NAME = @p1
+		 WHERE c.TABLE_CATALOG = DB_NAME() AND c.TABLE_NAME = @p1`+r.schemaFilter("st.schema_id")+`
 		 ORDER BY c.ORDINAL_POSITION`,
-		table)
+		r.schemaArgs(table)...)
 	if err != nil {
 		return nil, err
 	}
@@ -129,9 +130,9 @@ func (r *SQLServerReader) GetPrimaryKey(ctx context.Context, table string) ([]st
 		  AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA
 		 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
 		   AND kcu.TABLE_CATALOG = DB_NAME()
-		   AND kcu.TABLE_NAME = @p1
+		   AND kcu.TABLE_NAME = @p1`+r.schemaFilter("SCHEMA_ID(kcu.TABLE_SCHEMA)")+`
 		 ORDER BY kcu.ORDINAL_POSITION`,
-		table)
+		r.schemaArgs(table)...)
 	if err != nil {
 		return nil, err
 	}
@@ -155,8 +156,8 @@ func (r *SQLServerReader) GetPrimaryKeys(ctx context.Context) ([]IndexInfo, erro
 		   ON kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
 		  AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA
 		 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-		   AND kcu.TABLE_CATALOG = DB_NAME()
-		 ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION`)
+		   AND kcu.TABLE_CATALOG = DB_NAME()`+r.schemaFilter("SCHEMA_ID(kcu.TABLE_SCHEMA)")+`
+		 ORDER BY kcu.TABLE_NAME, kcu.ORDINAL_POSITION`, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -189,18 +190,20 @@ func (r *SQLServerReader) GetPrimaryKeys(ctx context.Context) ([]IndexInfo, erro
 func (r *SQLServerReader) ReadPage(ctx context.Context, table string, pkCols []string, offset, limit int64) ([]string, []string, [][]interface{}, error) {
 	var query string
 	if len(pkCols) > 0 {
-		pkList := strings.Join(pkCols, ", ")
+		quoted := make([]string, len(pkCols))
 		joinConds := make([]string, len(pkCols))
 		for i, col := range pkCols {
-			joinConds[i] = fmt.Sprintf("temp.[%s] = t.[%s]", col, col)
+			quoted[i] = quoteMSSQL(col)
+			joinConds[i] = fmt.Sprintf("temp.%s = t.%s", quoted[i], quoted[i])
 		}
+		pkList := strings.Join(quoted, ", ")
 		query = fmt.Sprintf(
-			`SELECT t.* FROM (SELECT %s FROM [%s] ORDER BY %s OFFSET %d ROWS FETCH NEXT %d ROWS ONLY) temp LEFT JOIN [%s] t ON %s`,
-			pkList, table, pkList, offset, limit, table, strings.Join(joinConds, " AND "))
+			`SELECT t.* FROM (SELECT %s FROM %s ORDER BY %s OFFSET %d ROWS FETCH NEXT %d ROWS ONLY) temp LEFT JOIN %s t ON %s`,
+			pkList, r.tableName(table), pkList, offset, limit, r.tableName(table), strings.Join(joinConds, " AND "))
 	} else {
 		query = fmt.Sprintf(
-			`SELECT * FROM [%s] ORDER BY (SELECT NULL) OFFSET %d ROWS FETCH NEXT %d ROWS ONLY`,
-			table, offset, limit)
+			`SELECT * FROM %s ORDER BY (SELECT NULL) OFFSET %d ROWS FETCH NEXT %d ROWS ONLY`,
+			r.tableName(table), offset, limit)
 	}
 	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
@@ -269,7 +272,7 @@ func (r *SQLServerReader) GetSequences(ctx context.Context) ([]SequenceInfo, err
 		 FROM sys.tables t
 		 JOIN sys.columns c ON t.object_id = c.object_id
 		 JOIN sys.identity_columns ic ON t.object_id = ic.object_id AND c.column_id = ic.column_id
-		 WHERE t.is_ms_shipped = 0`)
+		 WHERE t.is_ms_shipped = 0`+r.schemaFilter("t.schema_id"), r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -308,8 +311,8 @@ func (r *SQLServerReader) GetIndexes(ctx context.Context) ([]IndexInfo, error) {
 		 FROM sys.tables t
 		 JOIN sys.indexes i ON t.object_id = i.object_id
 		 JOIN indexcolumns ic ON t.object_id = ic.object_id AND i.index_id = ic.index_id
-		 WHERE t.is_ms_shipped = 0 AND i.type > 0 AND i.is_primary_key = 0
-		 ORDER BY t.name, i.name`)
+		 WHERE t.is_ms_shipped = 0 AND i.type > 0 AND i.is_primary_key = 0`+r.schemaFilter("t.schema_id")+`
+		 ORDER BY t.name, i.name`, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +342,7 @@ func (r *SQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) 
 		        tp.name AS table_name,
 		        cp.name AS column_name,
 		        tr.name AS ref_table,
-		        cr.name AS ref_column,
+		        cr.name AS ref_column, SCHEMA_NAME(tr.schema_id),
 		        fk.delete_referential_action_desc,
 		        fk.update_referential_action_desc
 		 FROM sys.foreign_keys fk
@@ -348,7 +351,8 @@ func (r *SQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) 
 		 JOIN sys.columns cp ON fkc.parent_object_id = cp.object_id AND fkc.parent_column_id = cp.column_id
 		 JOIN sys.tables tr ON fkc.referenced_object_id = tr.object_id
 		 JOIN sys.columns cr ON fkc.referenced_object_id = cr.object_id AND fkc.referenced_column_id = cr.column_id
-		 ORDER BY fk.name, fkc.constraint_column_id`)
+		 WHERE 1=1`+r.schemaFilter("tp.schema_id")+`
+		 ORDER BY fk.name, fkc.constraint_column_id`, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -356,8 +360,8 @@ func (r *SQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) 
 	fkMap := map[string]*FKInfo{}
 	var order []string
 	for rows.Next() {
-		var constraintName, tableName, col, refTable, refCol, onDelete, onUpdate string
-		if err := rows.Scan(&constraintName, &tableName, &col, &refTable, &refCol, &onDelete, &onUpdate); err != nil {
+		var constraintName, tableName, col, refTable, refCol, refSchema, onDelete, onUpdate string
+		if err := rows.Scan(&constraintName, &tableName, &col, &refTable, &refCol, &refSchema, &onDelete, &onUpdate); err != nil {
 			return nil, err
 		}
 		// SQL Server 返回 "NO_ACTION"，PostgreSQL 需要 "NO ACTION"
@@ -372,6 +376,10 @@ func (r *SQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) 
 				OnDelete:       onDelete,
 				OnUpdate:       onUpdate,
 			}
+			if r.schema != "" && refSchema != r.schema {
+				fkMap[key].RefSchema = refSchema
+				fkMap[key].Unsupported = fmt.Sprintf("跨 Schema 外键引用 %s.%s，需要人工适配", refSchema, refTable)
+			}
 			order = append(order, key)
 		}
 		fkMap[key].Columns = append(fkMap[key].Columns, col)
@@ -385,6 +393,9 @@ func (r *SQLServerReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) 
 }
 
 func (r *SQLServerReader) GetViews(ctx context.Context) ([]ViewInfo, error) {
+	if r.schema != "" {
+		return r.scopedViews(ctx, nil)
+	}
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT v.name,
 		        REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
@@ -467,9 +478,11 @@ func replaceFuncName(s, old, new string) string {
 
 func (r *SQLServerReader) GetTriggerCount(ctx context.Context) (int, error) {
 	var count int
-	err := r.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM sys.triggers WHERE is_ms_shipped = 0`,
-	).Scan(&count)
+	query := `SELECT COUNT(*) FROM sys.triggers WHERE is_ms_shipped = 0`
+	if r.schema != "" {
+		query = `SELECT COUNT(*) FROM sys.triggers tr JOIN sys.tables t ON tr.parent_id=t.object_id WHERE tr.is_ms_shipped=0` + r.schemaFilter("t.schema_id")
+	}
+	err := r.db.QueryRowContext(ctx, query, r.schemaArgs()...).Scan(&count)
 	if err != nil {
 		return 0, err
 	}
@@ -477,7 +490,7 @@ func (r *SQLServerReader) GetTriggerCount(ctx context.Context) (int, error) {
 }
 
 func (r *SQLServerReader) CountRows(ctx context.Context, table string) (int64, error) {
-	schema, _, err := resolveSQLServerTable(ctx, r.db, "", table)
+	schema, _, err := resolveSQLServerTable(ctx, r.db, r.schema, table)
 	if err != nil {
 		return 0, err
 	}
@@ -535,15 +548,15 @@ func (r *SQLServerReader) GetComments(ctx context.Context) ([]CommentInfo, error
 		 FROM sys.tables t
 		 JOIN sys.extended_properties ep
 		   ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.class = 1
-		 WHERE ep.name = 'MS_Description'
+		 WHERE ep.name = 'MS_Description'`+r.schemaFilter("t.schema_id")+`
 		 UNION ALL
 		 SELECT t.name, c.name, CAST(ep.value AS NVARCHAR(MAX))
 		 FROM sys.tables t
 		 JOIN sys.columns c ON c.object_id = t.object_id
 		 JOIN sys.extended_properties ep
 		   ON ep.major_id = t.object_id AND ep.minor_id = c.column_id AND ep.class = 1
-		 WHERE ep.name = 'MS_Description'
-		 ORDER BY 1, 2`)
+		 WHERE ep.name = 'MS_Description'`+r.schemaFilter("t.schema_id")+`
+		 ORDER BY 1, 2`, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}

@@ -280,7 +280,7 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	scopedList, hasScopedList := partitionSourceReader(m.reader).(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	exactList := hasScopedList && (scaleChars || m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL())
+	exactList := hasScopedList && (scaleChars || m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL() || m.reader.DBType() == "sqlserver" && m.dmSourceSchema != "")
 	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
 	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {

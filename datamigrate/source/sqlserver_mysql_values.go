@@ -88,28 +88,16 @@ func (r *SQLServerMySQLReader) ValidateSQLServerMySQLValues(ctx context.Context,
 	return fmt.Errorf("SQL Server 表 %s 的%s", t.qualified(), reasons[issue-1])
 }
 
-// ListViewNames is used by the picker before any definitions are selected.
-func (r *SQLServerMySQLReader) ListViewNames(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, "SELECT DISTINCT name FROM sys.views WHERE is_ms_shipped=0 ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	names := []string{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	return names, rows.Err()
-}
-
 // SQLServerMySQLViews leaves T-SQL literals, comments and identifiers intact.
 // Only requested views are inspected, including encrypted/unreadable objects.
 func (r *SQLServerMySQLReader) SQLServerMySQLViews(ctx context.Context, names []string) ([]ViewInfo, error) {
-	const query = `SELECT v.name,m.definition FROM sys.views v
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if r.schema != "" {
+		return r.scopedViews(ctx, names)
+	}
+	query := `SELECT v.name,m.definition FROM sys.views v
  LEFT JOIN sys.sql_modules m ON m.object_id=v.object_id
  WHERE v.is_ms_shipped=0 AND v.name IN (@scope) ORDER BY v.name,v.schema_id`
 	names = distinctSQLServerNames(names)

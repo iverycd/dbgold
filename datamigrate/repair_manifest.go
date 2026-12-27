@@ -643,9 +643,9 @@ func (m *Migrator) beginRepair(ctx context.Context) {
 				if m.isSQLServerMySQL() && !selected[ref] {
 					o.Dependencies = nil // The referenced target table is outside this job.
 				}
-				if (m.isOscarMySQL() || m.isOraclePGSQLServer() || m.isOscarDameng()) && v.Unsupported != "" {
+				if (m.isOscarMySQL() || m.isOraclePGSQLServer() || m.isOscarDameng() || m.reader.DBType() == "sqlserver") && v.Unsupported != "" {
 					o.Error = v.Unsupported
-					o.DiagnosticOnly = m.isOscarDameng()
+					o.DiagnosticOnly = m.isOscarDameng() || m.reader.DBType() == "sqlserver"
 					add(o, nil)
 					continue
 				}

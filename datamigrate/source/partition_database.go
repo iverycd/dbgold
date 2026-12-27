@@ -189,8 +189,8 @@ func (r *DaMengReader) CountPartitionRows(ctx context.Context, table string, spe
 	return countPartitionRows(ctx, r.db, "dameng", r.schema, table, spec)
 }
 func (r *SQLServerReader) CountPartitionRows(ctx context.Context, table string, spec *PartitionSpec) (map[string]int64, error) {
-	schema := "dbo"
-	if spec != nil && len(spec.Partitions) > 0 && spec.Partitions[0].Schema != "" {
+	schema := r.schema
+	if schema == "" && spec != nil && len(spec.Partitions) > 0 && spec.Partitions[0].Schema != "" {
 		schema = spec.Partitions[0].Schema
 	}
 	return countPartitionRows(ctx, r.db, "sqlserver", schema, table, spec)

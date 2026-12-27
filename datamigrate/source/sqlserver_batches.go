@@ -12,15 +12,15 @@ const sqlServerBatchSize = 200
 
 // Each query uses one result set and releases it before the next batch. Reuse
 // the same bound parameter list for the two endpoints of a foreign key.
-func querySQLServerBatches[T string | int64](ctx context.Context, db *sql.DB, query string, keys []T, visit func(*sql.Rows) error) error {
+func querySQLServerBatches[T string | int64](ctx context.Context, db *sql.DB, query string, keys []T, visit func(*sql.Rows) error, named ...any) error {
 	for batch := range slices.Chunk(keys, sqlServerBatchSize) {
-		args := make([]any, len(batch))
+		args := make([]any, len(batch), len(batch)+len(named))
 		params := make([]string, len(batch))
 		for i, key := range batch {
 			args[i] = key
 			params[i] = "@p" + strconv.Itoa(i+1)
 		}
-		rows, err := db.QueryContext(ctx, strings.ReplaceAll(query, "@scope", strings.Join(params, ",")), args...)
+		rows, err := db.QueryContext(ctx, strings.ReplaceAll(query, "@scope", strings.Join(params, ",")), append(args, named...)...)
 		if err != nil {
 			return err
 		}

@@ -156,6 +156,10 @@ func ListConnectionRoutines(c *gin.Context) {
 	if !ok {
 		return
 	}
+	conn, ok = migrationMetadataConnection(c, conn, true)
+	if !ok {
+		return
+	}
 	if !source.IsPGFamily(conn.DBType) && conn.DBType != "mysql" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "仅 PG 内核源库和 MySQL 支持查询例程"})
 		return

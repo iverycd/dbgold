@@ -7,12 +7,12 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
 import { parse } from '@vue/compiler-sfc'
-import { connectionDatabaseUtils, loadConnectionDatabaseEditors, migrationOptionsUtils } from './helpers/connection-database.mjs'
+import { connectionDatabaseUtils, loadConnectionDatabaseEditors, migrationOptionsUtils, loadMigrationScope } from './helpers/connection-database.mjs'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/MigrationView.vue', import.meta.url), 'utf8'))
 const source = ts.transpileModule(`${descriptor.scriptSetup.content}
 export { connections, dataMigrate, viewMigrate, objMigrate, databaseEditors, canStartMigration,
-  supportedPairs, applyAssessment,
+  supportedPairs, applyAssessment, taskScopes, scopeChanged, dataMigrationRequest, dataMigrationConfirmVisible, requestDataMigration, confirmDataMigration, vmCanMigrate, pgRequest,
   loadSrcDatabases, loadDstSchemas, vmLoadSrcDatabases, vmLoadDstSchemas, omLoadSrcDatabases,
   refreshSchemas, schemaListLoading,
   vmLoadViews, omLoadTables, pgChecks, pgExclusions, runPGCheck, startDataMigration,
@@ -52,6 +52,7 @@ function page(overrides = {}) {
         case '@/utils/migrationReport': return migrationReportUtils
         case '@/utils/migrationOptions': return migrationOptionsUtils
         case '@/api/connections': return connectionAPI
+        case '@/composables/migrationScope': return loadMigrationScope(connectionAPI, overrides.query)
         case '@/api/analysis': return overrides.analysis
         case '@/api/schema': return { downloadRoutines: async (...args) => calls.exports.push(args) }
         case '@/api/migration': return {
@@ -871,4 +872,219 @@ test('assessment restores only reviewed table and view inputs without starting t
   assert.equal(p.dataMigrate.srcConnId, undefined)
   assert.equal(calls.errors.length, 1)
   assert.deepEqual(calls.starts, [])
+})
+
+function scopedAssessment(overrides = {}) {
+  const config = {
+    src_conn_id: 1, dst_conn_id: 2, src_database: 'sales', target_schema: 'sales',
+    source_catalog: 'input', target_catalog: 'orders', migrate_content: 'both',
+    migrate_mode: 'include', table_filter: 'customer*', overwrite_existing: true,
+    view_names: ['v_orders'],
+    scope: {
+      source_catalog: 'input', target_catalog: 'orders', source_schema: 'sales', target_schema: 'sales',
+      source_default_catalog: 'SourceDb', target_default_catalog: 'TargetDb',
+      source_fingerprint: 'origin1', target_fingerprint: 'origin2',
+    },
+  }
+  const job = { kind: 'assessment', status: 'done', source_type: 'postgres', target_type: 'postgres', config }
+  const views = [], checks = []
+  const { p, calls } = page({
+    analysis: { getAnalysisJob: async (type, id, options) => {
+      assert.equal(type, 'assessment')
+      assert.equal(id, 'report')
+      assert.equal(options.forMigration, true)
+      return { data: job }
+    } },
+    connections: {
+      listConnectionDatabases: async () => ({ data: ['sales', 'public'] }),
+      listConnectionSchemas: async () => ({ data: ['sales', 'dbo'] }),
+      listConnectionViews: async (...args) => { views.push(args); return { data: ['v_orders', 'other'] } },
+    },
+    migration: { preflightDataMigration: async body => {
+      checks.push(JSON.parse(JSON.stringify(body)))
+      return { data: { ready: true, issues: [], objects: [] } }
+    } },
+    ...overrides,
+  })
+  p.connections.value[0].db_type = 'postgres'
+  p.supportedPairs.value = [{ source: 'postgres', target: 'postgres', supports_view_migration: true }]
+  return { p, calls, job, config, checks, views }
+}
+
+test('temporary assessment scopes round-trip through preflight, confirmation and exactly one table launch', async t => {
+  const fx = Vue.effectScope()
+  t.after(() => fx.stop())
+  const { p, calls, config, checks } = fx.run(() => scopedAssessment())
+  await p.applyAssessment('report')
+  assert.deepEqual(calls.errors, [])
+  assert.equal(calls.starts.length, 0)
+  assert.equal(p.scopeChanged('data'), false)
+  assert.equal(p.dataMigrate.overwriteExisting, true)
+  assert.equal(p.dataMigrate.filter, 'customer*')
+  assert.equal(p.captureConfig('data').target, 'target / orders / sales')
+  await p.runPGCheck('data')
+  assert.deepEqual(checks[0].scope, config.scope)
+  p.pgExclusions.data = [{ kind: 'table', name: 'customer1' }]
+  p.requestDataMigration()
+  assert.equal(p.dataMigrationConfirmVisible.value, true)
+  const selection = p.taskScopes.data
+  await selection.dst.selectCatalog('archive')
+  assert.equal(p.dataMigrationConfirmVisible.value, false)
+  await p.confirmDataMigration()
+  assert.equal(calls.starts.length, 0)
+  assert.equal(p.canStartMigration.value, false)
+  assert.equal(p.dataMigrate.filter, 'customer*')
+  assert.equal(p.pgChecks.data, null)
+  assert.equal(p.pgExclusions.data.length, 0)
+  assert.equal(p.dataMigrate.overwriteExisting, false)
+  selection.dst.selectSchema('sales')
+  await flush()
+  assert.equal(p.scopeChanged('data'), true)
+  assert.equal(p.scopeChanged('views'), false)
+  assert.equal(p.captureConfig('views').target, 'target / orders / sales')
+  assert.equal(p.captureConfig('data').target, 'target / archive / sales')
+  await p.runPGCheck('data')
+  p.requestDataMigration()
+  await p.confirmDataMigration()
+  assert.equal(checks.length, 2)
+  assert.equal(calls.starts.length, 1)
+  assert.deepEqual(calls.starts[0].scope, { ...config.scope, target_catalog: 'archive' })
+  assert.deepEqual(checks[1].scope, calls.starts[0].scope)
+  assert.equal(config.scope.target_catalog, 'orders')
+  assert.equal(p.connections.value[1].database, 'TargetDb')
+  assert.equal(p.configSummaries.data.target, 'target / archive / sales')
+})
+
+test('temporary SQL Server schemas keep src_database as the catalog and submit only reselected views', async t => {
+  const fx = Vue.effectScope()
+  t.after(() => fx.stop())
+  const { p, calls, job, config, views } = fx.run(() => scopedAssessment())
+  job.source_type = p.connections.value[0].db_type = 'sqlserver'
+  p.supportedPairs.value[0].source = 'sqlserver'
+  config.src_database = 'input'
+  await p.applyAssessment('report')
+  assert.deepEqual(calls.errors, [])
+  assert.deepEqual(Array.from(p.viewMigrate.selected), ['v_orders'])
+  assert.equal(views.at(-1)[3].source_schema, 'sales')
+  const view = p.taskScopes.views
+  await view.dst.selectCatalog('archive')
+  view.dst.selectSchema('sales')
+  await flush()
+  assert.deepEqual(Array.from(p.viewMigrate.selected), ['v_orders'])
+  view.src.selectSchema('dbo')
+  await flush()
+  assert.equal(p.viewMigrate.selected.length, 0)
+  assert.equal(p.vmCanMigrate.value, false)
+  assert.equal(views.at(-1)[3].catalog, 'input')
+  assert.equal(views.at(-1)[3].source_schema, 'dbo')
+  p.viewMigrate.selected = ['other']
+  assert.equal(p.pgRequest('views').scope.source_schema, 'dbo')
+  await p.handleMigrateViews()
+  assert.deepEqual(calls.starts[0].view_names, ['other'])
+  assert.equal(calls.starts[0].src_database, 'input')
+  assert.equal(calls.starts[0].scope.source_schema, 'dbo')
+  assert.equal(calls.starts[0].scope.target_catalog, 'archive')
+  assert.equal(p.dataMigrationRequest().scope.source_schema, 'sales')
+  assert.equal(p.dataMigrationRequest().scope.target_catalog, 'orders')
+  assert.equal(p.captureConfig('data').source, 'source / input / sales')
+  assert.equal(p.dataMigrate.filter, 'customer*')
+  p.dataMigrate.mode = 'all'
+  assert.equal(p.captureConfig('data').scope, '源 Schema sales 内全部表')
+  await p.handleExportRoutines()
+  assert.equal(calls.exports[0][3].source_schema, 'sales')
+})
+
+test('a changed MongoDB database resets overwrite and binds both checks and launch to the new target', async t => {
+  const fx = Vue.effectScope()
+  t.after(() => fx.stop())
+  const { p, calls, job, config, checks } = fx.run(() => scopedAssessment())
+  job.target_type = p.connections.value[1].db_type = 'mongodb'
+  p.supportedPairs.value[0].target = 'mongodb'
+  config.view_names = []
+  config.scope.target_schema = config.target_schema = ''
+  config.mongo_write_mode = 'overwrite'
+  await p.applyAssessment('report')
+  assert.deepEqual(calls.errors, [])
+  assert.equal(p.dataMigrate.mongoWriteMode, 'overwrite')
+  await p.taskScopes.data.dst.selectCatalog('archive')
+  assert.equal(p.dataMigrate.mongoWriteMode, 'protect')
+  assert.equal(p.captureConfig('data').target, 'target / archive')
+  await flush()
+  await p.runPGCheck('data')
+  p.requestDataMigration()
+  await p.confirmDataMigration()
+  assert.equal(checks.length, 1)
+  assert.equal(calls.starts.length, 1)
+  assert.equal(checks[0].mongo_expected_target.database, 'archive')
+  assert.deepEqual(checks[0].mongo_expected_target, calls.starts[0].mongo_expected_target)
+  assert.deepEqual(checks[0].scope, calls.starts[0].scope)
+  assert.equal(calls.starts[0].scope.target_catalog, 'archive')
+  assert.equal(calls.starts[0].scope.target_schema, '')
+  assert.equal(calls.starts[0].mongo_write_mode, 'protect')
+})
+
+test('switching view connections retains only verified views and synchronizes same-name catalogs across products', async t => {
+  const fx = Vue.effectScope()
+  t.after(() => fx.stop())
+  const { p, calls, views } = fx.run(() => scopedAssessment())
+  await p.applyAssessment('report')
+  p.connections.value.push({ id: 3, db_type: 'mysql', database: 'input', scope_fingerprint: 'next-token' })
+  p.viewMigrate.dstConnId = 3
+  await p.vmLoadDstSchemas(3)
+  await flush()
+  assert.equal(views.at(-1)[2], 'mysql')
+  assert.deepEqual(Array.from(p.viewMigrate.selected), ['v_orders'])
+  assert.equal(p.pgRequest('views').scope.target_schema, '')
+  p.taskScopes.views.src.selectSchema('')
+  p.viewMigrate.search = 'old'
+  p.viewMigrate.srcConnId = 3
+  await p.vmLoadSrcDatabases(3)
+  await flush()
+  assert.equal(p.viewMigrate.search, '')
+  assert.equal(p.viewMigrate.selected.length, 0)
+  assert.equal(p.viewMigrate.srcDatabase, 'input')
+  assert.equal(p.pgRequest('views').scope.source_schema, '')
+  assert.equal(calls.starts.length, 0)
+})
+
+for (const mode of ['include', 'exclude']) {
+  test(`changing the temporary source never widens ${mode} to all tables`, async t => {
+    const fx = Vue.effectScope()
+    t.after(() => fx.stop())
+    const { p, calls, config } = fx.run(() => scopedAssessment())
+    config.migrate_mode = mode
+    await p.applyAssessment('report')
+    p.taskScopes.data.src.selectSchema('public')
+    assert.equal(p.dataMigrate.mode, mode)
+    assert.equal(p.dataMigrate.filter, '')
+    assert.equal(p.canStartMigration.value, false)
+    await p.startDataMigration()
+    assert.equal(calls.starts.length, 0)
+    p.dataMigrate.filter = 'chosen'
+    await p.taskScopes.data.src.selectCatalog('new')
+    p.taskScopes.data.src.selectSchema('sales')
+    assert.equal(p.dataMigrate.filter, '')
+    assert.equal(p.canStartMigration.value, false)
+    p.dataMigrate.filter = 'orders'
+    assert.equal(p.canStartMigration.value, true)
+    p.connections.value.push({ id: 3, db_type: 'postgres', database: 'next', scope_fingerprint: 'next-token' })
+    p.dataMigrate.srcConnId = 3
+    await p.loadSrcDatabases(3)
+    assert.equal(p.taskScopes.data.src.fingerprint, 'next-token')
+    assert.equal(p.dataMigrationRequest().scope.source_default_catalog, 'next')
+    assert.equal(p.dataMigrationRequest().scope.target_fingerprint, 'origin2')
+  })
+}
+
+test('unavailable assessed namespaces block handoff and never fall back to connection defaults', async t => {
+  const fx = Vue.effectScope()
+  t.after(() => fx.stop())
+  const { p, calls } = fx.run(() => scopedAssessment({ connections: {
+    listConnectionDatabases: async () => ({ data: ['public'] }),
+  } }))
+  await p.applyAssessment('report')
+  assert.equal(p.canStartMigration.value, false)
+  assert.equal(p.vmCanMigrate.value, false)
+  assert.equal(calls.starts.length, 0)
+  assert.match(calls.errors[0], /sales/)
 })

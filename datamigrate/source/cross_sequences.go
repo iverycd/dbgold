@@ -26,8 +26,8 @@ func crossIdentity(table, column, schema, seed, step string, last sql.NullString
 	return s
 }
 func (r *SQLServerOracleReader) GetSequences(ctx context.Context) ([]SequenceInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT t.name,c.name,CONVERT(varchar(100),c.seed_value),CONVERT(varchar(100),c.increment_value),CONVERT(varchar(100),c.last_value),TYPE_NAME(c.system_type_id),c.precision
- FROM sys.tables t JOIN sys.identity_columns c ON c.object_id=t.object_id WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 ORDER BY t.name,c.column_id`)
+	rows, err := r.querySchema(ctx, `SELECT t.name,c.name,CONVERT(varchar(100),c.seed_value),CONVERT(varchar(100),c.increment_value),CONVERT(varchar(100),c.last_value),TYPE_NAME(c.system_type_id),c.precision
+ FROM sys.tables t JOIN sys.identity_columns c ON c.object_id=t.object_id WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 ORDER BY t.name,c.column_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -40,14 +40,14 @@ func (r *SQLServerOracleReader) GetSequences(ctx context.Context) ([]SequenceInf
 			rows.Close()
 			return nil, err
 		}
-		out = append(out, crossIdentity(table, col, "dbo", seed, step, last, ct, "sqlserver"))
+		out = append(out, crossIdentity(table, col, r.MigrationSchema(), seed, step, last, ct, "sqlserver"))
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, err
 	}
-	rows, err = r.db.QueryContext(ctx, `SELECT q.name,CONVERT(varchar(100),q.start_value),CONVERT(varchar(100),q.increment),CONVERT(varchar(100),q.current_value),CONVERT(varchar(100),q.minimum_value),CONVERT(varchar(100),q.maximum_value),q.is_cycling,q.is_exhausted,COALESCE(CONVERT(varchar(100),q.cache_size),'0') FROM sys.sequences q WHERE q.schema_id=SCHEMA_ID('dbo') ORDER BY q.name`)
+	rows, err = r.querySchema(ctx, `SELECT q.name,CONVERT(varchar(100),q.start_value),CONVERT(varchar(100),q.increment),CONVERT(varchar(100),q.current_value),CONVERT(varchar(100),q.minimum_value),CONVERT(varchar(100),q.maximum_value),q.is_cycling,q.is_exhausted,COALESCE(CONVERT(varchar(100),q.cache_size),'0') FROM sys.sequences q WHERE q.schema_id=SCHEMA_ID(@sourceSchema) ORDER BY q.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (r *SQLServerOracleReader) GetSequences(ctx context.Context) ([]SequenceInf
 		var seed, step string
 		var current sql.NullString
 		var exhausted bool
-		s.Native = &NativeSequenceInfo{Schema: "dbo"}
+		s.Native = &NativeSequenceInfo{Schema: r.MigrationSchema()}
 		if err = rows.Scan(&s.Native.Name, &seed, &step, &current, &s.Native.MinValue, &s.Native.MaxValue, &s.Native.Cycle, &exhausted, &s.Native.CacheSize); err != nil {
 			rows.Close()
 			return nil, err
@@ -76,7 +76,7 @@ func (r *SQLServerOracleReader) GetSequences(ctx context.Context) ([]SequenceInf
 	if err != nil {
 		return nil, err
 	}
-	rows, err = r.db.QueryContext(ctx, `SELECT s.name,SCHEMA_NAME(t.schema_id),t.name,c.name,dc.definition FROM sys.sql_expression_dependencies d JOIN sys.sequences s ON s.object_id=d.referenced_id JOIN sys.default_constraints dc ON dc.object_id=d.referencing_id JOIN sys.tables t ON t.object_id=dc.parent_object_id JOIN sys.columns c ON c.object_id=t.object_id AND c.column_id=dc.parent_column_id WHERE s.schema_id=SCHEMA_ID('dbo') ORDER BY s.name,t.name,c.column_id`)
+	rows, err = r.querySchema(ctx, `SELECT s.name,SCHEMA_NAME(t.schema_id),t.name,c.name,dc.definition FROM sys.sql_expression_dependencies d JOIN sys.sequences s ON s.object_id=d.referenced_id JOIN sys.default_constraints dc ON dc.object_id=d.referencing_id JOIN sys.tables t ON t.object_id=dc.parent_object_id JOIN sys.columns c ON c.object_id=t.object_id AND c.column_id=dc.parent_column_id WHERE s.schema_id=SCHEMA_ID(@sourceSchema) ORDER BY s.name,t.name,c.column_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (r *SQLServerOracleReader) GetSequences(ctx context.Context) ([]SequenceInf
 		}
 		for i := range out {
 			if out[i].TableName == "" && out[i].Native.Name == seq {
-				if schema != "dbo" || !directCrossSequenceDefault(def, "sqlserver", "dbo", seq) {
+				if schema != r.MigrationSchema() || !directCrossSequenceDefault(def, "sqlserver", r.MigrationSchema(), seq) {
 					out[i].Unsupported = "序列存在跨 Schema 或非直接默认值绑定，需要人工适配"
 				}
 				out[i].Native.Bindings = append(out[i].Native.Bindings, SequenceBinding{Schema: schema, TableName: table, ColumnName: col, Kind: "default", Default: def})

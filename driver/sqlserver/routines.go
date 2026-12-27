@@ -10,6 +10,11 @@ import (
 // ExtractRoutines 返回 SQL Server 源库的自定义函数和存储过程原始 T-SQL 定义。
 // 从 sys.sql_modules 取 definition（含完整 CREATE 语句），不做任何跨库语法转换。
 func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
+	return d.ExtractSchemaRoutines("")
+}
+
+// ExtractSchemaRoutines scopes the raw DDL export without changing the saved database.
+func (d *Driver) ExtractSchemaRoutines(namespace string) ([]schema.Routine, error) {
 	if d.db == nil {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -21,7 +26,8 @@ func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
 		JOIN sys.objects o ON m.object_id = o.object_id
 		WHERE o.type IN ('P','FN','IF','TF')
 		  AND o.is_ms_shipped = 0
-		ORDER BY o.type, o.name`)
+		  AND (@p1 = '' OR o.schema_id = SCHEMA_ID(@p1))
+		ORDER BY o.type, o.name`, namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -42,6 +48,12 @@ func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
 // ExtractTriggers 返回 SQL Server 源库触发器的原始 T-SQL 定义。
 // 不连接 sys.trigger_events，避免多事件触发器因事件行展开而被重复导出。
 func (d *Driver) ExtractTriggers(dbName string) ([]schema.Routine, error) {
+	return d.ExtractSchemaTriggers("")
+}
+
+// A trigger belongs to the schema of its parent table or view. Exclude
+// database-level triggers when exporting a specific schema.
+func (d *Driver) ExtractSchemaTriggers(namespace string) ([]schema.Routine, error) {
 	if d.db == nil {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -49,7 +61,8 @@ func (d *Driver) ExtractTriggers(dbName string) ([]schema.Routine, error) {
 		SELECT t.object_id, t.name, m.definition
 		FROM sys.triggers t
 		JOIN sys.sql_modules m ON m.object_id = t.object_id
-		ORDER BY t.name`)
+		WHERE @p1 = '' OR (t.parent_class = 1 AND OBJECT_SCHEMA_NAME(t.parent_id) = @p1)
+		ORDER BY t.name`, namespace)
 	if err != nil {
 		return nil, err
 	}

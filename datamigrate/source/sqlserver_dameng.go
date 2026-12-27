@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// SQLServerDamengReader is scoped to dbo and preserves source values and DDL.
+// SQLServerDamengReader defaults to dbo and preserves source values and DDL.
 // Other SQL Server migration pairs retain their historical reader behavior.
 type SQLServerDamengReader struct{ *SQLServerReader }
 
@@ -20,13 +20,12 @@ func NewSQLServerForDameng(dsn, database string, pool ConnPoolConfig) (*SQLServe
 	return &SQLServerDamengReader{r}, nil
 }
 func quoteMSSQL(s string) string { return "[" + strings.ReplaceAll(s, "]", "]]") + "]" }
-func dboTable(s string) string   { return "[dbo]." + quoteMSSQL(s) }
 
 func (r *SQLServerDamengReader) ListTables(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := r.querySchema(ctx,
 		`SELECT t.name FROM sys.tables t
 		 INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-		 WHERE t.type = 'U' AND s.name = 'dbo' AND t.is_ms_shipped = 0
+		 WHERE t.type = 'U' AND s.name = @sourceSchema AND t.is_ms_shipped = 0
 		 ORDER BY t.name`)
 	if err != nil {
 		return nil, err
@@ -44,14 +43,14 @@ func (r *SQLServerDamengReader) ListTables(ctx context.Context) ([]string, error
 }
 
 func (r *SQLServerDamengReader) GetPrimaryKey(ctx context.Context, table string) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := r.querySchema(ctx,
 		`SELECT kcu.COLUMN_NAME
 		 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
 		 JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
 		   ON kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
 		  AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA
 		 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-		   AND kcu.TABLE_CATALOG = DB_NAME() AND kcu.TABLE_SCHEMA = 'dbo'
+		   AND kcu.TABLE_CATALOG = DB_NAME() AND kcu.TABLE_SCHEMA = @sourceSchema
 		   AND kcu.TABLE_NAME = @p1
 		 ORDER BY kcu.ORDINAL_POSITION`,
 		table)
@@ -71,11 +70,11 @@ func (r *SQLServerDamengReader) GetPrimaryKey(ctx context.Context, table string)
 }
 
 func (r *SQLServerDamengReader) GetPrimaryKeys(ctx context.Context) ([]IndexInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT t.name,i.name,c.name,i.is_disabled
+	rows, err := r.querySchema(ctx, `SELECT t.name,i.name,c.name,i.is_disabled
  FROM sys.tables t JOIN sys.indexes i ON i.object_id=t.object_id
  JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
  JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
- WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 AND i.is_primary_key=1
+ WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 AND i.is_primary_key=1
  ORDER BY t.name,i.name,ic.key_ordinal`)
 	if err != nil {
 		return nil, err
@@ -104,19 +103,19 @@ func (r *SQLServerDamengReader) GetPrimaryKeys(ctx context.Context) ([]IndexInfo
 }
 
 func (r *SQLServerDamengReader) GetComments(ctx context.Context) ([]CommentInfo, error) {
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := r.querySchema(ctx,
 		`SELECT t.name, '' AS COLUMN_NAME, CAST(ep.value AS NVARCHAR(MAX))
 		 FROM sys.tables t
 		 JOIN sys.extended_properties ep
 		   ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.class = 1
-		 WHERE ep.name = 'MS_Description' AND t.schema_id = SCHEMA_ID('dbo') AND t.is_ms_shipped = 0
+		 WHERE ep.name = 'MS_Description' AND t.schema_id = SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped = 0
 		 UNION ALL
 		 SELECT t.name, c.name, CAST(ep.value AS NVARCHAR(MAX))
 		 FROM sys.tables t
 		 JOIN sys.columns c ON c.object_id = t.object_id
 		 JOIN sys.extended_properties ep
 		   ON ep.major_id = t.object_id AND ep.minor_id = c.column_id AND ep.class = 1
-		 WHERE ep.name = 'MS_Description' AND t.schema_id = SCHEMA_ID('dbo') AND t.is_ms_shipped = 0
+		 WHERE ep.name = 'MS_Description' AND t.schema_id = SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped = 0
 		 ORDER BY 1, 2`)
 	if err != nil {
 		return nil, err
@@ -134,7 +133,7 @@ func (r *SQLServerDamengReader) GetComments(ctx context.Context) ([]CommentInfo,
 }
 
 func (r *SQLServerDamengReader) GetTableDDLInfo(ctx context.Context, table string) (*TableDDLInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT c.name, ty.name,
+	rows, err := r.querySchema(ctx, `SELECT c.name, ty.name,
  CASE WHEN ty.name IN ('nchar','nvarchar') AND c.max_length > 0 THEN c.max_length/2 ELSE c.max_length END,
  c.precision,c.scale,c.is_nullable,dc.definition,c.is_computed,ty.is_user_defined,
  CONVERT(bigint,ic.seed_value),CONVERT(bigint,ic.increment_value),CONVERT(bigint,ic.last_value)
@@ -142,7 +141,7 @@ func (r *SQLServerDamengReader) GetTableDDLInfo(ctx context.Context, table strin
  JOIN sys.types ty ON c.user_type_id=ty.user_type_id
  LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id
  LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
- WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 AND t.name=@p1 ORDER BY c.column_id`, table)
+ WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 AND t.name=@p1 ORDER BY c.column_id`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +178,7 @@ func (r *SQLServerDamengReader) GetTableDDLInfo(ctx context.Context, table strin
 		return nil, err
 	}
 	if len(info.Columns) == 0 {
-		return nil, fmt.Errorf("dbo.%s 不存在或无权读取列元数据", table)
+		return nil, fmt.Errorf("%s.%s 不存在或无权读取列元数据", r.MigrationSchema(), table)
 	}
 	return info, nil
 }
@@ -193,7 +192,7 @@ func (r *SQLServerDamengReader) ReadPage(ctx context.Context, table string, pks 
 		}
 		order = strings.Join(q, ", ")
 	}
-	query := fmt.Sprintf("SELECT * FROM %s ORDER BY %s OFFSET @p1 ROWS FETCH NEXT @p2 ROWS ONLY", dboTable(table), order)
+	query := fmt.Sprintf("SELECT * FROM %s ORDER BY %s OFFSET @p1 ROWS FETCH NEXT @p2 ROWS ONLY", r.tableName(table), order)
 	rows, err := r.db.QueryContext(ctx, query, offset, limit)
 	if err != nil {
 		return nil, nil, nil, err
@@ -233,13 +232,13 @@ func (r *SQLServerDamengReader) ReadPage(ctx context.Context, table string, pks 
 }
 func (r *SQLServerDamengReader) CountRows(ctx context.Context, table string) (int64, error) {
 	var n int64
-	err := r.db.QueryRowContext(ctx, "SELECT COUNT_BIG(*) FROM "+dboTable(table)).Scan(&n)
+	err := r.db.QueryRowContext(ctx, "SELECT COUNT_BIG(*) FROM "+r.tableName(table)).Scan(&n)
 	return n, err
 }
 func (r *SQLServerDamengReader) GetSequences(ctx context.Context) ([]SequenceInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT t.name,c.name,CONVERT(varchar(100),c.seed_value),CONVERT(varchar(100),c.increment_value),CONVERT(varchar(100),c.last_value)
+	rows, err := r.querySchema(ctx, `SELECT t.name,c.name,CONVERT(varchar(100),c.seed_value),CONVERT(varchar(100),c.increment_value),CONVERT(varchar(100),c.last_value)
  FROM sys.tables t JOIN sys.identity_columns c ON t.object_id=c.object_id
- WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 ORDER BY t.name,c.column_id`)
+ WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 ORDER BY t.name,c.column_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -272,12 +271,12 @@ func (r *SQLServerDamengReader) GetSequences(ctx context.Context) ([]SequenceInf
 }
 
 func (r *SQLServerDamengReader) GetIndexes(ctx context.Context) ([]IndexInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT t.name,i.name,i.is_unique,i.type,i.has_filter,i.is_disabled,i.is_hypothetical,
+	rows, err := r.querySchema(ctx, `SELECT t.name,i.name,i.is_unique,i.type,i.has_filter,i.is_disabled,i.is_hypothetical,
  c.name,ic.is_included_column,ic.is_descending_key
  FROM sys.tables t JOIN sys.indexes i ON i.object_id=t.object_id
  LEFT JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
  LEFT JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
- WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 AND i.is_primary_key=0 AND i.type>0
+ WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 AND i.is_primary_key=0 AND i.type>0
  ORDER BY t.name,i.index_id,ic.key_ordinal,ic.index_column_id`)
 	if err != nil {
 		return nil, err
@@ -313,14 +312,14 @@ func (r *SQLServerDamengReader) GetIndexes(ctx context.Context) ([]IndexInfo, er
 	return out, rows.Err()
 }
 func (r *SQLServerDamengReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT p.name,f.name,pc.name,rs.name,r.name,rc.name,
+	rows, err := r.querySchema(ctx, `SELECT p.name,f.name,pc.name,rs.name,r.name,rc.name,
  f.delete_referential_action_desc,f.update_referential_action_desc,f.is_disabled,f.is_not_trusted
  FROM sys.foreign_keys f JOIN sys.foreign_key_columns fc ON f.object_id=fc.constraint_object_id
  JOIN sys.tables p ON p.object_id=f.parent_object_id JOIN sys.tables r ON r.object_id=f.referenced_object_id
  JOIN sys.schemas rs ON rs.schema_id=r.schema_id
  JOIN sys.columns pc ON pc.object_id=p.object_id AND pc.column_id=fc.parent_column_id
  JOIN sys.columns rc ON rc.object_id=r.object_id AND rc.column_id=fc.referenced_column_id
- WHERE p.schema_id=SCHEMA_ID('dbo') AND p.is_ms_shipped=0 ORDER BY p.name,f.name,fc.constraint_column_id`)
+ WHERE p.schema_id=SCHEMA_ID(@sourceSchema) AND p.is_ms_shipped=0 ORDER BY p.name,f.name,fc.constraint_column_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +335,7 @@ func (r *SQLServerDamengReader) GetForeignKeys(ctx context.Context) ([]FKInfo, e
 		}
 		f.OnDelete = strings.ReplaceAll(f.OnDelete, "_", " ")
 		f.OnUpdate = strings.ReplaceAll(f.OnUpdate, "_", " ")
-		if f.RefSchema != "dbo" || f.OnUpdate != "NO ACTION" || (f.OnDelete != "NO ACTION" && f.OnDelete != "CASCADE" && f.OnDelete != "SET NULL") || disabled || untrusted {
+		if f.RefSchema != r.MigrationSchema() || f.OnUpdate != "NO ACTION" || (f.OnDelete != "NO ACTION" && f.OnDelete != "CASCADE" && f.OnDelete != "SET NULL") || disabled || untrusted {
 			f.Unsupported = "不支持跨 schema、ON UPDATE、SET DEFAULT 或禁用/未受信任外键"
 		}
 		key := f.TableName + "\x00" + f.ConstraintName
@@ -352,8 +351,11 @@ func (r *SQLServerDamengReader) GetForeignKeys(ctx context.Context) ([]FKInfo, e
 	return out, rows.Err()
 }
 func (r *SQLServerDamengReader) GetViews(ctx context.Context) ([]ViewInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT v.name,m.definition FROM sys.views v LEFT JOIN sys.sql_modules m ON v.object_id=m.object_id
- WHERE v.schema_id=SCHEMA_ID('dbo') AND v.is_ms_shipped=0 ORDER BY v.name`)
+	if r.schema != "" {
+		return r.scopedViews(ctx, nil)
+	}
+	rows, err := r.querySchema(ctx, `SELECT v.name,m.definition FROM sys.views v LEFT JOIN sys.sql_modules m ON v.object_id=m.object_id
+ WHERE v.schema_id=SCHEMA_ID(@sourceSchema) AND v.is_ms_shipped=0 ORDER BY v.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -372,14 +374,14 @@ func (r *SQLServerDamengReader) GetViews(ctx context.Context) ([]ViewInfo, error
 }
 func (r *SQLServerDamengReader) GetTriggerCount(ctx context.Context) (int, error) {
 	var n int
-	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.triggers tr JOIN sys.tables t ON tr.parent_id=t.object_id WHERE t.schema_id=SCHEMA_ID('dbo') AND tr.is_ms_shipped=0`).Scan(&n)
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.triggers tr JOIN sys.tables t ON tr.parent_id=t.object_id WHERE t.schema_id=SCHEMA_ID(@p1) AND tr.is_ms_shipped=0`, r.MigrationSchema()).Scan(&n)
 	return n, err
 }
 
 // IdentityBounds is read outside metadata result sets so a one-connection pool works.
 func (r *SQLServerDamengReader) IdentityBounds(ctx context.Context, table, column string) (*int64, *int64, error) {
 	var lo, hi sql.NullInt64
-	err := r.db.QueryRowContext(ctx, "SELECT MIN("+quoteMSSQL(column)+"), MAX("+quoteMSSQL(column)+") FROM "+dboTable(table)).Scan(&lo, &hi)
+	err := r.db.QueryRowContext(ctx, "SELECT MIN("+quoteMSSQL(column)+"), MAX("+quoteMSSQL(column)+") FROM "+r.tableName(table)).Scan(&lo, &hi)
 	if err != nil {
 		return nil, nil, err
 	}

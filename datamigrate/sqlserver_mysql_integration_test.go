@@ -485,3 +485,55 @@ func TestSQLServerMySQLTargetPartitionIntegration(t *testing.T) {
 	require.NoError(t, f.dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM `"+table+"`").Scan(&n))
 	require.Equal(t, 10, n)
 }
+
+// A matching dbo table has deliberately incompatible columns and a different
+// row count. The SQL Server catalog, copy and validation must all use sales.
+func TestSQLServerMySQLSelectedSchemaIntegration(t *testing.T) {
+	f := newSQLServerMySQLFixture(t)
+	ctx := t.Context()
+	table := f.create(t, "_orders", "[wrong_column] int NOT NULL")
+	_, err := f.src.ExecContext(ctx, "INSERT INTO [dbo].["+table+"] VALUES (999)")
+	require.NoError(t, err)
+	schema := f.prefix + "_sales"
+	create := func(ddl, cleanup string) {
+		t.Helper()
+		_, err := f.src.ExecContext(ctx, ddl)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			_, err := f.src.ExecContext(ctx, cleanup)
+			require.NoError(t, err)
+		})
+	}
+	create("CREATE SCHEMA ["+schema+"]", "DROP SCHEMA ["+schema+"]")
+	qualified := "[" + schema + "].[" + table + "]"
+	create("CREATE TABLE "+qualified+" ([id] int NOT NULL PRIMARY KEY)", "DROP TABLE "+qualified)
+	_, err = f.src.ExecContext(ctx, "INSERT INTO "+qualified+" VALUES (11),(22)")
+	require.NoError(t, err)
+
+	r := source.WithSQLServerSchema(f.reader, schema).(*source.SQLServerReader)
+	info, err := r.GetTableDDLInfo(ctx, table)
+	require.NoError(t, err)
+	require.Len(t, info.Columns, 1)
+	require.Equal(t, "id", info.Columns[0].Name)
+	count, err := r.CountRows(ctx, table)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count)
+	_, _, page, err := r.ReadPage(ctx, table, []string{"id"}, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.EqualValues(t, 22, page[0][0])
+
+	f.reader = r
+	preview := f.migrator("both", table).PreflightPartitions(ctx)
+	require.True(t, preview.Ready, "issues=%+v fatal=%s", preview.Issues, preview.FatalError)
+	full := f.migrator("both", table).Run(ctx)
+	require.False(t, full.HasFailures(), "%+v", full)
+	require.Equal(t, []TableRowCount{{Table: table, Src: 2, Dst: 2, Match: true}}, full.RowCounts)
+	require.NotNil(t, full.DataValidation)
+	require.Equal(t, validation.StatusPassed, full.DataValidation.Status)
+	var total int
+	require.NoError(t, f.dst.QueryRowContext(ctx, "SELECT SUM(id) FROM `"+table+"`").Scan(&total))
+	require.Equal(t, 33, total)
+}

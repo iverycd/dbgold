@@ -1,3 +1,4 @@
+import type { SourceMetadataScope } from './connections'
 import api from './index'
 
 export interface SchemaComparePair {
@@ -126,12 +127,13 @@ export const applySchemaChanges = (plan_id: string, change_ids: string[]) =>
 // downloadRoutines 导出源库自定义函数/存储过程/触发器原始 DDL 为 .sql 文件。
 // 后端返回附件流，失败时返回 JSON 错误，需带 token（用 fetch + blob）。
 export const downloadRoutines = async (connectionId: number, database: string,
-  triggers?: { migrate_mode: 'all' | 'include' | 'exclude'; table_filter: string }) => {
+  triggers?: { migrate_mode: 'all' | 'include' | 'exclude'; table_filter: string }, scope?: SourceMetadataScope) => {
   const token = localStorage.getItem('token') ?? ''
   const params = new URLSearchParams({
     connection_id: String(connectionId),
     database,
     ...(triggers ? { scope: 'triggers', ...triggers } : {}),
+    ...scope,
   })
   const resp = await fetch(`/api/schema/export-routines?${params.toString()}`, {
     headers: { Authorization: `Bearer ${token}` },

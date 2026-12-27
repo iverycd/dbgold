@@ -23,10 +23,9 @@ func NewSQLServerForOracle(dsn, database string, pool ConnPoolConfig) (*SQLServe
 	}
 	return &SQLServerOracleReader{r}, nil
 }
-func (r *SQLServerOracleReader) SourceSchema() string    { return "dbo" }
-func (r *SQLServerOracleReader) MigrationSchema() string { return "dbo" }
+func (r *SQLServerOracleReader) SourceSchema() string { return r.MigrationSchema() }
 func (r *SQLServerOracleReader) CrossProfile(ctx context.Context) (CrossProfile, error) {
-	p := CrossProfile{Product: "sqlserver", Schema: "dbo"}
+	p := CrossProfile{Product: "sqlserver", Schema: r.MigrationSchema()}
 	err := r.db.QueryRowContext(ctx, `SELECT CONVERT(varchar(128),SERVERPROPERTY('ProductVersion'))`).Scan(&p.Version)
 	if err == nil {
 		var major int
@@ -38,13 +37,13 @@ func (r *SQLServerOracleReader) CrossProfile(ctx context.Context) (CrossProfile,
 	return p, err
 }
 func (r *SQLServerOracleReader) GetTableDDLInfo(ctx context.Context, table string) (*TableDDLInfo, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT c.name,ty.name,CASE WHEN ty.name IN ('nchar','nvarchar') AND c.max_length>0 THEN c.max_length/2 ELSE c.max_length END,
+	rows, err := r.querySchema(ctx, `SELECT c.name,ty.name,CASE WHEN ty.name IN ('nchar','nvarchar') AND c.max_length>0 THEN c.max_length/2 ELSE c.max_length END,
  c.precision,c.scale,c.is_nullable,dc.definition,c.is_computed,ty.is_user_defined,
  CONVERT(varchar(100),ic.seed_value),CONVERT(varchar(100),ic.increment_value)
  FROM sys.tables t JOIN sys.columns c ON c.object_id=t.object_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id
  LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id
  LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
- WHERE t.schema_id=SCHEMA_ID('dbo') AND t.is_ms_shipped=0 AND t.name=@p1 ORDER BY c.column_id`, table)
+ WHERE t.schema_id=SCHEMA_ID(@sourceSchema) AND t.is_ms_shipped=0 AND t.name=@p1 ORDER BY c.column_id`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +77,7 @@ func (r *SQLServerOracleReader) GetTableDDLInfo(ctx context.Context, table strin
 		return nil, err
 	}
 	if len(info.Columns) == 0 {
-		return nil, fmt.Errorf("dbo.%s 不存在或无列权限", table)
+		return nil, fmt.Errorf("%s.%s 不存在或无列权限", r.MigrationSchema(), table)
 	}
 	return info, nil
 }
@@ -87,7 +86,7 @@ func (r *SQLServerOracleReader) ReadPage(ctx context.Context, table string, pk [
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return crossReadPage(ctx, r.db, info, pk, offset, limit, "sqlserver", "dbo")
+	return crossReadPage(ctx, r.db, info, pk, offset, limit, "sqlserver", r.MigrationSchema())
 }
 
 type DaMengCrossReader struct{ *DaMengReader }
@@ -304,7 +303,7 @@ func (r *SQLServerOracleReader) StreamCrossRows(ctx context.Context, table strin
 		return err
 	}
 	_, types, projection := crossProjection(info, "sqlserver")
-	return streamPartitionQuery(ctx, r.db, "SELECT "+strings.Join(projection, ",")+" FROM "+dboTable(table), batch, types, nil, consume)
+	return streamPartitionQuery(ctx, r.db, "SELECT "+strings.Join(projection, ",")+" FROM "+r.tableName(table), batch, types, nil, consume)
 }
 func (r *DaMengCrossReader) StreamCrossRows(ctx context.Context, table string, batch int, consume func([]string, []string, [][]any) error) error {
 	info, err := r.GetTableDDLInfo(ctx, table)
@@ -321,11 +320,11 @@ func (r *DaMengCrossReader) StreamPartitionRows(ctx context.Context, table strin
 	return r.StreamCrossRows(ctx, table, batch, consume)
 }
 func (r *SQLServerOracleReader) DescribeValidationTable(ctx context.Context, table string) (validation.Table, error) {
-	return validation.NewSQLScanner(r.db, "sqlserver", "dbo").DescribeValidationTable(ctx, table)
+	return validation.NewSQLScanner(r.db, "sqlserver", r.MigrationSchema()).DescribeValidationTable(ctx, table)
 }
 func (r *SQLServerOracleReader) OpenValidationScan(ctx context.Context, table string, cols []validation.Column) (validation.RowStream, error) {
-	return validation.NewSQLScanner(r.db, "sqlserver", "dbo").OpenValidationScan(ctx, table, cols)
+	return validation.NewSQLScanner(r.db, "sqlserver", r.MigrationSchema()).OpenValidationScan(ctx, table, cols)
 }
 func (r *SQLServerOracleReader) PartitionIndexes(ctx context.Context, table string) ([]IndexInfo, error) {
-	return sqlServerPartitionIndexes(ctx, r.db, table, true)
+	return sqlServerPartitionIndexes(ctx, r.db, table, r.MigrationSchema())
 }

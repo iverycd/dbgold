@@ -18,6 +18,7 @@ export interface Connection extends MongoConnectionOptions {
   created_at: string
   owner_username?: string
   target_token?: string
+  scope_fingerprint?: string
   env: string
 }
 
@@ -46,8 +47,8 @@ export const deleteConnection = (id: number) =>
 export const testConnection = (id: number) =>
   api.post<{ message: string }>(`/connections/${id}/test`)
 
-export const listConnectionDatabases = (id: number) =>
-  api.get<string[]>(`/connections/${id}/databases`)
+export const listConnectionDatabases = (id: number, catalog?: string) =>
+  api.get<string[]>(`/connections/${id}/databases`, catalog === undefined ? undefined : { params: { catalog } })
 
 // Catalogs are actual databases; /databases retains its source Schema semantics.
 export const listConnectionCatalogs = (id: number) =>
@@ -59,8 +60,10 @@ export const updateConnectionDatabase = (id: number, database: string, expectedD
     expected_database: expectedDatabase,
   })
 
-export const listConnectionSchemas = (id: number) =>
-  api.get<string[]>(`/connections/${id}/schemas`)
+export const listConnectionSchemas = (id: number, catalog?: string) =>
+  api.get<string[]>(`/connections/${id}/schemas`, catalog === undefined ? undefined : { params: { catalog } })
 
-export const listConnectionViews = (id: number, database?: string, targetType?: string) =>
-  api.get<string[]>(`/connections/${id}/views`, { params: { database, target_type: targetType } })
+export interface SourceMetadataScope { catalog: string; source_schema?: string }
+
+export const listConnectionViews = (id: number, database?: string, targetType?: string, scope?: SourceMetadataScope) =>
+  api.get<string[]>(`/connections/${id}/views`, { params: { database, target_type: targetType, ...scope } })

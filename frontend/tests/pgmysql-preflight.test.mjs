@@ -25,6 +25,7 @@ function page(preflight, starts, errors, options = {}) {
       case '@arco-design/web-vue': return { Message: { error: message => errors ? errors.push(message) : assert.fail(message), success() {}, warning: message => options.warnings?.push(message) }, Modal: {} }
       case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
+      case '@/composables/migrationScope': return {}
       case '@/utils/migrationOptions': return helpers
       case '@/utils/migrationReport': return migrationReportUtils
       case '@/utils/clipboard': return {}

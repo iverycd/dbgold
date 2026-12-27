@@ -310,17 +310,20 @@ func compareMigrationConfig(j *store.DataMigrationJob, owner uint, admin bool) (
 	if err != nil {
 		return cfg, errors.New("目标连接不存在或无权访问")
 	}
-	if err = checkRepairConnection(j, src, true); err != nil {
+	// resolveCompareEndpoint verifies the saved login before applying Catalog.
+	// The repair manifest, however, identifies the effective migration endpoint.
+	srcFP, dstFP := compareFingerprint(src), compareFingerprint(dst)
+	if src, err = restoreMigrationConnection(j, b, src, true); err != nil {
 		return cfg, err
 	}
-	if err = checkRepairConnection(j, dst, false); err != nil {
+	if dst, err = restoreMigrationConnection(j, b, dst, false); err != nil {
 		return cfg, err
 	}
 	if b.SourceFingerprint != "" && connectionFingerprint(src) != b.SourceFingerprint || b.TargetFingerprint != "" && connectionFingerprint(dst) != b.TargetFingerprint {
 		return cfg, errors.New("原连接已变更，请重新选择两端连接")
 	}
-	cfg.Source = compareEndpoint{src.ID, src.Database, b.SourceSchema, compareFingerprint(src)}
-	cfg.Target = compareEndpoint{dst.ID, dst.Database, b.TargetSchema, compareFingerprint(dst)}
+	cfg.Source = compareEndpoint{src.ID, src.Database, b.SourceSchema, srcFP}
+	cfg.Target = compareEndpoint{dst.ID, dst.Database, b.TargetSchema, dstFP}
 	switch src.DBType {
 	case "mysql", "sqlserver":
 		if b.SourceDatabase != "" {

@@ -8,16 +8,19 @@ import (
 
 const sqlServerPGViewsQuery = `SELECT v.name,m.definition FROM sys.views v
  LEFT JOIN sys.sql_modules m ON v.object_id=m.object_id
- WHERE v.is_ms_shipped=0 ORDER BY v.name`
+ WHERE v.is_ms_shipped=0`
 
 // GetViewsForTarget leaves the original T-SQL intact for the PG conversion
 // planner. In particular, lowercasing the definition would change literal values
 // and remove the original identifier spelling needed for metadata binding.
 func (r *SQLServerReader) GetViewsForTarget(ctx context.Context, target string) ([]ViewInfo, error) {
+	if r.schema != "" {
+		return r.SQLServerViewsByName(ctx, target, nil)
+	}
 	if !IsPGFamily(target) {
 		return r.GetViews(ctx)
 	}
-	rows, err := r.db.QueryContext(ctx, sqlServerPGViewsQuery)
+	rows, err := r.db.QueryContext(ctx, sqlServerPGViewsQuery+" ORDER BY v.name")
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +41,7 @@ func (r *SQLServerReader) GetViewsForTarget(ctx context.Context, target string) 
 }
 
 // The embedded base reader's new optional capability must not bypass the
-// existing SQL Server -> Dameng reader's raw, dbo-scoped view inventory.
+// existing SQL Server -> Dameng reader's raw, schema-scoped view inventory.
 func (r *SQLServerDamengReader) GetViewsForTarget(ctx context.Context, _ string) ([]ViewInfo, error) {
 	return r.GetViews(ctx)
 }
@@ -58,6 +61,12 @@ const sqlServerViewRelationColumnsQuery = `SELECT c.name,ty.name,
 // TableName is the actual catalog spelling, even when the reference used a
 // different case in a case-insensitive source database.
 func (r *SQLServerReader) GetViewRelationColumns(ctx context.Context, schema, relation string) (*TableDDLInfo, error) {
+	if r.schema != "" {
+		if schema != "" && schema != r.schema {
+			return nil, fmt.Errorf("SQL Server 视图跨 Schema 依赖 %s.%s，需要人工适配", schema, relation)
+		}
+		schema = r.schema
+	}
 	query := sqlServerViewRelationQuery
 	args := []any{relation}
 	if schema != "" {

@@ -88,6 +88,22 @@ func (m analysisModule) detail(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
+	if m.kind == "assessment" && c.Query("for_migration") == "true" {
+		if j.Status != "done" {
+			c.JSON(http.StatusConflict, gin.H{"error": "请先完成评估"})
+			return
+		}
+		// Validate the immutable configuration without running the assessment.
+		work, err := prepareAssessment(nil, middleware.GetCurrentUserID(c), middleware.IsAdmin(c), j)
+		if err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		if j.Endpoints != "" && j.Endpoints != analysisEndpoints(work.Source, work.Target) {
+			c.JSON(http.StatusConflict, gin.H{"error": "连接端点或登录账号已变更，请重新评估"})
+			return
+		}
+	}
 	c.JSON(200, struct {
 		*store.AnalysisJob
 		Config json.RawMessage `json:"config"`

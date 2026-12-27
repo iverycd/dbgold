@@ -12,24 +12,16 @@
             {{ getDbTypeLabel(selected[side]!.db_type) }}
           </a-tag>
         </h3>
-        <div class="fields">
-          <label>
-            已保存连接
-            <a-select v-model="ids[side]" :loading="loading" :disabled="side === 'dst' && !selected.src"
-              placeholder="选择连接" allow-search allow-clear>
-              <a-option v-for="c in options[side]" :key="c.id" :value="c.id" :label="c.name + ' · ' + getDbTypeLabel(c.db_type)" />
-            </a-select>
-          </label>
-          <label>
-            {{ usesCatalog(side) ? '数据库' : 'Schema' }}
-            <a-input v-if="usesCatalog(side)" :model-value="selected[side]?.database" readonly />
-            <a-select v-else v-model="scope[side]" :disabled="!selected[side]" :loading="reading[side]" allow-search placeholder="选择 Schema">
-              <a-option v-for="schema in schemas[side]" :key="schema" :value="schema">{{ schema }}</a-option>
-            </a-select>
-          </label>
+        <div class="connection-field">
+          <span>已保存连接</span>
+          <a-select v-model="ids[side]" :loading="loading" :disabled="busy || (side === 'dst' && !selected.src)"
+            :aria-label="side === 'src' ? '源库连接' : '目标库连接'" placeholder="选择连接" allow-search allow-clear>
+            <a-option v-for="c in options[side]" :key="c.id" :value="c.id" :label="c.name + ' · ' + getDbTypeLabel(c.db_type)" />
+          </a-select>
         </div>
-        <small v-if="errors[side]">{{ errors[side] }} <a-link @click="loadScope(side)">重试</a-link></small>
-        <p v-else-if="selected[side]">{{ selected[side]!.host }}:{{ selected[side]!.port }} · {{ selected[side]!.database }}</p>
+        <MigrationScopeFields v-if="selected[side]" :endpoint="scope[side]" :label="side === 'src' ? '源端' : '目标端'" :disabled="busy" />
+        <a-alert v-if="side === 'dst' && scope.targetError()" type="warning">{{ scope.targetError() }}</a-alert>
+        <p v-if="selected[side]">{{ selected[side]!.host }}:{{ selected[side]!.port }} · 仅本次使用，不修改已保存连接</p>
         <p v-else>{{ side === 'src' ? '从已保存的连接中选择源端' : '仅列出已注册迁移方向的目标连接' }}</p>
       </section>
     </div>
@@ -37,26 +29,26 @@
       <h3>迁移范围与选项</h3>
       <a-alert v-if="nativeDM">达梦原生迁移的评估范围固定为整个 Schema，迁移内容为表结构及数据。</a-alert>
       <div class="fields">
-        <label>
+        <div class="connection-field">
           表范围
-          <a-select v-model="mode" :disabled="nativeDM">
+          <a-select v-model="mode" aria-label="表范围" :disabled="nativeDM">
             <a-option v-for="(label,key) in assessmentModes" :key="key" :value="key">{{ label }}</a-option>
           </a-select>
-        </label>
-        <label v-if="mongo">
+        </div>
+        <div v-if="mongo" class="connection-field">
           集合写入策略
-          <a-select v-model="writeMode">
+          <a-select v-model="writeMode" aria-label="集合写入策略">
             <a-option v-for="(label,key) in mongoModes" :key="key" :value="key">{{ label }}</a-option>
           </a-select>
-        </label>
-        <label v-else>
+        </div>
+        <div v-else class="connection-field">
           迁移内容
-          <a-select v-model="content" :disabled="nativeDM">
+          <a-select v-model="content" aria-label="迁移内容" :disabled="nativeDM">
             <a-option v-for="(label,key) in assessmentContents" :key="key" :value="key">{{ label }}</a-option>
           </a-select>
-        </label>
+        </div>
       </div>
-      <label v-if="mode !== 'all'">
+      <label v-if="mode !== 'all'" class="connection-field">
         表名或通配符
         <a-input v-model="filter" allow-clear placeholder="使用英文逗号分隔，例如 orders,detail_*,sales_202?" />
       </label>
@@ -84,7 +76,7 @@
       <a-checkbox v-if="canScan" v-model="scanSpecialValues">
         额外扫描{{ pair?.source === 'mysql' ? '零日期' : '无穷日期、NaN 和无穷数值' }}（可能全表扫描）
       </a-checkbox>
-      <div v-if="pair?.supports_view_migration && !nativeDM && scope.src" class="views">
+      <div v-if="pair?.supports_view_migration && !nativeDM && scope.src.ready" class="views">
         <a-button size="small" :loading="viewsBusy" @click="loadViews">选择附加视图</a-button>
         <a-select v-if="views.length" v-model="viewNames" multiple allow-clear allow-search :max-tag-count="3" placeholder="仅评估所选视图">
           <a-option v-for="v in views" :key="v" :value="v">{{ v }}</a-option>
@@ -102,7 +94,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
-import { listConnections, listConnectionDatabases, listConnectionSchemas, listConnectionViews, type Connection } from '@/api/connections'
+import { listConnections, listConnectionViews, type Connection } from '@/api/connections'
+import { createMigrationScope } from '@/composables/migrationScope'
+import MigrationScopeFields from '@/components/MigrationScopeFields.vue'
 import { getSupportedPairs, type SupportedPair, type MongoWriteMode } from '@/api/migration'
 import type { AssessmentConfig } from '@/api/assessment'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
@@ -120,11 +114,7 @@ const loadError = ref('')
 const connections = ref<Connection[]>([])
 const pairs = ref<SupportedPair[]>([])
 const ids = reactive<Partial<Record<Side, number>>>({})
-const schemas = reactive<Record<Side, string[]>>({ src: [], dst: [] })
-const scope = reactive({ src: '', dst: '' })
-const reading = reactive({ src: false, dst: false })
-const errors = reactive({ src: '', dst: '' })
-const request = { src: 0, dst: 0 }
+const scope = createMigrationScope()
 const selected = computed(() => ({
   src: connections.value.find(c => c.id === ids.src),
   dst: connections.value.find(c => c.id === ids.dst),
@@ -170,7 +160,7 @@ const canScan = computed(() => content.value !== 'schema_only' && !mongo.value &
 const allowOwner = computed(() => withSchema.value && !nativeMySQL.value && !nativeDM.value && !!pair.value &&
   !['xugu', 'oracle', 'sqlserver', 'mongodb'].includes(pair.value.target) &&
   !(pair.value.source === 'oscar' && ['mysql', 'dameng'].includes(pair.value.target)))
-const canStart = computed(() => !!pair.value && !!scope.src && !!scope.dst && !reading.src && !reading.dst &&
+const canStart = computed(() => !!pair.value && scope.ready &&
   !viewsBusy.value && charScaleOptions.value !== null && (mode.value === 'all' || filter.value.split(',').every(s => s.trim())))
 
 async function loadConnections() {
@@ -187,50 +177,25 @@ async function loadConnections() {
   }
 }
 onMounted(loadConnections)
-function usesCatalog(side: Side) {
-  const type = selected.value[side]?.db_type
-  return type === 'mysql' || (side === 'src' ? type === 'sqlserver' : type === 'mongodb')
-}
-async function loadScope(side: Side) {
-  const ticket = ++request[side]
-  scope[side] = ''
-  schemas[side] = []
-  errors[side] = ''
-  reading[side] = false
-  const conn = selected.value[side]
-  if (!conn) return
-  if (usesCatalog(side)) {
-    scope[side] = conn.database
-    if (!conn.database) errors[side] = '请先在连接管理中设置数据库'
-    return
-  }
-  reading[side] = true
-  try {
-    const res = await (side === 'src' ? listConnectionDatabases(conn.id) : listConnectionSchemas(conn.id))
-    if (ticket !== request[side]) return
-    const values = res.data ?? []
-    schemas[side] = values
-    if (!values.length) errors[side] = '连接未返回可用的 Schema'
-    else if (values.length === 1) scope[side] = values[0]
-    else if (conn.db_type === 'sqlserver' && values.includes('dbo')) scope[side] = 'dbo'
-  } catch {
-    if (ticket === request[side]) errors[side] = '读取 Schema 失败，请检查连接与权限'
-  } finally {
-    if (ticket === request[side]) reading[side] = false
-  }
-}
 watch(() => ids.src, () => {
-  ids.dst = undefined
-  void loadScope('src')
+  if (!options.value.dst.some(c => c.id === ids.dst)) ids.dst = undefined
+  void scope.src.connect(selected.value.src)
 })
-watch(() => ids.dst, () => { void loadScope('dst') })
-watch([() => ids.src, () => scope.src, () => ids.dst], () => {
+watch(() => ids.dst, () => { void scope.dst.connect(selected.value.dst) })
+watch([() => ids.src, () => scope.src.catalog, () => scope.src.schema], () => {
+  filter.value = ''
+}, { flush: 'sync' })
+watch([() => ids.src, () => scope.src.catalog, () => scope.src.schema, () => ids.dst], () => {
   viewRequest++
   scanSpecialValues.value = false
   viewsBusy.value = false
   views.value = []
   viewNames.value = []
-})
+}, { flush: 'sync' })
+watch([() => scope.src.catalog, () => scope.src.schema, () => scope.dst.catalog, () => scope.dst.schema], () => {
+  overwrite.value = false
+  writeMode.value = 'protect'
+}, { flush: 'sync' })
 watch([() => ids.src, () => ids.dst], () => {
   if (!pair.value) return
   if (mongo.value || nativeDM.value) content.value = 'both'
@@ -254,11 +219,11 @@ watch([pair, content], () => {
 })
 
 async function loadViews() {
-  if (!ids.src || !scope.src) return
+  if (!ids.src || !scope.src.ready) return
   const ticket = ++viewRequest
   viewsBusy.value = true
   try {
-    const res = await listConnectionViews(ids.src, scope.src, pair.value?.target)
+    const res = await listConnectionViews(ids.src, scope.src.unit, pair.value?.target, scope.src.metadata)
     if (ticket !== viewRequest) return
     views.value = res.data ?? []
     viewNames.value = viewNames.value.filter(v => views.value.includes(v))
@@ -274,8 +239,8 @@ function submit() {
   if (!canStart.value || !selected.value.src || !selected.value.dst) return
   emit('start', {
     src_conn_id: selected.value.src.id, dst_conn_id: selected.value.dst.id,
-    source_catalog: selected.value.src.database, target_catalog: selected.value.dst.database,
-    src_database: scope.src, target_schema: mongo.value ? '' : scope.dst,
+    source_catalog: scope.src.catalog, target_catalog: scope.dst.catalog, scope: scope.snapshot(),
+    src_database: scope.src.unit, target_schema: scope.dst.unit,
     migrate_mode: mode.value, table_filter: mode.value === 'all' ? '' : filter.value.trim(),
     migrate_content: content.value, overwrite_existing: overwrite.value,
     lower_case_names: mapping.lowerCaseNames, change_owner: allowOwner.value && mapping.changeOwner,
@@ -294,9 +259,9 @@ function submit() {
 .connections, .fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
 .panel { padding: 20px 22px; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-2); display: grid; gap: 16px; align-content: start; }
 h3 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 16px; }
-label { display: grid; gap: 8px; min-width: 0; color: var(--color-text-2); }
-p, small, .actions { margin: 0; color: var(--color-text-3); font-size: 13px; overflow-wrap: anywhere; }
-small { color: rgb(var(--danger-6)); }
+.connection-field { display: grid; gap: 8px; min-width: 0; color: var(--color-text-2); }
+.panel > .scope-fields { margin-top: 0; }
+p, .actions { margin: 0; color: var(--color-text-3); font-size: 13px; overflow-wrap: anywhere; }
 .views, .checks, .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .views .arco-select { flex: 1; min-width: 200px; }
 .actions { justify-content: space-between; }

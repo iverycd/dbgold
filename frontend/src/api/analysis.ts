@@ -23,8 +23,8 @@ export interface AnalysisJob<R = unknown, C = unknown> {
 }
 const jobs = (kind: AnalysisKind) => kind === 'schema-compare' ? '/schema/compare/jobs' : `/${kind}/jobs`
 const path = (kind: AnalysisKind, id: string) => `${jobs(kind)}/${encodeURIComponent(id)}`
-export function getAnalysisJob<R, C>(kind: AnalysisKind, id: string) {
-  return api.get<AnalysisJob<R, C>>(path(kind, id), kind === 'schema-compare' ? { timeout: 120_000 } : undefined)
+export function getAnalysisJob<R, C>(kind: AnalysisKind, id: string, options?: { forMigration: boolean }) {
+  return api.get<AnalysisJob<R, C>>(path(kind, id), kind === 'schema-compare' ? { timeout: 120_000 } : options?.forMigration ? { params: { for_migration: true } } : undefined)
 }
 export type AnalysisRow = Omit<AnalysisJob, 'config' | 'report'>
 export const listAnalyses = (kind: AnalysisKind, params: {page: number; page_size: number; status?: string; keyword?: string}) =>

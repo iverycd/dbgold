@@ -59,12 +59,13 @@ function loadMigrationView(payloads, setup = {}) {
       loadDstSchemas, vmLoadDstSchemas, omLoadDstSchemas };`, id => {
     switch (id) {
       case 'vue': return { ...Vue, provide() {}, onMounted(callback) { setup.onMounted?.(callback) }, onUnmounted() {} }
-      case 'vue-router': return { useRoute: () => ({ query: setup.query ?? {} }), onBeforeRouteLeave() {} }
+      case 'vue-router': return { useRoute: () => ({ query: setup.query ?? {} }), onBeforeRouteLeave() {}, onBeforeRouteUpdate() {} }
       case '@arco-design/web-vue': return {
         Message: { error: message => assert.fail(message), success() {}, warning() {} }, Modal: {},
       }
       case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
+      case '@/composables/migrationScope': return {}
       case '@/utils/migrationOptions': return { applyTargetMigrationDefaults }
       case '@/utils/migrationReport': return migrationReportUtils
       case '@/utils/clipboard': return { copyText: () => assert.fail('Unexpected clipboard call') }

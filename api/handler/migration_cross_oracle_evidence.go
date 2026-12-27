@@ -15,7 +15,10 @@ func withCrossOracleMigrationEvidence(ctx context.Context, owner uint, src, dst 
 		return ctx, nil
 	}
 	if src.DBType == "sqlserver" {
-		sourceSchema = "dbo"
+		sourceSchema = src.SelectedSchema
+		if sourceSchema == "" {
+			sourceSchema = "dbo"
+		}
 	}
 	var rows []struct{ ObjectJSON string }
 	err := store.DB.WithContext(ctx).Table("migration_repair_objects AS o").Select("o.object_json").

@@ -33,7 +33,7 @@
       Oracle 对象名统一大写，按 11g 的 30 字节限制检查重名和超长名称。空字符串、自增列及默认值的兼容差异会列入预检或迁移告警；无法转换的类型、对象和依赖会说明原因，不会静默忽略。
       函数、存储过程和业务触发器通过原样导出后人工适配。
     </a-alert>
-    <a-alert v-if="result?.kind === 'cross' && result.source.product === 'sqlserver'" type="info">SQL Server 源仅迁移所选数据库的 dbo Schema。</a-alert>
+    <a-alert v-if="result?.kind === 'cross' && result.source.product === 'sqlserver'" type="info">SQL Server 源仅迁移所选数据库的 {{ result.source.schema || 'dbo' }} Schema。</a-alert>
     <details v-if="excluded.length" class="preflight-excluded" :open="excluded.length <= 5">
       <summary>已明确排除 {{ excluded.length }} 项<span v-if="!readonly">，点击标签上的关闭按钮可恢复</span></summary>
       <div class="preflight-excluded-list" tabindex="0" aria-label="已排除对象">

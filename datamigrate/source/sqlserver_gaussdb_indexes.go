@@ -14,8 +14,7 @@ const sqlServerGaussDBIndexes = `SELECT i.object_id, i.index_id, t.name, i.name,
 	JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 	JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 	WHERE t.is_ms_shipped = 0 AND i.type > 0 AND i.is_primary_key = 0
-	  AND t.name IN (@scope)
-	ORDER BY t.name, i.name, i.object_id, i.index_id, ic.key_ordinal, ic.index_column_id`
+	  AND t.name IN (@scope)`
 
 // GetIndexesForTables reads the SQL Server → GaussDB catalog in source table
 // order. Column names stay intact even when they contain the old ", " delimiter.
@@ -27,7 +26,7 @@ func (r *SQLServerReader) GetIndexesForTables(ctx context.Context, tables []stri
 	}
 	var indexes []IndexInfo
 	var lastObject, lastIndex int64
-	err := querySQLServerBatches(ctx, r.db, sqlServerGaussDBIndexes, tables, func(rows *sql.Rows) error {
+	err := querySQLServerBatches(ctx, r.db, sqlServerGaussDBIndexes+r.schemaFilter("t.schema_id")+` ORDER BY t.name, i.name, i.object_id, i.index_id, ic.key_ordinal, ic.index_column_id`, tables, func(rows *sql.Rows) error {
 		var objectID, indexID int64
 		var table, name, column string
 		var unique bool
@@ -45,7 +44,7 @@ func (r *SQLServerReader) GetIndexesForTables(ctx context.Context, tables []stri
 		idx := &indexes[len(indexes)-1]
 		idx.Columns = append(idx.Columns, column)
 		return nil
-	})
+	}, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}

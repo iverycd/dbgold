@@ -117,6 +117,12 @@ func canonicalMigrationHost(host string, addresses []net.IPAddr) string {
 func migrationSourceLocation(j *store.DataMigrationJob, c *store.Connection, override string) {
 	j.SourceDatabase = c.Database
 	j.SourceConnectionDatabase = c.Database
+	if c.SavedConnection != nil || c.SelectedSchema != "" {
+		// Readers may report either the database or the schema as the legacy
+		// override. Keep both explicit values, including the case of the owner.
+		j.SourceSchema = c.SelectedSchema
+		return
+	}
 	if source.IsPGFamily(c.DBType) {
 		j.SourceSchema = override
 		if j.SourceSchema == "" {
@@ -454,6 +460,11 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "目标连接不存在"})
 		return
 	}
+	dst, e = restoreMigrationConnection(j, b, dst, false)
+	if e != nil {
+		repairError(c, e)
+		return
+	}
 	if j.DstDBType == "xugu" {
 		if req.Config != nil && (req.SrcConnID == 0 || b.Configured || !b.Legacy) || req.SourceDatabase != "" || req.SourceSchema != "" {
 			repairError(c, fmt.Errorf("请使用原任务连接及配置绑定虚谷修复"))
@@ -465,7 +476,7 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 				repairError(c, fmt.Errorf("请绑定有权限的原源库连接"))
 				return
 			}
-			if err = checkRepairConnection(j, src, true); err != nil {
+			if src, err = restoreMigrationConnection(j, b, src, true); err != nil {
 				repairError(c, err)
 				return
 			}
@@ -498,10 +509,6 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 		c.JSON(200, bindingResponse(b, j))
 		return
 	}
-	if e = checkRepairConnection(j, dst, false); e != nil {
-		repairError(c, e)
-		return
-	}
 	var src *store.Connection
 	if req.SrcConnID != 0 {
 		src, e = store.GetConnectionOwned(req.SrcConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
@@ -509,7 +516,7 @@ func UpdateMigrationRepairBinding(c *gin.Context) {
 			c.JSON(404, gin.H{"error": "源连接不存在"})
 			return
 		}
-		if e = checkRepairConnection(j, src, true); e != nil {
+		if src, e = restoreMigrationConnection(j, b, src, true); e != nil {
 			repairError(c, e)
 			return
 		}
@@ -642,7 +649,7 @@ func resolveRepairConnections(c *gin.Context, j *store.DataMigrationJob, b *stor
 	if e != nil {
 		return nil, nil, fmt.Errorf("请绑定有权限的原目标连接")
 	}
-	if e = checkRepairConnection(j, dst, false); e != nil {
+	if dst, e = restoreMigrationConnection(j, b, dst, false); e != nil {
 		return nil, nil, e
 	}
 	if b.TargetFingerprint != "" && b.TargetFingerprint != connectionFingerprint(dst) {
@@ -675,7 +682,7 @@ func resolveRepairSourceConnection(c *gin.Context, j *store.DataMigrationJob, b 
 	if e != nil {
 		return nil, fmt.Errorf("请绑定有权限的原源库连接")
 	}
-	if e = checkRepairConnection(j, src, true); e != nil {
+	if src, e = restoreMigrationConnection(j, b, src, true); e != nil {
 		return nil, e
 	}
 	if b.SourceFingerprint != "" && b.SourceFingerprint != connectionFingerprint(src) {
@@ -1573,6 +1580,9 @@ func prepareMigrationRepair(ctx context.Context, j *store.DataMigrationJob, src,
 	schema, e := target.ResolveRepairSchema(ctx, w)
 	if e != nil {
 		return nil, e
+	}
+	if j.SavedTargetFingerprint != "" && j.DstSchema != schema {
+		return nil, fmt.Errorf("目标写入器实际使用的 Schema %q 与所选范围 %q 不一致", schema, j.DstSchema)
 	}
 	cfg.TargetSchema = schema
 	cfg.PGFamilySameEndpoint = pgFamilySameEndpoint(src, dst)

@@ -9,10 +9,14 @@ import (
 // ExtractRoutines 返回 Oracle 源库的函数、存储过程及包的原始 PL/SQL 源码。
 // 从 ALL_SOURCE 按行拼接，不做任何跨库语法转换。
 func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
+	return d.ExtractSchemaRoutines(strings.ToUpper(dbName))
+}
+
+// ExtractSchemaRoutines preserves the spelling selected from ALL_USERS.
+func (d *Driver) ExtractSchemaRoutines(owner string) ([]schema.Routine, error) {
 	if d.db == nil {
 		return nil, fmt.Errorf("not connected")
 	}
-	owner := strings.ToUpper(dbName)
 	rows, err := d.db.Query(
 		`SELECT NAME, TYPE, TEXT FROM ALL_SOURCE
 		 WHERE OWNER = :1 AND TYPE IN ('PROCEDURE','FUNCTION','PACKAGE','PACKAGE BODY')
@@ -55,10 +59,13 @@ func (d *Driver) ExtractRoutines(dbName string) ([]schema.Routine, error) {
 // ExtractTriggers 返回 Oracle 源库触发器的原始 PL/SQL 源码。
 // 从 ALL_SOURCE 按行拼接，不做任何跨库语法转换。
 func (d *Driver) ExtractTriggers(dbName string) ([]schema.Routine, error) {
+	return d.ExtractSchemaTriggers(strings.ToUpper(dbName))
+}
+
+func (d *Driver) ExtractSchemaTriggers(owner string) ([]schema.Routine, error) {
 	if d.db == nil {
 		return nil, fmt.Errorf("not connected")
 	}
-	owner := strings.ToUpper(dbName)
 	rows, err := d.db.Query(
 		`SELECT NAME, TEXT FROM ALL_SOURCE
 		 WHERE OWNER = :1 AND TYPE = 'TRIGGER'

@@ -107,7 +107,7 @@ import AnalysisHistoryPanel from './AnalysisHistoryPanel.vue'
 import IncrementalHistoryPanel from './IncrementalHistoryPanel.vue'
 import MigrationRouteCell, { type MigrationRouteEndpoint } from '@/components/MigrationRouteCell.vue'
 import TaskListToolbar, { type TaskStatusOption } from '@/components/TaskListToolbar.vue'
-import { isMigrationWarning, isPGFamilyJob, migrationWarningLabel } from '@/utils/migrationReport'
+import { isMigrationWarning, migrationWarningLabel } from '@/utils/migrationReport'
 import { listDataMigrationJobs, type DataMigrationJob, type DataMigrationListQuery } from '@/api/migration'
 
 type PageSize = 20 | 50 | 100
@@ -285,7 +285,7 @@ function dataSource(record: DataMigrationJob): MigrationRouteEndpoint {
     host: record.src_conn?.host,
     port: record.src_conn?.port,
     database: record.dst_db_type === 'mongodb' ? record.source_database || record.src_conn?.database : record.src_conn?.database,
-    schema: record.dst_db_type === 'mongodb' || record.dst_db_type === 'gbase8a' || record.src_db_type === 'oscar' || isPGFamilyJob(record) ? record.source_schema : undefined,
+    schema: record.src_db_type === 'mysql' ? undefined : record.source_schema,
     username: record.src_conn?.username,
   }
 }
@@ -296,9 +296,9 @@ function dataDestination(record: DataMigrationJob): MigrationRouteEndpoint {
     name: record.dst_conn?.name,
     host: record.dst_conn?.host,
     port: record.dst_conn?.port,
-    database: (record.dst_db_type === 'gbase8a' && record.dst_schema) || record.dst_conn?.database,
+    database: ((record.dst_db_type === 'gbase8a' || record.dst_db_type === 'mysql') && record.dst_schema) || record.dst_conn?.database,
     username: record.dst_conn?.username,
-    schema: record.dst_db_type === 'mongodb' || record.dst_db_type === 'gbase8a' ? undefined : record.dst_schema,
+    schema: record.dst_db_type === 'mongodb' || record.dst_db_type === 'gbase8a' || record.dst_db_type === 'mysql' ? undefined : record.dst_schema,
   }
 }
 

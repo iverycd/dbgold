@@ -30,3 +30,12 @@ export function loadConnectionDatabaseEditors(api = {}, vue = {}) {
 }
 
 export const connectionDatabaseEditors = loadConnectionDatabaseEditors()
+
+export function loadMigrationScope(connections, query = {}) {
+  return load('composables/migrationScope', id => {
+    if (id === 'vue') return Vue
+    if (id === '@/api/connections') return connections
+    if (id === '@/api/query') return { listQueryCatalogs: async () => ({ data: [] }), ...query }
+    throw new Error(`Unexpected import ${id}`)
+  })
+}

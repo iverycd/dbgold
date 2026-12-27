@@ -4,7 +4,7 @@
 
 ## 范围
 
-设计基线为 DM8、Oracle 11g+ 和 SQL Server 2012+。SQL Server 源严格限定连接所选数据库的 `dbo`；达梦 owner 保留配置中的原始大小写。Reader 不改写对象名，Oracle 写入时统一大写，SQL Server 使用现有大小写选项。
+设计基线为 DM8、Oracle 11g+ 和 SQL Server 2012+。从兼容性评估带入迁移时，SQL Server 源按最后选定的数据库和单个 Schema 读取。直接进入迁移且未指定源 Schema 时，SQL Server 到 Oracle 或达梦仍使用 `dbo`。达梦 owner 保留配置中的原始大小写。Reader 不改写对象名，Oracle 写入时统一大写，SQL Server 使用现有大小写选项。
 
 支持结构与数据、仅结构、仅数据追加、仅对象和仅视图。表、主键、普通/唯一索引、外键、注释和生成器分别执行；单表 DDL 生成、DROP、CREATE 或数据页失败不会取消独立表。失败表不继续复制，依赖对象记录跳过原因。连接故障、取消和关键账本持久化失败仍终止任务。
 

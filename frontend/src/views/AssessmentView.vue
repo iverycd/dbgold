@@ -247,16 +247,21 @@ async function exportFiltered() {
 const endpoints = computed(() => {
   const j = job.value
   if (!j) return ''
+  const selected = j.config.scope
   function endpoint(name: string, type: string, database: string, schema: string) {
-    const location = [...new Set([database, schema].filter(Boolean))].join(' / ')
+    const location = selected ? [database, schema && 'Schema ' + schema].filter(Boolean).join(' / ') : [...new Set([database, schema].filter(Boolean))].join(' / ')
     return name + ' (' + getDbTypeLabel(type) + ') · ' + location
   }
+  if (selected) return endpoint(j.source_name, j.source_type, selected.source_catalog, selected.source_schema) + ' → ' +
+    endpoint(j.target_name, j.target_type, selected.target_catalog, selected.target_schema)
   return endpoint(j.source_name, j.source_type, j.config.source_catalog, j.report?.scope?.source_schema || j.config.src_database) + ' → ' +
     endpoint(j.target_name, j.target_type, j.config.target_catalog, j.report?.scope?.target_schema || j.config.target_schema)
 })
 const scope = computed(() => {
   const c = job.value?.config
-  return c ? [assessmentModes[c.migrate_mode], c.table_filter, assessmentOptions(c)].filter(Boolean).join(' · ') : ''
+  const legacy = !c?.scope && job.value?.source_type === 'sqlserver' && !job.value.report?.scope?.source_schema
+  return c ? [assessmentModes[c.migrate_mode], c.table_filter, assessmentOptions(c),
+    legacy && '历史记录未指定源 Schema，沿用原迁移方向的范围'].filter(Boolean).join(' · ') : ''
 })
 const gradient = computed(() => {
   const c = report.value?.counts

@@ -29,7 +29,10 @@ func assessmentWorkbook(job *store.AnalysisJob, report *datamigrate.AssessmentRe
 	if json.Unmarshal([]byte(job.ConfigJSON), &cfg) != nil {
 		return nil, errors.New("无法读取评估配置")
 	}
-	if report.Scope != nil {
+	if cfg.Scope != nil {
+		cfg.SourceCatalog, cfg.TargetCatalog = cfg.Scope.SourceCatalog, cfg.Scope.TargetCatalog
+		cfg.SrcDatabase, cfg.TargetSchema = cfg.Scope.SourceSchema, cfg.Scope.TargetSchema
+	} else if report.Scope != nil {
 		cfg.SrcDatabase = cmp.Or(report.Scope.SourceSchema, cfg.SrcDatabase)
 		cfg.TargetSchema = cmp.Or(report.Scope.TargetSchema, cfg.TargetSchema)
 	}
@@ -75,7 +78,12 @@ func assessmentWorkbook(job *store.AnalysisJob, report *datamigrate.AssessmentRe
 		content = "源表数据写入集合"
 	}
 	endpoint := func(label, product, catalog, scope string) string {
-		if scope != "" && scope != catalog {
+		if cfg.Scope != nil && scope != "" {
+			if catalog != "" {
+				catalog += " / "
+			}
+			catalog += "Schema " + scope
+		} else if scope != "" && scope != catalog {
 			catalog += " / " + scope
 		}
 		return fmt.Sprintf("%s (%s) · %s", label, product, catalog)

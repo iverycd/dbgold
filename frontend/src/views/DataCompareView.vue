@@ -3,7 +3,8 @@
     <a-alert v-if="error" type="error">{{ error }} <a-button v-if="jobId" type="text" size="small" @click="refresh">重新加载</a-button></a-alert>
     <section v-if="!jobId" class="panel">
       <a-alert v-if="setupError" type="error" class="notice">{{ setupError }} <a-button type="text" size="small" @click="initialize">重试</a-button></a-alert>
-      <a-alert v-if="form.migration_id" class="notice">已带入迁移范围和可用映射。请核对连接和实际表名。本次只比较两端现有数据，追加前已有的目标数据也参与比对。</a-alert>
+      <a-alert v-if="needsSourceSchema" type="warning" class="notice">原迁移任务未记录 SQL Server 源 Schema。请核对后手动选择 Schema，并重新确认表和映射。</a-alert>
+      <a-alert v-else-if="form.migration_id" class="notice">已带入迁移范围和可用映射。请核对连接和实际表名。本次只比较两端现有数据，追加前已有的目标数据也参与比对。</a-alert>
       <details v-if="form.excluded_tables?.length" class="note notice">
         <summary>所有范围均沿用迁移时排除的 {{ form.excluded_tables.length }} 张源表，点击查看名单</summary>
         {{ form.excluded_tables.join('、') }}
@@ -155,6 +156,7 @@ const available = computed(() => {
 const fixed = (side: Side) => ['oracle', 'dameng'].includes(chosen.value[side]?.db_type || '')
 const single = (side: Side) => ['mysql', 'mongodb'].includes(chosen.value[side]?.db_type || '')
 const mongo = computed(() => chosen.value.target?.db_type === 'mongodb')
+const needsSourceSchema = computed(() => !!form.value.migration_id && chosen.value.source?.db_type === 'sqlserver' && !form.value.source.namespace)
 const countOnly = computed(() => mongo.value || chosen.value.target?.db_type === 'xugu')
 const ready = computed(() => sides.every(s => chosen.value[s] && form.value[s].namespace && (fixed(s) || form.value[s].catalog)) && (form.value.scope === 'all' || form.value.tables.length > 0))
 const scopeName = (e: CompareEndpoint) => !e.catalog || e.namespace === e.catalog ? e.namespace : e.catalog + ' / ' + e.namespace
@@ -216,7 +218,7 @@ async function loadNamespaces(side: Side, token: number) {
     const response = await listQueryNamespaces(ep.connection_id, ep.catalog)
     if (token !== serial[side]) return
     data.namespaces = [...new Set([ep.namespace, ...response.data].filter(Boolean))]
-    if (!ep.namespace && data.namespaces.length === 1) ep.namespace = data.namespaces[0]
+    if (!ep.namespace && data.namespaces.length === 1 && !(side === 'source' && needsSourceSchema.value)) ep.namespace = data.namespaces[0]
   } catch (e: any) {
     if (token === serial[side]) data.error = e.response?.data?.error || 'Schema 清单加载失败，可手动输入'
   } finally { if (token === serial[side]) data.loading = false }

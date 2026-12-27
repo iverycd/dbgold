@@ -32,6 +32,10 @@ func (m *Migrator) readViews(ctx context.Context) ([]source.ViewInfo, error) {
 		SQLServerMySQLViews(context.Context, []string) ([]source.ViewInfo, error)
 	}); ok && m.isSQLServerMySQL() {
 		views, err = reader.SQLServerMySQLViews(ctx, m.cfg.ViewNames)
+	} else if reader, ok := m.reader.(interface {
+		SQLServerViewsByName(context.Context, string, []string) ([]source.ViewInfo, error)
+	}); ok && len(m.cfg.ViewNames) > 0 {
+		views, err = reader.SQLServerViewsByName(ctx, m.writer.DBType(), m.cfg.ViewNames)
 	} else if m.isPGXugu() {
 		views, err = m.readPGXuguViews(ctx, m.cfg.ViewNames)
 	} else if reader, ok := m.reader.(interface {

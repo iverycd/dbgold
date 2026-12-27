@@ -56,6 +56,7 @@ type updateConnectionRequest struct {
 }
 
 type listedConnection struct {
+	ScopeFingerprint string `json:"scope_fingerprint"`
 	store.Connection
 	TargetToken   string  `json:"target_token"`
 	OwnerUsername *string `json:"owner_username,omitempty"`
@@ -209,7 +210,7 @@ func GetConnections(c *gin.Context) {
 	}
 	resp := make([]listedConnection, len(list))
 	for i := range list {
-		resp[i] = listedConnection{Connection: list[i], TargetToken: queryTargetToken(&list[i])}
+		resp[i] = listedConnection{Connection: list[i], ScopeFingerprint: compareFingerprint(&list[i]), TargetToken: queryTargetToken(&list[i])}
 		if isAdmin {
 			name := nameByID[list[i].OwnerID]
 			resp[i].OwnerUsername = &name
@@ -344,6 +345,10 @@ func ListConnectionDatabases(c *gin.Context) {
 	if !ok {
 		return
 	}
+	conn, ok = migrationMetadataConnection(c, conn, false)
+	if !ok {
+		return
+	}
 	if conn.DBType == "mongodb" || conn.DBType == "gbase8a" {
 		sendConnectionCatalogs(c, conn, queryConnectionCatalogs)
 		return
@@ -403,6 +408,10 @@ func ListConnectionSchemas(c *gin.Context) {
 		return
 	}
 	conn, ok := getOwnedConnection(c, uint(id))
+	if !ok {
+		return
+	}
+	conn, ok = migrationMetadataConnection(c, conn, false)
 	if !ok {
 		return
 	}
@@ -607,7 +616,7 @@ func listMySQLSchemas(c *gin.Context, conn *store.Connection) {
 	c.JSON(http.StatusOK, schemas)
 }
 
-// SQL Server database is fixed by the connection; schemas live inside it.
+// List schemas within the resolved catalog, including per-assessment selections.
 func listSQLServerSchemas(c *gin.Context, conn *store.Connection) {
 	db, err := sql.Open("sqlserver", buildDSN(conn))
 	if err != nil {

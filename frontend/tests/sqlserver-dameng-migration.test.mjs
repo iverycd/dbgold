@@ -47,6 +47,7 @@ function page(requests, queue) {
       case '@arco-design/web-vue': return { Message: { error: msg => assert.fail(msg), success() {}, warning() {} }, Modal: {} }
       case '@/utils/connectionDatabase': return connectionDatabaseUtils
       case '@/composables/connectionDatabaseEditors': return connectionDatabaseEditors
+      case '@/composables/migrationScope': return {}
       case '@/utils/migrationOptions': return helper
       case '@/utils/migrationReport': return migrationReportUtils
       case '@/utils/clipboard': return {}

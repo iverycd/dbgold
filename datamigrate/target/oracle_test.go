@@ -21,6 +21,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOracleSelectedTargetSchemaPreservesCase(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	w := newOracleWriter(db, "Sales")
+	mock.ExpectQuery("FROM ALL_USERS WHERE USERNAME = :1").WithArgs("Sales").
+		WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
+	ok, err := w.SchemaExists(t.Context(), w.EffectiveSchema())
+	require.NoError(t, err)
+	require.True(t, ok)
+	schema, err := ResolveRepairSchema(t.Context(), w)
+	require.NoError(t, err)
+	require.Equal(t, "Sales", schema)
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM "Sales"."ORDERS"`)).
+		WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(7))
+	n, err := w.CountRows(t.Context(), "ORDERS")
+	require.NoError(t, err)
+	require.EqualValues(t, 7, n)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 type oracleArrayConverter struct{}
 
 func (oracleArrayConverter) ConvertValue(v interface{}) (driver.Value, error) { return v, nil }

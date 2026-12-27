@@ -55,17 +55,7 @@ func (r *SQLServerMySQLReader) ListTables(ctx context.Context) ([]string, error)
 }
 
 func (r *SQLServerMySQLReader) ListTablesByName(ctx context.Context, names []string) ([]string, error) {
-	var out []string
-	err := querySQLServerBatches(ctx, r.db,
-		"SELECT t.name FROM sys.tables t WHERE t.type='U' AND t.name IN (@scope) ORDER BY t.name",
-		distinctSQLServerNames(names), func(rows *sql.Rows) error {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return err
-			}
-			out = append(out, name)
-			return nil
-		})
+	out, err := r.SQLServerReader.ListTablesByName(ctx, names)
 	return distinctSQLServerNames(out), err
 }
 
@@ -74,7 +64,7 @@ const sqlServerMySQLScopeQuery = `SELECT t.name,s.name,t.object_id,
  JOIN sys.partition_schemes ps ON ps.data_space_id=i.data_space_id
  WHERE i.object_id=t.object_id AND i.index_id IN (0,1)) THEN 1 ELSE 0 END
  FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
- WHERE t.type='U' AND t.name IN (@scope) ORDER BY t.name,s.name`
+ WHERE t.type='U' AND t.name IN (@scope)`
 
 func (r *SQLServerMySQLReader) PrepareSQLServerMySQLScope(ctx context.Context, tables []string) error {
 	r.scope = nil
@@ -91,7 +81,7 @@ func (r *SQLServerMySQLReader) loadScope(ctx context.Context, names []string) (*
 	for _, name := range names {
 		s.tables[name] = &sqlServerMySQLTable{name: name}
 	}
-	err := querySQLServerBatches(ctx, r.db, sqlServerMySQLScopeQuery, names, func(rows *sql.Rows) error {
+	err := querySQLServerBatches(ctx, r.db, sqlServerMySQLScopeQuery+r.schemaFilter("t.schema_id")+" ORDER BY t.name,s.name", names, func(rows *sql.Rows) error {
 		var name, schema string
 		var id int64
 		var partitioned bool
@@ -107,7 +97,7 @@ func (r *SQLServerMySQLReader) loadScope(ctx context.Context, names []string) (*
 			t.schema, t.id, t.ordinary = schema, id, !partitioned
 		}
 		return nil
-	})
+	}, r.schemaArgs()...)
 	if err != nil {
 		return nil, err
 	}

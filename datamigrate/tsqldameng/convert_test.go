@@ -57,3 +57,12 @@ func TestIdentityNext(t *testing.T) {
 	_, e = IdentityNext(-1, -1, ptr(math.MinInt64), nil, nil)
 	require.Error(t, e)
 }
+
+func TestViewInSchema(t *testing.T) {
+	got, deps, err := ViewInSchema("CREATE VIEW [Sales].[V] AS SELECT [ID] FROM [Sales].[Orders]", "Sales", "DST")
+	require.NoError(t, err)
+	require.Equal(t, []string{"Orders"}, deps)
+	require.Contains(t, got, `"DST"."ORDERS"`)
+	_, _, err = ViewInSchema("CREATE VIEW [Sales].[V] AS SELECT [ID] FROM [dbo].[Orders]", "Sales", "DST")
+	require.Error(t, err)
+}

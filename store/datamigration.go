@@ -100,6 +100,10 @@ type DataMigrationJob struct {
 	DstConnPort     int    `json:"dst_conn_port"`
 	DstConnDatabase string `json:"dst_conn_database"`
 	DstConnUsername string `json:"dst_conn_username"`
+	// For per-job database selections, the snapshots above describe the actual
+	// endpoints. These identify the saved connections before the selection.
+	SavedSourceFingerprint string `gorm:"not null;default:''" json:"-"`
+	SavedTargetFingerprint string `gorm:"not null;default:''" json:"-"`
 }
 
 func CreateDataMigrationJob(j *DataMigrationJob) error {
@@ -118,6 +122,10 @@ func GetDataMigrationJob(jobID string) (*DataMigrationJob, error) {
 	return &j, nil
 }
 
+func (j *DataMigrationJob) hasConnectionSnapshot() bool {
+	return j.SrcConnName != "" || j.SavedSourceFingerprint != "" || j.SavedTargetFingerprint != ""
+}
+
 // GetDataMigrationJobWithConn returns the frozen connection snapshots used by
 // the history list. Legacy jobs fall back to the current connection records.
 func GetDataMigrationJobWithConn(jobID string) (*DataMigrationJobWithConn, error) {
@@ -127,7 +135,7 @@ func GetDataMigrationJobWithConn(jobID string) (*DataMigrationJobWithConn, error
 	}
 
 	var srcConn, dstConn *ConnSnapshot
-	if j.SrcConnName != "" {
+	if j.hasConnectionSnapshot() {
 		srcConn = &ConnSnapshot{ID: j.SrcConnID, Name: j.SrcConnName, Host: j.SrcConnHost, Port: j.SrcConnPort,
 			Database: j.SrcConnDatabase, Username: j.SrcConnUsername}
 		dstConn = &ConnSnapshot{ID: j.DstConnID, Name: j.DstConnName, Host: j.DstConnHost, Port: j.DstConnPort,
@@ -207,11 +215,12 @@ func QueryDataMigrationJobsWithConn(ownerID uint, isAdmin bool, filter JobListFi
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.src_conn_name, ''), src_connections.name, '')) LIKE ?
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.src_conn_host, ''), src_connections.host, '')) LIKE ?
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.src_conn_database, ''), src_connections.database, '')) LIKE ?
+			OR LOWER(COALESCE(data_migration_jobs.source_schema, '')) LIKE ?
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.dst_conn_name, ''), dst_connections.name, '')) LIKE ?
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.dst_conn_host, ''), dst_connections.host, '')) LIKE ?
 			OR LOWER(COALESCE(NULLIF(data_migration_jobs.dst_conn_database, ''), dst_connections.database, '')) LIKE ?
 			OR LOWER(COALESCE(data_migration_jobs.dst_schema, '')) LIKE ?)`,
-			like, like, like, like, like, like, like, like, like)
+			like, like, like, like, like, like, like, like, like, like)
 	}
 
 	var total int64
@@ -237,7 +246,7 @@ func decorateDataMigrationJobs(jobs []DataMigrationJob) ([]DataMigrationJobWithC
 	// 收集需要回退查表的旧记录连接 ID（快照字段为空说明是旧数据）
 	idSet := make(map[uint]struct{})
 	for _, j := range jobs {
-		if j.SrcConnName == "" {
+		if !j.hasConnectionSnapshot() {
 			idSet[j.SrcConnID] = struct{}{}
 			idSet[j.DstConnID] = struct{}{}
 		}
@@ -262,7 +271,7 @@ func decorateDataMigrationJobs(jobs []DataMigrationJob) ([]DataMigrationJobWithC
 	result := make([]DataMigrationJobWithConn, len(jobs))
 	for i, j := range jobs {
 		var srcConn, dstConn *ConnSnapshot
-		if j.SrcConnName != "" {
+		if j.hasConnectionSnapshot() {
 			srcConn = &ConnSnapshot{ID: j.SrcConnID, Name: j.SrcConnName,
 				Host: j.SrcConnHost, Port: j.SrcConnPort,
 				Database: j.SrcConnDatabase, Username: j.SrcConnUsername}

@@ -7,20 +7,23 @@ import (
 )
 
 func (r *SQLServerOracleReader) GetViews(ctx context.Context) ([]ViewInfo, error) {
-	views, err := r.SQLServerDamengReader.GetViews(ctx)
+	return r.SQLServerViewsByName(ctx, "oracle", nil)
+}
+func (r *SQLServerOracleReader) SQLServerViewsByName(ctx context.Context, target string, names []string) ([]ViewInfo, error) {
+	views, err := r.SQLServerDamengReader.SQLServerViewsByName(ctx, target, names)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT v.name,c.name,ty.name,CASE WHEN ty.name IN ('nchar','nvarchar') AND c.max_length>0 THEN c.max_length/2 ELSE c.max_length END,c.precision,c.scale,c.is_nullable FROM sys.views v JOIN sys.columns c ON c.object_id=v.object_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE v.schema_id=SCHEMA_ID('dbo') AND v.is_ms_shipped=0 ORDER BY v.name,c.column_id`)
-	if err != nil {
-		return nil, err
+	query := `SELECT v.name,c.name,ty.name,CASE WHEN ty.name IN ('nchar','nvarchar') AND c.max_length>0 THEN c.max_length/2 ELSE c.max_length END,c.precision,c.scale,c.is_nullable FROM sys.views v JOIN sys.columns c ON c.object_id=v.object_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE v.schema_id=SCHEMA_ID(@sourceSchema) AND v.is_ms_shipped=0`
+	if r.schema == "" {
+		names = nil
+		query = strings.ReplaceAll(query, "@sourceSchema", "'dbo'")
 	}
-	defer rows.Close()
-	for rows.Next() {
+	err = r.queryViews(ctx, query, " ORDER BY v.name,c.column_id", names, func(rows *sql.Rows) error {
 		var name string
 		var c ColumnInfo
-		if err = rows.Scan(&name, &c.Name, &c.DataType, &c.Length, &c.Precision, &c.Scale, &c.IsNullable); err != nil {
-			return nil, err
+		if err := rows.Scan(&name, &c.Name, &c.DataType, &c.Length, &c.Precision, &c.Scale, &c.IsNullable); err != nil {
+			return err
 		}
 		c.DateTimePrecision = c.Scale
 		for i := range views {
@@ -28,8 +31,9 @@ func (r *SQLServerOracleReader) GetViews(ctx context.Context) ([]ViewInfo, error
 				views[i].Columns = append(views[i].Columns, c)
 			}
 		}
-	}
-	return views, rows.Err()
+		return nil
+	})
+	return views, err
 }
 func (r *SQLServerOracleReader) GetViewsForTarget(ctx context.Context, _ string) ([]ViewInfo, error) {
 	return r.GetViews(ctx)

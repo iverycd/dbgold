@@ -293,8 +293,7 @@ const sqlServerMySQLForeignKeys = `SELECT f.object_id,p.name,f.name,pc.name,rs.n
  JOIN sys.schemas rs ON rs.schema_id=r.schema_id
  JOIN sys.columns pc ON pc.object_id=p.object_id AND pc.column_id=fc.parent_column_id
  JOIN sys.columns rc ON rc.object_id=r.object_id AND rc.column_id=fc.referenced_column_id
- WHERE f.parent_object_id IN (@scope) OR f.referenced_object_id IN (@scope)
- ORDER BY f.object_id,fc.constraint_column_id`
+ WHERE (f.parent_object_id IN (@scope) OR f.referenced_object_id IN (@scope))`
 
 func (r *SQLServerMySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, error) {
 	s, err := r.catalog(ctx)
@@ -306,7 +305,7 @@ func (r *SQLServerMySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, er
 	if s.fks == nil {
 		fks := []FKInfo{}
 		positions := map[int64]int{}
-		err := querySQLServerBatches(ctx, r.db, sqlServerMySQLForeignKeys, s.ids, func(rows *sql.Rows) error {
+		err := querySQLServerBatches(ctx, r.db, sqlServerMySQLForeignKeys+r.schemaFilter("p.schema_id")+` ORDER BY f.object_id,fc.constraint_column_id`, s.ids, func(rows *sql.Rows) error {
 			var id int64
 			var fk FKInfo
 			var col, refCol string
@@ -320,7 +319,9 @@ func (r *SQLServerMySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, er
 			if !found {
 				fk.OnDelete = strings.ReplaceAll(fk.OnDelete, "_", " ")
 				fk.OnUpdate = strings.ReplaceAll(fk.OnUpdate, "_", " ")
-				if disabled || untrusted {
+				if r.schema != "" && fk.RefSchema != r.schema {
+					fk.Unsupported = fmt.Sprintf("跨 Schema 外键引用 %s.%s，需要人工适配", fk.RefSchema, fk.RefTable)
+				} else if disabled || untrusted {
 					fk.Unsupported = "禁用或未受信任的 SQL Server 外键无法等价迁移"
 				} else if notForReplication {
 					fk.Unsupported = "MySQL 无法保留 SQL Server 外键 NOT FOR REPLICATION 的语义"
@@ -341,7 +342,7 @@ func (r *SQLServerMySQLReader) GetForeignKeys(ctx context.Context) ([]FKInfo, er
 			fks[pos].Columns = append(fks[pos].Columns, col)
 			fks[pos].RefColumns = append(fks[pos].RefColumns, refCol)
 			return nil
-		})
+		}, r.schemaArgs()...)
 		if err != nil {
 			return nil, err
 		}

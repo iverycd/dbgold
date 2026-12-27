@@ -1,8 +1,9 @@
 import api from './index'
 import { saveAnalysisWorkbook } from './analysis'
-import type { CharLengthOptions, MongoWriteMode } from './migration'
+import type { CharLengthOptions, MigrationScope, MongoWriteMode } from './migration'
 
 export interface AssessmentConfig extends CharLengthOptions {
+  scope?: MigrationScope
   src_conn_id: number
   dst_conn_id: number
   src_database: string

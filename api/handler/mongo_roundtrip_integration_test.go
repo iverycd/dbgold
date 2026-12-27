@@ -72,6 +72,38 @@ func TestMongoRoundTripIntegration(t *testing.T) {
 			db := isolatedMongoSourceTarget(t, ctx, orders, empty, part, bad)
 			dst := mongoIntegrationTarget(t)
 			dst.Database = db.Name()
+			t.Run("temporary_catalogs", func(t *testing.T) {
+				selected := isolatedMongoSourceTarget(t, t.Context(), orders)
+				savedSrc, savedDst := *src, *dst
+				savedSrc.Database = "dbgold_unused_" + token
+				setupMongoTaskTest(t, &savedSrc, &savedDst)
+				scope := &migrationSelection{
+					SourceCatalog: src.Database, SourceDefaultCatalog: savedSrc.Database,
+					TargetCatalog: selected.Name(), TargetDefaultCatalog: savedDst.Database,
+				}
+				req := startDataMigrationRequest{
+					SrcConnID: savedSrc.ID, DstConnID: savedDst.ID, Scope: scope,
+					SrcDatabase: src.Database, MigrateMode: "include", TableFilter: orders,
+					MongoExpectedTarget: &mongoExpectedTarget{Host: dst.Host, Port: dst.Port, Database: selected.Name(),
+						MongoReplicaSet: dst.MongoReplicaSet, MongoTLS: dst.MongoTLS, MongoSeeds: dst.MongoSeeds},
+				}
+				if product == "postgres" {
+					scope.SourceSchema, req.SrcDatabase = "public", "public"
+				}
+				var preview datamigrate.MigrationReport
+				require.NoError(t, json.Unmarshal(requestMongoTask(t, PreflightDataMigration, req, http.StatusOK), &preview))
+				require.NotNil(t, preview.MongoPreflight)
+				require.True(t, preview.MongoPreflight.Ready, "%+v", preview.MongoPreflight)
+				require.Equal(t, selected.Name(), preview.MongoPreflight.Database)
+				report := runMongoHTTP(t, req, "done")
+				require.Equal(t, selected.Name(), report.MongoPreflight.Database)
+				count, err := selected.Collection(orders).CountDocuments(t.Context(), bson.D{})
+				require.NoError(t, err)
+				require.EqualValues(t, 2, count)
+				names, err := db.ListCollectionNames(t.Context(), bson.D{})
+				require.NoError(t, err)
+				require.NotContains(t, names, orders)
+			})
 			setupMongoTaskTest(t, src, dst)
 			req := startDataMigrationRequest{SrcConnID: src.ID, DstConnID: dst.ID, MigrateMode: "include", TableFilter: strings.Join([]string{orders, part, empty}, ","), PageSize: 2}
 			preflight := func() *datamigrate.MongoPreflight {

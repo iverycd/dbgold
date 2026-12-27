@@ -64,10 +64,10 @@ test('result filters include both table names and incomplete states', () => {
 
 function setup(t, overrides = {}) {
   const { descriptor } = parse(source('views/DataCompareView.vue'))
-  const code = descriptor.scriptSetup.content + '\nexport { form, ready, available, changeConnection, changeNamespace, initialize, submit, countOnly, state };'
+  const code = descriptor.scriptSetup.content + '\nexport { form, ready, available, changeConnection, changeNamespace, initialize, submit, countOnly, state, needsSourceSchema };'
   const requests = []
-  const route = { params: {}, query: {} }
-  const connections = [
+  const route = { params: {}, query: overrides.query || {} }
+  const connections = overrides.connections || [
     { id: 1, db_type: 'mysql', database: 'sales' },
     { id: 2, db_type: 'postgres', database: 'project' },
     { id: 3, db_type: 'mongodb', database: 'docs' },
@@ -84,17 +84,42 @@ function setup(t, overrides = {}) {
     },
     '@/api/query': {
       listQueryCatalogs: overrides.listQueryCatalogs || (async () => ({ data: ['sales', 'project'] })),
-      listQueryNamespaces: async () => ({ data: ['public', 'acct'] }),
+      listQueryNamespaces: overrides.listQueryNamespaces || (async () => ({ data: ['public', 'acct'] })),
     },
     '@/api/migration': { getSupportedPairs: async () => ({ data: [
       { source: 'mysql', target: 'mongodb' }, { source: 'postgres', target: 'postgres' }, { source: 'oracle', target: 'postgres' },
     ] }) },
-    '@/api/dataCompare': {},
+    '@/api/dataCompare': { compareFromMigration: overrides.compareFromMigration },
     '@/utils/dataCompare': helpers,
     '@/composables/useAnalysis': { useAnalysis: () => ({ busy: Vue.ref(false), start: config => requests.push(plain(config)) }) },
   }))
   return { view, requests }
 }
+
+test('migration comparison keeps explicit catalogs and never infers an unknown SQL Server schema from a single option', async t => {
+  const original = {
+    migration_id: 'from-history', scope: 'include', mode: 'count', tables: ['orders'], mappings: [],
+    source: { connection_id: 1, catalog: 'shop', namespace: '' },
+    target: { connection_id: 2, catalog: 'archive', namespace: 'public' },
+  }
+  const { view, requests } = setup(t, {
+    query: { migration: 'from-history' },
+    connections: [{ id: 1, db_type: 'sqlserver', database: 'master' }, { id: 2, db_type: 'postgres', database: 'postgres' }],
+    compareFromMigration: async () => ({ data: plain(original) }),
+    listQueryNamespaces: async () => ({ data: ['dbo'] }),
+  })
+  await view.initialize()
+  assert.equal(view.needsSourceSchema.value, true)
+  assert.equal(view.ready.value, false)
+  view.submit()
+  assert.equal(requests.length, 0)
+  original.source.namespace = 'sales'
+  await view.initialize()
+  assert.equal(view.needsSourceSchema.value, false)
+  view.submit()
+  assert.deepEqual(requests[0].source, original.source)
+  assert.deepEqual(requests[0].target, original.target)
+})
 
 test('the form permits homogeneous and heterogeneous SQL comparisons and enforces count-only targets', async t => {
   const { view, requests } = setup(t)

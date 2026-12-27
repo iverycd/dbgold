@@ -15,7 +15,7 @@ func (r *OracleReader) OpenPartitionValidationScan(ctx context.Context, table st
 	return validation.NewSQLScanner(r.db, "oracle", r.owner).WithPartition(p).OpenValidationScan(ctx, table, c)
 }
 func (r *SQLServerReader) OpenPartitionValidationScan(ctx context.Context, table string, p validation.PartitionLocation, c []validation.Column) (validation.RowStream, error) {
-	return validation.NewSQLScanner(r.db, "sqlserver", "").WithPartition(p).OpenValidationScan(ctx, table, c)
+	return validation.NewSQLScanner(r.db, "sqlserver", r.schema).WithPartition(p).OpenValidationScan(ctx, table, c)
 }
 func (r *DaMengReader) OpenPartitionValidationScan(ctx context.Context, table string, p validation.PartitionLocation, c []validation.Column) (validation.RowStream, error) {
 	return validation.NewSQLScanner(r.db, "dameng", r.schema).WithPartition(p).OpenValidationScan(ctx, table, c)

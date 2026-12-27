@@ -67,6 +67,44 @@ func TestDataMigrationOutcomeUpgradePreservesHistoricalStatus(t *testing.T) {
 	}
 }
 
+func TestDataMigrationScopeUpgradeKeepsLegacySnapshots(t *testing.T) {
+	setupTestDB(t)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN saved_source_fingerprint").Error)
+	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN saved_target_fingerprint").Error)
+	require.NoError(t, DB.Exec(`INSERT INTO data_migration_jobs
+		(job_id, src_conn_name, src_conn_database, source_connection_database, source_schema, dst_conn_database)
+		VALUES ('old-scope', 'source', 'orders', 'defaultdb', '', 'archive')`).Error)
+	require.NoError(t, DB.AutoMigrate(&DataMigrationJob{}))
+	old, err := GetDataMigrationJobWithConn("old-scope")
+	require.NoError(t, err)
+	require.Empty(t, old.SavedSourceFingerprint)
+	require.Empty(t, old.SavedTargetFingerprint)
+	require.Equal(t, "orders", old.SrcConn.Database)
+	require.Equal(t, "defaultdb", old.SourceConnectionDatabase)
+	require.Empty(t, old.SourceSchema)
+	require.Equal(t, "archive", old.DstConn.Database)
+}
+
+func TestScopedMigrationHistoryUsesActualCatalogsWithoutConnectionNames(t *testing.T) {
+	setupTestDB(t)
+	conn := &Connection{OwnerID: 1, DBType: "postgres", Name: "saved", Database: "defaultdb"}
+	require.NoError(t, CreateConnection(conn))
+	require.NoError(t, CreateDataMigrationJob(&DataMigrationJob{
+		JobID: "scoped", OwnerID: 1, SrcConnID: conn.ID, DstConnID: conn.ID,
+		SavedSourceFingerprint: "saved", SavedTargetFingerprint: "saved",
+		SrcConnDatabase: "orders", SourceSchema: "Sales", DstConnDatabase: "archive",
+	}))
+	job, err := GetDataMigrationJobWithConn("scoped")
+	require.NoError(t, err)
+	require.Equal(t, "orders", job.SrcConn.Database)
+	require.Equal(t, "archive", job.DstConn.Database)
+	page, err := QueryDataMigrationJobsWithConn(1, false, JobListFilter{Page: 1, PageSize: 10, Keyword: "sales"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, job.SrcConn, page.Items[0].SrcConn)
+	require.Equal(t, job.DstConn, page.Items[0].DstConn)
+}
+
 func TestEstimatedTransferUpgradeKeepsHistoricalTotalsUnknown(t *testing.T) {
 	setupTestDB(t)
 	require.NoError(t, DB.Exec("ALTER TABLE data_migration_jobs DROP COLUMN estimated_transfer_bytes").Error)

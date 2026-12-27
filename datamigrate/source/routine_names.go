@@ -67,7 +67,7 @@ func (r *MySQLReader) ListProcedureNames(ctx context.Context) ([]string, error) 
 
 func (r *SQLServerReader) ListProcedureNames(ctx context.Context) ([]string, error) {
 	return scanRoutineNames(r.db.QueryContext(ctx, `SELECT name FROM sys.procedures
-		WHERE is_ms_shipped = 0 ORDER BY name`))
+		WHERE is_ms_shipped = 0`+r.schemaFilter("schema_id")+` ORDER BY name`, r.schemaArgs()...))
 }
 
 func (r *OracleReader) ListProcedureNames(ctx context.Context) ([]string, error) {
@@ -103,7 +103,7 @@ func (r *MySQLReader) ListFunctionNames(ctx context.Context) ([]string, error) {
 
 func (r *SQLServerReader) ListFunctionNames(ctx context.Context) ([]string, error) {
 	return scanRoutineNames(r.db.QueryContext(ctx, `SELECT name FROM sys.objects
-		WHERE type IN ('FN','IF','TF','FS','FT') AND is_ms_shipped = 0 ORDER BY name`))
+		WHERE type IN ('FN','IF','TF','FS','FT') AND is_ms_shipped = 0`+r.schemaFilter("schema_id")+` ORDER BY name`, r.schemaArgs()...))
 }
 
 func (r *OracleReader) ListFunctionNames(ctx context.Context) ([]string, error) {

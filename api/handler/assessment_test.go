@@ -28,7 +28,7 @@ func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
 		seen[key] = true
 		t.Run(pair.Source+"-"+pair.Target, func(t *testing.T) {
 			src := &store.Connection{DBType: pair.Source, Host: "127.0.0.1", Port: 3306, Database: "src"}
-			dst := &store.Connection{DBType: pair.Target, Host: "127.0.0.1", Port: 27017, Database: "dst"}
+			dst := &store.Connection{DBType: pair.Target, Host: "127.0.0.1", Port: 27017, Database: "dst", Username: "tester", Password: "fixture"}
 			src.Name, src.OwnerID = t.Name()+"-src", 12
 			dst.Name, dst.OwnerID = t.Name()+"-dst", 12
 			require.NoError(t, store.CreateConnection(src))
@@ -56,6 +56,7 @@ func TestAssessmentSupportsEveryRegisteredMigrationDirection(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, work.Run)
 			require.Equal(t, cfg, work.Config)
+			checkAssessmentSelection(t, src, dst)
 			supported++
 		})
 	}

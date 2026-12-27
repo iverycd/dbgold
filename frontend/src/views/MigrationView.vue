@@ -16,6 +16,10 @@
       <a-tab-pane key="data-migrate" title="单次迁移">
         <a-alert v-if="assessmentLoading">正在核对评估配置及连接范围…</a-alert>
         <a-form :model="dataMigrate" :disabled="assessmentLoading" layout="vertical" class="migration-form">
+          <a-alert v-if="taskScopes.data && dataMigrate.configExpanded" :type="scopeChanged('data') ? 'warning' : 'info'">
+            {{ scopeChanged('data') ? '当前库或 Schema 与原评估范围不同，请按当前选择重新核对。' : '已带入评估范围。' }}
+            本页签的库和 Schema 仅用于本次迁移，不修改已保存连接。
+          </a-alert>
           <MigrationConfigSummary
             v-if="configSummaries.data"
             v-model:expanded="dataMigrate.configExpanded"
@@ -71,11 +75,12 @@
                 </div>
                 <div v-if="selectedSrc" class="conn-meta">
                   <span class="conn-meta-item"><span class="conn-meta-label">地址</span>{{ selectedSrc.host }}:{{ selectedSrc.port }}</span>
-                  <span v-if="selectedSrc.database && !supportsDatabaseEditing(selectedSrc.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ selectedSrc.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ selectedSrc.database }}</span>
+                  <span v-if="!taskScopes.data && selectedSrc.database && !supportsDatabaseEditing(selectedSrc.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ selectedSrc.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ selectedSrc.database }}</span>
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ selectedSrc.username }}</span>
                 </div>
-                <DatabaseNameEditor :connection="selectedSrc" :disabled="migrationContextLocked('data')" />
-                <div v-if="sourceUsesSchema(selectedSrc)" class="migration-schema-field migration-schema-control">
+                <MigrationScopeFields v-if="taskScopes.data" :endpoint="taskScopes.data.src" label="源端" :disabled="migrationContextLocked('data')" />
+                <DatabaseNameEditor v-else :connection="selectedSrc" :disabled="migrationContextLocked('data')" />
+                <div v-if="!taskScopes.data && sourceUsesSchema(selectedSrc)" class="migration-schema-field migration-schema-control">
                   <a-select
                     v-model="dataMigrate.srcDatabase"
                     :disabled="migrationContextLocked('data')"
@@ -129,12 +134,16 @@
                 </div>
                 <div v-if="selectedDst" class="conn-meta">
                   <span class="conn-meta-item"><span class="conn-meta-label">地址</span>{{ selectedDst.host }}:{{ selectedDst.port }}</span>
-                  <span v-if="!supportsDatabaseEditing(selectedDst.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ selectedDst.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ targetDatabaseName(selectedDst, dataMigrate.dstSchema) }}</span>
+                  <span v-if="!taskScopes.data && !supportsDatabaseEditing(selectedDst.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ selectedDst.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ targetDatabaseName(selectedDst, dataMigrate.dstSchema) }}</span>
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ selectedDst.username }}</span>
                 </div>
-                <DatabaseNameEditor :connection="selectedDst" :disabled="migrationContextLocked('data')" />
-                <p v-if="isMongoTarget && !selectedDst?.database" class="adv-hint">请先输入并保存目标数据库名称。</p>
-                <div v-if="dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql' && selectedDst?.db_type !== 'gbase8a' && !isMongoTarget" class="migration-schema-field">
+                <template v-if="taskScopes.data">
+                  <MigrationScopeFields :endpoint="taskScopes.data.dst" label="目标端" :disabled="migrationContextLocked('data')" />
+                  <a-alert v-if="taskScopes.data.targetError()" type="warning">{{ taskScopes.data.targetError() }}</a-alert>
+                </template>
+                <DatabaseNameEditor v-else :connection="selectedDst" :disabled="migrationContextLocked('data')" />
+                <p v-if="!taskScopes.data && isMongoTarget && !selectedDst?.database" class="adv-hint">请先输入并保存目标数据库名称。</p>
+                <div v-if="!taskScopes.data && dataMigrate.dstConnId && selectedDst?.db_type !== 'mysql' && selectedDst?.db_type !== 'gbase8a' && !isMongoTarget" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="dataMigrate.dstSchema"
@@ -171,7 +180,7 @@
 
           <!-- 不支持提示 -->
           <a-alert v-if="dataMigrate.configExpanded && selectedSrc?.db_type === 'sqlserver' && selectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
-              仅迁移 dbo 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
+              仅迁移 {{ taskScopes.data ? taskScopes.data.src.schema || '所选 Schema' : 'dbo' }} 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
             </a-alert>
             <a-alert
             v-if="dataMigrate.unsupportedMsg"
@@ -535,7 +544,11 @@
       </a-tab-pane>
 
       <a-tab-pane key="view-migrate" title="视图迁移">
-        <a-form :model="viewMigrate" layout="vertical" class="migration-form">
+        <a-form :model="viewMigrate" :disabled="assessmentLoading" layout="vertical" class="migration-form">
+          <a-alert v-if="taskScopes.views && viewMigrate.configExpanded" :type="scopeChanged('views') ? 'warning' : 'info'">
+            {{ scopeChanged('views') ? '当前库或 Schema 与原评估范围不同，请按当前选择重新核对。' : '已带入评估范围。' }}
+            本页签的库和 Schema 仅用于本次迁移，不修改已保存连接。
+          </a-alert>
           <MigrationConfigSummary
             v-if="configSummaries.views"
             v-model:expanded="viewMigrate.configExpanded"
@@ -574,11 +587,12 @@
                 </div>
                 <div v-if="vmSelectedSrc" class="conn-meta">
                   <span class="conn-meta-item"><span class="conn-meta-label">地址</span>{{ vmSelectedSrc.host }}:{{ vmSelectedSrc.port }}</span>
-                  <span v-if="vmSelectedSrc.database && !supportsDatabaseEditing(vmSelectedSrc.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ vmSelectedSrc.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ vmSelectedSrc.database }}</span>
+                  <span v-if="!taskScopes.views && vmSelectedSrc.database && !supportsDatabaseEditing(vmSelectedSrc.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ vmSelectedSrc.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ vmSelectedSrc.database }}</span>
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ vmSelectedSrc.username }}</span>
                 </div>
-                <DatabaseNameEditor :connection="vmSelectedSrc" :disabled="migrationContextLocked('views')" />
-                <div v-if="sourceUsesSchema(vmSelectedSrc)" class="migration-schema-field migration-schema-control">
+                <MigrationScopeFields v-if="taskScopes.views" :endpoint="taskScopes.views.src" label="源端" :disabled="migrationContextLocked('views')" />
+                <DatabaseNameEditor v-else :connection="vmSelectedSrc" :disabled="migrationContextLocked('views')" />
+                <div v-if="!taskScopes.views && sourceUsesSchema(vmSelectedSrc)" class="migration-schema-field migration-schema-control">
                   <a-select
                     v-model="viewMigrate.srcDatabase"
                     :disabled="migrationContextLocked('views')"
@@ -626,18 +640,22 @@
                     @change="(val) => { vmCheckPairSupport(); vmLoadDstSchemas(val as number) }"
                   >
                     <template #prefix><span class="migration-select-label">连接</span></template>
-                    <a-option v-for="c in pgConnections" :key="c.id" :value="c.id" :label="c.name">
+                    <a-option v-for="c in viewTargetConnections" :key="c.id" :value="c.id" :label="c.name">
                       <a-tag :color="getDbTypeColor(c.db_type)" size="small" style="margin-right:6px">{{ getDbTypeLabel(c.db_type) }}</a-tag>{{ c.name }}
                     </a-option>
                   </a-select>
                 </div>
                 <div v-if="vmSelectedDst" class="conn-meta">
                   <span class="conn-meta-item"><span class="conn-meta-label">地址</span>{{ vmSelectedDst.host }}:{{ vmSelectedDst.port }}</span>
-                  <span v-if="!supportsDatabaseEditing(vmSelectedDst.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ vmSelectedDst.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ targetDatabaseName(vmSelectedDst, viewMigrate.dstSchema) }}</span>
+                  <span v-if="!taskScopes.views && !supportsDatabaseEditing(vmSelectedDst.db_type)" class="conn-meta-item"><span class="conn-meta-label">{{ vmSelectedDst.db_type === 'oracle' ? 'Service Name' : '数据库' }}</span>{{ targetDatabaseName(vmSelectedDst, viewMigrate.dstSchema) }}</span>
                   <span class="conn-meta-item"><span class="conn-meta-label">账号</span>{{ vmSelectedDst.username }}</span>
                 </div>
-                <DatabaseNameEditor :connection="vmSelectedDst" :disabled="migrationContextLocked('views')" />
-                <div v-if="viewMigrate.dstConnId && vmSelectedDst?.db_type !== 'mysql' && vmSelectedDst?.db_type !== 'gbase8a'" class="migration-schema-field">
+                <template v-if="taskScopes.views">
+                  <MigrationScopeFields :endpoint="taskScopes.views.dst" label="目标端" :disabled="migrationContextLocked('views')" />
+                  <a-alert v-if="taskScopes.views.targetError()" type="warning">{{ taskScopes.views.targetError() }}</a-alert>
+                </template>
+                <DatabaseNameEditor v-else :connection="vmSelectedDst" :disabled="migrationContextLocked('views')" />
+                <div v-if="!taskScopes.views && viewMigrate.dstConnId && vmSelectedDst?.db_type !== 'mysql' && vmSelectedDst?.db_type !== 'gbase8a'" class="migration-schema-field">
                   <div class="migration-schema-control">
                     <a-select
                       v-model="viewMigrate.dstSchema"
@@ -674,7 +692,7 @@
 
           <!-- 不支持提示 -->
           <a-alert v-if="viewMigrate.configExpanded && vmSelectedSrc?.db_type === 'sqlserver' && vmSelectedDst?.db_type === 'dameng'" type="info" style="margin-bottom: 12px">
-              仅迁移 dbo 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
+              仅迁移 {{ taskScopes.views ? taskScopes.views.src.schema || '所选 Schema' : 'dbo' }} 对象，达梦对象名统一大写。不兼容类型、精度和对象会在写入前报错；不自动降级。迁移期间请暂停源表写入。
             </a-alert>
             <a-alert
             v-if="viewMigrate.unsupportedMsg"
@@ -1120,8 +1138,13 @@
       @ok="confirmDataMigration"
     >
       <dl class="migration-confirm-summary">
+        <template v-if="taskScopes.data">
+          <div><dt>源连接</dt><dd>{{ selectedSrc?.name }} <span class="migration-confirm-address">{{ selectedSrc?.host }}:{{ selectedSrc?.port }}</span></dd></div>
+          <div><dt>源数据库</dt><dd>{{ taskScopes.data.src.catalog || '连接服务' }}</dd></div>
+          <div v-if="taskScopes.data.src.schema"><dt>源 Schema</dt><dd>{{ taskScopes.data.src.schema }}</dd></div>
+        </template>
         <div><dt>目标连接</dt><dd>{{ selectedDst?.name }} <span class="migration-confirm-address">{{ selectedDst?.host }}:{{ selectedDst?.port }}</span></dd></div>
-        <div><dt>目标数据库</dt><dd>{{ selectedDst ? targetDatabaseName(selectedDst, dataMigrate.dstSchema) : '未选择' }}</dd></div>
+        <div><dt>目标数据库</dt><dd>{{ taskScopes.data ? taskScopes.data.dst.catalog || '连接服务' : selectedDst ? targetDatabaseName(selectedDst, dataMigrate.dstSchema) : '未选择' }}</dd></div>
         <div v-if="selectedDst?.db_type === 'mongodb'"><dt>写入方式</dt><dd>{{ mongoWriteModes[dataMigrate.mongoWriteMode].label }}</dd></div>
         <div v-else-if="selectedDst?.db_type !== 'mysql' && selectedDst?.db_type !== 'gbase8a'"><dt>目标 Schema</dt><dd>{{ dataMigrate.dstSchema || '默认 Schema' }}</dd></div>
         <div><dt>迁移内容</dt><dd>{{ dataMigrationContentLabel }}</dd></div>
@@ -1195,7 +1218,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted, provide } from 'vue'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { getDbTypeColor, getDbTypeLabel } from '@/utils/dbType'
 import { applyTargetMigrationDefaults, charLengthOptions } from '@/utils/migrationOptions'
@@ -1213,6 +1236,8 @@ import DamengNativePreflightPanel from './DamengNativePreflightPanel.vue'
 import PartitionPreflightPanel from './PartitionPreflightPanel.vue'
 import IncrementalMigrationPanel from './IncrementalMigrationPanel.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
+import MigrationScopeFields from '@/components/MigrationScopeFields.vue'
+import { createMigrationScope, type ScopeSelection } from '@/composables/migrationScope'
 import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { createConnectionDatabaseEditors, CONNECTION_DATABASE_EDITORS_KEY } from '@/composables/connectionDatabaseEditors'
 import { isMySQLToPostgresFamily, isOracleToPostgresFamily, isPostgresDatabase, supportsDatabaseEditing } from '@/utils/connectionDatabase'
@@ -1250,6 +1275,28 @@ const route = useRoute()
 
 // ===== 数据迁移 Tab =====
 const connections = ref<Connection[]>([])
+// Only new assessments carry a temporary scope. Never feed these values into
+// the shared editor, which intentionally persists changes across all tabs.
+const taskScopes = reactive<Partial<Record<PGCheckKind, ScopeSelection>>>({})
+const originalAssessment = ref<AssessmentConfig>()
+function scopeChanged(kind: PGCheckKind) {
+  const current = taskScopes[kind]
+  const cfg = originalAssessment.value
+  const previous = cfg?.scope
+  if (!current || !previous) return false
+  return current.src.id !== cfg.src_conn_id || current.dst.id !== cfg.dst_conn_id ||
+    current.src.catalog !== previous.source_catalog || current.dst.catalog !== previous.target_catalog ||
+    current.src.schema !== previous.source_schema || current.dst.schema !== previous.target_schema
+}
+function scopedRequest(kind: PGCheckKind) {
+  const selection = taskScopes[kind]
+  return selection ? { scope: selection.snapshot() } : {}
+}
+function resetAssessmentScope() {
+  taskScopes.data = undefined
+  taskScopes.views = undefined
+  originalAssessment.value = undefined
+}
 const supportedPairs = ref<SupportedPair[]>([])
 const logContainer = ref<HTMLElement | null>(null)
 let currentEventSource: EventSource | null = null
@@ -1315,12 +1362,16 @@ const dataMigrationContentLabel = computed(() => isMongoTarget.value ? '表数�
 }[dataMigrate.content]))
 const dataMigrationScopeLabel = computed(() => {
   if (isDamengNative.value) return `整个 Schema：${dataMigrate.srcDatabase}`
-  if (dataMigrate.mode === 'all') return schemaTableScope.value ? `源 Schema ${dataMigrate.srcDatabase} 内全部表` : '全库迁移'
+  if (dataMigrate.mode === 'all') return schemaTableScope.value ? `源 Schema ${taskScopes.data?.src.schema ?? dataMigrate.srcDatabase} 内全部表` : '全库迁移'
   const label = dataMigrate.mode === 'include' ? '仅迁移指定表' : '排除指定表'
   return `${label}：${dataMigrate.filter || '未指定表名'}`
 })
 
 function validateTableFilter(): boolean {
+  if (taskScopes.data && dataMigrate.mode !== 'all' && !dataMigrate.filter.split(',').every(value => value.trim())) {
+    tableFilterError.value = '范围已更改，请重新填写指定或排除的表名'
+    return false
+  }
   if ((isMongoTarget.value || isPGFamilyData.value || isGBase8a.value) && dataMigrate.mode !== 'all' && !dataMigrate.filter.split(',').some(name => name.trim())) {
     tableFilterError.value = '请至少填写一个表名或通配符'
     return false
@@ -1372,8 +1423,9 @@ const selectedSrc = computed(() =>
 // Only the single migration form can target MongoDB. Views and objects share the SQL list.
 const dataTargetConnections = computed(() => {
   const enabled = supportedPairs.value.some(p => p.target === 'mongodb' && (!selectedSrc.value || p.source === selectedSrc.value.db_type))
-  if (!enabled) return pgConnections.value
-  return pgConnections.value.concat(connections.value.filter(c => c.db_type === 'mongodb' && (!dstEnvFilter.value || c.env === dstEnvFilter.value)))
+  const sql = taskScopes.data ? pgConnections.value.filter(c => c.db_type !== 'gbase8a') : pgConnections.value
+  if (!enabled) return sql
+  return sql.concat(connections.value.filter(c => c.db_type === 'mongodb' && (!dstEnvFilter.value || c.env === dstEnvFilter.value)))
 })
 // 支持导出函数/存储过程/触发器的源库类型（与后端可选导出接口实现保持一致）
 const ROUTINE_EXPORT_TYPES = ['mysql', 'oracle', 'sqlserver', 'dameng', 'postgres', 'gaussdb', 'highgo', 'vastbase', 'gbase', 'seabox', 'kingbase']
@@ -1390,6 +1442,8 @@ const handleExportRoutines = async () => {
       await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase, {
         migrate_mode: dataMigrate.mode, table_filter: dataMigrate.mode === 'all' ? '' : dataMigrate.filter,
       })
+    } else if (taskScopes.data) {
+      await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase, undefined, taskScopes.data.src.metadata)
     } else {
       await downloadRoutines(dataMigrate.srcConnId, dataMigrate.srcDatabase)
     }
@@ -1438,9 +1492,10 @@ function validDistributions(): boolean {
   }
   return true
 }
+const effectiveTargetDatabase = computed(() => taskScopes.data?.dst.catalog ?? selectedDst.value?.database)
 const isMongoTarget = computed(() => selectedDst.value?.db_type === 'mongodb')
 const mongoCheck = ref<MongoPreflight | null>(null)
-watch([() => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId, () => selectedDst.value?.database], () => {
+watch([() => dataMigrate.srcConnId, () => dataMigrate.srcDatabase, () => dataMigrate.dstConnId, effectiveTargetDatabase], () => {
   dataMigrate.mongoWriteMode = 'protect'
 }, { flush: 'sync' })
 function isMySQLNativePair(source?: Connection, destination?: Connection) {
@@ -1474,7 +1529,7 @@ const canSelectOracleReadStrategy = computed(() => isOracleGaussDB.value && data
 const useOracleStream = computed(() => canSelectOracleReadStrategy.value && dataMigrate.oracleReadStrategy === 'stream')
 watch([
   canSelectOracleReadStrategy, () => dataMigrate.srcConnId, () => dataMigrate.srcDatabase,
-  () => dataMigrate.dstConnId, () => selectedDst.value?.database, () => dataMigrate.dstSchema,
+  () => dataMigrate.dstConnId, effectiveTargetDatabase, () => dataMigrate.dstSchema,
 ], () => {
   dataMigrate.oracleReadStrategy = 'offset'
 }, { flush: 'sync' })
@@ -1497,7 +1552,8 @@ function isPGFamilyPair(src?: Connection, dst?: Connection) {
   return !!src && !!dst && isPostgresDatabase(src.db_type) && isPostgresDatabase(dst.db_type)
 }
 const isPGFamilyData = computed(() => isPGFamilyPair(selectedSrc.value, selectedDst.value))
-const schemaTableScope = computed(() => isPGFamilyData.value || isGBase8a.value && usesGBase8aCatalog(selectedSrc.value))
+const schemaTableScope = computed(() => taskScopes.data ? !taskScopes.data.src.single
+  : isPGFamilyData.value || isGBase8a.value && usesGBase8aCatalog(selectedSrc.value))
 
 function applyPairDefaults(state: { lowerCaseNames: boolean; changeOwner: boolean; distributed?: boolean }, target: string | undefined, preserveNames: boolean) {
   applyTargetMigrationDefaults(state, target)
@@ -1553,11 +1609,12 @@ watch([() => dataMigrate.dstConnId, isPGFamilyData, isMySQLNative], ([newId, fam
 const assessmentLoading = ref(false)
 const canStartMigration = computed(() =>
   !assessmentLoading.value &&
+  (!taskScopes.data || dataMigrate.mode === 'all' || dataMigrate.filter.split(',').every(value => value.trim())) &&
   charScaleOptions.value !== null &&
   dataMigrate.srcConnId !== undefined &&
   dataMigrate.dstConnId !== undefined &&
   dataMigrate.srcDatabase !== '' &&
-  (!isMongoTarget.value || (!!selectedDst.value?.database?.trim() && !pgBusy.data)) &&
+  (!isMongoTarget.value || (!!effectiveTargetDatabase.value?.trim() && !pgBusy.data)) &&
   (!(isMySQLNative.value || isGBase8a.value) || !!dataMigrate.dstSchema && !pgBusy.data) &&
   !databaseSelectionBlocked('data') &&
   !dataMigrate.unsupportedMsg &&
@@ -1602,8 +1659,8 @@ function validDataMigrationSettings(): boolean {
   if (!validateTableFilter()) return false
   if (configureDistribution.value && !validDistributions()) return false
   if (isMongoTarget.value) {
-    if (!selectedDst.value?.database?.trim()) {
-      Message.error('请先设置并保存 MongoDB 目标数据库')
+    if (!effectiveTargetDatabase.value?.trim()) {
+      Message.error(taskScopes.data ? '请选择 MongoDB 目标数据库' : '请先设置并保存 MongoDB 目标数据库')
       return false
     }
     const { mongoPageSize: size, mongoMaxParallel: count } = dataMigrate
@@ -1649,7 +1706,7 @@ function elapsedLogTime(startedAt: number): string {
 }
 
 async function startDataMigration() {
-  if (databaseSelectionBlocked('data') || !validDataMigrationSettings()) return
+  if (assessmentLoading.value || databaseSelectionBlocked('data') || !validDataMigrationSettings()) return
   if (isMongoTarget.value) clearPGCheck('data')
   const checkBeforeSubmit = isDamengNative.value
   clearMigrationResults('data')
@@ -1753,7 +1810,7 @@ function handleBeforeUnload(e: BeforeUnloadEvent) {
   }
 }
 
-onBeforeRouteLeave(() => {
+function confirmLeavingMigration() {
   if (!dataMigrate.running) return true
   return new Promise<boolean>((resolve) => {
     Modal.confirm({
@@ -1766,28 +1823,47 @@ onBeforeRouteLeave(() => {
       onCancel: () => resolve(false),
     })
   })
-})
+}
+onBeforeRouteLeave(confirmLeavingMigration)
 
 // Restore inputs only, never task state, planner output or prior approvals.
 async function applyAssessment(id: string) {
   assessmentLoading.value = true
   try {
     const { getAnalysisJob } = await import('@/api/analysis')
-    const { data: job } = await getAnalysisJob<AssessmentReport, AssessmentConfig>('assessment', id)
+    const { data: job } = await getAnalysisJob<AssessmentReport, AssessmentConfig>('assessment', id, { forMigration: true })
     if (job.kind !== 'assessment' || job.status !== 'done' || !job.config) throw new Error()
     const cfg = job.config
     const src = connections.value.find(c => c.id === cfg.src_conn_id)
     const dst = connections.value.find(c => c.id === cfg.dst_conn_id)
     if (!src || !dst || src.db_type !== job.source_type || dst.db_type !== job.target_type ||
-      src.database !== cfg.source_catalog || dst.database !== cfg.target_catalog ||
       !supportedPairs.value.some(p => p.source === src.db_type && p.target === dst.db_type)) throw new Error()
+    if (cfg.scope) {
+      const restore = async () => {
+        const selection = createMigrationScope()
+        await Promise.all([selection.src.connect(src, cfg.scope), selection.dst.connect(dst, cfg.scope)])
+        if (!selection.ready || selection.src.unit !== cfg.src_database || selection.dst.unit !== (cfg.target_schema || '')) {
+          throw new Error('评估范围与原配置不一致，请重新评估')
+        }
+        return selection
+      }
+      const [data, views] = await Promise.all([restore(), cfg.view_names?.length ? restore() : undefined])
+      originalAssessment.value = cfg
+      taskScopes.data = data
+      taskScopes.views = views
+    } else {
+      if (src.database !== cfg.source_catalog || dst.database !== cfg.target_catalog) throw new Error()
+      resetAssessmentScope()
+    }
     dataMigrate.srcConnId = src.id
     dataMigrate.dstConnId = dst.id
-    const loaded = await Promise.all([loadSchemas('data', 'source', src.id), loadSchemas('data', 'target', dst.id)])
-    if (!loaded.every(Boolean) || selectedSrc.value?.id !== src.id || selectedDst.value?.id !== dst.id ||
-      (sourceUsesSchema(src) ? !dataMigrate.srcDatabases.includes(cfg.src_database) : src.database !== cfg.src_database) ||
-      (dst.db_type === 'mysql' ? dst.database !== cfg.target_schema :
-        dst.db_type !== 'mongodb' && !dataMigrate.dstSchemas.includes(cfg.target_schema))) throw new Error()
+    if (!cfg.scope) {
+      const loaded = await Promise.all([loadSchemas('data', 'source', src.id), loadSchemas('data', 'target', dst.id)])
+      if (!loaded.every(Boolean) || selectedSrc.value?.id !== src.id || selectedDst.value?.id !== dst.id ||
+        (sourceUsesSchema(src) ? !dataMigrate.srcDatabases.includes(cfg.src_database) : src.database !== cfg.src_database) ||
+        (dst.db_type === 'mysql' ? dst.database !== cfg.target_schema :
+          dst.db_type !== 'mongodb' && !dataMigrate.dstSchemas.includes(cfg.target_schema))) throw new Error()
+    }
     Object.assign(dataMigrate, {
       srcDatabase: cfg.src_database, dstSchema: cfg.target_schema, content: cfg.migrate_content,
       mode: cfg.migrate_mode, filter: cfg.table_filter,
@@ -1820,16 +1896,20 @@ async function applyAssessment(id: string) {
       }
     }
     Message.success('已带入评估设置，请核对迁移范围和覆盖策略。启动后将重新预检。')
-  } catch {
-    dataMigrate.srcConnId = undefined
-    dataMigrate.dstConnId = undefined
-    Message.error('无法带入评估设置，请核对任务权限、连接和 Schema 是否已变化')
+  } catch (error: any) {
+    resetAssessmentScope()
+    dataMigrate.srcConnId = dataMigrate.dstConnId = undefined
+    viewMigrate.srcConnId = viewMigrate.dstConnId = undefined
+    resetSourceObjects('views')
+    Message.error(error?.response?.data?.error || error?.message || '无法带入评估设置，请核对任务权限、连接和 Schema 是否已变化')
   } finally {
     assessmentLoading.value = false
   }
 }
 
 onMounted(async () => {
+  // Switching between a handoff and direct entry remounts this same route.
+  onBeforeRouteUpdate((to, from) => to.query.assessment === from.query.assessment || confirmLeavingMigration())
   window.addEventListener('beforeunload', handleBeforeUnload)
   const [connsRes, pairsRes] = await Promise.all([
     listConnections(),
@@ -1909,6 +1989,7 @@ const viewMigrate = reactive({
 const vmSelectedSrc = computed(() => connections.value.find((c) => c.id === viewMigrate.srcConnId))
 const viewPGXugu = computed(() => vmSelectedDst.value?.db_type === 'xugu' && isPostgresDatabase(vmSelectedSrc.value?.db_type ?? ''))
 const viewOmitsOwner = computed(() => isMySQLNativeViews.value || isGBase8aViews.value || vmSelectedDst.value?.db_type === 'xugu' || isOscarMySQL(vmSelectedSrc.value, vmSelectedDst.value))
+const viewTargetConnections = computed(() => taskScopes.views ? pgConnections.value.filter(c => c.db_type !== 'gbase8a') : pgConnections.value)
 const vmSelectedDst = computed(() => connections.value.find((c) => c.id === viewMigrate.dstConnId))
 
 const isGBase8aViews = computed(() => vmSelectedDst.value?.db_type === 'gbase8a')
@@ -1925,6 +2006,7 @@ const vmFailCount = computed(() => viewMigrate.results.length - vmSuccessRows.va
 const vmCompatibilityGroups = computed(() => compatibilityReportGroups(viewMigrate.compatibilityFunctions))
 
 const vmCanMigrate = computed(() =>
+  !assessmentLoading.value &&
   viewMigrate.srcConnId !== undefined &&
   viewMigrate.dstConnId !== undefined &&
   viewMigrate.selected.length > 0 &&
@@ -1938,7 +2020,7 @@ const vmCanMigrate = computed(() =>
 watch([() => viewMigrate.dstConnId, isPGFamilyViews, isMySQLNativeViews, isGBase8aViews], ([newId, family, mysql, gbase], prev) => {
   const dst = connections.value.find((c) => c.id === newId)
   applyPairDefaults(viewMigrate, dst?.db_type, family || mysql)
-  if (vmSelectedSrc.value?.db_type === 'sqlserver' || usesGBase8aCatalog(vmSelectedSrc.value) && gbase !== prev[3]) void vmLoadViews()
+  if (!taskScopes.views && (vmSelectedSrc.value?.db_type === 'sqlserver' || usesGBase8aCatalog(vmSelectedSrc.value) && gbase !== prev[3])) void vmLoadViews()
 })
 
 function vmCheckPairSupport() {
@@ -1960,7 +2042,7 @@ function vmCheckPairSupport() {
 }
 
 async function vmLoadSrcDatabases(connId: number) {
-  if (await loadSchemas('views', 'source', connId) && viewMigrate.srcDatabase) await vmLoadViews()
+  if (await loadSchemas('views', 'source', connId) && !taskScopes.views && viewMigrate.srcDatabase) await vmLoadViews()
 }
 
 async function vmLoadDstSchemas(connId: number) {
@@ -1971,15 +2053,23 @@ let vmLoadViewsRequest = 0
 async function vmLoadViews() {
   const request = ++vmLoadViewsRequest
   const contextKey = sourceObjectsContextKey('views')
-  if (!viewMigrate.srcConnId || !viewMigrate.srcDatabase || databaseSelectionBlocked('views')) return
+  if (!viewMigrate.srcConnId || !viewMigrate.srcDatabase || (taskScopes.views ? !taskScopes.views.src.ready : databaseSelectionBlocked('views'))) return
+  // A source change synchronously clears the selection. A different target
+  // reader can retain the same explicit list only after verifying every name.
+  const reviewed = taskScopes.views && !assessmentLoading.value ? [...viewMigrate.selected] : []
   viewMigrate.loadingViews = true
   viewMigrate.views = []
   viewMigrate.selected = []
   clearMigrationResults('views')
   try {
-    const res = await listConnectionViews(viewMigrate.srcConnId, viewMigrate.srcDatabase || undefined, vmSelectedDst.value?.db_type)
+    const args = [viewMigrate.srcConnId, viewMigrate.srcDatabase, vmSelectedDst.value?.db_type] as const
+    const res = taskScopes.views ? await listConnectionViews(...args, taskScopes.views.src.metadata) : await listConnectionViews(...args)
     if (request !== vmLoadViewsRequest || contextKey !== sourceObjectsContextKey('views')) return
     viewMigrate.views = res.data ?? []
+    if (reviewed.length) {
+      if (reviewed.every(name => viewMigrate.views.includes(name))) viewMigrate.selected = reviewed
+      else Message.warning('视图清单已变化，请重新选择')
+    }
   } catch (e: any) {
     if (request !== vmLoadViewsRequest || contextKey !== sourceObjectsContextKey('views')) return
     Message.error(`加载视图失败: ${e?.response?.data?.error ?? e?.message ?? e}`)
@@ -1999,7 +2089,7 @@ function vmClearSelection() {
 }
 
 async function handleMigrateViews() {
-  if (viewMigrate.unsupportedMsg || databaseSelectionBlocked('views')) return
+  if (viewMigrate.unsupportedMsg || databaseSelectionBlocked('views') || !viewMigrate.selected.length || viewMigrate.running || assessmentLoading.value) return
   if (viewMigrate.dstConnId && !viewMigrate.dstSchema && vmSelectedDst.value?.db_type !== 'oracle') {
     Message.error('请选择目标 Schema')
     return
@@ -2019,6 +2109,7 @@ async function handleMigrateViews() {
     }
     const summary = captureConfig('views')
     const res = await apiMigrateViews({
+      ...scopedRequest('views'),
       excluded_objects: isPGMySQLSelection('views') ? undefined : pgExclusions.views,
       src_conn_id: viewMigrate.srcConnId!,
       dst_conn_id: viewMigrate.dstConnId!,
@@ -2319,6 +2410,30 @@ function copyObjLogs() {
   copyText(objMigrate.logs.join('\n')).catch(() => Message.error('复制失败'))
 }
 
+// Only the legacy unit fields are read by direction-specific options. Catalog and
+// SQL Server schema remain independent, including when both catalogs contain dbo.
+for (const kind of ['data', 'views'] as const) {
+  const state = migrationState(kind)
+  watch(() => {
+    const src = taskScopes[kind]?.src
+    return src && [src.id, src.type, src.catalog, src.schema]
+  }, () => {
+    const selection = taskScopes[kind]
+    if (!selection) return
+    state.srcDatabase = selection.src.unit
+    if (!assessmentLoading.value) resetSourceObjects(kind)
+  }, { flush: 'sync' })
+  watch(() => taskScopes[kind]?.dst.unit, unit => {
+    if (unit !== undefined) state.dstSchema = unit
+  }, { flush: 'sync' })
+}
+watch(() => {
+  const src = taskScopes.views?.src
+  return src && [src.id, src.type, src.catalog, src.schema, vmSelectedDst.value?.db_type]
+}, () => {
+  if (taskScopes.views?.src.ready && !assessmentLoading.value) void vmLoadViews()
+})
+
 const databaseEditors = createConnectionDatabaseEditors(connections, onConnectionDatabaseSaved, (id) =>
   (['data', 'views', 'objects'] as PGCheckKind[]).some(kind => {
     const state = migrationState(kind)
@@ -2338,10 +2453,11 @@ function captureConfig(kind: PGCheckKind) {
   const dst = connections.value.find(c => c.id === state.dstConnId)
   if (!src || !dst) return null
 
-  const srcDB = sourceUsesSchema(src) ? src.database : state.srcDatabase
-  const srcSchema = sourceUsesSchema(src) ? state.srcDatabase : ''
-  const dstDB = targetDatabaseName(dst, state.dstSchema)
-  const dstSchema = dst.db_type === 'mysql' || dst.db_type === 'gbase8a' ? '' : state.dstSchema || (dst.db_type === 'oracle' ? dst.username : '')
+  const selection = taskScopes[kind]
+  const srcDB = selection?.src.catalog ?? (sourceUsesSchema(src) ? src.database : state.srcDatabase)
+  const srcSchema = selection?.src.schema ?? (sourceUsesSchema(src) ? state.srcDatabase : '')
+  const dstDB = selection?.dst.catalog ?? targetDatabaseName(dst, state.dstSchema)
+  const dstSchema = selection?.dst.schema ?? (dst.db_type === 'mysql' || dst.db_type === 'gbase8a' ? '' : state.dstSchema || (dst.db_type === 'oracle' ? dst.username : ''))
   const describe = (connection: Connection, database: string, schema: string) => [
     connection.name, `${connection.host}:${connection.port}`, database, schema && `Schema ${schema}`,
   ].filter(Boolean).join(' · ')
@@ -2379,7 +2495,7 @@ function showSubmittedConfig(kind: PGCheckKind, summary: ReturnType<typeof captu
 }
 
 function migrationContextLocked(kind: PGCheckKind): boolean {
-  return migrationState(kind).running || pgBusy[kind] || (kind === 'data' && (
+  return assessmentLoading.value || migrationState(kind).running || pgBusy[kind] || (kind === 'data' && (
     dataMigrationStarting.value || dataMigrationChecking.value || nativeCheckBusy.value
   ))
 }
@@ -2410,13 +2526,15 @@ function clearMigrationResults(kind: PGCheckKind) {
 }
 function databaseSelectionBlocked(kind: PGCheckKind): boolean {
   const state = migrationState(kind)
+  const selection = taskScopes[kind]
+  if (selection) return !selection.ready || selection.src.id !== state.srcConnId || selection.dst.id !== state.dstConnId
   return databaseEditors.isBlocked(state.srcConnId) || databaseEditors.isBlocked(state.dstConnId)
 }
 function databaseContextKey(kind: PGCheckKind): string {
   const state = migrationState(kind)
   return JSON.stringify([state.srcConnId, state.dstConnId, state.srcDatabase, state.dstSchema,
-    connections.value.find(c => c.id === state.srcConnId)?.database,
-    connections.value.find(c => c.id === state.dstConnId)?.database])
+    taskScopes[kind]?.snapshot() ?? [connections.value.find(c => c.id === state.srcConnId)?.database,
+      connections.value.find(c => c.id === state.dstConnId)?.database]])
 }
 function usesGBase8aCatalog(src?: Connection) {
   return src?.db_type === 'oracle' || src?.db_type === 'postgres'
@@ -2427,7 +2545,7 @@ function sourceObjectsContextKey(kind: PGCheckKind): string {
   const src = connections.value.find(c => c.id === state.srcConnId)
   const dst = connections.value.find(c => c.id === state.dstConnId)
   const catalogTarget = src?.db_type === 'sqlserver' ? dst?.db_type : usesGBase8aCatalog(src) && dst?.db_type === 'gbase8a'
-  return JSON.stringify([state.srcConnId, src?.database, state.srcDatabase, catalogTarget])
+  return JSON.stringify([state.srcConnId, taskScopes[kind]?.src.metadata ?? src?.database, state.srcDatabase, catalogTarget])
 }
 type SchemaSide = 'source' | 'target'
 const metadataRequests = reactive(new Map<string, { id: symbol; refresh: boolean }>())
@@ -2445,6 +2563,7 @@ function resetSourceObjects(kind: PGCheckKind) {
   if (kind === 'views') {
     ++vmLoadViewsRequest
     viewMigrate.loadingViews = false
+    if (taskScopes.views) viewMigrate.search = ''
     viewMigrate.views = []
     viewMigrate.selected = []
     clearMigrationResults('views')
@@ -2456,8 +2575,8 @@ function resetSourceObjects(kind: PGCheckKind) {
     objMigrate.manualTables = ''
   } else {
     dataMigrate.filter = ''
-    dataMigrate.mode = 'all'
-    tableFilterError.value = ''
+    if (!taskScopes.data) dataMigrate.mode = 'all'
+    tableFilterError.value = taskScopes.data && dataMigrate.mode !== 'all' ? '范围已更改，请重新填写指定或排除的表名' : ''
     dataMigrationConfirmVisible.value = false
   }
   clearPGCheck(kind, true)
@@ -2465,6 +2584,13 @@ function resetSourceObjects(kind: PGCheckKind) {
 async function loadSchemas(kind: PGCheckKind, side: SchemaSide, connId: number, refresh = false): Promise<boolean> {
   const state = migrationState(kind)
   const isSource = side === 'source'
+  const temporary = taskScopes[kind]
+  if (temporary) {
+    const endpoint = isSource ? temporary.src : temporary.dst
+    if (refresh) await endpoint.loadSchemas()
+    else await endpoint.connect(connections.value.find(c => c.id === connId))
+    return endpoint.ready
+  }
   const key = `${kind}:${side}`
   const selection = isSource ? 'srcDatabase' : 'dstSchema'
   const options = isSource ? 'srcDatabases' : 'dstSchemas'
@@ -2513,7 +2639,7 @@ async function loadSchemas(kind: PGCheckKind, side: SchemaSide, connId: number, 
 function onConnectionDatabaseSaved(connection: Connection) {
   for (const kind of ['data', 'views', 'objects'] as PGCheckKind[]) {
     const state = migrationState(kind)
-    if (state.srcConnId !== connection.id && state.dstConnId !== connection.id) continue
+    if (taskScopes[kind] || (state.srcConnId !== connection.id && state.dstConnId !== connection.id)) continue
     resetSourceObjects(kind)
     if (state.srcConnId === connection.id) {
       if (kind === 'data') void loadSrcDatabases(connection.id)
@@ -2622,6 +2748,7 @@ function dataMigrationRequest(): PGPreflightRequest {
   const destination = selectedDst.value
   if (destination?.db_type === 'mongodb') {
     return {
+      ...scopedRequest('data'),
       src_conn_id: dataMigrate.srcConnId!,
       dst_conn_id: dataMigrate.dstConnId!,
       src_database: dataMigrate.srcDatabase,
@@ -2633,7 +2760,7 @@ function dataMigrationRequest(): PGPreflightRequest {
       mongo_expected_target: {
         host: destination.host,
         port: destination.port,
-        database: destination.database,
+        database: effectiveTargetDatabase.value!,
         mongo_replica_set: destination.mongo_replica_set || '',
         mongo_seeds: destination.mongo_seeds || '',
         mongo_tls: !!destination.mongo_tls,
@@ -2643,6 +2770,7 @@ function dataMigrationRequest(): PGPreflightRequest {
     }
   }
 return {
+      ...scopedRequest('data'),
       src_conn_id: dataMigrate.srcConnId!,
       dst_conn_id: dataMigrate.dstConnId!,
       migrate_mode: isDamengNative.value ? 'all' : dataMigrate.mode,
@@ -2693,7 +2821,7 @@ watch(() => JSON.stringify(dataMigrationRequest()), () => {
 })
 async function runNativeCheck() {
   dataMigrate.configExpanded = true
-  if (!isDamengNative.value || databaseSelectionBlocked('data')) return
+  if (assessmentLoading.value || !isDamengNative.value || databaseSelectionBlocked('data')) return
   nativeCheckAbort?.abort()
   const controller = new AbortController()
   nativeCheckAbort = controller
@@ -2715,6 +2843,7 @@ function pgRequest(kind: PGCheckKind): PGPreflightRequest {
   if (kind === 'data') return dataMigrationRequest()
   const state = kind === 'views' ? viewMigrate : objMigrate
   return {
+    ...scopedRequest(kind),
     src_conn_id: state.srcConnId!, dst_conn_id: state.dstConnId!, migrate_mode: 'all',
     src_database: state.srcDatabase || undefined, target_schema: state.dstSchema || undefined,
     lower_case_names: state.lowerCaseNames, change_owner: state.changeOwner,
@@ -2743,7 +2872,8 @@ function clearPGCheck(kind: PGCheckKind, clearExclusions = false) {
 async function runPGCheck(kind: PGCheckKind) {
   migrationState(kind).configExpanded = true
   clearPGCheck(kind)
-  if (isPGMySQLSelection(kind) || databaseSelectionBlocked(kind)) return
+  if (isPGMySQLSelection(kind) || databaseSelectionBlocked(kind) || assessmentLoading.value) return
+  if (taskScopes[kind] && (kind === 'data' ? !validDataMigrationSettings() : !viewMigrate.selected.length)) return
   if (pgTargetType(kind) === 'pg_family') {
     const state = migrationState(kind)
     if (!state.srcDatabase || !state.dstSchema) return
@@ -2803,6 +2933,11 @@ for (const kind of ['data', 'views', 'objects'] as PGCheckKind[]) {
   watch([() => databaseContextKey(kind), () => databaseSelectionBlocked(kind)], () => {
     clearPGCheck(kind, true)
     if (kind === 'data') {
+      if (taskScopes.data) {
+        dataMigrate.overwriteExisting = false
+        dataMigrate.mongoWriteMode = 'protect'
+        dataMigrate.restrictTableDrop = false
+      }
       dataMigrationConfirmVisible.value = false
       distributions.value = []
       if (isPGFamilyData.value || isMySQLNative.value || isGBase8a.value) dataMigrate.overwriteExisting = false

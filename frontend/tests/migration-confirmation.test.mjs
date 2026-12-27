@@ -21,7 +21,7 @@ function page({ start, preflight, objectStart, downloadRoutines, clock = perform
     export { connections, dataMigrate, supportedPairs, dataTargetConnections, srcConnections, pgConnections,
       loadDstSchemas, checkPairSupport, runPGCheck, mongoCheck, mongoWriteModes, canStartMigration, requestDataMigration, confirmDataMigration,
       dataMigrationConfirmVisible, dataMigrationStarting, dataMigrationChecking, dataMigrationContentLabel,
-      dataMigrationScopeLabel, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
+      dataMigrationScopeLabel, taskScopes, selectedSrc, selectedDst, targetDatabaseName, objMigrate, startObjectMigration, isDamengNative, isPGFamilyData, isMySQLXugu, isPGMySQLData,
       isSQLServerMySQL, isMySQLNative, isGBase8a, distributions, handleExportRoutines, objectTypeOptions, pgRequest, viewMigrate, canSelectMySQLReadStrategy, isOracleGaussDB, canSelectOracleReadStrategy, useOracleStream,
       canExportRoutines, vmCanMigrate, vmCheckPairSupport, canRestrictTableDrop, canScaleCharLength, charScaleOptions, canSelectDamengWriteStrategy, dataMigrationRequest, copyLogs };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },

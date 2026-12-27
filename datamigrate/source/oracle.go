@@ -16,7 +16,7 @@ import (
 // OracleReader 实现 Reader 接口，连接到 Oracle 数据库
 type OracleReader struct {
 	db      *sql.DB
-	owner   string // 大写，对应连接配置的 Database 字段（Oracle 中等同于 schema/用户名）
+	owner   string // Oracle 用户名，保留目录选择的 Schema 大小写
 	version int    // Oracle 主版本号，用于分页语法选择（12+ 支持 OFFSET...FETCH）
 	// Immutable source column names, shared safely by concurrent page readers.
 	pageColumns sync.Map // map[string][]string
@@ -27,6 +27,13 @@ type OracleReader struct {
 // owner 为要迁移的 schema（Oracle 用户名），存储为大写
 func NewOracle(dsn, owner string, pool ConnPoolConfig) (*OracleReader, error) {
 	return newOracleReaderContext(context.Background(), dsn, strings.ToUpper(owner), pool)
+}
+
+// BindOracleSchema applies a dictionary-selected owner to a freshly opened
+// reader before its first metadata read. The historical constructors fold
+// unquoted names to uppercase. Quoted owners may differ only by case.
+func (r *OracleReader) BindOracleSchema(owner string) {
+	r.owner = owner
 }
 
 func newOracleReaderContext(ctx context.Context, dsn, owner string, pool ConnPoolConfig) (*OracleReader, error) {

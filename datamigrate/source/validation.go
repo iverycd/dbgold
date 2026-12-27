@@ -24,10 +24,10 @@ func (r *OracleReader) OpenValidationScan(ctx context.Context, table string, col
 	return validation.NewSQLScanner(r.db, "oracle", r.owner).OpenValidationScan(ctx, table, cols)
 }
 func (r *SQLServerReader) DescribeValidationTable(ctx context.Context, table string) (validation.Table, error) {
-	return validation.NewSQLScanner(r.db, "sqlserver", "").DescribeValidationTable(ctx, table)
+	return validation.NewSQLScanner(r.db, "sqlserver", r.schema).DescribeValidationTable(ctx, table)
 }
 func (r *SQLServerReader) OpenValidationScan(ctx context.Context, table string, cols []validation.Column) (validation.RowStream, error) {
-	return validation.NewSQLScanner(r.db, "sqlserver", "").OpenValidationScan(ctx, table, cols)
+	return validation.NewSQLScanner(r.db, "sqlserver", r.schema).OpenValidationScan(ctx, table, cols)
 }
 func (r *DaMengReader) DescribeValidationTable(ctx context.Context, table string) (validation.Table, error) {
 	return validation.NewSQLScanner(r.db, "dameng", r.schema).DescribeValidationTable(ctx, table)

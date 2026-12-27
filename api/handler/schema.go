@@ -28,6 +28,11 @@ type triggerExporter interface {
 	ExtractTriggers(dbName string) ([]schema.Routine, error)
 }
 
+type schemaRoutineExporter interface {
+	ExtractSchemaRoutines(owner string) ([]schema.Routine, error)
+	ExtractSchemaTriggers(owner string) ([]schema.Routine, error)
+}
+
 // ExportRoutines 将源库的自定义函数、存储过程和触发器原始 DDL 拼成单个 .sql 文件返回。
 // 跨厂商语法不兼容，此处只导出原样源码，不做任何转换，供用户手动适配目标库。
 func ExportRoutines(c *gin.Context) {
@@ -45,6 +50,10 @@ func ExportRoutines(c *gin.Context) {
 	conn, err := store.GetConnectionOwned(uint(id), middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
+		return
+	}
+	conn, ok := migrationMetadataConnection(c, conn, true)
+	if !ok {
 		return
 	}
 	d, err := driver.NewDriver(conn.DBType)
@@ -78,12 +87,17 @@ func ExportRoutines(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	routines, err := re.ExtractRoutines(dbName)
+	extractRoutines, extractTriggers := re.ExtractRoutines, te.ExtractTriggers
+	if scoped, ok := d.(schemaRoutineExporter); ok && conn.SelectedSchema != "" {
+		extractRoutines, extractTriggers = scoped.ExtractSchemaRoutines, scoped.ExtractSchemaTriggers
+		dbName = conn.SelectedSchema
+	}
+	routines, err := extractRoutines(dbName)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	triggers, err := te.ExtractTriggers(dbName)
+	triggers, err := extractTriggers(dbName)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -91,7 +105,7 @@ func ExportRoutines(c *gin.Context) {
 
 	content := buildRoutineTriggerSQL(conn.DBType, dbName, routines, triggers)
 	filename := fmt.Sprintf("%s_%s_routines_triggers.sql", conn.DBType, dbName)
-	c.Header("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 	c.Data(http.StatusOK, "application/sql; charset=utf-8", []byte(content))
 }
 

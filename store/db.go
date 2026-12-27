@@ -38,6 +38,10 @@ type Connection struct {
 	MongoTLS        bool      `gorm:"not null;default:false" json:"mongo_tls,omitempty"`
 	Env             string    `gorm:"index;default:''" json:"env"`
 	CreatedAt       time.Time `json:"created_at"`
+
+	// Only present on a request's independent copy of a saved connection.
+	SavedConnection *Connection `gorm:"-" json:"-"`
+	SelectedSchema  string      `gorm:"-" json:"-"`
 }
 
 type LoginHistory struct {

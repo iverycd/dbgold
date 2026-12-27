@@ -115,6 +115,9 @@ func (m *Migrator) prepareSQLServerMySQLView(view source.ViewInfo) (source.ViewI
 	}
 	quote := m.writer.Dialect().QuoteIdent
 	stripSchema := func(name string) bool {
+		if m.dmSourceSchema != "" {
+			return name == m.dmSourceSchema
+		}
 		return strings.EqualFold(name, "dbo") || slices.ContainsFunc(m.cfg.StripViewSchemas, func(s string) bool { return strings.EqualFold(s, name) })
 	}
 	depth, ordered := 0, false

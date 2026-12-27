@@ -117,7 +117,7 @@ func (m *Migrator) preflightSQLServerDameng(ctx context.Context, tables []string
 	if m.cfg.objectMode() {
 		for _, t := range m.cfg.TableNames {
 			if !selected[t] {
-				tableIssue(&report.Tables, t, t, fmt.Errorf("不在 dbo 可迁移表范围"))
+				tableIssue(&report.Tables, t, t, fmt.Errorf("不在 %s 可迁移表范围", m.damengSourceSchema()))
 			}
 		}
 	}

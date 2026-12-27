@@ -261,3 +261,16 @@ func TestSQLServerMySQLPartitionBaselineAndCommitted(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLServerMySQLViewsOnlyStripSelectedSourceSchema(t *testing.T) {
+	_, _, m := streamFixture()
+	m.dmSourceSchema = "Sales"
+	m.cfg.StripViewSchemas = []string{"dbo"}
+	v := source.ViewInfo{ViewName: "V", Definition: "CREATE VIEW [Sales].[V] AS SELECT [ID] FROM [Sales].[Users]"}
+	out, err := m.prepareSQLServerMySQLView(v)
+	require.NoError(t, err)
+	require.Contains(t, out.Definition, "`dst`.`users`")
+	v.Definition = "CREATE VIEW [Sales].[V] AS SELECT [ID] FROM [dbo].[Users]"
+	_, err = m.prepareSQLServerMySQLView(v)
+	require.ErrorContains(t, err, "schema")
+}

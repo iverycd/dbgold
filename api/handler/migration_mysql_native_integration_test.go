@@ -129,4 +129,28 @@ func TestNativeMySQLMigrationAPIIntegration(t *testing.T) {
 	require.Equal(t, 13, total)
 	require.NoError(t, db.QueryRow("SELECT SUM(ID) FROM "+src+".Sales").Scan(&total))
 	require.Equal(t, 1, total)
+
+	// The saved target still points at the source. Explicit task scopes must
+	// preserve the existing destination rows and append only in the selected DB.
+	exec("CREATE TABLE " + src + ".Scoped (ID int primary key)")
+	exec("CREATE TABLE " + dst + ".Scoped (ID int primary key)")
+	exec("INSERT INTO " + src + ".Scoped VALUES(1),(2)")
+	exec("INSERT INTO " + dst + ".Scoped VALUES(99)")
+	selection := repairJSON(migrationSelection{SourceCatalog: src, TargetCatalog: dst, SourceDefaultCatalog: src, TargetDefaultCatalog: src})
+	fields := `"migrate_mode":"include","table_filter":"Scoped","migrate_content":"data_only","scope":` + selection
+	blocked := call(PreflightDataMigration, strings.Replace(fields, "Scoped", "Orders", 1))
+	require.False(t, blocked.Preview.CanStart, "the existing INSERT trigger must block Orders")
+	require.True(t, call(PreflightDataMigration, fields).Preview.Ready)
+	job := call(StartDataMigration, fields)
+	detail, err := store.GetDataMigrationJob(job.ID)
+	require.NoError(t, err)
+	require.Equal(t, dst, detail.DstConnDatabase)
+	compare, err := compareMigrationConfig(detail, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, src, compare.Source.Catalog)
+	require.Equal(t, dst, compare.Target.Catalog)
+	require.NoError(t, db.QueryRow("SELECT SUM(ID) FROM "+dst+".Scoped").Scan(&total))
+	require.Equal(t, 102, total)
+	require.NoError(t, db.QueryRow("SELECT SUM(ID) FROM "+src+".Scoped").Scan(&total))
+	require.Equal(t, 3, total)
 }

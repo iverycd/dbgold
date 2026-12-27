@@ -1,3 +1,4 @@
+import type { SourceMetadataScope } from './connections'
 import { isAxiosError, type AxiosResponse } from 'axios'
 import api from './index'
 
@@ -57,7 +58,21 @@ export interface GBase8aDistribution {
   columns?: string[]
 }
 
+// Explicit scope is optional so direct migration and historical tasks keep their
+// database-specific src_database / target_schema interpretation.
+export interface MigrationScope {
+  source_catalog: string
+  target_catalog: string
+  source_schema: string
+  target_schema: string
+  source_default_catalog: string
+  target_default_catalog: string
+  source_fingerprint?: string
+  target_fingerprint?: string
+}
+
 export interface StartDataMigrationRequest extends CharLengthOptions {
+  scope?: MigrationScope
   gbase8a_distributions?: Record<string, GBase8aDistribution>
   mongo_write_mode?: MongoWriteMode
   mongo_expected_target?: {
@@ -692,6 +707,7 @@ export const acknowledgeIncrementalDDL = (job: IncrementalJob) => api.post(`/mig
 // ===== 视图迁移 =====
 
 export interface MigrateViewsRequest {
+  scope?: MigrationScope
   create_missing_only?: boolean
   pg_mysql_numeric_overrides?: PGMySQLNumericOverride[]
   excluded_objects?: MigrationObjectRef[]
@@ -715,9 +731,9 @@ export const migrateViews = (data: MigrateViewsRequest) =>
 export type MigrateObjectType = 'primary_keys' | 'indexes' | 'sequences' | 'foreign_keys' | 'check_constraints' | 'comments' | 'triggers' | 'functions' | 'procedures'
 
 // listConnectionTables 列出源连接指定库下的全部表名
-export const listConnectionTables = (connId: number, database?: string, targetType?: string) =>
+export const listConnectionTables = (connId: number, database?: string, targetType?: string, scope?: SourceMetadataScope) =>
   api.get<string[]>(`/connections/${connId}/tables`, {
-    params: { database, target_type: targetType },
+    params: { database, target_type: targetType, ...scope },
   })
 
 export const listConnectionRoutines = (connId: number, database: string, kinds: string[]) =>

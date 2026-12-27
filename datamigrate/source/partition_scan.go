@@ -250,7 +250,7 @@ func (r *SQLServerReader) StreamPartitionRows(ctx context.Context, table string,
 }
 
 func (r *SQLServerDamengReader) StreamPartitionRows(ctx context.Context, table string, batchSize int, consume func([]string, []string, [][]interface{}) error) error {
-	return streamPartitionQuery(ctx, r.db, "SELECT * FROM "+dboTable(table), batchSize, nil, nil, consume)
+	return streamPartitionQuery(ctx, r.db, "SELECT * FROM "+r.tableName(table), batchSize, nil, nil, consume)
 }
 
 func (r *DaMengReader) StreamPartitionRows(ctx context.Context, table string, batchSize int, consume func([]string, []string, [][]interface{}) error) error {

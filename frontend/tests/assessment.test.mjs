@@ -1,3 +1,4 @@
+import { loadMigrationScope } from './helpers/connection-database.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -69,10 +70,16 @@ test('printable assessment includes all table summaries, risks and historical co
 })
 
 const { descriptor } = parse(readSource('components/AssessmentForm.vue'))
-function assessmentForm(registry = []) {
+function assessmentForm(registry = [], overrides = {}) {
+  const connections = {
+    listConnections: async () => ({ data: [] }),
+    listConnectionDatabases: async () => ({ data: ['public'] }),
+    listConnectionSchemas: async () => ({ data: ['public'] }),
+    ...overrides.connections,
+  }
   const submissions = []
   const form = load(descriptor.scriptSetup.content +
-    '\nexport { loadConnections, ids, connections, pairs, options, scope, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues, charInLength, useNvarchar2, charLengthMultiplier, scaleFixedChar };',
+    '\nexport { loadConnections, ids, connections, pairs, options, scope, loadViews, views, viewNames, canStart, content, mode, filter, submit, overwrite, writeMode, triggers, routines, scanSpecialValues, charInLength, useNvarchar2, charLengthMultiplier, scaleFixedChar };',
   {
     defineEmits: () => (_, cfg) => submissions.push(cfg), defineProps: () => ({}),
     require(id) {
@@ -81,11 +88,8 @@ function assessmentForm(registry = []) {
       if (id === '@/utils/connectionDatabase') return load(readSource('utils/connectionDatabase.ts'))
       if (id === '@/utils/assessment') return helpers
       if (id === '@/api/migration') return { getSupportedPairs: async () => ({ data: registry }) }
-      if (id === '@/api/connections') return {
-        listConnections: async () => ({ data: [] }),
-        listConnectionDatabases: async () => ({ data: ['public'] }),
-        listConnectionSchemas: async () => ({ data: ['public'] }),
-      }
+      if (id === '@/api/connections') return connections
+      if (id === '@/composables/migrationScope') return loadMigrationScope(connections, overrides.query)
       return {}
     },
   })
@@ -326,6 +330,23 @@ test('each merged finding retains its own steps and failed clipboard access leav
   assert.equal(html.match(/<button/g)?.length, 1)
 })
 
+test('assessment and printed endpoints use the saved selection even when schema and catalog names match', () => {
+  const job = Vue.shallowRef({
+    job_id: 'report', source_name: 'A', target_name: 'B', source_type: 'sqlserver', target_type: 'postgres',
+    config: { scope: { source_catalog: 'input', target_catalog: 'sales', source_schema: 'billing', target_schema: 'sales' } },
+    report: { scope: { source_schema: 'dbo' } },
+  })
+  const view = viewScript('views/AssessmentView.vue', 'endpoints', {
+    modules: {
+      'vue-router': { useRouter: () => ({}), useRoute: () => ({ params: { jobId: 'report' } }) },
+      '@/composables/useAnalysis': { useAnalysis: () => ({ job }) },
+    },
+  })
+  assert.match(view.endpoints.value, /input \/ Schema billing → .*sales \/ Schema sales/)
+  assert.doesNotMatch(view.endpoints.value, /dbo/)
+  view.unmount()
+})
+
 test('filtered exports send criteria for all matching pages, reset stale details and prevent empty exports', async () => {
   const report = {
     items: Array.from({ length: 25 }, (_, i) => ({
@@ -478,4 +499,107 @@ test('assessment form follows registered capabilities and accepts the older regi
   ])
   await form.loadConnections()
   assert.deepEqual(Array.from(form.pairs.value, pair => pair.target), ['postgres', 'gaussdb'])
+})
+
+test('one connection can select separate catalogs with the same schema and discard obsolete responses', async () => {
+  let finishSchemas, finishViews
+  const { form, submissions } = assessmentForm([], { connections: {
+    listConnectionDatabases: async (id, catalog) => {
+      if (catalog === 'old') return new Promise(resolve => { finishSchemas = resolve })
+      return { data: ['public', 'sales'] }
+    },
+    listConnectionSchemas: async () => ({ data: ['sales'] }),
+    listConnectionViews: async () => new Promise(resolve => { finishViews = resolve }),
+  }, query: { listQueryCatalogs: async () => ({ data: ['orders', 'archive'] }) } })
+  form.connections.value[0].scope_fingerprint = 'source'
+  form.ids.src = 1
+  await flush()
+  form.ids.dst = 1
+  await flush()
+  const { src, dst } = form.scope
+  await dst.selectCatalog('archive')
+  src.selectSchema('sales')
+  const oldViews = form.loadViews()
+  const oldSchemas = src.selectCatalog('old')
+  assert.equal(form.canStart.value, false)
+  await src.selectCatalog('orders')
+  assert.equal(src.schema, '')
+  src.selectSchema('sales')
+  finishSchemas({ data: ['obsolete'] })
+  finishViews({ data: ['stale_view'] })
+  await Promise.all([oldViews, oldSchemas])
+  assert.deepEqual(Array.from(form.views.value), [])
+  assert.deepEqual(Array.from(src.schemas), ['public', 'sales'])
+  assert.equal(src.schema, 'sales')
+  assert.equal(dst.schema, 'sales')
+  assert.equal(form.connections.value[0].database, 'src')
+  form.submit()
+  assert.deepEqual(JSON.parse(JSON.stringify(submissions[0].scope)), {
+    source_catalog: 'orders', target_catalog: 'archive', source_schema: 'sales', target_schema: 'sales',
+    source_default_catalog: 'src', target_default_catalog: 'src', source_fingerprint: 'source', target_fingerprint: 'source',
+  })
+  await src.selectCatalog('archive')
+  await dst.selectCatalog('orders')
+  src.selectSchema('public')
+  form.submit()
+  assert.equal(submissions[1].source_catalog, 'archive')
+  assert.equal(submissions[1].target_catalog, 'orders')
+  assert.equal(submissions[0].scope.source_catalog, 'orders')
+})
+
+test('SQL Server source loads schemas in the chosen database and scopes the explicit view list', async () => {
+  const queries = [], views = []
+  const { form, submissions } = assessmentForm([], { connections: {
+    listConnectionSchemas: async (...args) => { queries.push(args); return { data: ['dbo', 'sales'] } },
+    listConnectionViews: async (...args) => { views.push(args); return { data: ['v_orders', 'ignore'] } },
+  } })
+  form.connections.value[0].db_type = 'sqlserver'
+  form.connections.value[1].db_type = 'mysql'
+  form.pairs.value = [{ source: 'sqlserver', target: 'mysql', supports_view_migration: true }]
+  form.ids.src = 1
+  await flush()
+  form.ids.dst = 2
+  await flush()
+  await form.scope.src.selectCatalog('manual db')
+  assert.deepEqual(queries.at(-1), [1, 'manual db'])
+  assert.equal(form.canStart.value, false)
+  form.scope.src.selectSchema('sales')
+  await form.scope.dst.selectCatalog('target')
+  await form.loadViews()
+  assert.deepEqual(JSON.parse(JSON.stringify(views[0])), [1, 'manual db', 'mysql', { catalog: 'manual db', source_schema: 'sales' }])
+  form.viewNames.value = ['v_orders']
+  form.submit()
+  const cfg = submissions[0]
+  assert.equal(cfg.src_database, 'manual db')
+  assert.equal(cfg.target_schema, 'target')
+  assert.equal(cfg.scope.source_schema, 'sales')
+  assert.equal(cfg.scope.target_schema, '')
+  assert.deepEqual(Array.from(cfg.view_names), ['v_orders'])
+  form.scope.src.selectSchema('dbo')
+  await flush()
+  assert.equal(form.viewNames.value.length, 0)
+})
+
+test('schema load failures, empty lists, retries and a fixed service are distinguishable', async () => {
+  let attempt = 0
+  const { form } = assessmentForm([], { connections: {
+    listConnectionDatabases: async () => {
+      if (++attempt === 1) throw { response: { status: 403 } }
+      return { data: attempt === 2 ? [] : ['OWNER'] }
+    },
+  } })
+  form.ids.src = 4
+  await flush()
+  const src = form.scope.src
+  assert.equal(src.fixed, true)
+  assert.match(src.schemaError, /无权/)
+  await src.selectCatalog('ignored')
+  assert.equal(src.catalog, 'dm')
+  await src.loadSchemas()
+  assert.match(src.schemaError, /未返回/)
+  assert.equal(src.ready, false)
+  await src.loadSchemas()
+  assert.equal(src.schema, 'OWNER')
+  assert.equal(src.schemaError, '')
+  assert.equal(src.ready, true)
 })

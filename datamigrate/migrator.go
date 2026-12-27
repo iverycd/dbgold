@@ -2001,7 +2001,7 @@ func (m *Migrator) createPostDDL(ctx context.Context, report *MigrationReport, t
 				if m.isOscarDameng() {
 					fk = m.checkOscarDamengForeignKey(fk)
 				}
-				if (m.isXuguMigration() || m.isOracleDameng() || m.isOscarMySQL() || m.isOscarDameng()) && fk.Unsupported != "" {
+				if (m.isXuguMigration() || m.isOracleDameng() || m.isOscarMySQL() || m.isOscarDameng() || m.reader.DBType() == "sqlserver") && fk.Unsupported != "" {
 					report.Constraints.Failed++
 					result := objectResultForError(fk.ConstraintName, "", fmt.Errorf("%s", fk.Unsupported))
 					if m.isPGXugu() && fk.PG != nil {
@@ -2195,9 +2195,8 @@ func (m *Migrator) prepareView(ctx context.Context, v source.ViewInfo) (source.V
 	// 去除用户指定的跨库模式名前缀(忽略大小写)
 	if m.isOscar() {
 		sourceSchema := ""
-		if m.reader.DBType() == "mysql" {
-			// The MySQL Oscar reader retains quoting and schema prefixes. Remove
-			// only this migration's source database automatically.
+		if m.reader.DBType() == "mysql" || m.reader.DBType() == "sqlserver" {
+			// Retain foreign qualifiers and remove only the bound source scope.
 			sourceSchema = m.dmSourceSchema
 		}
 		var err error

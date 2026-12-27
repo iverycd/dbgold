@@ -17,10 +17,10 @@ func (r *MySQLReader) assessmentScope() (*sql.DB, string)     { return r.db, r.d
 func (r *PostgresReader) assessmentScope() (*sql.DB, string)  { return r.db, r.schema }
 func (r *OracleReader) assessmentScope() (*sql.DB, string)    { return r.db, r.owner }
 func (r *DaMengReader) assessmentScope() (*sql.DB, string)    { return r.db, r.schema }
-func (r *SQLServerReader) assessmentScope() (*sql.DB, string) { return r.db, "" }
+func (r *SQLServerReader) assessmentScope() (*sql.DB, string) { return r.db, r.schema }
 
-// Only the Dameng and Oracle SQL Server adapters bind views to dbo.
-func (r *SQLServerDamengReader) assessmentScope() (*sql.DB, string) { return r.db, "dbo" }
+// Legacy DM and Oracle readers default to dbo.
+func (r *SQLServerDamengReader) assessmentScope() (*sql.DB, string) { return r.db, r.MigrationSchema() }
 
 func AssessmentSourceVersion(ctx context.Context, r Reader) (string, error) {
 	c, ok := r.(assessmentCatalog)
@@ -130,19 +130,11 @@ func AssessmentView(ctx context.Context, r Reader, name string) (ViewInfo, error
 		return v, fmt.Errorf("当前驱动不支持按名称读取视图定义")
 	}
 	db, scope := c.assessmentScope()
-	// The MySQL and PG pickers list unqualified names from the entire database.
-	// Use the same single-name resolver so duplicate schemas remain ambiguous.
-	if r.DBType() == "sqlserver" && scope == "" {
-		var views []ViewInfo
-		var err error
-		switch reader := r.(type) {
-		case *SQLServerMySQLReader:
-			views, err = reader.SQLServerMySQLViews(ctx, []string{name})
-		case *SQLServerReader:
-			views, err = WrapSQLServerForMySQL(reader).SQLServerMySQLViews(ctx, []string{name})
-		default:
-			return v, fmt.Errorf("当前驱动无法确认 SQL Server 视图的 Schema")
-		}
+	// Use the same scoped definitions and catalog dependencies as migration.
+	// Historical PG/MySQL jobs used database-wide, unqualified names.
+	if reader, ok := r.(interface{ sqlServerBase() *SQLServerReader }); ok && (scope == "" || reader.sqlServerBase().schema != "") {
+		base := reader.sqlServerBase()
+		views, err := WrapSQLServerForMySQL(base).SQLServerMySQLViews(ctx, []string{name})
 		if err != nil {
 			return v, err
 		}

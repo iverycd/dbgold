@@ -120,6 +120,11 @@ func q(s string) string              { return `"` + strings.ReplaceAll(strings.T
 // View supports SELECT projections, joins, predicates, grouping and a small
 // aggregate whitelist. Unknown AST nodes fail closed rather than changing meaning.
 func View(raw, targetSchema string) (string, []string, error) {
+	return ViewInSchema(raw, "dbo", targetSchema)
+}
+
+// ViewInSchema binds source relations before relocating them to the target.
+func ViewInSchema(raw, sourceSchema, targetSchema string) (string, []string, error) {
 	ts, err := tokenize(raw)
 	if err != nil {
 		return "", nil, err
@@ -169,7 +174,7 @@ func View(raw, targetSchema string) (string, []string, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("视图 SELECT 解析失败: %w", err)
 	}
-	r := &viewRenderer{schema: targetSchema, deps: map[string]bool{}}
+	r := &viewRenderer{sourceSchema: sourceSchema, schema: targetSchema, deps: map[string]bool{}}
 	sql := r.selectNode(n)
 	deps := []string{}
 	for d := range r.deps {
@@ -180,9 +185,9 @@ func View(raw, targetSchema string) (string, []string, error) {
 }
 
 type viewRenderer struct {
-	schema string
-	deps   map[string]bool
-	err    error
+	sourceSchema, schema string
+	deps                 map[string]bool
+	err                  error
 }
 
 func (r *viewRenderer) fail(s string) string {
@@ -282,7 +287,7 @@ func (r *viewRenderer) selectNode(n ast.Node) string {
 func (r *viewRenderer) relation(n ast.ResultSetNode) string {
 	switch n := n.(type) {
 	case *ast.TableName:
-		if n.Schema.O != "" && !strings.EqualFold(n.Schema.O, "dbo") {
+		if n.Schema.O != "" && !strings.EqualFold(n.Schema.O, r.sourceSchema) {
 			return r.fail("跨 schema 引用 " + n.Schema.O)
 		}
 		r.deps[n.Name.O] = true

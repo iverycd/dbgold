@@ -183,11 +183,12 @@ func validateDataValidationMode(content string, enabled bool) error {
 }
 
 type startDataMigrationRequest struct {
-	MigrateObjects  []string `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments triggers functions procedures"`
-	TableNames      []string `json:"table_names"`
-	RoutineNames    []string `json:"routine_names"`
-	MigrateRoutines *bool    `json:"migrate_routines"`
-	ViewNames       []string `json:"view_names"`
+	Scope           *migrationSelection `json:"scope,omitempty"`
+	MigrateObjects  []string            `json:"migrate_objects" binding:"omitempty,dive,oneof=primary_keys indexes sequences foreign_keys check_constraints comments triggers functions procedures"`
+	TableNames      []string            `json:"table_names"`
+	RoutineNames    []string            `json:"routine_names"`
+	MigrateRoutines *bool               `json:"migrate_routines"`
+	ViewNames       []string            `json:"view_names"`
 
 	MongoExpectedTarget     *mongoExpectedTarget                 `json:"mongo_expected_target,omitempty"`
 	MongoWriteMode          string                               `json:"mongo_write_mode"`
@@ -253,6 +254,11 @@ func StartDataMigration(c *gin.Context) {
 	dstConn, err := store.GetConnectionOwned(req.DstConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "目标库连接不存在"})
+		return
+	}
+	srcConn, dstConn, err = req.Scope.resolve(srcConn, dstConn, req.SrcDatabase, req.TargetSchema)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -372,6 +378,7 @@ func StartDataMigration(c *gin.Context) {
 	if dstConn.DBType == "mongodb" || srcConn.DBType == "oscar" || usesSourceSchema(srcConn.DBType, dstConn.DBType) {
 		migrationSourceLocation(dbJob, srcConn, req.SrcDatabase)
 	}
+	recordMigrationScope(dbJob, srcConn, dstConn)
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
 		cancel()
 		datamigrate.Registry.Remove(jobID)
@@ -944,6 +951,27 @@ func buildSrcReader(conn *store.Connection, srcDatabase string, pool source.Conn
 // buildSrcReaderContext 根据连接与可选的 srcDatabase 构造源库 Reader。
 // srcDatabase 覆盖 MySQL/SQL Server 数据库，或选择 Oracle、达梦、Oscar、PG 兼容库的 schema。
 func buildSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatabase string, pool source.ConnPoolConfig, targetTypes ...string) (source.Reader, error) {
+	reader, err := openSrcReaderContext(ctx, conn, srcDatabase, pool, targetTypes...)
+	if err == nil && conn.DBType == "sqlserver" && conn.SelectedSchema != "" {
+		reader = source.WithSQLServerSchema(reader, conn.SelectedSchema)
+		scoped, ok := reader.(interface{ MigrationSchema() string })
+		if !ok || scoped.MigrationSchema() != conn.SelectedSchema {
+			reader.Close()
+			return nil, fmt.Errorf("当前读取器不支持指定 SQL Server Schema")
+		}
+	}
+	if err == nil && conn.DBType == "oracle" && conn.SelectedSchema != "" {
+		oracle, ok := reader.(interface{ BindOracleSchema(string) })
+		if !ok {
+			reader.Close()
+			return nil, fmt.Errorf("当前读取器不支持指定 Oracle Schema")
+		}
+		oracle.BindOracleSchema(conn.SelectedSchema)
+	}
+	return reader, err
+}
+
+func openSrcReaderContext(ctx context.Context, conn *store.Connection, srcDatabase string, pool source.ConnPoolConfig, targetTypes ...string) (source.Reader, error) {
 	db := conn.Database
 	if srcDatabase != "" {
 		db = srcDatabase
@@ -1194,6 +1222,10 @@ func ListConnectionViews(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
 		return
 	}
+	conn, ok := migrationMetadataConnection(c, conn, true)
+	if !ok {
+		return
+	}
 	ctx, targetType := c.Request.Context(), c.Query("target_type")
 	if targetType == "" && source.IsPGFamily(conn.DBType) {
 		targetType = conn.DBType
@@ -1208,7 +1240,8 @@ func ListConnectionViews(c *gin.Context) {
 	var names []string
 	if listing, ok := reader.(interface {
 		ListViewNames(context.Context) ([]string, error)
-	}); ok && (targetType == "mysql" || isPGFamilyPair(conn.DBType, targetType) || isGBase8aSchemaPair(conn.DBType, targetType)) {
+	}); ok && (targetType == "mysql" || isPGFamilyPair(conn.DBType, targetType) ||
+		isGBase8aSchemaPair(conn.DBType, targetType) || conn.DBType == "sqlserver" && conn.SelectedSchema != "") {
 		names, err = listing.ListViewNames(ctx)
 	} else {
 		var views []source.ViewInfo
@@ -1236,6 +1269,10 @@ func ListConnectionTables(c *gin.Context) {
 	conn, err := store.GetConnectionOwned(uint(id), middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
+		return
+	}
+	conn, ok := migrationMetadataConnection(c, conn, true)
+	if !ok {
 		return
 	}
 	if conn.DBType == "mongodb" {
@@ -1273,6 +1310,7 @@ func ListConnectionTables(c *gin.Context) {
 }
 
 type migrateViewsRequest struct {
+	Scope                *migrationSelection                   `json:"scope,omitempty"`
 	GBase8aDistributions map[string]target.GBase8aDistribution `json:"gbase8a_distributions" binding:"isdefault"`
 
 	RestrictTableDrop       bool                                 `json:"restrict_table_drop" binding:"isdefault"`
@@ -1312,6 +1350,11 @@ func MigrateViews(c *gin.Context) {
 	dstConn, err := store.GetConnectionOwned(req.DstConnID, middleware.GetCurrentUserID(c), middleware.IsAdmin(c))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "目标库连接不存在"})
+		return
+	}
+	srcConn, dstConn, err = req.Scope.resolve(srcConn, dstConn, req.SrcDatabase, req.TargetSchema)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -1426,6 +1469,7 @@ func runSelectedViewJob(c *gin.Context, reader source.Reader, writer target.Writ
 	}
 	sourceSchema := resolvedMigrationSourceScope(reader, srcConn.DBType, dstConn.DBType, req.SrcDatabase)
 	migrationSourceLocation(dbJob, srcConn, sourceSchema)
+	recordMigrationScope(dbJob, srcConn, dstConn)
 	if err := store.CreateDataMigrationJob(dbJob); err != nil {
 		repairError(c, err)
 		return
