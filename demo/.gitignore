@@ -3,3 +3,4 @@
 **/__pycache__/
 assets/audio/*.dat
 .DS_Store
+output/*.mp4
