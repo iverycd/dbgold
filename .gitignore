@@ -39,3 +39,4 @@ release
 jdbcbridge/java/build/
 cdcstress-results
 /cmd/cdcstress/build/
+demo/output/*.mp4

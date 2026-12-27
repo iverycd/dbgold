@@ -1,0 +1,11 @@
+{
+  "name": "dbgold-product-film",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DBGold 本地产品宣传片制作与渲染",
+  "dependencies": {
+    "@ffmpeg-installer/darwin-arm64": "^4.1.5",
+    "@napi-rs/canvas": "0.1.80",
+    "playwright": "1.57.0"
+  }
+}
