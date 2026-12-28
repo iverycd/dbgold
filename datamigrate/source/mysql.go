@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -345,6 +346,42 @@ func (r *MySQLReader) ListTables(ctx context.Context) ([]string, error) {
 const mysqlDDLColumnFields = `COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH,
 		        NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATETIME_PRECISION, COLUMN_TYPE`
 
+var mysqlCharDeclaration = regexp.MustCompile(`(?i)^\s*(char|varchar)\s*\(\s*([0-9]+)\s*\)\s*$`)
+
+func mysqlDeclaredCharLength(col ColumnInfo) (int64, bool) {
+	dt := strings.TrimSpace(col.DataType)
+	if !strings.EqualFold(dt, "char") && !strings.EqualFold(dt, "varchar") {
+		return 0, false
+	}
+	m := mysqlCharDeclaration.FindStringSubmatch(col.FormattedType)
+	if m == nil || !strings.EqualFold(m[1], dt) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(m[2], 10, 64)
+	return n, err == nil
+}
+
+// IsMySQLZeroLengthChar requires an explicit declaration. A missing
+// CHARACTER_MAXIMUM_LENGTH also yields Length == 0.
+func IsMySQLZeroLengthChar(col ColumnInfo) bool {
+	if col.Length != 0 {
+		return false
+	}
+	n, ok := mysqlDeclaredCharLength(col)
+	return ok && n == 0
+}
+
+// MySQLCharLength recovers missing positive CHAR/VARCHAR lengths from COLUMN_TYPE.
+// Unknown lengths retain their original value for the target's existing policy.
+func MySQLCharLength(col ColumnInfo) int64 {
+	if col.Length <= 0 {
+		if n, ok := mysqlDeclaredCharLength(col); ok && n > 0 {
+			return n
+		}
+	}
+	return col.Length
+}
+
 // The assessment batch query prefixes these columns with schema and table.
 func scanMySQLDDLColumn(rows *sql.Rows, prefix ...any) (ColumnInfo, error) {
 	var col ColumnInfo
@@ -357,6 +394,7 @@ func scanMySQLDDLColumn(rows *sql.Rows, prefix ...any) (ColumnInfo, error) {
 		return ColumnInfo{}, err
 	}
 	col.Length, col.Precision, col.Scale = length.Int64, precision.Int64, scale.Int64
+	col.Length = MySQLCharLength(col)
 	col.DateTimePrecision = dateTimePrecision.Int64
 	col.IsNullable = strings.EqualFold(nullable, "YES")
 	if defaultVal.Valid {

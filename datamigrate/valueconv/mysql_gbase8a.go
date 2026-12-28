@@ -25,6 +25,7 @@ type GBase8aColumn struct {
 	Length, Precision, Scale int64
 	Auto, TimestampMicros    bool
 	TimestampNullToNow       bool
+	ZeroLengthChar           bool
 }
 
 // ConvertGBase8a does not substitute NULL or round values. Keep exact numbers
@@ -51,6 +52,14 @@ func ConvertGBase8a(v any, src string, target GBase8aColumn) (any, error) {
 		return b, nil
 	case "CHAR", "VARCHAR", "TEXT", "LONGTEXT":
 		s := OracleText(v)
+		if target.ZeroLengthChar {
+			if s != "" {
+				return nil, fmt.Errorf("MySQL 零长度字符列出现非空文本")
+			}
+			if target.Kind == "CHAR" {
+				return nil, fmt.Errorf("目标定长 CHAR 无法保留 MySQL 零长度列的空字符串，请使用变长字符列")
+			}
+		}
 		if !utf8.ValidString(s) {
 			return nil, fmt.Errorf("无效 UTF-8 文本")
 		}

@@ -29,19 +29,16 @@ func MySQLToMySQL(col source.ColumnInfo, charInLength, useNvarchar2 bool) string
 			return fmt.Sprintf("decimal(%d,%d)", col.Precision, col.Scale)
 		}
 		return "decimal"
-	case "char":
-		n := col.Length
-		if n <= 0 {
+	case "char", "varchar":
+		n := source.MySQLCharLength(col)
+		if n <= 0 && !source.IsMySQLZeroLengthChar(col) {
 			n = 1
 		}
-		if n > mysqlCharMaxChars {
-			return fmt.Sprintf("varchar(%d)", n)
-		}
-		return fmt.Sprintf("char(%d)", n)
-	case "varchar":
-		n := col.Length
-		if n <= 0 {
-			n = 1
+		if dt == "char" {
+			if n > mysqlCharMaxChars {
+				return fmt.Sprintf("varchar(%d)", n)
+			}
+			return fmt.Sprintf("char(%d)", n)
 		}
 		if n > mysqlVarcharMaxChars {
 			return "text"

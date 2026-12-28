@@ -91,6 +91,23 @@ func TestMySQLXuguExactTemporalText(t *testing.T) {
 	require.Equal(t, int64(2023), got)
 }
 
+func TestMySQLXuguZeroCharValues(t *testing.T) {
+	for _, kind := range []string{"char", "varchar"} {
+		c := source.ColumnInfo{DataType: kind, FormattedType: kind + "(0)", IsNullable: true}
+		v, err := MySQLXuguValue(c, "VARCHAR(1)", []byte{})
+		require.NoError(t, err)
+		require.Equal(t, "", v)
+		v, err = MySQLXuguValue(c, "VARCHAR(1)", nil)
+		require.NoError(t, err)
+		require.Nil(t, v)
+		_, err = MySQLXuguValue(c, "VARCHAR(1)", "x")
+		require.ErrorContains(t, err, "零长度")
+		c.FormattedType = kind + "(2)"
+		_, err = MySQLXuguValue(c, "VARCHAR(2)", "中文本")
+		require.ErrorContains(t, err, "长度")
+	}
+}
+
 func TestMySQLXuguBinaryTextAndJSON(t *testing.T) {
 	blob := source.ColumnInfo{DataType: "blob", IsNullable: true}
 	for _, raw := range []any{nil, []byte{}, []byte{0x00, 0x80, 0xff, 0x00}} {

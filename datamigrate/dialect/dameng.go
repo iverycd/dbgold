@@ -143,6 +143,9 @@ func (d *DaMengDialect) createTableStatements(schema string, info *source.TableD
 					return nil, fmt.Errorf("%s.%s: %w", info.TableName, col.Name, err)
 				}
 				colDef += clause
+			} else if srcType == "mysql" && *col.Default == "" && source.IsMySQLZeroLengthChar(col) {
+				// 空串默认值与没有默认值不同，目标的空串兼容性由预检确认。
+				colDef += " DEFAULT ''"
 			} else {
 				def := coldefault.Strip(srcType, *col.Default)
 				if srcType == "mysql" {

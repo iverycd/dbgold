@@ -76,6 +76,10 @@ func (m *Migrator) migrateMySQLScan(taskCtx context.Context, table string) error
 			return context.Cause(ctx)
 		}
 		batch := batches.Add(1)
+		if err := m.checkMySQLZeroCharRows(table, columns, rows); err != nil {
+			fail(err, fmt.Sprintf("表 %s 第 %d 批写入失败: %v", table, batch, err))
+			return context.Cause(ctx)
+		}
 		mapped := make([]string, len(columns))
 		for i, column := range columns {
 			mapped[i] = m.targetColumn(table, column)

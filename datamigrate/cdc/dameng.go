@@ -225,6 +225,7 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 		statements = prepared
 	}
 	rows := make(map[string]*damengRow, len(tables))
+	checkEmptyText := transactionEmptyTextCheck(ctx, tx, a.cfg, metadata)
 	cascade := damengCascadeGuard{tx: tx, mode: lockMode, visited: make(map[string]bool), tables: a.foreignKeyTables, applier: a}
 	for _, change := range changes {
 		target := metadata.Tables[a.name(change.Table.Name)]
@@ -238,6 +239,7 @@ func (a *DamengApplier) Apply(ctx context.Context, changes []Change, p Position)
 			if e != nil {
 				return Stats{}, e
 			}
+			row.checkEmptyText = checkEmptyText
 			rows[change.Table.Name] = row
 		}
 		if change.Action == "delete" {

@@ -53,6 +53,7 @@ func (r *MySQLReader) oracleTableInfo(ctx context.Context, table string) (*Table
 			return nil, err
 		}
 		c.Length, c.Precision, c.Scale, c.DateTimePrecision = length.Int64, precision.Int64, scale.Int64, fsp.Int64
+		c.Length = MySQLCharLength(c)
 		c.IsNullable, c.Generated = nullable == "YES", generated.String
 		if def.Valid {
 			v := def.String

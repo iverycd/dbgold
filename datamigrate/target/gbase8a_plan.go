@@ -22,15 +22,16 @@ type GBase8aAutoRange struct {
 }
 
 type GBase8aTablePlan struct {
-	Statements   []dialect.Statement
-	Warnings     []dialect.GBase8aWarning
-	ColumnTypes  map[string]string
-	NativeAuto   string
-	CheckValues  bool
-	columns      map[string]valueconv.GBase8aColumn
-	expected     []source.ColumnInfo
-	comment      string
-	distribution GBase8aDistribution
+	Statements    []dialect.Statement
+	Warnings      []dialect.GBase8aWarning
+	ColumnTypes   map[string]string
+	NativeAuto    string
+	CheckValues   bool
+	emptyTextRisk error
+	columns       map[string]valueconv.GBase8aColumn
+	expected      []source.ColumnInfo
+	comment       string
+	distribution  GBase8aDistribution
 }
 
 func (w *GBase8aWriter) PlanTable(ctx context.Context, info *source.TableDDLInfo, dist GBase8aDistribution, appendExisting, skipTargetConstraints bool, auto ...GBase8aAutoRange) (GBase8aTablePlan, error) {
@@ -77,6 +78,13 @@ func (w *GBase8aWriter) PlanTable(ctx context.Context, info *source.TableDDLInfo
 			kind, _, _ := strings.Cut(types[c.Name], "(")
 			v := valueconv.GBase8aColumn{Kind: kind, Length: c.Length, Precision: c.Precision, Scale: c.Scale, Charset: "utf8mb4", Auto: c.Name == p.NativeAuto}
 			switch kind {
+			case "VARCHAR":
+				// A zero-length MySQL declaration becomes VARCHAR(1). Verify
+				// the capacity of the actual DDL, not the original source width.
+				if _, err := fmt.Sscanf(types[c.Name], "VARCHAR(%d)", &v.Length); err != nil {
+					return p, err
+				}
+				v.ZeroLengthChar = source.IsMySQLZeroLengthChar(c)
 			case "BLOB":
 				v.Length = 32767
 			case "LONGBLOB":
@@ -97,7 +105,21 @@ func (w *GBase8aWriter) PlanTable(ctx context.Context, info *source.TableDDLInfo
 			}
 		}
 	}
+	emptyChecked := false
 	for _, c := range info.Columns {
+		if p.columns[c.Name].ZeroLengthChar {
+			if !emptyChecked {
+				p.emptyTextRisk = CheckMySQLZeroLengthChar(ctx, w.db, "gbase8a", "VARCHAR(1)")
+				emptyChecked = true
+			}
+			if p.emptyTextRisk != nil {
+				if !appendExisting && c.Default != nil && *c.Default == "" {
+					return p, fmt.Errorf("表 %s 列 %s 无法保留 DEFAULT '': %w", info.TableName, c.Name, p.emptyTextRisk)
+				}
+				// Reuse the normal value scan and the same guard during INSERT.
+				p.CheckValues = true
+			}
+		}
 		src := strings.ToUpper(strings.TrimSpace(c.DataType))
 		integer := typemap.MySQLGBase8aIntegerType(src)
 		if integer != "" {
@@ -295,6 +317,7 @@ func (w *GBase8aWriter) planGBase8aAppend(ctx context.Context, info *source.Tabl
 		if !skip && actual.required && c.IsNullable {
 			return fmt.Errorf("源列 %s 可空，但目标列为 NOT NULL", c.Name)
 		}
+		actual.ZeroLengthChar = source.IsMySQLZeroLengthChar(c)
 		p.columns[c.Name] = actual.GBase8aColumn
 		p.ColumnTypes[c.Name] = strings.ToUpper(actual.decl)
 	}

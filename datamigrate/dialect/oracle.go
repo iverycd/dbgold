@@ -142,6 +142,9 @@ func oracleDefault(c source.ColumnInfo, target string) (string, error) {
 		return "", nil
 	}
 	v := *c.Default
+	if v == "" && source.IsMySQLZeroLengthChar(c) {
+		return "", fmt.Errorf("Oracle 会将零长度字符列的空字符串默认值转为 NULL，无法保留原值")
+	}
 	if strings.ContainsRune(v, '\x00') {
 		return "", fmt.Errorf("暂不支持含 NUL 的默认值")
 	}

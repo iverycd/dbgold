@@ -92,7 +92,10 @@ func ConvertSQLServer(v interface{}, c source.ColumnInfo) (interface{}, error) {
 		if !utf8.ValidString(s) {
 			return fail()
 		}
-		if c.Length > 0 && int64(utf8.RuneCountInString(s)) > c.Length {
+		if s != "" && source.IsMySQLZeroLengthChar(c) {
+			return nil, fmt.Errorf("列 %s 是 MySQL 零长度字符列，不能写入非空文本", c.Name)
+		}
+		if n := source.MySQLCharLength(c); n > 0 && int64(utf8.RuneCountInString(s)) > n {
 			return fail()
 		}
 		// Defensive bound also protects callers constructing metadata by hand.

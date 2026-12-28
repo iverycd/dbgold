@@ -21,6 +21,10 @@ func OracleType(c source.ColumnInfo, national bool, charBytes, ncharBytes int) (
 	dt := strings.ToLower(strings.TrimSpace(c.DataType))
 	integer := func(p int) (string, error) { return fmt.Sprintf("NUMBER(%d,0)", p), nil }
 	textType := func(fixed bool) (string, error) {
+		c.Length = source.MySQLCharLength(c)
+		if source.IsMySQLZeroLengthChar(c) {
+			c.Length, fixed = 1, false
+		}
 		if c.Length <= 0 {
 			return "", fmt.Errorf("列 %s 缺少字符长度", c.Name)
 		}

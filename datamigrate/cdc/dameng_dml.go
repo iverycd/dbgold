@@ -17,6 +17,7 @@ type damengRow struct {
 	columns                    []targetColumnMetadata
 	identity                   []int
 	identityReplacementChecked bool
+	checkEmptyText             emptyTextCheck
 }
 
 func newDamengRow(a *DamengApplier, table *TableInfo, target *targetTableMetadata) (*damengRow, error) {
@@ -52,6 +53,11 @@ func (r *damengRow) identityChanged(before, after []any) bool {
 	return false
 }
 func (r *damengRow) bind(index int, value any) (string, any, error) {
+	if value == "" && r.checkEmptyText != nil {
+		if err := r.checkEmptyText(r.table, index); err != nil {
+			return "", nil, err
+		}
+	}
 	typ := strings.ToUpper(r.columns[index].DataType)
 	switch typ {
 	case "CLOB", "NCLOB", "TEXT", "LONG", "LONGVARCHAR":
@@ -98,6 +104,12 @@ func (r *damengRow) predicate(indexes []int, row []any) (string, []any, error) {
 			return "", nil, err
 		}
 		if column, fixed, text := r.fullRowTextColumn(index); text {
+			// Neither an empty CLOB bind nor padding-insensitive equality
+			// reliably distinguishes the empty before-image from NULL or spaces.
+			if value == "" && mysqlZeroLengthChar(r.table, index) {
+				predicates = append(predicates, column+" IS NOT NULL AND LENGTHB("+column+")=0")
+				continue
+			}
 			// DM VARCHAR equality can ignore trailing spaces and depends on the
 			// target collation. A full-row locator must compare the complete value.
 			// Fixed CHAR/NCHAR padding is not part of the source reader's value.

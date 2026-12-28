@@ -43,6 +43,7 @@ type PartitionTableResult struct {
 	AppendBaseline      int64    `json:"append_baseline,omitempty"`
 	TriggerDefiners     []string `json:"trigger_definers,omitempty"`
 	sourceDefinition    string
+	mysqlEmptyRisk      map[string]error // original column names, immutable once preflight finishes
 	committed           int64
 	failedPage          int
 	schemaExecuted      bool
@@ -67,20 +68,21 @@ type partitionRowCheck struct {
 }
 
 type partitionRunState struct {
-	mu            sync.Mutex
-	preflight     *PartitionPreflight
-	all           []string
-	roots         map[string]string
-	tables        map[string]*PartitionTableResult
-	blocked       map[string]bool
-	profile       partition.Profile
-	hasPartitions bool
-	pgSnapshot    *source.PGSnapshot
-	pgXuguTables  map[string]*source.PGTable
-	pgXuguOrder   []string
-	mySQLProfile  target.MySQLProfile
-	pgBaseLoaded  bool
-	pgBaseError   error
+	mu                    sync.Mutex
+	preflight             *PartitionPreflight
+	all                   []string
+	roots                 map[string]string
+	tables                map[string]*PartitionTableResult
+	blocked               map[string]bool
+	profile               partition.Profile
+	hasPartitions         bool
+	sqlServerNamesChecked bool
+	pgSnapshot            *source.PGSnapshot
+	pgXuguTables          map[string]*source.PGTable
+	pgXuguOrder           []string
+	mySQLProfile          target.MySQLProfile
+	pgBaseLoaded          bool
+	pgBaseError           error
 }
 
 func partitionSourceProduct(r source.Reader) string {
@@ -130,7 +132,7 @@ func (m *Migrator) PreflightPartitionsWithProgress(ctx context.Context, progress
 	}
 	originalReader := m.reader
 	defer func() { m.reader = originalReader }()
-	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.scalesOracleCharColumns() {
+	if m.isNativeMySQL() || m.isPGXugu() || m.isSQLServerMySQL() || m.scalesOracleCharColumns() || m.checksMySQLEmptyText() {
 		m.resetViewMigrationState()
 		m.xuguRebuild = nil
 	}
@@ -193,7 +195,7 @@ func (m *Migrator) preparePartitionsForRun(ctx context.Context) *PartitionPrefli
 		m.log.Infof("SQL Server → MySQL 自动预检：共 %d 张表，可执行 %d 张，阻止 %d 张", len(result.Tables), len(result.Tables)-blocked, blocked)
 	}
 	for _, issue := range result.Issues {
-		if m.isSQLServerMySQL() || m.isNativeMySQL() || m.scalesOracleCharColumns() {
+		if m.isSQLServerMySQL() || m.isNativeMySQL() || m.scalesOracleCharColumns() || m.checksMySQLEmptyText() {
 			m.log.Warnf("迁移预检 [%s]：%s", issue.Object.Name, issue.Reason)
 			continue
 		}
@@ -280,7 +282,8 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	scopedList, hasScopedList := partitionSourceReader(m.reader).(interface {
 		ListTablesByName(context.Context, []string) ([]string, error)
 	})
-	exactList := hasScopedList && (scaleChars || m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL() || m.reader.DBType() == "sqlserver" && m.dmSourceSchema != "")
+	checkEmptyText := m.checksMySQLEmptyText()
+	exactList := hasScopedList && (checkEmptyText || scaleChars || m.assessment != nil || scopedComments || m.collectsScopedIndexes() || m.isPGXugu() || m.isSQLServerMySQL() || m.reader.DBType() == "sqlserver" && m.dmSourceSchema != "")
 	if exactList && m.cfg.objectMode() && len(m.cfg.TableNames) != 0 {
 		all, err = scopedList.ListTablesByName(ctx, m.cfg.TableNames)
 	} else if exactList && m.cfg.Mode == "include" && !strings.ContainsAny(m.cfg.Filter, `*?[\`) {
@@ -359,8 +362,21 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 	}
 	// Check collisions before filtering rejected tables. Otherwise another
 	// source may still drop the destination belonging to a blocked table.
-	checkNames := scaleChars || m.isOscarMySQL() || m.isXuguMigration() || m.isSQLServerMySQL()
-	if checkNames {
+	checkNames := checkEmptyText || scaleChars || m.isOscarMySQL() || m.isXuguMigration() || m.isSQLServerMySQL()
+	if checkEmptyText && m.isSQLServer() {
+		inspector, ok := m.writer.(sqlServerInspector)
+		if !ok {
+			return fatal(fmt.Errorf("SQL Server Writer 缺少预检能力"))
+		}
+		if err := m.checkSQLServerTableNames(ctx, inspector, selected, func(table string, err error) {
+			m.blockMigrationTable(table, "preflight", err)
+		}); err != nil {
+			return fatal(err)
+		}
+		s.sqlServerNamesChecked = true
+	} else if checkEmptyText {
+		m.preflightTableNames(selected, m.assessmentTableName)
+	} else if checkNames {
 		m.preflightMigrationNames(selected)
 	}
 	batchReader, canBatch := r.(interface {
@@ -475,6 +491,11 @@ func (m *Migrator) preparePartitionsWithProgress(ctx context.Context, progress f
 		}
 		m.sourceDDLCache.tables[table] = cloneSourceTableDDLInfo(info)
 		m.sourceDDLCache.mu.Unlock()
+	}
+	if checkEmptyText {
+		if err := m.preflightMySQLEmptyText(ctx, p); err != nil {
+			return fatal(err)
+		}
 	}
 	if scaleChars {
 		if err := m.preflightOracleCharLengths(ctx, p); err != nil {
@@ -1339,6 +1360,9 @@ func (m *Migrator) migratePartitionData(ctx context.Context, table string) error
 	page := 1
 	var committed int64
 	e = reader.StreamPartitionRows(ctx, table, batch, func(cols, types []string, rows [][]interface{}) error {
+		if err := m.checkMySQLZeroCharRows(table, cols, rows); err != nil {
+			return err
+		}
 		mapped := make([]string, len(cols))
 		for i, c := range cols {
 			mapped[i] = m.targetColumn(table, c)

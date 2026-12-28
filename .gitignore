@@ -17,6 +17,7 @@ docs
 !/docs/oracle-gaussdb-copy-results.csv
 !/docs/oracle-gaussdb-write-results.csv
 !/docs/mysql-full-load.md
+!/docs/mysql-zero-length-char.md
 !/docs/mysql-gbase8a.md
 !/docs/oracle-postgres-gbase8a.md
 !/docs/mysql-dameng-cdc.md

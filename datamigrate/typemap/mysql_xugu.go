@@ -162,7 +162,10 @@ func MySQLToXugu(c source.ColumnInfo) (string, error) {
 		}
 		return fmt.Sprintf("BIT(%d)", width), nil
 	case "char", "varchar", "binary", "varbinary", "enum", "set":
-		n := c.Length
+		if source.IsMySQLZeroLengthChar(c) {
+			return "VARCHAR(1)", nil
+		}
+		n := source.MySQLCharLength(c)
 		if kind == "enum" || kind == "set" {
 			labels, err := sqlsyntax.MySQLEnumSetMembers(c.FormattedType, kind)
 			if err != nil {

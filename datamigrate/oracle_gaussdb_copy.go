@@ -128,7 +128,11 @@ func oraclePageHasLOB(types []string) bool {
 func (m *Migrator) readCopyPage(ctx context.Context, table string, keys []string, offset, size int64) ([]string, []string, [][]any, error) {
 	state := oracleCopyFromContext(ctx)
 	if state == nil {
-		return m.reader.ReadPage(ctx, table, keys, offset, size)
+		cols, types, rows, err := m.reader.ReadPage(ctx, table, keys, offset, size)
+		if err == nil {
+			err = m.checkMySQLZeroCharRows(table, cols, rows)
+		}
+		return cols, types, rows, err
 	}
 	start := time.Now()
 	read := m.reader.ReadPage

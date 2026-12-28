@@ -56,10 +56,13 @@ func SQLServerType(c source.ColumnInfo) (string, error) {
 	case "double", "double precision", "real":
 		return "FLOAT(53)", nil
 	case "char", "varchar":
-		if c.Length > 0 {
+		if source.IsMySQLZeroLengthChar(c) {
+			return "NVARCHAR(1)", nil
+		}
+		if n := source.MySQLCharLength(c); n > 0 {
 			// NVARCHAR counts UTF-16 units; reserve two for each MySQL character.
-			if c.Length <= 2000 {
-				return fmt.Sprintf("NVARCHAR(%d)", c.Length*2), nil
+			if n <= 2000 {
+				return fmt.Sprintf("NVARCHAR(%d)", n*2), nil
 			}
 			return "NVARCHAR(MAX)", nil
 		}

@@ -163,8 +163,13 @@ func MySQLXuguValue(c source.ColumnInfo, mapped string, value any) (any, error) 
 		if !utf8.ValidString(s) {
 			return nil, fmt.Errorf("无效 UTF-8 文本")
 		}
-		if (typ == "CHAR" || typ == "VARCHAR") && c.Length > 0 && int64(utf8.RuneCountInString(s)) > c.Length {
-			return nil, fmt.Errorf("文本超过 %s 长度", mapped)
+		if typ == "CHAR" || typ == "VARCHAR" {
+			if s != "" && source.IsMySQLZeroLengthChar(c) {
+				return nil, fmt.Errorf("MySQL 零长度字符列出现非空文本")
+			}
+			if n := source.MySQLCharLength(c); n > 0 && int64(utf8.RuneCountInString(s)) > n {
+				return nil, fmt.Errorf("文本超过 %s 长度", mapped)
+			}
 		}
 		if typ == "JSON" && !json.Valid([]byte(s)) {
 			return nil, fmt.Errorf("无效 JSON")

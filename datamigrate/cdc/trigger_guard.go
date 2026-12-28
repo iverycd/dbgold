@@ -54,7 +54,7 @@ func (a *PostgresApplier) CheckBusinessTriggers(ctx context.Context, tables []Ta
 // Hold each table's ordinary write lock while checking its triggers and
 // applying the transaction. CREATE/ENABLE TRIGGER takes a conflicting table
 // lock, so a trigger cannot appear between this check and the replicated DML.
-func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.Tx, changes []Change, batchTables map[string]bool, checks *pgForeignKeyChecks) error {
+func (a *PostgresApplier) prepareTransactionTables(ctx context.Context, tx *sql.Tx, changes []Change, batchTables map[string]bool, checks *pgForeignKeyChecks) error {
 	tables := []TableInfo{}
 	seen := map[string]bool{}
 	for _, ch := range changes {
@@ -74,12 +74,14 @@ func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.
 	if err := lockTargetTables(ctx, tx, "LOCK TABLE "+strings.Join(quoted, ",")+" IN ROW EXCLUSIVE MODE"); err != nil {
 		return fmt.Errorf("锁定 CDC 目标表: %w", err)
 	}
-	cfg := Config{TargetDBType: a.cfg.TargetDBType, TargetSchema: a.schema, LowerCaseNames: a.lower}
+	cfg := Config{TargetDBType: a.cfg.TargetDBType, TargetSchema: a.schema, LowerCaseNames: a.lower, ManagedCheckpoint: a.cfg.ManagedCheckpoint}
 	if err := checkTargetBusinessTriggers(ctx, tx, cfg, tables); err != nil {
 		return err
 	}
+	var meta targetSchemaMetadata
 	if a.cfg.ManagedCheckpoint {
-		meta, err := loadScopedTargetMetadata(ctx, tx, cfg, tables, true)
+		var err error
+		meta, err = loadScopedTargetMetadata(ctx, tx, cfg, tables, true)
 		if err != nil {
 			return err
 		}
@@ -100,5 +102,6 @@ func (a *PostgresApplier) checkTransactionTriggers(ctx context.Context, tx *sql.
 			}
 		}
 	}
+	a.checkEmptyText = transactionEmptyTextCheck(ctx, tx, cfg, meta)
 	return nil
 }

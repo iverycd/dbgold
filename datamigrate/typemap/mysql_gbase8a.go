@@ -83,6 +83,7 @@ func MySQLToGBase8a(c source.ColumnInfo) (string, error) {
 		}
 		return strings.ToUpper(kind), nil
 	case "char", "varchar", "enum", "set":
+		c.Length = source.MySQLCharLength(c)
 		// Bound by the smaller utf8mb4 character limits, so a target can
 		// never silently turn an oversized VARCHAR into a different type.
 		switch {

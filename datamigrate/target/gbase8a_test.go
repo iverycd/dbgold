@@ -156,6 +156,77 @@ func TestGBase8aIntegerMappingWarnings(t *testing.T) {
 	require.Contains(t, p.Warnings[2].Reason, "ZEROFILL")
 }
 
+func TestGBase8aZeroCharPlanMatchesDDL(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery("SELECT '', \\?").WithArgs("").WillReturnRows(sqlmock.NewRows([]string{"literal", "bound"}).AddRow("", ""))
+	w := &GBase8aWriter{db: db, schema: "dst", packet: 4096}
+	info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+		{Name: "a", DataType: "char", FormattedType: "char(0)"},
+		{Name: "b", DataType: "varchar", FormattedType: "varchar(0)", IsNullable: true},
+		{Name: "c", DataType: "varchar", FormattedType: "varchar(2)"},
+	}}
+	p, err := w.PlanTable(t.Context(), info, GBase8aDistribution{}, false, false)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, p.columns["a"].Length)
+	require.EqualValues(t, 1, p.columns["b"].Length)
+	require.EqualValues(t, 2, p.columns["c"].Length)
+	cols, types := []string{"a", "b", "c"}, []string{"char", "varchar", "varchar"}
+	require.NoError(t, w.ValidateGBase8aBatch("orders", cols, types, [][]any{{"", nil, "中文"}, {[]byte{}, "", ""}}))
+	require.ErrorContains(t, w.ValidateGBase8aBatch("orders", cols, types, [][]any{{"x", nil, ""}}), "零长度")
+	for _, withDefault := range []bool{false, true} {
+		mock.ExpectQuery("SELECT '', \\?").WithArgs("").WillReturnRows(sqlmock.NewRows([]string{"literal", "bound"}).AddRow(nil, nil))
+		if withDefault {
+			empty := ""
+			info.Columns[0].Default = &empty
+		}
+		p, err = w.PlanTable(t.Context(), info, GBase8aDistribution{}, false, false)
+		if withDefault {
+			require.ErrorContains(t, err, "DEFAULT ''")
+		} else {
+			require.NoError(t, err)
+			require.True(t, p.CheckValues)
+			require.ErrorContains(t, w.ValidateGBase8aBatch("orders", cols, types, [][]any{{"", nil, ""}}), "无法保留空串")
+		}
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGBase8aZeroCharAppendCannotSkipEmptyString(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	metadata := sqlmock.NewRows([]string{"name", "kind", "decl", "length", "precision", "scale", "charset", "nullable", "default", "extra", "comment", "ordinal"}).
+		AddRow("i", "int", "int(11)", nil, 10, 0, nil, "NO", nil, "", "", 1).
+		AddRow("fixed", "char", "char(1)", 1, nil, nil, "utf8mb4", "YES", nil, "", "", 2).
+		AddRow("varying", "varchar", "varchar(5)", 5, nil, nil, "utf8mb4", "YES", nil, "", "", 3)
+	mock.ExpectQuery("FROM information_schema.COLUMNS").WithArgs("dst", "orders").WillReturnRows(metadata)
+	mock.ExpectQuery("FROM information_schema.TRIGGERS").WithArgs("dst", "orders").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery("SELECT '', \\?").WithArgs("").WillReturnRows(sqlmock.NewRows([]string{"literal", "bound"}).AddRow("", ""))
+	w := &GBase8aWriter{db: db, schema: "dst", packet: 4096}
+	info := &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+		{Name: "i", DataType: "int"},
+		{Name: "fixed", DataType: "varchar", FormattedType: "varchar(0)", IsNullable: true},
+		{Name: "varying", DataType: "char", FormattedType: "char(0)", IsNullable: true},
+	}}
+	p, err := w.PlanTable(t.Context(), info, GBase8aDistribution{}, true, true)
+	require.NoError(t, err)
+	require.True(t, p.CheckValues)
+	cols, types := []string{"i", "fixed", "varying"}, []string{"int", "varchar", "char"}
+	require.NoError(t, w.ValidateGBase8aBatch("orders", cols, types, [][]any{{1, nil, ""}}))
+	// The integer could be skipped, but the empty string on the same row cannot.
+	rows := [][]any{{-2147483648, []byte{}, nil}}
+	require.ErrorContains(t, w.ValidateGBase8aBatch("orders", cols, types, rows), "空字符串")
+	n, err := w.CopyGBase8aBatchWithHooks(t.Context(), "orders", cols, types, rows, GBase8aBatchHooks{
+		Skip: func(int, []int) error { return errors.New("unexpected skip") },
+	})
+	require.Zero(t, n)
+	require.ErrorContains(t, err, "列 fixed")
+	require.ErrorContains(t, err, "空字符串")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestGBase8aIntegerAppendUsesExistingTypes(t *testing.T) {
 	db, m, err := sqlmock.New()
 	require.NoError(t, err)

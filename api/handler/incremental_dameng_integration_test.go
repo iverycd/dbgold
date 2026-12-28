@@ -300,6 +300,71 @@ func TestIncrementalDamengBootstrapIntegration(t *testing.T) {
 	})
 }
 
+func TestIncrementalDamengZeroLengthBootstrapIntegration(t *testing.T) {
+	if os.Getenv("CDC_DAMENG_INTEGRATION") != "1" {
+		t.Skip("requires disposable MySQL and DM instances")
+	}
+	for _, tc := range []struct {
+		name, policy string
+		healthy      bool
+	}{
+		{"strict", "fail_all", true},
+		{"review", "review_and_exclude", true},
+		{"none_left", "review_and_exclude", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			srcDB, dstDB, src, dst, schema := incrementalDamengFixture(t, ctx)
+			var empty sql.NullString
+			require.NoError(t, dstDB.QueryRowContext(ctx, "SELECT CAST(? AS VARCHAR(1)) FROM DUAL", "").Scan(&empty))
+			mustIncrementalDamengExec(t, ctx, srcDB, "CREATE TABLE Notes (Msg CHAR(0) NOT NULL DEFAULT '') ENGINE=InnoDB")
+			mustIncrementalDamengExec(t, ctx, srcDB, "INSERT INTO Notes VALUES ('')")
+			if tc.healthy {
+				mustIncrementalDamengExec(t, ctx, srcDB, "CREATE TABLE Healthy (Msg VARCHAR(0)) ENGINE=InnoDB")
+				mustIncrementalDamengExec(t, ctx, srcDB, "INSERT INTO Healthy VALUES (NULL)")
+			}
+			job := incrementalDamengJob(t, src, dst, schema)
+			job.BootstrapPolicy = tc.policy
+			require.NoError(t, store.UpdateIncrementalJob(job.JobID, map[string]any{"bootstrap_failure_policy": tc.policy}))
+			bootErr := runIncrementalBootstrap(ctx, job, src, dst)
+			if empty.Valid {
+				require.NoError(t, bootErr)
+				require.True(t, job.BootstrapDone)
+				return
+			}
+			require.Error(t, bootErr)
+			require.False(t, job.BootstrapDone)
+			stored, err := store.GetIncrementalJob(job.JobID)
+			require.NoError(t, err)
+			cfg := configFromIncremental(job, src, dst)
+			record, exists, err := cdc.LoadTargetBootstrapRecord(ctx, cfg)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Len(t, record.ExcludedTables, 1)
+			require.Equal(t, "Notes", record.ExcludedTables[0].Table)
+			require.Contains(t, record.ExcludedTables[0].Error, "Msg")
+			require.Contains(t, record.ExcludedTables[0].Error, "DEFAULT ''")
+			if tc.policy == "fail_all" || !tc.healthy {
+				require.NotErrorIs(t, bootErr, cdc.ErrBootstrapReview)
+				require.Equal(t, "aborted", record.State)
+				require.Equal(t, "aborted", stored.BootstrapState)
+				return
+			}
+			require.ErrorIs(t, bootErr, cdc.ErrBootstrapReview)
+			require.Equal(t, "paused_bootstrap_review", stored.Status)
+			require.Equal(t, "review_pending", record.State)
+			require.Equal(t, []string{"Healthy"}, record.EffectiveTables)
+			_, _, err = cdc.LoadTargetCheckpoint(ctx, cfg)
+			require.ErrorContains(t, err, "review_pending")
+			require.NoError(t, cdc.FinalizeTargetBootstrap(ctx, cfg, record))
+			record.State = "completed"
+			require.NoError(t, applyCompletedBootstrapRecord(job, record))
+			require.Equal(t, []string{"Healthy"}, configFromIncremental(job, src, dst).TableNames)
+		})
+	}
+}
+
 func incrementalDamengFixture(t *testing.T, ctx context.Context) (*sql.DB, *sql.DB, *store.Connection, *store.Connection, string) {
 	t.Helper()
 	myDSN, dmDSN := os.Getenv("CDC_MYSQL_DSN"), os.Getenv("CDC_DAMENG_DSN")

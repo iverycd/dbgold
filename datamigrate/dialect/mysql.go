@@ -91,6 +91,8 @@ func (d *MySQLDialect) CreateTableStatements(schema string, info *source.TableDD
 			}
 			auto = name(col.Name)
 			colDef += " AUTO_INCREMENT"
+		} else if srcType == "mysql" && col.Default != nil && *col.Default == "" && source.IsMySQLZeroLengthChar(col) {
+			colDef += " DEFAULT ''"
 		} else if col.Default != nil {
 			if clause := d.columnDefaultClause(coldefault.Strip(srcType, *col.Default), myType); clause != "" {
 				colDef += clause

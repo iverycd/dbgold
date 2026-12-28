@@ -2,8 +2,6 @@ package typemap
 
 import (
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"dbgold/datamigrate/source"
@@ -19,8 +17,6 @@ func init() {
 	Register("mysql", "gbase", MySQLToPG)
 	Register("mysql", "kingbase", MySQLToPG)
 }
-
-var mysqlCharDeclaration = regexp.MustCompile(`(?i)^\s*(char|varchar)\s*\(\s*([0-9]+)\s*\)\s*$`)
 
 // MySQLToPG 将 MySQL 列的数据类型转换为 PostgreSQL 类型字符串。
 // 对正长度字符列，useNvarchar2 优先于 charInLength。
@@ -58,15 +54,7 @@ func MySQLToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 		}
 		return "decimal"
 	case "char", "varchar":
-		length := col.Length
-		if length <= 0 {
-			// CHARACTER_MAXIMUM_LENGTH 缺失时也会读成 0，先从 COLUMN_TYPE 恢复声明长度。
-			if m := mysqlCharDeclaration.FindStringSubmatch(col.FormattedType); m != nil && strings.EqualFold(m[1], dt) {
-				if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-					length = n
-				}
-			}
-		}
+		length := source.MySQLCharLength(col)
 		if length <= 0 {
 			// PG 要求长度为正，使用变长类型避免给 MySQL 的空串补空格。
 			return "varchar(1)"

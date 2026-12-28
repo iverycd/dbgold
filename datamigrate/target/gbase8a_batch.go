@@ -152,6 +152,9 @@ func (w *GBase8aWriter) gbase8aBatch(ctx context.Context, table string, cols, co
 			if !check && v == nil && fields[j].TimestampNullToNow {
 				return committed, fmt.Errorf("表 %s 列 %s 第 %d 行的 NULL 会被目标 TIMESTAMP 改写为当前时间，已停止写入", table, cols[j], i+1)
 			}
+			if v != nil && fields[j].ZeroLengthChar && p.emptyTextRisk != nil {
+				return committed, fmt.Errorf("表 %s 列 %s 第 %d 行无法保留空串: %w", table, cols[j], i+1, p.emptyTextRisk)
+			}
 			value, err := valueconv.ConvertGBase8a(v, colTypes[j], fields[j])
 			if (check || hooks.Skip != nil) && errors.Is(err, valueconv.ErrGBase8aIntegerOverflow) {
 				// Still validate every other cell. Only an integer range

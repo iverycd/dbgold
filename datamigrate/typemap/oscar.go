@@ -45,22 +45,27 @@ func MySQLToOscar(col source.ColumnInfo, _ bool, useNvarchar2 bool) string {
 		return "REAL"
 	case "double", "double precision", "real":
 		return "DOUBLE PRECISION"
-	case "char":
-		if useNvarchar2 {
-			return sized("NVARCHAR2", col.Length, 1)
+	case "char", "varchar", "enum":
+		length := source.MySQLCharLength(col)
+		if source.IsMySQLZeroLengthChar(col) {
+			dt, length = "varchar", 1
 		}
-		return sized("CHAR", col.Length, 1)
-	case "varchar", "enum":
+		if dt == "char" {
+			if useNvarchar2 {
+				return sized("NVARCHAR2", length, 1)
+			}
+			return sized("CHAR", length, 1)
+		}
 		// Preserve the source capacity rather than generating an Oscar VARCHAR
 		// declaration above its 8000-character limit. Apply this before the
 		// optional NVARCHAR2 selection so large source columns stay LOBs.
-		if col.Length > 8000 {
+		if length > 8000 {
 			return "CLOB"
 		}
 		if useNvarchar2 {
-			return sized("NVARCHAR2", col.Length, 255)
+			return sized("NVARCHAR2", length, 255)
 		}
-		return sized("VARCHAR", col.Length, 255)
+		return sized("VARCHAR", length, 255)
 	case "tinytext", "text", "mediumtext", "longtext", "json", "xml", "set", "geometry":
 		return "CLOB"
 	case "tinyblob", "blob", "mediumblob", "longblob":

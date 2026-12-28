@@ -50,15 +50,19 @@ func (m *Migrator) prewarmSourceTableDDL(ctx context.Context, tables []string, p
 		progress(0, len(selected))
 	}
 	results := make([]sourceTableDDLResult, len(selected))
-	// A full-load partition plan may already own an immutable copy of the DDL.
+	// A full-load plan or MySQL empty-string preflight may already own the DDL.
 	// Preserve that snapshot across the repair inventory and CREATE phases.
-	if m.isMySQLFullLoad() {
+	if m.isMySQLFullLoad() || m.partitionState != nil && m.checksMySQLEmptyText() {
 		m.sourceDDLCache.mu.Lock()
 		for i, name := range selected {
 			results[i].info = cloneSourceTableDDLInfo(m.sourceDDLCache.tables[name])
 		}
 		m.sourceDDLCache.mu.Unlock()
 	}
+	// A manual preview has no Run-level cancel function. A task error must
+	// still unblock the dispatcher even if every worker exits at once.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	jobs := make(chan int)
 	completed := make(chan int, parallel)
 	dispatchDone := make(chan struct{})
@@ -82,6 +86,7 @@ func (m *Migrator) prewarmSourceTableDDL(ctx context.Context, tables []string, p
 					}
 				}
 				if m.stopOracleDamengTask(ctx, err) {
+					cancel(err)
 					return
 				}
 				results[index] = sourceTableDDLResult{info: info, err: err}
@@ -115,13 +120,13 @@ func (m *Migrator) prewarmSourceTableDDL(ctx context.Context, tables []string, p
 		}
 	}
 	<-dispatchDone
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	prepared := make(map[string]sourceTableDDLResult, len(selected))
 	m.sourceDDLCache.mu.Lock()
 	defer m.sourceDDLCache.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	for index, table := range selected {

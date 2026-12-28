@@ -78,7 +78,7 @@ func (a *PostgresApplier) prepareSpatialChanges(ctx context.Context, changes []C
 	return a.PrepareSpatial(ctx, tables)
 }
 
-// The table lock acquired by checkTransactionTriggers also excludes ALTER
+// The table lock acquired by prepareTransactionTables also excludes ALTER
 // TABLE. Recheck columns inside that lock: cached startup metadata cannot stop
 // an external DDL from changing geometry to text and accepting HEXEWKB as text.
 func (a *PostgresApplier) checkTransactionSpatialColumns(ctx context.Context, tx *sql.Tx, changes []Change) error {
@@ -147,7 +147,7 @@ func (a *PostgresApplier) convertValue(t *TableInfo, column int, value any) (any
 		}
 	}
 	if a.checkEmptyText != nil && normalized == "" {
-		if err := a.checkEmptyText(t.Name, t.Columns[column]); err != nil {
+		if err := a.checkEmptyText(t, column); err != nil {
 			return nil, err
 		}
 	}

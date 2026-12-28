@@ -2,6 +2,7 @@ package datamigrate
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -45,6 +46,22 @@ func awaitMetadataPreparation(t *testing.T, done <-chan metadataPreparationOutco
 		t.Fatal("metadata preparation did not finish")
 		return metadataPreparationOutcome{}
 	}
+}
+
+func TestPrewarmSourceTableDDLStopsManualPreviewOnDisconnect(t *testing.T) {
+	r := &metadataPreparationReader{limit: 2, metadataCountingReader: &metadataCountingReader{
+		mockReader: &mockReader{},
+		load: func(context.Context, string, int) (*source.TableDDLInfo, error) {
+			return nil, driver.ErrBadConn
+		},
+	}}
+	m, _ := newTestMigrator(r, &mockWriter{})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	results, err := m.prewarmSourceTableDDL(ctx, []string{"A", "B", "C", "D"}, nil)
+	require.ErrorIs(t, err, driver.ErrBadConn)
+	require.Nil(t, results)
+	require.Zero(t, r.callCount("C"))
 }
 
 func TestPrewarmSourceTableDDLBoundsConcurrencyAndPreservesNames(t *testing.T) {

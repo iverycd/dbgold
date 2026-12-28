@@ -55,6 +55,37 @@ func (m *Migrator) sqlServerTargetTable(info *source.TableDDLInfo) *source.Table
 	return &target
 }
 
+// Compare the entire selection using the database collation before a table
+// can be filtered out. An otherwise eligible table may map to the same name.
+func (m *Migrator) checkSQLServerTableNames(ctx context.Context, inspector sqlServerInspector, tables []string, reject func(string, error)) error {
+	pending := slices.Clone(tables)
+	for len(pending) > 0 {
+		names := make([]string, len(pending))
+		for i, t := range pending {
+			names[i] = m.objName(t)
+		}
+		err := inspector.CheckNames(ctx, names)
+		if err == nil || isMigrationTaskError(err) {
+			return err
+		}
+		var issue *target.SQLServerNameError
+		if !errors.As(err, &issue) || len(issue.Names) == 0 {
+			return err
+		}
+		pending = slices.DeleteFunc(pending, func(t string) bool {
+			if !slices.Contains(issue.Names, m.objName(t)) {
+				return false
+			}
+			reject(t, err)
+			return true
+		})
+		if len(pending) == len(names) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 	report := newMigrationReport()
 	failGlobal := func(e error) MigrationReport {
@@ -126,31 +157,15 @@ func (m *Migrator) runSQLServer(ctx context.Context) MigrationReport {
 			failed[table] = true
 		}
 	}
-	for {
-		names := []string{}
-		for _, t := range tables {
-			if !failed[t] {
-				names = append(names, m.objName(t))
-			}
-		}
-		if e = inspector.CheckNames(ctx, names); e == nil {
-			break
-		}
+	if m.partitionState == nil || !m.partitionState.sqlServerNamesChecked {
+		pending := slices.DeleteFunc(slices.Clone(tables), func(t string) bool { return failed[t] })
+		e = m.checkSQLServerTableNames(ctx, inspector, pending, func(table string, err error) {
+			blockTable(table, "preflight", "", err)
+		})
 		if m.stopMigrationTask(ctx, e) {
 			return report
 		}
-		var issue *target.SQLServerNameError
-		if !errors.As(e, &issue) || len(issue.Names) == 0 {
-			return failGlobal(e)
-		}
-		progress := false
-		for _, t := range tables {
-			if !failed[t] && slices.Contains(issue.Names, m.objName(t)) {
-				blockTable(t, "preflight", "", e)
-				progress = true
-			}
-		}
-		if !progress {
+		if e != nil {
 			return failGlobal(e)
 		}
 	}

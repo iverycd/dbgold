@@ -42,7 +42,7 @@ type PostgresApplier struct {
 	spatialTables    map[string]bool
 	checkpointGuard  *targetCheckpointGuard
 	foreignKeyTables map[string]*TableInfo
-	checkEmptyText   func(string, string) error
+	checkEmptyText   emptyTextCheck
 }
 
 func NewPostgresApplier(ctx context.Context, dsn, schema, jobID string, lower bool) (*PostgresApplier, error) {
@@ -431,20 +431,14 @@ func (a *PostgresApplier) Apply(ctx context.Context, changes []Change, p Positio
 	if a.cfg.ManagedCheckpoint && a.cfg.TargetDBType == "postgres" && len(changes) > 1 && os.Getenv("DBGOLD_CDC_PG_BATCH") == "1" {
 		batchTables = make(map[string]bool)
 	}
-	if err = a.checkTransactionTriggers(ctx, tx, changes, batchTables, &foreignKeys); err != nil {
+	// Empty-text checks capture the live transaction and its locked metadata.
+	local := *a
+	a = &local
+	if err = a.prepareTransactionTables(ctx, tx, changes, batchTables, &foreignKeys); err != nil {
 		return Stats{}, err
 	}
 	if err = a.checkTransactionSpatialColumns(ctx, tx, changes); err != nil {
 		return Stats{}, err
-	}
-	if a.cfg.TargetDBType == "gaussdb" {
-		// The probe and its result are valid only for this transaction.
-		local := *a
-		a = &local
-		a.checkEmptyText = func(table, column string) error {
-			a.checkEmptyText = nil
-			return target.CheckGaussMySQLEmptyText(ctx, tx, table, column)
-		}
 	}
 	var stats Stats
 	var dml checkpointExecutor = tx
