@@ -5,6 +5,7 @@ import (
 
 	"dbgold/datamigrate/source"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMySQLToPG(t *testing.T) {
@@ -46,6 +47,35 @@ func TestMySQLToPG(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.col.DataType, func(t *testing.T) {
 			assert.Equal(t, c.expected, MySQLToPG(c.col, false, false))
+		})
+	}
+}
+
+func TestMySQLPGCharacterLengths(t *testing.T) {
+	cases := []struct {
+		col                       source.ColumnInfo
+		plain, withUnit, national string
+	}{
+		{source.ColumnInfo{DataType: "char", FormattedType: "char(0)"}, "varchar(1)", "varchar(1)", "varchar(1)"},
+		{source.ColumnInfo{DataType: "varchar", FormattedType: "varchar(0)"}, "varchar(1)", "varchar(1)", "varchar(1)"},
+		{source.ColumnInfo{DataType: " CHAR "}, "varchar(1)", "varchar(1)", "varchar(1)"},
+		{source.ColumnInfo{DataType: "VARCHAR"}, "varchar(1)", "varchar(1)", "varchar(1)"},
+		{source.ColumnInfo{DataType: "char", Length: 1}, "char(1)", "char(1 char)", "nvarchar2(1)"},
+		{source.ColumnInfo{DataType: "varchar", Length: 80}, "varchar(80)", "varchar(80 char)", "nvarchar2(80)"},
+		{source.ColumnInfo{DataType: "char", FormattedType: "CHAR(12)"}, "char(12)", "char(12 char)", "nvarchar2(12)"},
+		{source.ColumnInfo{DataType: "varchar", FormattedType: "varchar(64)"}, "varchar(64)", "varchar(64 char)", "nvarchar2(64)"},
+	}
+	for _, target := range source.PGFamilyProducts() {
+		t.Run(target, func(t *testing.T) {
+			mapper, ok := Get("mysql", target)
+			require.True(t, ok)
+			for _, tc := range cases {
+				name := source.FormatColumnType(tc.col)
+				assert.Equal(t, tc.plain, mapper(tc.col, false, false), name)
+				assert.Equal(t, tc.withUnit, mapper(tc.col, true, false), name)
+				assert.Equal(t, tc.national, mapper(tc.col, false, true), name)
+				assert.Equal(t, tc.national, mapper(tc.col, true, true), name)
+			}
 		})
 	}
 }

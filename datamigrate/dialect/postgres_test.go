@@ -102,6 +102,36 @@ CREATE TABLE "users" (
 	}
 }
 
+func TestMySQLPGZeroLengthCharacterColumns(t *testing.T) {
+	sourceTable := func() *source.TableDDLInfo {
+		return &source.TableDDLInfo{TableName: "orders", Columns: []source.ColumnInfo{
+			{Name: "flag", DataType: "char", Length: 0, FormattedType: "char(0)", Default: strptr("")},
+			{Name: "note", DataType: "varchar", Length: 0, FormattedType: "varchar(0)", IsNullable: true},
+			{Name: "code", DataType: "char", Length: 8},
+			{Name: "name", DataType: "varchar", Length: 100, IsNullable: true},
+			{Name: "manual", DataType: "char", Length: 0, FormattedType: "char(0)", IsNullable: true},
+		}}
+	}
+	opt := TypeOpt{RestrictTableDrop: true, TargetColumnTypes: map[string]string{"manual": "VARCHAR(12)"}}
+	want := `DROP TABLE IF EXISTS "app"."orders";
+CREATE TABLE "app"."orders" (
+  "flag" varchar(1) NOT NULL DEFAULT '',
+  "note" varchar(1),
+  "code" char(8) NOT NULL,
+  "name" varchar(100),
+  "manual" VARCHAR(12)
+);`
+	for _, target := range source.PGFamilyProducts() {
+		t.Run(target, func(t *testing.T) {
+			info := sourceTable()
+			stmts, err := NewPostgres(target).CreateTableStatements("app", info, "mysql", opt, identity)
+			require.NoError(t, err)
+			require.Equal(t, want, JoinSQL(stmts))
+			require.Equal(t, sourceTable(), info)
+		})
+	}
+}
+
 // TestPostgresCreateTable_WithSchema 验证带 schema 前缀的建表。
 func TestPostgresCreateTable_WithSchema(t *testing.T) {
 	d := NewPostgres("postgres")

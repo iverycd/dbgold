@@ -1,9 +1,12 @@
 package typemap
 
 import (
-	"dbgold/datamigrate/source"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
+
+	"dbgold/datamigrate/source"
 )
 
 // PostgreSQL/GaussDB/SeaBox 语法兼容,共用 MySQLToPG。
@@ -17,8 +20,10 @@ func init() {
 	Register("mysql", "kingbase", MySQLToPG)
 }
 
+var mysqlCharDeclaration = regexp.MustCompile(`(?i)^\s*(char|varchar)\s*\(\s*([0-9]+)\s*\)\s*$`)
+
 // MySQLToPG 将 MySQL 列的数据类型转换为 PostgreSQL 类型字符串。
-// charInLength=true 时 char/varchar 长度单位使用 CHAR，useNvarchar2=true 时 varchar/char 转为 nvarchar2（优先级更高）。
+// 对正长度字符列，useNvarchar2 优先于 charInLength。
 func MySQLToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 	if subtype, ok := source.MySQLSpatialSubtype(col.DataType); ok {
 		if col.SpatialSRID != nil {
@@ -52,22 +57,27 @@ func MySQLToPG(col source.ColumnInfo, charInLength, useNvarchar2 bool) string {
 			return fmt.Sprintf("decimal(%d,%d)", col.Precision, col.Scale)
 		}
 		return "decimal"
-	case "char":
+	case "char", "varchar":
+		length := col.Length
+		if length <= 0 {
+			// CHARACTER_MAXIMUM_LENGTH 缺失时也会读成 0，先从 COLUMN_TYPE 恢复声明长度。
+			if m := mysqlCharDeclaration.FindStringSubmatch(col.FormattedType); m != nil && strings.EqualFold(m[1], dt) {
+				if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
+					length = n
+				}
+			}
+		}
+		if length <= 0 {
+			// PG 要求长度为正，使用变长类型避免给 MySQL 的空串补空格。
+			return "varchar(1)"
+		}
 		if useNvarchar2 {
-			return fmt.Sprintf("nvarchar2(%d)", col.Length)
+			return fmt.Sprintf("nvarchar2(%d)", length)
 		}
 		if charInLength {
-			return fmt.Sprintf("char(%d char)", col.Length)
+			return fmt.Sprintf("%s(%d char)", dt, length)
 		}
-		return fmt.Sprintf("char(%d)", col.Length)
-	case "varchar":
-		if useNvarchar2 {
-			return fmt.Sprintf("nvarchar2(%d)", col.Length)
-		}
-		if charInLength {
-			return fmt.Sprintf("varchar(%d char)", col.Length)
-		}
-		return fmt.Sprintf("varchar(%d)", col.Length)
+		return fmt.Sprintf("%s(%d)", dt, length)
 	case "tinytext", "text", "mediumtext", "longtext":
 		return "text"
 	case "datetime", "timestamp":
