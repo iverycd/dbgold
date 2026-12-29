@@ -14,7 +14,14 @@
             <a-table-column title="类型" data-index="kind" :width="110" />
             <a-table-column title="Schema" data-index="schema" :width="140" />
             <a-table-column title="将删除的对象" data-index="name" :width="180" />
-            <a-table-column title="删除语句"><template #cell="{ record }"><pre tabindex="0">{{ record.drop_sql }}</pre></template></a-table-column>
+            <a-table-column title="删除语句">
+              <template #cell="{ record }">
+                <div class="native-sql">
+                  <pre tabindex="0">{{ record.drop_sql }}</pre>
+                  <SqlCopyButton :text="record.drop_sql" label="复制删除语句" />
+                </div>
+              </template>
+            </a-table-column>
           </template>
         </a-table>
       </details>
@@ -39,13 +46,19 @@
           <a-table-column title="所属表" data-index="table" />
           <a-table-column title="状态"><template #cell="{ record }">{{ statusLabel(record.status, record.managed) }}</template></a-table-column>
         </template>
-        <template #expand-row="{ record }"><pre tabindex="0">{{ plannedSQL(record.units) }}</pre></template>
+        <template #expand-row="{ record }">
+          <div class="native-sql">
+            <pre tabindex="0">{{ plannedSQL(record.units) }}</pre>
+            <SqlCopyButton :text="plannedSQL(record.units)" label="复制计划 SQL" />
+          </div>
+        </template>
       </a-table>
     </details>
   </section>
 </template>
 <script setup lang="ts">
 import { computed } from 'vue'
+import SqlCopyButton from '@/components/SqlCopyButton.vue'
 import type { DamengNativePreflight, DamengNativeObject, DamengNativeIssue } from '@/api/migration'
 import { preflightCanStart } from '@/utils/migrationReport'
 const props = withDefaults(defineProps<{ result?: DamengNativePreflight | null; inventory?: DamengNativeObject[]; verification?: DamengNativeIssue[]; busy?: boolean; disabled?: boolean; readonly?: boolean }>(), { inventory: () => [], verification: () => [] })
@@ -72,5 +85,6 @@ p { color: var(--color-text-2); line-height: 1.7; }
 details { margin-top: 12px; border-top: 1px solid var(--color-border-2); }
 summary { cursor: pointer; padding: 12px 0; font-weight: 500; }
 .native-errors { margin-inline: 8px; color: var(--destructive); }
-pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(300px, 35vh); overflow: auto; }
+.native-sql { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 12px; }
+.native-sql pre { flex: 1 1 160px; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(300px, 35vh); overflow: auto; }
 </style>

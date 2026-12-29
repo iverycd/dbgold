@@ -7,15 +7,17 @@ import * as Vue from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { parse, compileScript } from '@vue/compiler-sfc'
 import { migrationReportUtils } from './helpers/migration-report.mjs'
+import { createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 
 const { descriptor } = parse(readFileSync(new URL('../src/views/PGMySQLPreflightPanel.vue', import.meta.url), 'utf8'))
-function load(source, globals = {}) {
+function load(source, globals = {}, copyText) {
   const context = {
     exports: {}, ...globals,
     require: id => {
       if (id === 'vue') return Vue
       if (id === '@arco-design/web-vue') return { Message: {} }
       if (id === '@/utils/clipboard') return {}
+      if (id === '@/components/SqlCopyButton.vue') return { default: createSqlCopyButton({ copyText }) }
       if (id === '@/utils/migrationReport') return migrationReportUtils
       throw new Error(`Unexpected import ${id}`)
     },
@@ -23,16 +25,40 @@ function load(source, globals = {}) {
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, context)
   return context.exports
 }
-const component = load(compileScript(descriptor, { id: 'preflight-test', inlineTemplate: true }).content).default
+const source = compileScript(descriptor, { id: 'preflight-test', inlineTemplate: true }).content
+const component = load(source).default
 const legacy = { ready: true, rows_checked: 2543, objects: [], issues: [], excluded: [], source: {}, target: {} }
-async function render(result, props = {}) {
-  const app = Vue.createSSRApp(component, { result, readonly: true, ...props })
+async function render(result, props = {}, controls = {}) {
+  const panel = controls.copyText ? load(source, {}, controls.copyText).default : component
+  const app = Vue.createSSRApp(panel, { result, readonly: true, ...props })
   // Render the actual template with lightweight component shells.
-  for (const name of ['ASpace', 'AButton', 'AAlert', 'ACollapse', 'ACollapseItem', 'ATabs', 'ATabPane', 'AInput', 'ARadioGroup', 'ARadio', 'ATable', 'ATableColumn', 'AEmpty', 'APagination', 'ATag', 'IconDownload', 'IconSearch', 'IconCopy']) {
+  for (const name of ['ASpace', 'AAlert', 'ACollapse', 'ACollapseItem', 'ATabs', 'ATabPane', 'AInput', 'ARadioGroup', 'ARadio', 'ATableColumn', 'AEmpty', 'APagination', 'ATag', 'IconDownload', 'IconSearch', 'IconCopy']) {
     app.component(name, { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) })
   }
+  app.component('ATable', { props: ['data'], setup: (props, { slots }) => () =>
+    Vue.h('div', slots.columns().flatMap(column => props.data.map(record => column.children?.cell?.({ record })))) })
+  app.component('AButton', { props: ['disabled'], setup: (props, { slots, attrs }) => () => {
+    const content = slots.default()
+    controls.buttons?.push({ label: content.map(node => node.children).join('').trim(), click: attrs.onClick, disabled: props.disabled })
+    return Vue.h('button', { disabled: props.disabled }, content)
+  } })
   return renderToString(app)
 }
+
+test('preflight issue copies the raw source separately from an empty target plan', async () => {
+  const object = { kind: 'view', name: 'V' }
+  const definition = '  SELECT id,\n  name FROM T  '
+  const buttons = [], copied = []
+  const html = await render({ ...legacy,
+    issues: [{ severity: 'error', object, definition }, { severity: 'warning', object, definition: ' ' }],
+    objects: [{ object, target: 'DST.V', statements: [] }],
+  }, {}, { buttons, copyText: text => copied.push(text) })
+  assert.match(html, /查看原始 SQL<\/summary>.*复制原始 SQL/)
+  assert.equal(buttons.filter(b => b.label === '复制原始 SQL').length, 1)
+  assert.equal(buttons.find(b => b.label === '复制 SQL').disabled, true)
+  await buttons.find(b => b.label === '复制原始 SQL').click({ stopPropagation() {} })
+  assert.deepEqual(copied, [definition])
+})
 
 test('shared preflight panel renders Oracle metadata and retains MySQL legacy headings', async () => {
   const result = { ...legacy, kind: 'pg_oracle', check_scope: 'structure', target: { product: 'oracle', version: '11.2.0.4', schema: 'APP', charset: 'AL32UTF8', ncharset: 'AL16UTF16', verification: '待实库验证' } }

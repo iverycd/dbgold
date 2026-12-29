@@ -8,6 +8,7 @@ import { parse, compileScript } from '@vue/compiler-sfc'
 import { renderToString } from '@vue/server-renderer'
 import { connectionDatabaseUtils, connectionDatabaseEditors } from './helpers/connection-database.mjs'
 import { migrationReportUtils } from './helpers/migration-report.mjs'
+import { createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 
 function execute(source, require = () => ({})) {
   const context = { exports: {}, require, FormData, Blob, AbortController, performance }
@@ -90,16 +91,41 @@ test('native start accepts a partial preflight and refuses a task-level blocker'
 
 async function renderNativePreflight(result) {
   const { descriptor } = parse(readFileSync(new URL('../src/views/DamengNativePreflightPanel.vue', import.meta.url), 'utf8'))
-  const component = execute(compileScript(descriptor, { id: 'native-partial-test', inlineTemplate: true }).content, id => id === 'vue' ? Vue : migrationReportUtils).default
+  const copied = [], buttons = []
+  const component = execute(compileScript(descriptor, { id: 'native-partial-test', inlineTemplate: true }).content, id => {
+    if (id === 'vue') return Vue
+    if (id === '@/components/SqlCopyButton.vue') return { default: createSqlCopyButton({ copyText: text => copied.push(text) }) }
+    return migrationReportUtils
+  }).default
   const app = Vue.createSSRApp(component, { result })
   const pages = []
-  for (const name of ['a-alert', 'a-button', 'a-tag', 'a-table-column']) app.component(name, { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) })
+  for (const name of ['a-alert', 'a-tag', 'a-table-column', 'icon-copy']) app.component(name, { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) })
+  app.component('a-button', { setup: (_, { slots, attrs }) => () => {
+    const content = slots.default()
+    buttons.push({ label: content.map(node => node.children).join('').trim(), click: attrs.onClick })
+    return Vue.h('button', content)
+  } })
   app.component('a-table', { props: ['data', 'pagination', 'scroll'], setup: (props, { slots }) => () => {
     pages.push(props)
-    return Vue.h('div', slots.columns?.().flatMap(column => props.data.map(record => column.children?.cell?.({ record }) ?? [])))
+    return Vue.h('div', [
+      ...slots.columns().flatMap(column => props.data.map(record => column.children?.cell?.({ record }) ?? [])),
+      ...props.data.filter(record => record.units?.length).map(record => slots['expand-row']?.({ record })),
+    ])
   } })
-  return { html: await renderToString(app), pages }
+  return { html: await renderToString(app), pages, buttons, copied }
 }
+
+test('native preflight copies individual drops separately from the ordered object plan', async () => {
+  const drop = 'DROP PROCEDURE "p"'
+  const units = [{ sql: 'CREATE PROCEDURE "p" AS\nBEGIN NULL; END;' }, { sql: 'ALTER PROCEDURE "p" COMPILE' }]
+  const { buttons, copied } = await renderNativePreflight({
+    ready: true, source: {}, target: {}, objects: [{ id: 'p', units }], drops: [{ id: 'p', drop_sql: drop }],
+  })
+  for (const label of ['复制删除语句', '复制计划 SQL']) {
+    await buttons.find(b => b.label === label).click({ stopPropagation() {} })
+  }
+  assert.deepEqual(copied, [drop, units.map(u => u.sql).join('\n\n')])
+})
 
 test('native partial preflight and blocked inventory have clear labels with ten rows per page', async () => {
   const result = { kind: 'dameng_native', ready: false, can_start: true, source: {}, target: {}, objects: [{ id: 'T', name: 'Bad', kind: 'table', status: 'blocked', units: [] }], issues: [], drops: [], conflicts: [] }

@@ -53,10 +53,11 @@
           <h4>接续预览</h4>
           <p>源表 {{ preview.source_rows }} 行 · 目标表 {{ preview.target_rows }} 行 · {{ preview.data_required ? '完整导入此表数据' : '仅处理选中的关联对象' }}</p>
           <a-alert v-for="warning in preview.warnings" :key="warning" type="warning">{{ warning }}</a-alert>
-          <div v-for="(item, index) in pageItems(preview.related || [], pages.ddl)" :key="item.id" class="ddl-row">
+          <div v-for="({ item, sql }, index) in relatedDDL" :key="item.id" class="ddl-row">
             <details>
               <summary>{{ repairKind(item.kind) }} · {{ qualifiedRepairName(item) }}</summary>
-              <pre>{{ (item.units || []).map(unit => unit.sql).join('\n\n') || item.ddl }}</pre>
+              <SqlCopyButton :text="sql" label="复制 DDL" />
+              <pre>{{ sql }}</pre>
             </details>
             <div v-if="item.requires_review && !item.pg_family && !item.native_mysql" :data-target="'reviewDDL-' + index">
               <a-button size="small" @click="emit('review', item.id)">编辑并复核</a-button>
@@ -102,6 +103,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { RecoveryPreview, RepairObject } from '@/api/migrationRepair'
 import { qualifiedRepairName, repairKind, repairStatus, type RecoveryForm, type RecoveryIssue } from '@/utils/migrationRepair'
+import SqlCopyButton from './SqlCopyButton.vue'
 
 const props = defineProps<{
   visible: boolean
@@ -139,6 +141,9 @@ function selectRelated(checked: boolean, label?: string) {
 
 const pages = reactive({ mapping: 1, related: 1, ddl: 1 })
 function pageItems<T>(items: T[], page: number) { return items.slice((page - 1) * 10, page * 10) }
+const relatedDDL = computed(() => pageItems(props.preview?.related || [], pages.ddl).map(item => ({
+  item, sql: item.units?.map(unit => unit.sql).join('\n\n') || item.ddl,
+})))
 const content = ref<HTMLElement>()
 const mappingDetails = ref<HTMLDetailsElement>()
 const attempted = ref(false)
@@ -201,6 +206,7 @@ summary { cursor: pointer; }
 .recovery-content :deep(.arco-pagination) { justify-content: flex-end; margin-top: 8px; }
 .preview-section { display: grid; gap: 6px; }
 .ddl-row details { min-width: 0; flex: 1; }
+.ddl-row .sql-copy-button { display: flex; margin: 6px 0 0 auto; }
 .ddl-row pre { max-height: 200px; overflow: auto; margin: 8px 0 2px; padding: 8px; background: var(--color-fill-1); white-space: pre-wrap; overflow-wrap: anywhere; }
 .consent-form :deep(.arco-form-item) { margin-bottom: 8px; }
 .recovery-footer { justify-content: space-between; text-align: start; }

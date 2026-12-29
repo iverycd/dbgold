@@ -5,7 +5,9 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as Vue from 'vue'
-import { parse } from '@vue/compiler-sfc'
+import { compileScript, parse } from '@vue/compiler-sfc'
+import { renderToString } from '@vue/server-renderer'
+import { createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 
 const require = createRequire(import.meta.url)
 const { EditorState, EditorSelection } = require('@codemirror/state')
@@ -111,7 +113,7 @@ function editor(initialProps) {
         listener({ docChanged: transaction.docChanged, selectionSet: !!transaction.selection, startState, state: this.state })
       }
     }
-    focus() {}
+    focus() { this.focused = true }
     destroy() {}
   }
   const context = {
@@ -129,12 +131,121 @@ function editor(initialProps) {
       return require(id)
     },
   }
-  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { editorHost, formatSQL, getExecutableSQL, getQueryInput, insertIdentifier };`), context)
+  vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { editorHost, formatSQL, clearSQL, justCleared, undoClear, getExecutableSQL, getQueryInput, insertIdentifier };`), context)
   context.exports.editorHost.value = {}
   lifecycle.mount()
   const runShortcut = key => view.state.facet(keymap).flat().find(binding => binding.key === key).run(view)
   return { ...context.exports, view, messages, props, emitted, selectionChanges, runShortcut, shortcut: () => runShortcut('Mod-Shift-f') }
 }
+
+test('repair and query toolbars copy the full current draft, even without a database for formatting', async () => {
+  const copied = [], component = {}
+  const script = compileScript(descriptor, { id: 'sql-editor', inlineTemplate: true })
+  const copyButton = createSqlCopyButton({ copyText: async text => copied.push(text) })
+  vm.runInNewContext(transpile(script.content), { exports: component, require(id) {
+    if (id === './SqlCopyButton.vue') return { default: copyButton }
+    if (id === '@/utils/sqlFormatting') return utilsContext.exports
+    if (id === '@arco-design/web-vue') return { Message: {} }
+    if (id === 'vue') return Vue
+    return require(id)
+  } })
+  async function toolbar(props) {
+    const buttons = new Map()
+    const app = Vue.createSSRApp(component.default, { dialect: 'postgres', showCopy: true, ...props })
+    app.component('a-button', (attrs, { slots }) => {
+      buttons.set(slots.default().map(child => child.children).join('').trim(), attrs)
+      return null
+    })
+    for (const icon of ['copy', 'align-left', 'eraser']) app.component('icon-' + icon, () => null)
+    await renderToString(app)
+    return buttons
+  }
+  const modelValue = "  SELECT 1;\r\nSELECT '第二条';  "
+  const query = await toolbar({ modelValue, executionMode: 'session' })
+  assert.deepEqual([...query.keys()], ['复制 SQL'])
+  await query.get('复制 SQL').onClick({ stopPropagation() {} })
+  const repair = await toolbar({ modelValue, clearable: true, formatDbType: 'postgres', readOnly: true })
+  assert.deepEqual([...repair.keys()], ['格式化 SQL', '复制 SQL', '清空编辑器'])
+  assert.equal(repair.get('清空编辑器').disabled, true)
+  assert.equal(repair.get('复制 SQL').disabled, false)
+  await repair.get('复制 SQL').onClick({ stopPropagation() {} })
+  assert.deepEqual(copied, [modelValue, modelValue])
+  const empty = await toolbar({ modelValue: '', clearable: true })
+  assert.equal(empty.get('清空编辑器').disabled, true)
+  assert.equal(empty.get('复制 SQL').disabled, true)
+})
+
+test('clearing one repair step preserves other steps and undo restores the entire edited CRLF draft', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const sql = '  select a, b\r\nfrom t;  \r\n'
+  const options = { modelValue: sql, dialect: 'postgres', formatDbType: 'postgres', executionMode: 'document', clearable: true }
+  const first = scope.run(() => editor({ ...options }))
+  const second = scope.run(() => editor({ ...options }))
+  first.formatSQL()
+  const formatted = first.props.modelValue
+  first.view.dispatch({ changes: { from: 0, insert: ' /* new */ ' }, userEvent: 'input.type' })
+  first.view.dispatch({ selection: EditorSelection.range(2, 6) })
+  const draft = first.props.modelValue
+  assert.ok(draft.includes('\r\n'))
+  first.view.focused = false
+  first.clearSQL()
+  await Vue.nextTick()
+  assert.equal(first.getExecutableSQL(), '')
+  assert.equal(first.props.modelValue, '')
+  assert.equal(first.view.state.selection.main.head, 0)
+  assert.equal(first.view.focused, true)
+  assert.equal(first.justCleared.value, true)
+  assert.equal(first.selectionChanges.at(-1), false)
+  assert.equal(undo(first.view), true)
+  await Vue.nextTick()
+  assert.equal(first.props.modelValue, draft)
+  assert.equal(first.justCleared.value, false)
+  assert.equal(undo(first.view), true)
+  assert.equal(first.props.modelValue, formatted)
+  first.clearSQL()
+  first.undoClear()
+  assert.equal(first.props.modelValue, formatted)
+  first.clearSQL()
+  first.view.dispatch({ changes: { from: 0, insert: 'SELECT 3' }, userEvent: 'input.type' })
+  assert.equal(first.justCleared.value, false)
+  first.undoClear()
+  assert.equal(first.props.modelValue, 'SELECT 3')
+  assert.equal(undo(first.view), true)
+  assert.equal(first.props.modelValue, '')
+  assert.equal(undo(first.view), true)
+  assert.equal(first.props.modelValue, formatted)
+  assert.ok(first.emitted.every(([event]) => event === 'update:modelValue'))
+  assert.equal(second.props.modelValue, sql)
+  assert.deepEqual(second.emitted, [])
+})
+
+test('clear and its quick undo guard read-only, pending and empty editors', async t => {
+  const scope = Vue.effectScope()
+  t.after(() => scope.stop())
+  const e = scope.run(() => editor({ modelValue: 'SELECT 1', executionMode: 'document', dialect: 'postgres' }))
+  e.clearSQL()
+  e.props.clearable = true
+  e.props.formatDisabled = true
+  e.clearSQL()
+  e.props.formatDisabled = false
+  e.props.readOnly = true
+  e.clearSQL()
+  assert.deepEqual(e.emitted, [])
+  e.props.readOnly = false
+  e.clearSQL()
+  e.clearSQL()
+  e.props.formatDisabled = true
+  e.undoClear()
+  assert.deepEqual(e.emitted, [['update:modelValue', '']])
+  e.props.readOnly = true
+  e.props.formatDisabled = false
+  e.undoClear()
+  assert.equal(e.props.modelValue, '')
+  e.props.readOnly = false
+  e.undoClear()
+  assert.equal(e.props.modelValue, 'SELECT 1')
+})
 
 test('editor button command and shortcut update only their unit and support undo', async () => {
   const scope = Vue.effectScope()

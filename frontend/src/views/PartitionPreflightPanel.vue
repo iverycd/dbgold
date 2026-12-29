@@ -61,7 +61,11 @@
           <a-alert v-for="(issue, index) in alerts" :key="index" :type="issue.severity">
             {{ issueLabel(issue) }}
             <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
-            <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
+            <details v-if="issue.definition?.trim()">
+              <summary>查看源端定义</summary>
+              <SqlCopyButton :text="issue.definition" label="复制源端定义" />
+              <pre tabindex="0">{{ issue.definition }}</pre>
+            </details>
           </a-alert>
         </div>
       </details>
@@ -112,7 +116,11 @@
                 <div v-for="(issue, index) in issuesByTable.get(record.source_table)" :key="index" :class="issue.severity === 'error' ? 'partition-error' : 'partition-warning'">
                   <div v-if="issue.reason !== record.error">{{ issue.reason }}</div>
                   <div v-if="issue.suggestion" class="partition-suggestion">{{ issue.suggestion }}</div>
-                  <details v-if="issue.definition"><summary>查看源端定义</summary><pre tabindex="0">{{ issue.definition }}</pre></details>
+                  <details v-if="issue.definition?.trim()">
+                    <summary>查看源端定义</summary>
+                    <SqlCopyButton :text="issue.definition" label="复制源端定义" />
+                    <pre tabindex="0">{{ issue.definition }}</pre>
+                  </details>
                 </div>
               </div>
               <template v-if="!record.error && !issuesByTable.has(record.source_table)">{{ tableNote(record) }}</template>
@@ -135,7 +143,11 @@
                   <a-table-column title="目标新增行数" data-index="addedRows" :width="130" />
                 </template>
               </a-table>
-              <details><summary>查看目标建表 SQL</summary><pre tabindex="0">{{ plannedSQL(record) }}</pre></details>
+              <details>
+                <summary>查看目标建表 SQL</summary>
+                <SqlCopyButton :text="plannedSQL(record)" label="复制建表 SQL" />
+                <pre tabindex="0">{{ plannedSQL(record) }}</pre>
+              </details>
               <details><summary>查看目标分区结构</summary><pre tabindex="0">{{ JSON.stringify(record.plan.target, null, 2) }}</pre></details>
             </template>
             <details v-if="record.source"><summary>查看源分区结构与边界</summary><pre tabindex="0">{{ JSON.stringify(record.source, null, 2) }}</pre></details>
@@ -149,6 +161,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
+import SqlCopyButton from '@/components/SqlCopyButton.vue'
 import { isOracleToPostgresFamily, isPostgresDatabase } from '@/utils/connectionDatabase'
 import { getDbTypeLabel } from '@/utils/dbType'
 import { hasPartitions, isPartitionFailure, summarizePartitionReport } from '@/utils/partitionReport'
@@ -231,7 +244,7 @@ function mappingRows(table: PartitionTableResult) {
 }
 function plannedSQL(table: PartitionTableResult) {
   return table.plan?.statements
-    .filter(statement => !table.plan?.interval_materialization || !statement.SQL.includes('/* DBGOLD_INTERVAL_MATERIALIZE '))
+    ?.filter(statement => statement.SQL?.trim() && (!table.plan?.interval_materialization || !statement.SQL.includes('/* DBGOLD_INTERVAL_MATERIALIZE ')))
     .map(statement => statement.SQL).join(';\n') ?? ''
 }
 const downloading = ref(false)
@@ -281,6 +294,6 @@ function download() {
 .partition-detail { padding: 12px; min-width: 0; }.partition-detail p { color: var(--color-text-2); font-size: 13px; }.partition-detail details { margin-top: 14px; }summary { cursor: pointer; color: var(--color-text-2); }
 .partition-warning + .partition-warning { margin-top: 8px; }
 .partition-suggestion { color: var(--color-text-2); font-size: 12px; }
-pre { max-height: min(360px, 40vh); padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-fill-1); font: 12px/1.7 monospace; }
+pre { margin: 4px 0 0; max-height: min(360px, 40vh); padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-fill-1); font: 12px/1.7 monospace; }
 .partition-preflight :deep(.arco-table-cell) { overflow-wrap: anywhere; }
 </style>

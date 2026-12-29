@@ -1,6 +1,7 @@
 import { connectionDatabaseUtils, connectionDatabaseEditors, migrationOptionsUtils, dbTypeUtils } from './helpers/connection-database.mjs'
 import { migrationReportUtils } from './helpers/migration-report.mjs'
 import { partitionPreflightResponse } from './helpers/partition-preflight.mjs'
+import { SqlCopyButton, createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -30,6 +31,7 @@ const actionNode = pageNodes.find(node => node.tag === 'MigrationActionBar')
 const renderResults = new Function('Vue', compile(resultsNode.loc.source + actionNode.loc.source, { mode: 'function', prefixIdentifiers: true }).code)(Vue)
 function panelImport(id) {
   if (id === 'vue') return Vue
+  if (id === '@/components/SqlCopyButton.vue') return { default: SqlCopyButton }
   if (id === '@arco-design/web-vue') return { Message: { error: assert.fail } }
   if (id === '@/api/migration') return { downloadMigrationSkippedRows: async jobID => jobID }
   if (id === '@/utils/migrationReport') return migrationReportUtils
@@ -38,17 +40,18 @@ function panelImport(id) {
   if (id === '@/utils/partitionReport') return load(readFileSync(new URL('../src/utils/partitionReport.ts', import.meta.url), 'utf8'))
   throw new Error(`Unexpected partition panel import ${id}`)
 }
-const partitionPanel = load(compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content, panelImport).default
+const panelSource = compileScript(panelDescriptor, { id: 'partition-results-test', inlineTemplate: true }).content
+const partitionPanel = load(panelSource, panelImport).default
 
 function registerShells(app, controls = {}) {
-  for (const name of ['a-space', 'a-alert', 'a-tag', 'a-tabs', 'a-tab-pane', 'a-empty', 'icon-arrow-right', 'MigrationReportPanel']) {
+  for (const name of ['a-space', 'a-alert', 'a-tag', 'a-tabs', 'a-tab-pane', 'a-empty', 'icon-arrow-right', 'icon-copy', 'MigrationReportPanel']) {
     app.component(name, { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) })
   }
   app.component('a-button', {
     props: ['disabled', 'loading'],
     setup: (props, { slots, attrs }) => () => {
       const content = slots.default?.()
-      controls.buttons?.push({ label: (content ?? []).map(vnode => vnode.children).join(''), click: attrs.onClick })
+      controls.buttons?.push({ label: (content ?? []).map(vnode => vnode.children).join('').trim(), click: attrs.onClick })
       return Vue.h('button', { disabled: props.disabled }, content)
     },
   })
@@ -740,6 +743,34 @@ test('partition details show exact mapping counts, append baselines and native S
   const tables = panelDescriptor.template.content.match(/<a-table\s[\s\S]*?>/g)
   assert.equal(tables.length, 2)
   for (const tableTemplate of tables) assert.match(tableTemplate, /pageSize: 10/)
+})
+
+test('partition preflight copies each source definition and only the visible target SQL', async () => {
+  const copied = [], buttons = []
+  const panel = load(panelSource, id => id === '@/components/SqlCopyButton.vue'
+    ? { default: createSqlCopyButton({ copyText: text => copied.push(text) }) }
+    : panelImport(id)).default
+  const definition = '  CHECK (id > 0)  '
+  const source = 'SELECT id\nFROM orders'
+  const create = 'CREATE TABLE orders(id INT) PARTITION BY RANGE(id) INTERVAL(10)'
+  const result = partitionPreflightResponse({
+    issues: [
+      { severity: 'error', object: { kind: 'view', name: 'v' }, definition: source },
+      { severity: 'warning', object: { kind: 'table', name: 'orders' }, definition },
+    ],
+    tables: [{ source_table: 'orders', target_table: 'orders', plan: {
+      interval_materialization: { seeds: [] },
+      statements: [{ SQL: create }, { SQL: 'ALTER TABLE orders /* DBGOLD_INTERVAL_MATERIALIZE private */' }],
+    } }],
+  }).data.partition_preflight
+  const app = Vue.createSSRApp(panel, { result, readonly: true })
+  registerShells(app, { buttons })
+  const html = await renderToString(app)
+  assert.doesNotMatch(html, /DBGOLD_INTERVAL_MATERIALIZE/)
+  const actions = buttons.filter(b => b.label.startsWith('复制'))
+  assert.deepEqual(actions.map(b => b.label), ['复制源端定义', '复制源端定义', '复制建表 SQL'])
+  for (const action of actions) await action.click({ stopPropagation() {} })
+  assert.deepEqual(copied, [source, definition, create])
 })
 
 test('readonly history keeps partition definitions, mapping, verification, export and expandable rows', async () => {

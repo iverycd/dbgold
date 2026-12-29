@@ -1,18 +1,19 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import ts from 'typescript'
 import * as Vue from 'vue'
-import { parse } from '@vue/compiler-sfc'
-import { compile } from '@vue/compiler-dom'
+import { compileScript, parse } from '@vue/compiler-sfc'
 import { migrationDataIssueUtils } from './migration-report.mjs'
 
 const source = readFileSync(new URL('../../src/components/MigrationOriginalError.vue', import.meta.url), 'utf8')
-const template = parse(source).descriptor.template.content
-const code = compile(template, { mode: 'function', prefixIdentifiers: true }).code
-const render = vm.runInNewContext(`(function() { ${code} })()`, { Vue })
-
-export const MigrationOriginalError = {
-  props: ['error', 'heading', 'driverError'],
-  emits: ['copy'],
-  setup: (props, { emit }) => ({ emit, driverText: Vue.computed(() => migrationDataIssueUtils.formatDriverError(props.driverError)) }),
-  render,
-}
+const script = compileScript(parse(source).descriptor, { id: 'migration-original-error', inlineTemplate: true })
+const { outputText } = ts.transpileModule(script.content, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+})
+const context = { exports: {}, require(id) {
+  if (id === 'vue') return Vue
+  if (id === '@/utils/migrationDataIssues') return migrationDataIssueUtils
+  throw new Error(`Unexpected component import ${id}`)
+} }
+vm.runInNewContext(outputText, context)
+export const MigrationOriginalError = context.exports.default

@@ -145,10 +145,12 @@
         <p class="muted">以下是原始迁移时的记录。当前结果见修复状态。</p>
         <div class="repair-error-details">
           <article v-if="xuguLedger && errorDetailRecord.object.ddl" class="repair-error-detail">
-            <h4>目标 DDL</h4><pre>{{ errorDetailRecord.object.ddl }}</pre>
+            <h4 class="preview-heading">目标 DDL <SqlCopyButton :text="errorDetailRecord.object.ddl" label="复制目标 DDL" /></h4>
+            <pre>{{ errorDetailRecord.object.ddl }}</pre>
           </article>
           <article v-if="xuguLedger && errorDetailRecord.object.source_ddl" class="repair-error-detail">
-            <h4>源 DDL</h4><pre>{{ errorDetailRecord.object.source_ddl }}</pre>
+            <h4 class="preview-heading">源 DDL <SqlCopyButton :text="errorDetailRecord.object.source_ddl" label="复制源端 DDL" /></h4>
+            <pre>{{ errorDetailRecord.object.source_ddl }}</pre>
           </article>
           <article v-for="(detail, index) in repairDisplayErrors(errorDetailRecord)" :key="`${detail.label}:${detail.text}`" class="repair-error-detail">
             <h4>{{ index + 1 }}. {{ detail.label || '原始错误' }}</h4>
@@ -170,7 +172,10 @@
           <p class="muted">{{ repairKind(item.record.object.kind) }} · Schema：{{ item.record.object.schema }} · 草稿版本 {{ item.record.version }}</p>
           <p v-if="item.record.object.dependencies?.length" class="muted">依赖：{{ dependencyNames(item.record.object).join('、') }}</p>
           <a-alert v-if="item.reason" type="warning">{{ item.reason }}</a-alert>
-          <pre v-for="unit in item.record.object.units.filter(unit => unit.selected && !unitCommitted(unit.status) && !unit.destructive)" :key="unit.id" class="sql-preview">{{ unit.sql }}</pre>
+          <div v-for="(unit, step) in item.record.object.units.filter(unit => unit.selected && !unitCommitted(unit.status) && !unit.destructive)" :key="unit.id">
+            <div class="preview-heading">SQL 预览 {{ step + 1 }} <SqlCopyButton :text="unit.sql" /></div>
+            <pre class="sql-preview">{{ unit.sql }}</pre>
+          </div>
         </article>
       </div>
       <a-checkbox v-model="batchReviewed" :disabled="!batchExecutableCount">我已核对以上执行单元、目标对象及历史提交状态</a-checkbox>
@@ -179,23 +184,39 @@
 
     <a-modal
       v-model:visible="editorVisible"
+      modal-class="repair-editor-modal"
+      title-align="start"
       :mask-closable="false"
       width="min(1120px, calc(100vw - 48px))"
       :align-center="true"
-      :modal-style="{ display: 'inline-flex', flexDirection: 'column', boxSizing: 'border-box', maxHeight: 'calc(100dvh - 48px)' }"
+      :modal-style="{ display: 'inline-flex', flexDirection: 'column', boxSizing: 'border-box', maxHeight: 'calc(100dvh - 48px)', overflow: 'hidden' }"
       :body-style="{ flex: '1 1 auto', minHeight: '0', overflow: 'auto' }"
-      :title="`对象修复 · ${editing ? qualified(editing.object) : ''}`"
       @close="closeEditor"
     >
+      <template #title>
+        <div v-if="editing" class="editor-heading">
+          <div class="editor-title">
+            <strong>对象修复</strong>
+            <span :title="qualified(editing.object)">{{ editing.object.target_name }}</span>
+          </div>
+          <div class="editor-location">
+            <icon-storage aria-hidden="true" />
+            <span><template v-if="tableTypeMode">{{ getDbTypeLabel(job?.src_db_type || '') }} 迁移至 </template>{{ getDbTypeLabel(job?.dst_db_type || '') }}</span>
+            <span>Schema：{{ editing.object.schema || '—' }}</span>
+            <span v-if="editing.object.table">所属表：{{ editing.object.table }}</span>
+          </div>
+        </div>
+      </template>
       <template v-if="editing">
-        <p v-if="tableTypeMode" class="table-type-route">{{ getDbTypeLabel(job?.src_db_type || '') }} 迁移至 {{ getDbTypeLabel(job?.dst_db_type || '') }}</p>
-        <p v-else>目标数据库：{{ getDbTypeLabel(job?.dst_db_type || '') }} · Schema：{{ editing.object.schema || '—' }} · 对象：{{ editing.object.target_name }}<span v-if="editing.object.table"> · 所属表：{{ editing.object.table }}</span></p>
         <a-alert v-if="!tableTypeMode && xuguLedger && canEditTargetDDL(editing.object)" type="info">
           <span v-if="xuguViewDeclaration">修改查询部分时，可以保留原视图声明 <code>{{ xuguViewDeclaration }}</code>。</span>
           <span v-else>请填写一条针对当前目标对象的虚谷 DDL。</span>
         </a-alert>
         <template v-else-if="!tableTypeMode">
-          <a-alert v-if="canEditTargetDDL(editing.object)" type="info">每个步骤填写目标数据库驱动可一次执行的 SQL。点击“保存并执行”后，系统按顺序原样提交勾选的步骤。表数据和关联对象可单独接续。</a-alert>
+          <p v-if="canEditTargetDDL(editing.object)" class="editor-guidance">
+            <icon-info-circle aria-hidden="true" />
+            每步填写可一次执行的 SQL。勾选的步骤将按顺序原样提交，表数据和关联对象可单独接续。
+          </p>
           <a-alert v-else-if="editing.object.manual_sql" type="info">以下为已保存的手工 SQL。</a-alert>
           <a-alert v-else-if="isManualPGTrigger(editing.object) && editing.object.status !== 'unknown'" type="info">以下为已保存的触发器函数和触发器 SQL。</a-alert>
           <a-alert v-else-if="editing.object.manual_trigger && !isManualPGTrigger(editing.object)" type="info">当前已保存的触发器 SQL 为只读；执行结果未知时可核对目标状态后重试同一份 SQL。</a-alert>
@@ -207,20 +228,38 @@
           <a-alert v-else-if="!isManualPGTrigger(editing.object)" type="info">此记录仅供诊断；请先处理连接、元数据或预检问题。数据失败可使用“接续迁移”。</a-alert>
         </template>
         <a-alert v-if="editing.object.status === 'unknown'" type="warning">{{ unknownExecutionMessage(editing.object) }}</a-alert>
-        <MigrationOriginalError v-if="editing.object.original_driver_error" :error="editing.object.original_error ?? editing.object.error" :driver-error="editing.object.original_driver_error" @copy="copyRepairError" />
-        <a-alert v-else-if="editing.object.original_error ?? editing.object.error" type="error" class="repair-original-error">原始错误：{{ editing.object.original_error ?? editing.object.error }}</a-alert>
+        <MigrationOriginalError v-if="editing.object.original_driver_error || (editing.object.original_error ?? editing.object.error)"
+          :key="editing.object.id" compact :error="editing.object.original_error ?? editing.object.error"
+          :driver-error="editing.object.original_driver_error" @copy="copyRepairError" />
         <a-alert v-if="editing.object.original_error !== undefined && editing.object.error && editing.object.original_error !== editing.object.error" type="warning" class="repair-original-error">当前错误：{{ editing.object.error }}</a-alert>
         <a-alert v-if="!tableTypeMode && editing.object.table_type_blocker" type="warning">{{ editing.object.table_type_blocker }}</a-alert>
         <a-alert v-if="!tableTypeMode && !xuguLedger && editing.object.requires_review && !canEditTargetDDL(editing.object) && !editing.object.native && !editing.object.native_mysql && !editing.object.pg_family && !isGeneratedMySQLTrigger(editing.object)" type="warning">请按数据库驱动可一次执行的完整语句整理执行步骤。历史脚本不会按分号自动拆分，过去提交结果不能确定时禁止自动重放。</a-alert>
         <a-alert v-if="indexPlanMessage" type="info">{{ indexPlanMessage }}</a-alert>
         <a-alert v-if="sequencePlanMessage" type="info">{{ sequencePlanMessage }}</a-alert>
-        <p v-if="editing.object.dependencies?.length">依赖：{{ dependencyNames(editing.object).join('、') }}</p>
         <p v-if="editing.object.foreign_key">引用：{{ editing.object.foreign_key.Columns.join(', ') }} → {{ editing.object.foreign_key.RefSchema }}.{{ editing.object.foreign_key.RefTable }} ({{ editing.object.foreign_key.RefColumns.join(', ') }})</p>
-        <a-collapse>
-          <a-collapse-item v-if="editing.object.source_ddl" key="source" header="源端定义（只读，仅供手工适配参考）"><pre class="sql-preview">{{ editing.object.source_ddl }}</pre></a-collapse-item>
-          <a-collapse-item v-if="editing.object.suggested_ddl" key="suggested" :header="editing.object.kind === 'data' ? '建议 DDL（手动执行）' : '建议 DDL（需显式采用或整理到对应执行单元）'"><pre class="sql-preview">{{ editing.object.suggested_ddl }}</pre></a-collapse-item>
-          <a-collapse-item key="original" header="原始目标 DDL（只读）"><pre class="sql-preview">{{ editing.object.ddl || (canEditTargetDDL(editing.object) ? '未生成目标 DDL，请根据源端定义手动编写。' : '该记录没有可执行的对象 DDL。') }}</pre></a-collapse-item>
-        </a-collapse>
+        <section class="repair-references" aria-label="参考资料">
+          <div class="reference-controls">
+            <button v-for="item in references" :key="item.key" type="button" :aria-expanded="expandedReferences.has(item.key)"
+              @click="toggleReference(item.key)">
+              <icon-right aria-hidden="true" />{{ item.label }}
+            </button>
+          </div>
+          <template v-for="item in references" :key="item.key">
+            <div v-if="expandedReferences.has(item.key)" class="reference-content">
+              <ul v-if="item.key === 'dependencies'" class="reference-dependencies">
+                <li v-for="(name, index) in dependencyNames(editing.object)" :key="index">{{ name }}</li>
+              </ul>
+              <template v-else>
+                <div class="preview-heading">
+                  <span>{{ item.label }}（{{ item.note }}）</span>
+                  <SqlCopyButton v-if="item.sql" :text="item.sql" :label="`复制${item.label}`" />
+                </div>
+                <pre v-if="item.sql" class="sql-preview">{{ item.sql }}</pre>
+                <p v-else class="muted">{{ canEditTargetDDL(editing.object) ? '未生成目标 DDL，请根据源端定义手动编写。' : '该记录没有可执行的对象 DDL。' }}</p>
+              </template>
+            </div>
+          </template>
+        </section>
         <div v-if="tableTypeEditorAvailable(editing.object) && canEditTargetDDL(editing.object) && !editing.object.partition_plan && !tableTypeOutcomeUnknown(editing.object)" class="repair-mode-picker" role="group" aria-label="表结构修复方式">
           <a-button size="small" :type="tableTypeMode ? 'primary' : 'text'" :aria-pressed="tableTypeMode" :disabled="busy || saving" @click="selectTableTypeMode(true)">列类型</a-button>
           <a-button size="small" :type="tableTypeMode ? 'text' : 'primary'" :aria-pressed="!tableTypeMode" :disabled="busy || saving" @click="selectTableTypeMode(false)">手工 SQL</a-button>
@@ -289,11 +328,11 @@
           <section v-if="tableTypePreviewUnits.length" ref="tableTypePreviewSection" class="table-type-preview" :aria-label="alteringTable ? '列类型调整 SQL 预览' : '建表 SQL 预览'" tabindex="-1">
             <header class="table-type-header">
               <div><h3>{{ alteringTable ? '列类型调整 SQL' : '建表 SQL' }}</h3><p v-if="tableTypePreviewNotice" class="muted" role="status">{{ tableTypePreviewNotice }}</p></div>
-              <a-button size="small" type="text" @click="copyUnitSQL(tableTypePreviewUnits.map(unit => unit.sql).join('\n\n'))">复制 SQL</a-button>
+              <SqlCopyButton :text="tableTypePreviewUnits.map(unit => unit.sql).join('\n\n')" />
             </header>
             <details v-for="(unit, index) in tableTypePreviewUnits" :key="unit.id" :open="index === 0" class="table-type-step">
               <summary>执行步骤 {{ index + 1 }} <a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag></summary>
-              <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+              <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" compact :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
               <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p>
               <pre class="sql-preview">{{ unit.sql }}</pre>
             </details>
@@ -305,9 +344,13 @@
         </div>
         <template v-if="triggerPlanCandidate">
           <a-alert type="info">{{ triggerPlanCandidate.message }}</a-alert>
-          <a-collapse><a-collapse-item key="trigger-source" header="本次核对的源定义（只读）"><pre class="sql-preview">{{ triggerPlanCandidate.object.source_ddl }}</pre></a-collapse-item></a-collapse>
+          <details v-if="triggerPlanCandidate.object.source_ddl" class="trigger-source">
+            <summary>本次核对的源定义（只读）</summary>
+            <div class="preview-actions"><SqlCopyButton :text="triggerPlanCandidate.object.source_ddl" label="复制源端定义" /></div>
+            <pre class="sql-preview">{{ triggerPlanCandidate.object.source_ddl }}</pre>
+          </details>
           <div v-for="(unit, index) in triggerPlanCandidate.object.units" :key="`candidate:${unit.id}`" class="unit-editor">
-            <div class="unit-heading"><strong>新方案 · {{ pgTriggerUnitLabel(index) }}</strong><a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button></div>
+            <div class="unit-heading"><strong>新方案 · {{ pgTriggerUnitLabel(index) }}</strong><SqlCopyButton :text="unit.sql" /></div>
             <pre class="sql-preview">{{ unit.sql }}</pre>
           </div>
         </template>
@@ -319,27 +362,46 @@
           <a-alert v-if="mappingError(mappingForm.values)" type="error">{{ mappingError(mappingForm.values) }}</a-alert>
         </a-form>
         <div v-if="!tableTypeMode && canEditTargetDDL(editing.object)" class="editor-toolbar">
-          <a-space wrap><a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button><a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button><a-button v-if="draftUnits.some(unit => unit.original_sql && (!xuguLedger || unit.selected))" size="small" :disabled="busy || saving" @click="restoreOriginal">恢复原文</a-button><a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button><a-button v-if="!xuguLedger" size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">添加执行单元</a-button></a-space>
-          <span class="muted">草稿版本 {{ editing.version }} · Ctrl / ⌘ + Enter 保存并执行</span>
+          <div class="editor-section-heading">
+            <h3>SQL 编辑</h3>
+            <span class="muted">草稿版本 {{ editing.version }}</span>
+          </div>
+          <a-space wrap>
+            <a-button v-if="gaussIndexPlanAvailable" size="small" :loading="refreshingIndexPlan" :disabled="!canRefreshIndexPlan" @click="refreshIndexPlan">重新生成索引计划</a-button>
+            <a-button v-if="nativeOracleDamengSequence" size="small" :loading="refreshingSequencePlan" :disabled="!canRefreshSequencePlan" @click="refreshSequencePlan">重新生成序列计划</a-button>
+            <a-button v-if="draftUnits.some(unit => unit.original_sql && (!xuguLedger || unit.selected))" size="small" type="text" :disabled="busy || saving" @click="restoreOriginal">
+              <template #icon><icon-undo aria-hidden="true" /></template>恢复原文
+            </a-button>
+            <a-button v-if="editing.object.suggested_ddl" size="small" :disabled="busy || saving" @click="useSuggested">采用建议 DDL</a-button>
+            <a-button v-if="!xuguLedger" size="small" :disabled="busy || saving || editing.object.status === 'unknown'" @click="addUnit">
+              <template #icon><icon-plus aria-hidden="true" /></template>添加执行单元
+            </a-button>
+          </a-space>
         </div>
         <div v-for="(unit, index) in !tableTypeMode && !canEditTargetDDL(editing.object) && (xuguLedger || editing.object.manual_sql || isGeneratedMySQLTrigger(editing.object) || editing.object.pg_family || editing.object.native_mysql || editing.object.native || editing.object.manual_trigger) ? editing.object.units : []" :key="`trigger:${unit.id}`" class="unit-editor">
-          <div class="unit-heading"><strong>{{ !editing.object.manual_sql && (isMySQLPGTrigger(editing.object) || isManualPGTrigger(editing.object)) ? pgTriggerUnitLabel(index) : `执行步骤 ${index + 1}` }}</strong><a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag><a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button></div>
-          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+          <div class="unit-heading"><strong>{{ !editing.object.manual_sql && (isMySQLPGTrigger(editing.object) || isManualPGTrigger(editing.object)) ? pgTriggerUnitLabel(index) : `执行步骤 ${index + 1}` }}</strong><a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag><SqlCopyButton :text="unit.sql" /></div>
+          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" compact :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
           <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
         </div>
-        <div v-for="(unit, index) in !tableTypeMode && canEditTargetDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor">
+        <div v-for="(unit, index) in !tableTypeMode && canEditTargetDDL(editing.object) ? draftUnits : []" :key="unit.id" class="unit-editor" :class="{ 'single-step': draftUnits.length === 1 }">
           <div class="unit-heading">
             <strong v-if="xuguLedger">{{ unitCommitted(unit.status) ? '已提交步骤' : '目标 DDL' }}</strong>
             <a-checkbox v-else v-model="unit.selected" :disabled="busy || saving || unitCommitted(unit.status) || unit.destructive">执行步骤 {{ index + 1 }}</a-checkbox>
             <a-tag :color="statusColor(unit.status)">{{ repairStatus(unit.status) }}</a-tag>
-            <a-button type="text" size="mini" :disabled="!unit.sql.trim()" @click="copyUnitSQL(unit.sql)">复制 SQL</a-button>
+            <SqlCopyButton v-if="unitCommitted(unit.status) || unit.destructive" :text="unit.sql" />
             <span v-if="unit.destructive" class="error-text">破坏性步骤禁止重放</span>
-            <a-button v-if="!xuguLedger && !unitCommitted(unit.status) && !unit.destructive" type="text" size="mini" :disabled="busy || saving" @click="draftUnits.splice(index, 1)">移除此单元</a-button>
+            <a-button v-if="!xuguLedger && !unitCommitted(unit.status) && !unit.destructive" type="text" size="mini" class="remove-unit"
+              :disabled="busy || saving" @click="draftUnits.splice(index, 1)">
+              <template #icon><icon-minus-circle aria-hidden="true" /></template>移除此单元
+            </a-button>
           </div>
-          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
+          <MigrationOriginalError v-if="unit.driver_error && showRepairUnitError(editing.object, unit)" compact :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
           <p v-else-if="showRepairUnitError(editing.object, unit)" class="error-text">{{ unit.error }}</p>
           <pre v-if="unitCommitted(unit.status) || unit.destructive" class="sql-preview">{{ unit.sql }}</pre>
-          <SqlEditor v-else v-model="unit.sql" class="repair-sql-editor" auto-height :read-only="busy || saving || !!triggerPlanCandidate" :dialect="editorDialect" :format-db-type="job?.dst_db_type" :format-disabled="busy || saving || !!triggerPlanCandidate || editing.object.status === 'unknown'" execution-mode="document" @execute="prepareExecute()" />
+          <SqlEditor v-else v-model="unit.sql" class="repair-sql-editor" auto-height show-copy clearable
+            :read-only="busy || saving || !!triggerPlanCandidate" :dialect="editorDialect" :format-db-type="job?.dst_db_type"
+            :format-disabled="busy || saving || !!triggerPlanCandidate || editing.object.status === 'unknown' || unit.status === 'unknown' || attemptRunning(unit.status)"
+            execution-mode="document" @execute="prepareExecute()" />
         </div>
       </template>
       <template #footer>
@@ -348,6 +410,9 @@
           <a-checkbox v-if="triggerPlanCandidate" v-model="triggerPlanReviewed" :disabled="saving || refreshingTriggerPlan">我已核对当前源定义和完整触发器方案</a-checkbox>
           <a-button v-if="triggerPlanCandidate" type="primary" :loading="saving" :disabled="busy || saving || !triggerPlanReviewed || !binding?.configured" @click="saveTriggerPlan">核对并保存触发器方案</a-button>
           <div class="modal-actions">
+            <span v-if="!tableTypeMode && !triggerPlanCandidate && canEditTargetDDL(editing.object) && canExecuteTargetDDL(editing.object) && draftUnits.length" class="editor-shortcut">
+              <kbd>Ctrl / ⌘</kbd> + <kbd>Enter</kbd> 保存并执行
+            </span>
             <a-button @click="editorVisible = false">关闭</a-button>
             <a-button v-if="triggerPlanCandidate" :disabled="saving" @click="clearTriggerPlan">取消预览</a-button>
             <a-button v-if="pgTriggerEditor && canRetryMySQLPGTrigger(editing.object)" :disabled="!canRetryOriginalPGTrigger" @click="prepareExecute(true)">重试原 SQL</a-button>
@@ -405,7 +470,8 @@
         <p v-if="attempt.kind === 'manual_verification'" class="muted">确认人：用户 #{{ attempt.owner_id }} · 确认时间：{{ attempt.finished_at || attempt.created_at }} · 核验依据：{{ attempt.verification?.message }}</p>
         <p v-if="attempt.result">已提交 {{ attempt.result.committed_rows }} 行 · 源 {{ attempt.result.source_rows }} 行 / 目标 {{ attempt.result.target_rows }} 行</p>
         <div v-for="(unit, index) in attempt.units" :key="unit.id">
-          <p>步骤 {{ index + 1 }} · {{ repairExecutionStatus(unit.status) }}</p><pre class="sql-preview">{{ unit.sql }}</pre>
+          <div class="preview-heading">步骤 {{ index + 1 }} · {{ repairExecutionStatus(unit.status) }} <SqlCopyButton :text="unit.sql" /></div>
+          <pre class="sql-preview">{{ unit.sql }}</pre>
           <MigrationOriginalError v-if="unit.driver_error" :error="unit.error" :driver-error="unit.driver_error" heading="步骤报错" @copy="copyRepairError" />
           <p v-else-if="unit.error" class="error-text">{{ unit.error }}</p>
         </div>
@@ -421,6 +487,7 @@ import { getDataMigrationJob, type DataMigrationJob, type MigrationReport } from
 import { listConnections, type Connection } from '@/api/connections'
 import { bindRepairConnections, cancelRepairAttempt, executeRepair, getRepairAttempt, listRepairAttempts, listRepairs, previewRecovery, previewTableTypeRepairPlan, previewTriggerRepairPlan, saveTriggerRepairPlan, refreshSequenceRepairPlan, refreshIndexRepairPlan, saveRepairDraft, startRecovery, type TableTypeColumn, type TableTypeOperation, type TableTypeRepairPlan, type TriggerRepairPlan, type RepairAttempt, type RepairBinding, type RepairConfig, type RepairObject, type RepairRecord, type RepairUnit, type RecoveryPlan } from '@/api/migrationRepair'
 import { attemptRunning, canEditRepairDDL, canExecuteRepairDDL, canRegenerateTriggerPlan, canRetryMySQLPGTrigger, canRetryMySQLDamengTrigger, canRetryManualTrigger, isMySQLPGTrigger, isMySQLDamengTrigger, isGeneratedMySQLTrigger, isManualPGTrigger, cloneRepairUnits, cloneRepairExecutionUnits, formatHtmlRepairHistory, formatRepairHistory, firstRecoveryIssue, qualifiedRepairName as qualified, recoveryUnavailableReason, repairAttemptErrors, showRepairUnitError, type RecoveryForm, presentRepairRecords, hasRepairDDL, isTableRepair, mappingError, matchesRepairDisplayFilter, matchingRepairRecords, needsRepairDisplayAttention, repairAttemptKind, repairAttemptStatus, repairCategories, repairCountDifference, repairDisplayErrors, repairDisplayStatuses, repairExecutionStatus, repairKind, repairStatus, repairVerificationStatus, unitCommitted, type RepairCategory, type RepairDisplayRow, type RepairFilter, type RepairFocusTarget, type RepairSummary } from '@/utils/migrationRepair'
+import SqlCopyButton from './SqlCopyButton.vue'
 import TableRecoveryModal from './TableRecoveryModal.vue'
 import MigrationOriginalError from './MigrationOriginalError.vue'
 import { getDbTypeLabel } from '@/utils/dbType'
@@ -450,6 +517,27 @@ const errorObjectID = ref('')
 const editorVisible = ref(false)
 const editing = ref<RepairRecord | null>(null)
 const draftUnits = ref<RepairUnit[]>([])
+const expandedReferences = reactive(new Set<string>())
+const references = computed(() => {
+  const object = editing.value?.object
+  if (!object) return []
+  const items: { key: string; label: string; sql?: string; note?: string }[] = []
+  if (object.dependencies?.length) items.push({ key: 'dependencies', label: `依赖对象 (${object.dependencies.length})` })
+  if (object.source_ddl?.trim()) {
+    items.push({ key: 'source', label: '源端定义', note: '只读，仅供手工适配参考', sql: object.source_ddl })
+  }
+  if (object.suggested_ddl?.trim()) {
+    const note = object.kind === 'data' ? '手动执行' : '需显式采用或整理到对应执行单元'
+    items.push({ key: 'suggested', label: '建议 DDL', note, sql: object.suggested_ddl })
+  }
+  items.push({ key: 'original', label: '原始目标 DDL', note: '只读', sql: object.ddl?.trim() ? object.ddl : undefined })
+  return items
+})
+function toggleReference(key: string) {
+  if (expandedReferences.has(key)) expandedReferences.delete(key)
+  else expandedReferences.add(key)
+}
+
 const mappingForm = reactive({ values: {} as Record<string, string>, source: '', target: '' })
 const tableTypeMode = ref(false)
 const tableTypeOperation = ref<TableTypeOperation>('create')
@@ -871,6 +959,7 @@ async function cancelAttempt() {
 function openEditor(record: RepairRecord) {
   if (batchRunning.value || batchPreparing.value || batchPreviewVisible.value) return
   editorSerial++
+  expandedReferences.clear()
   editing.value = record
   sequencePlanPending.value = false; sequencePlanMessage.value = ''; refreshingSequencePlan.value = false
   indexPlanPending.value = false; indexPlanMessage.value = ''; refreshingIndexPlan.value = false
@@ -1146,14 +1235,6 @@ function editableDraftUnits(object: RepairObject): RepairUnit[] {
   }
   if (units.length || !object.ddl) return units
   return [{ id: newKey(), sql: object.ddl, original_sql: object.ddl, status: 'pending', selected: true, destructive: false }]
-}
-async function copyUnitSQL(sql: string) {
-  try {
-    await copyText(sql)
-    Message.success('SQL 已复制')
-  } catch {
-    Message.error('复制 SQL 失败')
-  }
 }
 async function copyRepairError(text: string) {
   try { await copyText(text); Message.success('报错已复制') }
@@ -1603,18 +1684,88 @@ onUnmounted(() => {
 .repair-empty { text-align: center; }
 .repair-panel :deep(.repair-row-highlighted .arco-table-td) { background: var(--color-primary-light-1); }
 .repair-panel [data-repair-object-id]:focus { outline: 2px solid rgb(var(--primary-6)); outline-offset: 3px; }
-.unit-editor { border: 1px solid var(--color-border-2); border-radius: 4px; margin: 8px 0; overflow: hidden; }
+/* Arco teleports the dialog outside the panel. Restrict shell styling to this modal. */
+:global(.repair-editor-modal .arco-modal-header) { height: auto; padding-block: 14px; }
+:global(.repair-editor-modal .arco-modal-close-btn) { align-self: flex-start; margin-top: 4px; }
+:global(.repair-editor-modal .arco-modal-title) { min-width: 0; padding-right: 20px; }
+:global(.repair-editor-modal .arco-modal-body) { padding-block: 14px 20px; }
+:global(.repair-editor-modal .arco-modal-body > .arco-alert) { margin-bottom: 10px; overflow-wrap: anywhere; }
+:global(.repair-editor-modal .arco-modal-footer) { padding-block: 12px; }
+:global(.repair-editor-modal .arco-btn) { border-radius: var(--radius-sm); }
+.editor-heading { width: 100%; min-width: 0; max-height: 20dvh; overflow: auto; }
+.editor-title, .editor-location, .editor-section-heading, .editor-guidance, .preview-heading, .preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.editor-title { gap: 12px; font-size: 17px; line-height: 24px; }
+.editor-title strong { flex-shrink: 0; font-weight: 600; }
+.editor-title span {
+  min-width: 0;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-strong);
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.editor-location, .editor-guidance, .editor-shortcut { color: var(--fg-muted); font-size: 12px; line-height: 19px; font-weight: 400; }
+.editor-location { gap: 2px 7px; margin-top: 4px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.editor-location span + span::before { content: '/'; margin-right: 7px; color: var(--color-text-4); }
+.editor-guidance { align-items: flex-start; margin: 0 0 10px; color: var(--fg-secondary); }
+.editor-guidance svg, .editor-location svg { flex: none; font-size: 14px; }
+.editor-guidance svg { margin-top: 2px; color: rgb(var(--primary-6)); }
+.repair-references { padding: 2px 0 10px; border-bottom: 1px solid var(--border); }
+.reference-controls { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.reference-controls button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: var(--fg-secondary);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.reference-controls button svg { font-size: 12px; }
+.reference-controls button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.reference-controls button:hover, .reference-controls button[aria-expanded="true"] { background: var(--color-primary-light-1); color: rgb(var(--primary-6)); }
+.reference-controls button:focus-visible { outline: 2px solid rgb(var(--primary-6)); }
+.reference-content, .trigger-source { padding: 8px 12px; margin-top: 6px; border-radius: var(--radius-sm); background: var(--bg-surface2); }
+.trigger-source summary { cursor: pointer; }
+.reference-dependencies { display: flex; flex-wrap: wrap; gap: 5px 18px; list-style: none; margin: 0; padding: 0; max-height: 140px; overflow: auto; font: 12px/1.7 var(--font-mono); overflow-wrap: anywhere; }
+.preview-heading { justify-content: space-between; flex-wrap: wrap; margin: 8px 0 4px; font-size: 13px; color: var(--fg-secondary); }
+.preview-actions { justify-content: flex-end; }
+.reference-content .preview-heading { margin-top: 0; }
+.editor-section-heading h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.editor-section-heading .muted { color: var(--fg-muted); }
+.editor-toolbar :deep(.arco-space) { max-width: 100%; }
+.unit-editor { border: 1px solid var(--border); border-radius: 8px; margin-top: 12px; overflow: hidden; }
+.unit-editor:focus-within { border-color: rgb(var(--primary-4)); box-shadow: 0 0 0 2px var(--color-primary-light-1); }
 .unit-heading { padding: 10px; background: var(--color-fill-1); }
-.unit-editor > .unit-heading { padding: 6px 10px; gap: 8px; }
+.unit-editor > .unit-heading { padding: 8px 12px; gap: 8px; background: var(--bg-surface); border-bottom: 1px solid var(--border); }
+.unit-heading :deep(.arco-checkbox-label) { font-size: 13px; font-weight: 600; }
+.unit-heading .remove-unit, .unit-heading .sql-copy-button { margin-inline-start: auto; }
+.unit-heading .remove-unit:not(:hover) { color: var(--fg-muted); }
+.unit-heading .remove-unit:hover:not(:disabled) { color: rgb(var(--danger-6)); background: var(--color-danger-light-1); }
+.unit-editor > .original-error, .table-type-step > .original-error { margin: 8px 12px; }
 .unit-editor > p { padding: 0 12px; }
-.sql-preview { padding: 12px; border-radius: 4px; background: #111827; color: #e5e7eb; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.sql-preview { padding: 12px; margin: 0; border-radius: var(--radius-sm); background: var(--bg-surface2); color: var(--fg-secondary); font: 13px/1.65 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.reference-content .sql-preview, .trigger-source .sql-preview { padding: 4px 0; }
 .unit-editor > .sql-preview { box-sizing: border-box; margin: 0; max-height: 240px; }
 .unit-editor .repair-sql-editor :deep(.cm-scroller) { min-height: min(180px, 30dvh); max-height: min(320px, 40dvh); }
+@media (min-height: 768px) {
+  .unit-editor.single-step .repair-sql-editor :deep(.cm-scroller) { min-height: min(300px, 32dvh); }
+}
 .modal-actions { justify-content: flex-end; margin-top: 18px; }
 .repair-editor-footer { display: flex; flex-direction: column; gap: 12px; text-align: left; }
 .repair-editor-footer .modal-actions { margin-top: 0; }
+.editor-shortcut { margin-right: auto; }
+.editor-shortcut kbd { padding: 2px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-surface); font: inherit; }
 .repair-original-error { white-space: pre-wrap; overflow-wrap: anywhere; }
-.table-type-route { color: var(--color-text-2); }
 .table-type-preview:focus-visible { outline: 2px solid rgb(var(--primary-6)); outline-offset: -2px; }
 .repair-mode-picker { display: flex; gap: 4px; width: fit-content; margin-top: 16px; padding: 3px; border-radius: 6px; background: var(--color-fill-2); }
 .table-type-editor, .table-type-preview { margin: 16px 0; border: 1px solid var(--color-border-2); border-radius: 8px; background: var(--color-bg-2); overflow: hidden; }
@@ -1647,6 +1798,16 @@ onUnmounted(() => {
 .table-type-step pre { margin: 0 12px 12px; }
 .table-type-step p { padding: 0 14px; }
 @media (max-width: 680px) {
+  :global(.repair-editor-modal .arco-modal-header),
+  :global(.repair-editor-modal .arco-modal-body),
+  :global(.repair-editor-modal .arco-modal-footer) { padding: 12px; }
+  .editor-title { flex-wrap: wrap; gap: 2px 8px; }
+  .editor-title span { padding: 0; border: 0; font-size: 14px; max-height: 60px; overflow: auto; }
+  .editor-shortcut { display: none; }
+  .reference-controls { gap: 2px; }
+  .reference-controls button { padding-inline: 5px; }
+  .repair-editor-footer .modal-actions { gap: 6px; }
+  .repair-editor-footer :deep(.arco-btn) { padding-inline: 9px; }
   .table-type-grid { max-height: none; }
   .table-type-grid table, .table-type-grid tbody { display: block; min-width: 0; }
   .table-type-grid thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

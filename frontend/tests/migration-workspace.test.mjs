@@ -244,6 +244,10 @@ test('preflight filters search all pages and reset pagination; DDL selection and
     assert.equal(p.selectedObject.value.object.name, 'Orders_611')
     await p.copySQL()
     assert.equal(copied[0], 'CREATE TABLE Orders_611 (id INT);')
+    p.selectedObject.value.statements = [{ SQL: ' \n ' }]
+    assert.equal(p.selectedSQL.value, '')
+    await p.copySQL()
+    assert.equal(copied.length, 1, 'empty plans must not overwrite the clipboard')
     p.objectSearch.value = 'no-match'
     await Vue.nextTick()
     assert.equal(p.selectedObject.value, undefined)

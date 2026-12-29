@@ -76,7 +76,11 @@
               <a-table-column title="原因" :width="320">
                 <template #cell="{ record }">
                   {{ record.reason }}
-                  <details v-if="record.definition" class="preflight-sql-details"><summary>查看原始 SQL</summary><pre class="preflight-original-sql">{{ record.definition }}</pre></details>
+                  <details v-if="record.definition?.trim()" class="preflight-sql-details">
+                    <summary>查看原始 SQL</summary>
+                    <SqlCopyButton :text="record.definition" label="复制原始 SQL" />
+                    <pre class="preflight-original-sql" tabindex="0">{{ record.definition }}</pre>
+                  </details>
                 </template>
               </a-table-column>
               <a-table-column title="建议" data-index="suggestion" :width="300" />
@@ -99,7 +103,10 @@
             </aside>
             <div class="preflight-ddl-detail">
               <template v-if="selectedObject">
-                <div class="preflight-ddl-heading"><div><span>对象映射</span><strong>{{ objectLabel(selectedObject.object) }} → {{ selectedObject.target }}</strong></div><a-button size="small" @click="copySQL"><template #icon><icon-copy /></template>复制 SQL</a-button></div>
+                <div class="preflight-ddl-heading">
+                  <div><span>对象映射</span><strong>{{ objectLabel(selectedObject.object) }} → {{ selectedObject.target }}</strong></div>
+                  <a-button size="small" :disabled="!selectedSQL" @click="copySQL"><template #icon><icon-copy /></template>复制 SQL</a-button>
+                </div>
                 <pre class="preflight-planned-sql" tabindex="0" aria-label="计划 SQL">{{ selectedSQL || '此对象没有计划 SQL' }}</pre>
               </template>
               <a-empty v-else description="暂无对象映射与计划 DDL" />
@@ -114,6 +121,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Message } from '@arco-design/web-vue'
+import SqlCopyButton from '@/components/SqlCopyButton.vue'
 import { copyText } from '@/utils/clipboard'
 import { preflightCanStart, preflightStatusLabel } from '@/utils/migrationReport'
 import type { MigrationObjectRef, PGPreflight } from '@/api/migration'
@@ -154,7 +162,9 @@ const filteredIssues = computed(() => sortedIssues.value.filter(issue => (severi
 const filteredObjects = computed(() => (props.result?.objects || []).filter(object => `${objectLabel(object.object)} ${object.target}`.toLowerCase().includes(objectSearch.value.trim().toLowerCase())))
 const pagedObjects = computed(() => filteredObjects.value.slice((objectPage.value - 1) * 10, objectPage.value * 10))
 const selectedObject = computed(() => pagedObjects.value.find(object => objectKey(object.object) === selectedObjectKey.value))
-const selectedSQL = computed(() => selectedObject.value?.statements?.map(statement => statement.SQL + ';').join('\n') || '')
+const selectedSQL = computed(() => selectedObject.value?.statements
+  ?.filter(statement => statement.SQL?.trim())
+  .map(statement => statement.SQL + ';').join('\n') || '')
 watch([issueSearch, severity, () => props.result], () => { issuePage.value = 1 })
 watch([objectSearch, () => props.result], () => { objectPage.value = 1 })
 watch(pagedObjects, objects => {
@@ -174,6 +184,7 @@ watch(() => props.result, result => {
 function objectLabel(item: MigrationObjectRef) { return `${item.kind}: ${item.table ? item.table + '.' : ''}${item.name}` }
 function objectKey(item: MigrationObjectRef) { return JSON.stringify([item.kind, item.table || '', item.name]) }
 async function copySQL() {
+  if (!selectedSQL.value) return
   try { await copyText(selectedSQL.value); Message.success('SQL 已复制') } catch { Message.error('复制失败') }
 }
 function download() {
@@ -204,7 +215,7 @@ h3, p { margin: 0; } h3 { font-size: 16px; font-weight: 600; } p { margin-top: 6
 .preflight-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 16px; }
 .preflight-toolbar > :deep(.arco-input-wrapper) { width: 260px; max-width: 100%; } .preflight-count { margin-left: auto; font-size: 12px; color: var(--color-text-3); }
 .preflight-object-name { overflow-wrap: anywhere; } .preflight-sql-details { margin-top: 8px; } summary { cursor: pointer; color: #15803d; }
-.preflight-original-sql { max-height: min(280px, 35vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preflight-original-sql { margin: 4px 0 0; max-height: min(280px, 35vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .preflight-ddl-browser { display: grid; grid-template-columns: 280px minmax(0, 1fr); border: 1px solid var(--color-border-2); border-radius: 8px; overflow: hidden; }
 .preflight-object-list { display: flex; flex-direction: column; gap: 12px; padding: 16px; background: var(--color-bg-2); border-right: 1px solid var(--color-border-2); min-width: 0; }
 .preflight-object-items { height: min(360px, 50vh); overflow-y: auto; }

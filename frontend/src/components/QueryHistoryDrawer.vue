@@ -35,6 +35,7 @@
         <a-button size="mini" type="text" @click="expanded = expanded === item.id ? undefined : item.id">
           {{ expanded === item.id ? '收起' : '查看详情' }}
         </a-button>
+        <SqlCopyButton :text="item.sql" />
         <a-button size="small" @click="emit('open', item)">
           <template #icon><icon-plus /></template>在新标签打开
         </a-button>
@@ -54,6 +55,7 @@ import type { Connection } from '@/api/connections'
 import { listQueryHistory, type QueryHistoryEntry } from '@/api/query'
 import { queryError } from '@/composables/useQueryExecution'
 import { getDbTypeLabel } from '@/utils/dbType'
+import SqlCopyButton from './SqlCopyButton.vue'
 
 const props = defineProps<{ visible: boolean; connections: Connection[] }>()
 const emit = defineEmits<{ 'update:visible': [visible: boolean]; open: [entry: QueryHistoryEntry] }>()

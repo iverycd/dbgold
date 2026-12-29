@@ -1,8 +1,21 @@
 <template>
   <div class="sql-editor" :class="{ 'sql-editor-auto-height': autoHeight }">
-    <div v-if="formatDbType" class="sql-format-toolbar">
-      <a-button size="mini" :disabled="formatDisabled || readOnly || !modelValue.trim()" @mousedown.prevent @click="formatSQL">格式化 SQL</a-button>
-      <span>Ctrl / ⌘ + Shift + F · 选中时格式化选区，否则格式化全文</span>
+    <div v-if="formatDbType || showCopy || clearable" class="sql-format-toolbar">
+      <a-button v-if="formatDbType" type="text" size="mini" :title="formatHint"
+        :disabled="formatDisabled || readOnly || !modelValue.trim()" @mousedown.prevent @click="formatSQL">
+        <template #icon><icon-align-left aria-hidden="true" /></template>格式化 SQL
+      </a-button>
+      <SqlCopyButton v-if="showCopy" :text="modelValue" />
+      <a-button v-if="clearable" type="text" size="mini" class="sql-clear" :disabled="formatDisabled || readOnly || !modelValue"
+        @mousedown.prevent @click="clearSQL">
+        <template #icon><icon-eraser aria-hidden="true" /></template>清空编辑器
+      </a-button>
+      <span v-if="clearable && justCleared" class="sql-cleared" role="status">
+        已清空
+        <a-button type="text" size="mini" :disabled="formatDisabled || readOnly" @mousedown.prevent @click="undoClear">撤销</a-button>
+        <span>Ctrl / ⌘ + Z</span>
+      </span>
+      <span v-else-if="formatDbType" class="sql-format-hint">{{ formatHint }}</span>
     </div>
     <div ref="editorHost" class="sql-editor-host"></div>
   </div>
@@ -11,11 +24,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { basicSetup } from 'codemirror'
+import { isolateHistory, undo } from '@codemirror/commands'
 import { EditorState, Compartment, Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { sql, MSSQL, MySQL, PLSQL, PostgreSQL, StandardSQL, type SQLNamespace } from '@codemirror/lang-sql'
 import { Message } from '@arco-design/web-vue'
 import { createSQLFormatTransaction } from '@/utils/sqlFormatting'
+import SqlCopyButton from './SqlCopyButton.vue'
 
 const props = defineProps<{
   modelValue: string
@@ -25,6 +40,8 @@ const props = defineProps<{
   executionMode?: 'statement' | 'document' | 'session'
   formatDbType?: string
   formatDisabled?: boolean
+  showCopy?: boolean
+  clearable?: boolean
   autoHeight?: boolean
   readOnly?: boolean
 }>()
@@ -36,6 +53,8 @@ const emit = defineEmits<{
 }>()
 
 const editorHost = ref<HTMLElement | null>(null)
+const formatHint = 'Ctrl / ⌘ + Shift + F · 选中时格式化选区，否则格式化全文'
+const justCleared = ref(false)
 const dialectCompartment = new Compartment()
 const readOnlyCompartment = new Compartment()
 const lineSeparatorCompartment = new Compartment()
@@ -136,6 +155,25 @@ function formatSQL(): void {
   }
 }
 
+function clearSQL(): void {
+  if (!view || !props.clearable || props.formatDisabled || props.readOnly || !view.state.doc.length) return
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length },
+    selection: { anchor: 0 },
+    annotations: isolateHistory.of('full'),
+    userEvent: 'delete.clear',
+    scrollIntoView: true,
+  })
+  justCleared.value = true
+  view.focus()
+}
+
+function undoClear(): void {
+  if (!view || !justCleared.value || props.formatDisabled || props.readOnly) return
+  undo(view)
+  view.focus()
+}
+
 function getQueryInput() {
   const state = view?.state
   if (!state) return { mode: 'current' as const, sql: props.modelValue, cursor: 0 }
@@ -183,7 +221,10 @@ onMounted(() => {
         }])),
         Prec.highest(executeKeymap),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) emit('update:modelValue', update.state.sliceDoc())
+          if (update.docChanged) {
+            justCleared.value = false
+            emit('update:modelValue', update.state.sliceDoc())
+          }
           if (update.docChanged || update.selectionSet) {
             const hasSelection = Boolean(selectedSQL(update.state))
             if (hasSelection !== Boolean(selectedSQL(update.startState))) emit('selection-change', hasSelection)
@@ -223,6 +264,8 @@ onBeforeUnmount(() => view?.destroy())
 .sql-editor {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  container-type: inline-size;
   height: 100%;
   min-height: 220px;
   background: #fff;
@@ -231,11 +274,41 @@ onBeforeUnmount(() => view?.destroy())
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-border-2);
+  gap: 4px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface2);
   font-size: 12px;
-  color: var(--color-text-3);
+  color: var(--fg-muted);
+}
+.sql-format-toolbar > .arco-btn {
+  flex-shrink: 0;
+  border-radius: 5px;
+  height: 28px;
+  padding-inline: 8px;
+}
+.sql-format-toolbar > .arco-btn:not(:disabled) {
+  color: var(--fg-secondary);
+}
+.sql-format-toolbar > .sql-clear:not(:disabled) {
+  color: #b63b42;
+}
+.sql-format-toolbar > .sql-clear:not(:disabled):hover {
+  background: #fcebec;
+}
+.sql-format-hint, .sql-cleared {
+  margin-left: auto;
+  padding-inline: 4px;
+}
+.sql-cleared {
+  display: inline-flex;
+  align-items: center;
+}
+@container (max-width: 680px) {
+  .sql-format-hint { display: none; }
+}
+@container (max-width: 340px) {
+  .sql-format-toolbar > .arco-btn { padding-inline: 4px; }
 }
 .sql-editor-host {
   flex: 1;

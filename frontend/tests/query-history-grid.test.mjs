@@ -5,6 +5,7 @@ import vm from 'node:vm'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as Vue from 'vue'
+import { createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 
 function compile(name) {
   const { descriptor } = parse(readFileSync(new URL('../src/components/' + name + '.vue', import.meta.url), 'utf8'))
@@ -85,7 +86,7 @@ const record = id => ({ id, connection_id: 5, connection_name: '测试连接', d
   catalog: 'shop', namespace: 'sales', sql: 'SELECT ' + id, created_at: '2026-01-02T12:00:00Z', duration_ms: 7, status: 'success' })
 const batch = (start, count) => Array.from({ length: count }, (_, i) => record(start - i))
 
-function drawer(t) {
+function drawer(t, clipboard) {
   const requests = [], opened = []
   const props = Vue.shallowReactive({ visible: false, connections: [{ id: 5, name: '测试连接' }],
     onOpen: item => opened.push(item), 'onUpdate:visible': value => { props.visible = value } })
@@ -94,6 +95,7 @@ function drawer(t) {
       requests.push({ params, respond: data => resolve({ data }), fail: message => reject(Error(message)) })) },
     '@/composables/useQueryExecution': { queryError: err => err.message },
     '@/utils/dbType': { getDbTypeLabel: name => name },
+    './SqlCopyButton.vue': { default: createSqlCopyButton(clipboard) },
   })
   const filter = async (label, value) => {
     view.find('select').find(n => n['aria-label'] === label).onChange(value)
@@ -104,6 +106,53 @@ function drawer(t) {
   props.visible = true
   return { ...view, requests, opened, props, filter, previews }
 }
+
+test('history copies one complete step from a collapsed preview without opening or executing it', async t => {
+  const copied = [], messages = []
+  const { requests, previews, opened, find, props } = drawer(t, {
+    copyText: async value => copied.push(value),
+    Message: { success: value => messages.push(value) },
+  })
+  await tick()
+  const sql = "  SELECT '" + 'x'.repeat(300) + "';\r\n-- 保留尾注  "
+  requests[0].respond([{ ...record(10), sql, truncated: true }, record(9), { ...record(8), sql: '  \n' }])
+  await tick()
+  const buttons = find('button').filter(node => text(node) === '复制 SQL')
+  assert.equal(buttons.length, 3)
+  assert.equal(buttons[2].disabled, true)
+  const preview = previews()[0]
+  assert.ok(preview.length < sql.length)
+  let stopped = 0, prevented = 0
+  buttons[0].onMousedown({ preventDefault() { prevented++ } })
+  for (const button of buttons) await button.onClick({ stopPropagation() { stopped++ } })
+  assert.equal(stopped, 3)
+  assert.equal(prevented, 1)
+  assert.deepEqual(copied, [sql, 'SELECT 9'])
+  assert.deepEqual(messages, ['SQL 已复制', 'SQL 已复制'])
+  assert.equal(props.visible, true)
+  assert.equal(previews()[0], preview)
+  assert.deepEqual(opened, [])
+  assert.equal(requests.length, 1)
+})
+
+test('SQL copy button guards missing text and surfaces clipboard errors without reporting success', async t => {
+  const errors = [], success = []
+  const props = Vue.reactive({ text: null, label: '复制源端定义' })
+  const { button } = mount(t, compile('SqlCopyButton'), props, {
+    '@/utils/clipboard': { copyText: async () => { throw Error('denied') } },
+    '@arco-design/web-vue': { Message: { error: msg => errors.push(msg), success: msg => success.push(msg) } },
+  })
+  const copy = button(props.label)
+  assert.equal(copy.disabled, true)
+  await copy.onClick({ stopPropagation() {} })
+  assert.deepEqual(errors, [])
+  props.text = 'SELECT 1;'
+  await Vue.nextTick()
+  assert.equal(copy.disabled, false)
+  await copy.onClick({ stopPropagation() {} })
+  assert.deepEqual(errors, ['复制源端定义失败'])
+  assert.deepEqual(success, [])
+})
 
 test('personal history advances from the last displayed row and retries a failed next page without skipping rows', async t => {
   const { requests, previews, find, button, click } = drawer(t)

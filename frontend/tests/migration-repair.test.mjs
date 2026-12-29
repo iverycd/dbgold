@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { migrationDataIssueUtils } from './helpers/migration-report.mjs'
+import { createSqlCopyButton } from './helpers/sql-copy-button.mjs'
 import { MigrationOriginalError } from './helpers/migration-original-error.mjs'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -26,12 +27,16 @@ function loadBatchUtils(timers) {
 }
 const descriptor = parse(readFileSync(new URL('../src/components/MigrationRepairPanel.vue', import.meta.url), 'utf8')).descriptor
 const recoveryDescriptor = parse(readFileSync(new URL('../src/components/TableRecoveryModal.vue', import.meta.url), 'utf8')).descriptor
-const recoveryContext = { exports: {}, require: id => id === 'vue' ? Vue : utils }
-vm.runInNewContext(transpile(compileScript(recoveryDescriptor, { id: 'table-recovery', inlineTemplate: true }).content), recoveryContext)
+const recoveryScript = new vm.Script(transpile(compileScript(recoveryDescriptor, { id: 'table-recovery', inlineTemplate: true }).content))
+function recoveryComponent(copyButton) {
+  const context = { exports: {}, require: id => id === 'vue' ? Vue : id === './SqlCopyButton.vue' ? { default: copyButton } : utils }
+  recoveryScript.runInNewContext(context)
+  return context.exports.default
+}
 const fields = 'records, binding, job, activeAttempt, editing, draftUnits, mappingForm, addColumnMapping, editorVisible, executionSnapshot, executionKey, recoveryVisible, recoveryObject, recoveryForm, recoveryPlan, canRecover, canExecute, stats, addUnit, restoreOriginal, attempts, openEditor, closeEditor, useSuggested, prepareExecute, confirmExecute, saveDraft, openRecovery, reviewRelated, loadPreview, invalidatePreview, confirmRecovery, refresh, refreshHistory, exportHistory, exportHtmlHistory, bindingForm, openBinding, saveBinding, summary, focusObject, page, highlightedObjectID, pendingFocus, showAllObjects, repairSection, errorDetailsVisible, errorObjectID, errorDetailRecord, openErrorDetails, closeErrorDetails'
-const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, copyUnitSQL, copyRepairError, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
+const renderFields = 'emit, loading, error, filter, keyword, busy, cancelling, saving, submitting, executeVersion, historyVisible, loadingHistory, visibleAttempts, visibleRecords, editorDialect, qualified, primaryRecord, dependencyNames, statusColor, references, expandedReferences, toggleReference, copyRepairError, objectName, openHistory, cancelAttempt, connectionLabel, selectSourceConnection, sourceConnections, targetConnections, relatedCandidates, relatedChoices, recoveryError, recoveryIssue, closeRecovery, bindingVisible, previewing, selectRepairFilter, emptyDescription, pgTriggerEditor, pgTriggerUnitLabel, unknownExecutionMessage, canRetryOriginalPGTrigger, triggerPlanAvailable, triggerPlanCandidate, triggerPlanReviewed, gaussIndexPlanAvailable, nativeOracleDamengSequence, indexPlanMessage, sequencePlanMessage, canRefreshTriggerPlan, refreshingTriggerPlan, refreshTriggerPlan, saveTriggerPlan, clearTriggerPlan'
 const batchFields = 'selectedObjectIDs, batchPreviewVisible, batchReviewed, batchPreparing, batchRunning, batchItems, batchStopped, batchHasRun, batchError, selectAllFiltered, clearBatchSelection, prepareBatch, confirmBatch, stopBatch, batchIneligibleReason, batchExecutableCount, batchCompletedCount, batchItemStatus, leaveBatchPage, restoreBatchPage'
-const xuguFields = 'xuguLedger, repairBindingReady, xuguDraftReady, canEditTargetDDL, canExecuteTargetDDL'
+const xuguFields = 'xuguReadOnly, xuguViewDeclaration, xuguLedger, repairBindingReady, xuguDraftReady, canEditTargetDDL, canExecuteTargetDDL'
 const tableTypeFields = 'tableTypeMode, tableTypeOperation, alteringTable, tableAlterReviewed, tableTypeCandidate, savedTableTypeDraft, tableTypeEditAllowed, tableTypeReadOnlyReason, tableTypePreviewNotice, tableTypeEditorAvailable, recoveryBlockedByAlter, tableTypeEntryLabel, tableTypeOutcomeUnknown, tableTypeColumnKey, tableTypeColumns, tableTypeValues, tableTypeMappings, tableTypeSearch, tableTypePage, tableTypePageSize, tableTypeLoading, tableTypeError, tableTypeCatalogFresh, tableTypeReloadObject, retryTableTypeCatalog, tableTypeDisabled, tableTypeMappingEditable, tableTypeMappingError, tableTypeChanges, tableTypeFilteredColumns, tableTypePageColumns, tableTypePreviewUnits, tableTypePreviewStale, tableTypeSavedBindingStale, canGenerateTableTypePlan, canSaveTableTypeDraft, xuguTableTypeBinding, needsBindingConfig, selectTableTypeMode, refreshTableTypePlan, saveTableTypeDraft'
 function panel(props, overrides = {}) {
   const lifecycle = {}, messages = [], scheduled = [], emitted = []
@@ -61,7 +66,7 @@ function panel(props, overrides = {}) {
     },
   }
   vm.runInNewContext(transpile(`${descriptor.scriptSetup.content}\nexport { ${fields}, ${renderFields}, ${batchFields}, ${xuguFields}, ${tableTypeFields} };`), context)
-  return { ...context.exports, lifecycle, messages, scheduled, emitted }
+  return { ...context.exports, lifecycle, messages, scheduled, emitted, clipboard: { copyText: overrides.copyText, Message: context.require('@arco-design/web-vue').Message } }
 }
 const tick = async () => { await Vue.nextTick(); await Promise.resolve(); await Vue.nextTick() }
 const unit = (id, status, extra = {}) => ({ id, status, sql: `CREATE ${id}`, original_sql: `CREATE ${id}`, selected: true, destructive: false, ...extra })
@@ -476,30 +481,37 @@ test('focus waits for loading and task changes clear pending navigation and old 
   } finally { scope.stop() }
 })
 
-async function renderPanel({ inspectRecovery, inspectEditor, ...p }, onRender, onEditor, onTooltip) {
+async function renderPanel({ inspectRecovery, inspectEditor, clipboard, copyButtons, ...p }, onRender, onEditor, onTooltip) {
   const code = compile(descriptor.template.content, { mode: 'function', prefixIdentifiers: true }).code
   const render = vm.runInNewContext(`(function() { ${code} })()`, { Vue })
   const app = Vue.createSSRApp({
     setup: () => ({ ...p, ...utils, getDbTypeLabel: value => value === 'gaussdb' ? 'GaussDB' : value }),
     render(...args) { const tree = render.apply(this, args); onRender?.(tree); return tree },
   })
-  app.component('TableRecoveryModal', recoveryContext.exports.default)
+  const copyButton = createSqlCopyButton(clipboard)
+  app.component('TableRecoveryModal', recoveryComponent(copyButton))
   app.component('MigrationOriginalError', MigrationOriginalError)
+  app.component('SqlCopyButton', copyButton)
   const passthrough = { setup: (_, { slots }) => () => Vue.h('div', slots.default?.()) }
-  for (const name of ['a-textarea', 'a-space', 'a-pagination', 'a-button', 'a-alert', 'a-spin', 'a-select', 'a-option', 'a-input-search', 'a-collapse', 'a-collapse-item', 'a-checkbox', 'a-form', 'a-form-item', 'a-input', 'a-input-number', 'a-switch']) app.component(name, passthrough)
+  for (const name of ['a-textarea', 'a-space', 'a-pagination', 'a-alert', 'a-spin', 'a-select', 'a-option', 'a-input-search', 'a-collapse', 'a-collapse-item', 'a-checkbox', 'a-form', 'a-form-item', 'a-input', 'a-input-number', 'a-switch']) app.component(name, passthrough)
+  app.component('a-button', { setup: (_, { slots, attrs }) => () => {
+    const children = slots.default?.()
+    if (attrs.class === 'sql-copy-button') copyButtons?.push({ label: nodeText(children).trim(), disabled: attrs.disabled, click: () => attrs.onClick({ stopPropagation() {} }) })
+    return Vue.h('div', children)
+  } })
   app.component('a-tooltip', { props: ['trigger'], setup: (props, { slots }) => () => {
     const children = slots.default?.()
     onTooltip?.({ trigger: props.trigger, children, content: slots.content?.() })
     return Vue.h('div', children)
   } })
   app.component('a-tag', { props: ['color'], setup: (props, { slots }) => () => Vue.h('span', { 'data-status-color': props.color }, slots.default?.()) })
-  app.component('icon-info-circle', { setup: () => () => Vue.h('svg', { 'aria-hidden': 'true' }) })
+  for (const name of ['icon-info-circle', 'icon-copy', 'icon-storage', 'icon-right', 'icon-undo', 'icon-plus', 'icon-minus-circle']) app.component(name, { setup: () => () => Vue.h('svg', { 'aria-hidden': 'true' }) })
   app.component('a-empty', Arco.Empty)
   for (const name of ['a-modal', 'a-drawer']) app.component(name, { props: ['visible'], setup: (props, { slots, attrs }) => () => {
     if (!props.visible) return null
-    const tree = Vue.h('div', [...slots.default?.() || [], ...slots.footer?.() || []])
+    const tree = Vue.h('div', [...slots.title?.() || [], ...slots.default?.() || [], ...slots.footer?.() || []])
     if (attrs.title === '接续此表迁移') inspectRecovery?.(tree)
-    if (String(attrs.title).startsWith('对象修复 ·')) inspectEditor?.(tree)
+    if (attrs['modal-class'] === 'repair-editor-modal') inspectEditor?.(tree)
     return tree
   } })
   app.component('a-table-column', { setup: () => () => null })
@@ -507,7 +519,7 @@ async function renderPanel({ inspectRecovery, inspectEditor, ...p }, onRender, o
     props: ['data'],
     setup: (props, { slots }) => () => Vue.h('div', props.data?.length ? props.data.flatMap(record => (slots.columns?.() || []).map(column => Vue.h('section', { 'data-table-column': column.props?.title }, column.children?.cell?.({ record })))) : slots.empty?.()),
   })
-  app.component('SqlEditor', { props: ['modelValue', 'formatDbType', 'formatDisabled', 'executionMode'], setup: props => () => { onEditor?.(props); return Vue.h('textarea', props.modelValue) } })
+  app.component('SqlEditor', { props: { modelValue: String, formatDbType: String, formatDisabled: Boolean, executionMode: String, showCopy: Boolean, clearable: Boolean }, setup: props => () => { onEditor?.(props); return Vue.h('textarea', props.modelValue) } })
   return renderToString(app)
 }
 
@@ -844,8 +856,10 @@ test('batch selection spans pages, excludes ineligible objects and resets when f
 test('batch preview refreshes saved units without adopting suggested SQL and requires one review', async () => {
   const scope = Vue.effectScope()
   try {
+    const copied = [], copyButtons = []
     let objects = [record({ kind: 'view', units: [unit('view', 'failed', { sql: 'STALE SQL' })] })], saves = 0
     const p = scope.run(() => panel({ jobID: 'job' }, {
+      copyText: async text => copied.push(text),
       listRepairs: async () => repairList(objects),
       saveRepairDraft: async () => { saves++; throw new Error('review must precede execution') },
     })); await tick()
@@ -866,11 +880,15 @@ test('batch preview refreshes saved units without adopting suggested SQL and req
     assert.deepEqual(Array.from(p.batchItems.value[0].record.object.units, item => item.selected), [true, false, false, false])
     assert.equal(p.editorVisible.value, false)
     let preview
-    const html = await renderPanel(p, tree => { preview = findNodes(tree, node => node.props?.title === '确认批量执行 DDL')[0] })
+    const html = await renderPanel({ ...p, copyButtons }, tree => { preview = findNodes(tree, node => node.props?.title === '确认批量执行 DDL')[0] })
     assert.equal(preview.props['mask-closable'], false)
     for (const label of ['目标数据库：postgres', 'Schema：public', '草稿版本 7', '我已核对以上执行单元']) assert.ok(html.includes(label), label)
     assert.ok(html.includes('CREATE VIEW'))
     assert.doesNotMatch(html, /STALE SQL|SUGGESTED SQL MUST NOT RUN|UNCHECKED SQL MUST NOT RUN|COMMITTED SQL MUST NOT RUN|DESTRUCTIVE SQL MUST NOT RUN/)
+    assert.equal(copyButtons.length, 1)
+    await copyButtons[0].click()
+    assert.deepEqual(copied, [savedSQL])
+    assert.equal(p.batchReviewed.value, false)
     await p.confirmBatch()
     assert.equal(saves, 0, 'confirming without the shared review checkbox cannot save or submit')
     objects[0].object.units[0].sql = 'CHANGED AFTER PREVIEW'
@@ -1071,6 +1089,10 @@ test('repair formatting uses the target dialect and honors read-only and busy st
     assert.equal(editors[0].formatDisabled, true)
     p.job.value.status = 'failed'; p.editing.value.object.status = 'unknown'; await inspect()
     assert.equal(editors[0].formatDisabled, true)
+    p.openEditor(record({ units: [unit('waiting', 'running'), unit('uncertain', 'unknown'), unit('draft', 'pending')] }))
+    await inspect()
+    assert.deepEqual(editors.map(editor => editor.formatDisabled), [true, true, false])
+    assert.ok(editors.every(editor => editor.showCopy))
     p.openEditor(record({ diagnostic_only: true })); await inspect()
     assert.equal(editors.length, 0)
     p.lifecycle.unmount()
@@ -1304,6 +1326,7 @@ test('rendered manual repair shows its entry and editor while keeping source def
     p.job.value.dst_db_type = 'gaussdb'; p.records.value = [failed]
     assert.ok((await renderPanel(p)).includes('编写 DDL'))
     p.openEditor(failed)
+    p.toggleReference('source')
     const html = await renderPanel(p)
     for (const label of ['添加执行单元', '保存草稿', '保存并执行', 'GaussDB', 'Schema：public', '所属表：Orders', '源端定义（只读', 'SOURCE REFERENCE SQL']) assert.ok(html.includes(label), label)
     assert.match(html, /<textarea\b[^>]*><\/textarea>/)
@@ -1667,6 +1690,7 @@ test('Xugu view repair submits one edited DDL document and preserves history', a
     })); await tick()
     assert.match(await renderPanel(p), /编辑 DDL/)
     p.openEditor(repairable)
+    p.toggleReference('source')
     const editors = []
     const html = await renderPanel(p, undefined, props => editors.push(props))
     assert.equal(editors.length, 1)
@@ -1760,6 +1784,91 @@ test('Xugu repair gates blank, unsupported and uncertain objects and rebinds onl
   } finally { scope.stop() }
 })
 
+test('repair references start collapsed and copy the displayed definitions without changing the draft', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const copied = [], copyButtons = []
+    const p = scope.run(() => panel({ jobID: 'job' }, { copyText: async text => copied.push(text) }))
+    await tick()
+    const source = '  SELECT a\r\nFROM base;  ', suggested = 'SELECT a FROM public.base;', original = 'SELECT a FROM target;'
+    p.openEditor(record({
+      kind: 'view', source_ddl: source, suggested_ddl: suggested, ddl: original, dependencies: ['base'],
+      original_error: 'syntax error', original_driver_error: { message: 'driver details', sql_state: '42601' },
+    }))
+    p.draftUnits.value[0].sql = 'unsaved draft'
+    let toggles
+    const initial = await renderPanel({ ...p, copyButtons, inspectEditor: tree => {
+      toggles = findNodes(tree, n => n.type === 'button' && n.props?.['aria-expanded'] === false)
+    } })
+    assert.match(initial, /<details class="driver-error-details">/)
+    assert.equal(copyButtons.length, 0)
+    assert.equal(toggles.length, 4)
+    for (const button of toggles) button.props.onClick()
+    const expanded = await renderPanel({ ...p, copyButtons })
+    assert.match(expanded, /<li>base<\/li>/)
+    assert.deepEqual(copyButtons.map(b => b.label), ['复制源端定义', '复制建议 DDL', '复制原始目标 DDL'])
+    for (const button of copyButtons) await button.click()
+    assert.deepEqual(copied, [source, suggested, original])
+    assert.equal(p.draftUnits.value[0].sql, 'unsaved draft')
+
+    p.openEditor(record({ kind: 'trigger', mysql_pg_trigger: {}, source_ddl: 'previous source', units: [] }))
+    assert.equal(p.expandedReferences.size, 0)
+    p.triggerPlanCandidate.value = { object: { source_ddl: 'current trigger definition', units: [] }, message: '核对' }
+    copyButtons.length = 0
+    await renderPanel({ ...p, copyButtons })
+    assert.equal(copyButtons.length, 1)
+    await copyButtons[0].click()
+    assert.equal(copied.at(-1), 'current trigger definition')
+    assert.equal(p.triggerPlanReviewed.value, false)
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('diagnostic DDL and execution history copy each exact snapshot independently', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const copied = [], copyButtons = []
+    const p = scope.run(() => panel({ jobID: 'job' }, { copyText: async text => copied.push(text) }))
+    await tick()
+    p.job.value.dst_db_type = 'xugu'
+    p.records.value = [record({ kind: 'view', original_error: 'error', ddl: 'target DDL', source_ddl: 'source DDL' })]
+    p.openErrorDetails(p.visibleRecords.value[0])
+    await renderPanel({ ...p, copyButtons })
+    assert.deepEqual(copyButtons.map(b => b.label), ['复制目标 DDL', '复制源端 DDL'])
+    for (const button of copyButtons) await button.click()
+    p.closeErrorDetails()
+    p.attempts.value = [{ id: 'past', object_id: 'obj', kind: 'ddl', status: 'failed', units: [
+      unit('first', 'succeeded'), unit('second', 'failed', { sql: '  SELECT 2;\n' }),
+    ] }]
+    p.historyVisible.value = true
+    copyButtons.length = 0
+    await renderPanel({ ...p, copyButtons })
+    for (const button of copyButtons) await button.click()
+    assert.deepEqual(copied, ['target DDL', 'source DDL', 'CREATE first', '  SELECT 2;\n'])
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
+test('recovery copies all displayed units of one related object, falling back to its DDL', async () => {
+  const scope = Vue.effectScope()
+  try {
+    const copied = [], copyButtons = []
+    const p = scope.run(() => panel({ jobID: 'job' }, { copyText: async text => copied.push(text) }))
+    await tick()
+    p.recoveryObject.value = record()
+    p.recoveryVisible.value = true
+    p.recoveryPlan.value = { preview: { data_required: false, related: [
+      record({ id: 'a', units: [unit('one', 'pending'), unit('two', 'pending')] }).object,
+      record({ id: 'b', units: [], ddl: 'CREATE INDEX fallback' }).object,
+    ] } }
+    await renderPanel({ ...p, copyButtons })
+    assert.deepEqual(copyButtons.map(b => b.label), ['复制 DDL', '复制 DDL'])
+    for (const button of copyButtons) await button.click()
+    assert.deepEqual(copied, ['CREATE one\n\nCREATE two', 'CREATE INDEX fallback'])
+    p.lifecycle.unmount()
+  } finally { scope.stop() }
+})
+
 test('copy buttons use the current SQL of each step, including read-only steps', async () => {
   const scope = Vue.effectScope()
   try {
@@ -1774,24 +1883,20 @@ test('copy buttons use the current SQL of each step, including read-only steps',
     p.draftUnits.value[1].sql = draft
     p.draftUnits.value[1].selected = false
     p.addUnit()
-    let buttons
-    async function readButtons() {
-      await renderPanel({ ...p, inspectEditor: tree => {
-        buttons = findNodes(tree, node => node.props?.onClick && node.children?.default && nodeText(node.children.default()) === '复制 SQL')
-      } })
-    }
-    await readButtons()
-    assert.equal(buttons.length, 3)
-    assert.equal(buttons[2].props.disabled, true)
-    await buttons[0].props.onClick(); await buttons[1].props.onClick()
-    assert.deepEqual(copied, ['CREATE done', draft])
+    const copyButtons = [], editors = []
+    await renderPanel({ ...p, copyButtons }, undefined, props => editors.push(props))
+    assert.equal(copyButtons.length, 1, 'only the committed unit has a header copy button')
+    await copyButtons[0].click()
+    assert.deepEqual(copied, ['CREATE done'])
     assert.equal(p.messages.at(-1), 'SQL 已复制')
+    assert.deepEqual(editors.map(e => [e.modelValue, e.showCopy, e.clearable]), [[draft, true, true], ['', true, true]])
     assert.equal(p.draftUnits.value[1].selected, false)
-    p.draftUnits.value[1].sql = 'denied'
-    await readButtons(); await buttons[1].props.onClick()
+    p.openEditor(record({ kind: 'trigger', mysql_pg_trigger: {}, units: [unit('a', 'failed', { sql: 'denied' }), unit('b', 'failed')] }))
+    copyButtons.length = 0
+    await renderPanel({ ...p, copyButtons })
+    await copyButtons[0].click()
     assert.equal(p.messages.at(-1), '复制 SQL 失败')
-    p.openEditor(record({ kind: 'trigger', mysql_pg_trigger: {}, units: [unit('a', 'failed'), unit('b', 'failed')] }))
-    await readButtons(); await buttons[1].props.onClick()
+    await copyButtons[1].click()
     assert.equal(copied.at(-1), 'CREATE b')
     p.lifecycle.unmount()
   } finally { scope.stop() }
@@ -1811,6 +1916,8 @@ test('SQL Server view suggestions stay read-only until explicitly adopted and do
     await tick(); p.job.value.dst_db_type = 'kingbase'; p.records.value = [failed]
     p.openEditor(failed)
     assert.equal(p.draftUnits.value.length, 0, 'opening the editor does not adopt the candidate')
+    p.toggleReference('source')
+    p.toggleReference('suggested')
     const html = await renderPanel(p)
     for (const label of ['源端定义（只读', '采用建议 DDL', '系统目录列名参与业务关联，需人工适配']) assert.ok(html.includes(label), label)
     const text = html.replaceAll('&#39;', "'")
@@ -2527,6 +2634,7 @@ test('PG-family trigger repairs can submit one user-selected SQL step', async ()
       },
     })); await tick()
     p.openEditor(original)
+    p.toggleReference('source')
     const html = await renderPanel(p)
     for (const label of ['SOURCE TRIGGER REFERENCE', '语句 declare 需要人工适配', '重新生成触发器方案', '添加执行单元']) assert.ok(html.includes(label))
     assert.equal(p.canExecute.value, false)

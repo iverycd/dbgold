@@ -108,7 +108,7 @@
           <a-button v-if="targetCheck.state === 'blocked' && !sidebarOpen" size="mini" @click="toggleSidebar">选择目标</a-button>
         </a-alert>
         <div class="editor-area">
-          <SqlEditor :key="tab.id" ref="editor" v-model="tab.sql" execution-mode="session" :dialect="capability?.dialect ?? ''"
+          <SqlEditor :key="tab.id" ref="editor" v-model="tab.sql" execution-mode="session" show-copy :dialect="capability?.dialect ?? ''"
             :format-db-type="activeConnection?.db_type" :completion-schema="completionSchema" :default-schema="tab.namespace"
             @selection-change="hasSelection = $event" @execute="executeCurrent" />
         </div>
