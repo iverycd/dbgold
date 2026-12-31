@@ -119,7 +119,7 @@
 .migration-workspace .connection-heading-target .arco-icon { color: #1d68c4; background: #eaf4ff; }
 .migration-workspace .migration-connections-compact .migration-connection-selectors { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .migration-workspace .migration-connections-compact .migration-connection-selectors > * { min-width: 0; }
-.migration-workspace .conn-card-header { display: flex; align-items: center; gap: 8px; min-height: 28px; margin-bottom: 10px; }
+.migration-workspace .conn-card-header { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; min-height: 28px; margin-bottom: 10px; }
 .migration-workspace .conn-card-export { margin-left: auto; }
 .migration-workspace .migration-schema-field, .migration-workspace .database-editor { margin-top: 9px; }
 .migration-workspace .incremental-panel .database-editor + .arco-form-item { margin-top: 12px; }

@@ -18,7 +18,10 @@
 
     <div v-show="expanded" class="migration-connections migration-connections-compact">
       <div class="migration-connection-side"><a-card class="conn-card">
-        <div class="conn-card-header"><span class="connection-heading"><icon-storage aria-hidden="true" />源库</span></div>
+        <div class="conn-card-header">
+          <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
+          <MigrationDbTypeTag :db-type="selectedSrc?.db_type" />
+        </div>
         <div class="migration-connection-selectors">
           <a-select v-model="srcEnvFilter" placeholder="按环境筛选" aria-label="源库环境" allow-clear>
             <template #prefix><span class="migration-select-label">环境</span></template>
@@ -39,7 +42,10 @@
       </a-card></div>
       <div class="migration-connection-arrow"><icon-arrow-right /></div>
       <div class="migration-connection-side"><a-card class="conn-card">
-        <div class="conn-card-header"><span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span></div>
+        <div class="conn-card-header">
+          <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
+          <MigrationDbTypeTag :db-type="selectedDst?.db_type" />
+        </div>
         <div class="migration-connection-selectors">
           <a-select v-model="dstEnvFilter" placeholder="按环境筛选" aria-label="目标库环境" allow-clear>
             <template #prefix><span class="migration-select-label">环境</span></template>
@@ -200,6 +206,7 @@
 <script setup lang="ts">
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import MigrationConfigSummary from '@/components/MigrationConfigSummary.vue'
+import MigrationDbTypeTag from '@/components/MigrationDbTypeTag.vue'
 import DatabaseNameEditor from '@/components/DatabaseNameEditor.vue'
 import SchemaRefreshButton from '@/components/SchemaRefreshButton.vue'
 import { useConnectionDatabaseEditors } from '@/composables/connectionDatabaseEditors'

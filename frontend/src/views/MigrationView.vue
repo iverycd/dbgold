@@ -31,6 +31,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
+                  <MigrationDbTypeTag :db-type="selectedSrc?.db_type" />
                   <a-tooltip
                     v-if="dataMigrate.srcDatabase && canExportRoutines"
                     :trigger="['hover', 'focus']"
@@ -107,6 +108,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
+                  <MigrationDbTypeTag :db-type="selectedDst?.db_type" />
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -560,6 +562,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
+                  <MigrationDbTypeTag :db-type="vmSelectedSrc?.db_type" />
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -620,6 +623,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
+                  <MigrationDbTypeTag :db-type="vmSelectedDst?.db_type" />
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -835,6 +839,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading"><icon-storage aria-hidden="true" />源库</span>
+                  <MigrationDbTypeTag :db-type="omSelectedSrc?.db_type" />
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -894,6 +899,7 @@
               <a-card class="conn-card">
                 <div class="conn-card-header">
                   <span class="connection-heading connection-heading-target"><icon-storage aria-hidden="true" />目标库</span>
+                  <MigrationDbTypeTag :db-type="omSelectedDst?.db_type" />
                 </div>
                 <div class="migration-connection-selectors">
                   <a-select
@@ -1225,6 +1231,7 @@ import { applyTargetMigrationDefaults, charLengthOptions } from '@/utils/migrati
 import CharLengthScale from '@/components/CharLengthScale.vue'
 import { copyText } from '@/utils/clipboard'
 import MigrationConfigSummary from '@/components/MigrationConfigSummary.vue'
+import MigrationDbTypeTag from '@/components/MigrationDbTypeTag.vue'
 import MigrationFailureList from '@/components/MigrationFailureList.vue'
 import MigrationActionBar from '@/components/MigrationActionBar.vue'
 import MigrationReportPanel from './MigrationReportPanel.vue'
